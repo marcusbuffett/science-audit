@@ -1902,6 +1902,13 @@ def rank1_synthetic_replicates(sheet, emit):
                 ):
                     continue
                 B = block[l:r]
+                # WM-587: constant columns and mixed-scale blocks are not replicate sets.
+                col_std = B.std(axis=0)
+                if np.any(col_std <= 1e-9 * max(float(np.abs(B).max()), 1.0)):
+                    continue
+                col_rms = np.sqrt((B**2).mean(axis=0))
+                if col_rms.max() > 100.0 * col_rms.min():
+                    continue
                 if is_low_denom_grid(B.ravel()) or any(is_axis(B[:, j]) or date_serials(B[:, j]) for j in range(w)):
                     continue
                 m = B.mean(axis=1)
@@ -2498,6 +2505,13 @@ def _shifted_pairs(x, dp):
     return pairs
 
 
+def _decimal_suffix(v, k):
+    """Last k digits of the shortest decimal representation of |v| ('' when it has no fraction)."""
+    r = repr(abs(float(v)))
+    frac = r.split(".")[1] if "." in r and "e" not in r else ""
+    return frac[-k:]
+
+
 def within_column_shifted_tails(sheet, emit):
     """A 4-50 row column of high-precision decimals holding >= 2 disjoint pairs that differ by
     exact multiples of 0.1 and share >= 4 trailing digits, with >= 2 distinct tails (#9814 Fig 5f)."""
@@ -2523,6 +2537,12 @@ def within_column_shifted_tails(sheet, emit):
                 continue
             if date_serials(x) or is_low_denom_grid(x) or _on_quantized_grid(x):
                 continue
+            # WM-587: a constant blank/background subtraction leaves one shared .xxx667-style suffix.
+            nz = [v for v in x if v != 0]
+            if nz:
+                suffixes = Counter(_decimal_suffix(v, 3) for v in nz)
+                if max(suffixes.values()) >= 0.6 * len(nz):
+                    continue
             if _repeating_third_share(x, dp) >= 0.35:
                 continue
             if _uniform_step_ramp(x, share=0.6):

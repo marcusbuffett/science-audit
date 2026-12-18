@@ -343,3 +343,14 @@ def v10_scan(path):
     from batch_scanner.detectors import source_data_forensics_v10 as v10
 
     return v10.scan_paper([path], only=True)
+
+
+# ---------------------------------------------------------------------------
+# WM-587 guard: constant blank subtraction leaves one shared trailing suffix
+# ---------------------------------------------------------------------------
+
+
+def test_within_column_shifted_tails_constant_blank_suffix_rejected(tmp_path):
+    # Same pair structure as #9814 but every value carries the .xxx667 tail of a "- 0.333667" blank.
+    vals = [round(v - 0.333667, 6) for v in (95.03, 46.03, 62.37, 52.37, 71.18, 18.46)]
+    assert not by_rule(scan_only(tmp_path, {"Fig": _col_rows(vals)}), WC)

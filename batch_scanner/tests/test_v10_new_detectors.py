@@ -236,6 +236,19 @@ def test_rank1_synthetic_replicates_negative_controls(tmp_path, case):
     assert not hits
 
 
+@pytest.mark.parametrize("case", ["constant_column", "mixed_scale_5e7_vs_0p6"])
+def test_rank1_synthetic_replicates_wm587_guards(tmp_path, case):
+    rng = np.random.default_rng(587)
+    m = rng.uniform(20.0, 150.0, 25)
+    rows = [["Sample", "A", "B", "C"]]
+    for i, mv in enumerate(m):
+        if case == "constant_column":
+            rows.append([f"s{i}", float(0.9 * mv + 2.0), float(1.3 * mv - 1.0), 3.0])
+        else:
+            rows.append([f"s{i}", float(5e7 * mv), float(0.6 * mv / 100), float(1.1 * mv)])
+    assert not by_rule(scan_only(tmp_path, {"Data": rows}, f"{case}.xlsx"), "rank1_synthetic_replicates")
+
+
 # ---------------------------------------------------------------------------
 # Detector 3: batch_v10/paired_curve_xshift_or_isotherm_grid (#9407 & #9408)
 # ---------------------------------------------------------------------------
