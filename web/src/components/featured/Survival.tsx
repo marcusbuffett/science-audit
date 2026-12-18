@@ -27,8 +27,8 @@ export function Survival({ progress }: { progress: number }) {
               <path d="M0 0V125H300" stroke="#d8d3c9" fill="none" />
               {[observation, lenalidomide].map((d, j) => (
                 <g key={j} fill="none" stroke={j ? '#007267' : '#cb3916'}>
-                  <path d={d} strokeWidth={2.4 - align} />
-                  <path d={d} strokeWidth="3" clipPath={`url(#${clip})`} />
+                  <path d={d} strokeWidth={1.8 - 0.3 * align} />
+                  <path d={d} strokeWidth="2.1" clipPath={`url(#${clip})`} />
                 </g>
               ))}
             </g>

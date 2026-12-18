@@ -1,5 +1,5 @@
 import { memo } from 'react'
-import { ArrowUpRight } from 'lucide-react'
+import { ArrowUpRight, RotateCcw } from 'lucide-react'
 import { usePlayback } from './usePlayback'
 import { useRpc } from '../../api'
 import { ForesightLink } from '../ForesightLink'
@@ -53,6 +53,10 @@ function Sequence({ items }: { items: Feature[] }) {
             <div className="scene">
               <Scene id={id} progress={progress[i]} />
               <div className="scene-progress" style={{ transform: 'scaleX(' + progress[i] + ')' }} />
+              <button type="button" className="scene-replay" onClick={() => replay(i, true)}
+                aria-label="Replay animation" title="Replay">
+                <RotateCcw size={13} aria-hidden="true" />
+              </button>
             </div>
             <div className="feature-source">
               <span>{journal}{year && ' · ' + year}</span>

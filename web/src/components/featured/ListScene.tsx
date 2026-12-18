@@ -8,9 +8,11 @@ import { Finding4751 } from './Finding4751'
 import { Offsets, offsetsCatalog } from './Offsets'
 import { Gut } from './Gut'
 import { Tumors } from './Tumors'
-import { useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Play, RotateCcw } from 'lucide-react'
 import type { Item } from '../../api'
 import { ForesightLink } from '../ForesightLink'
+import { useReducedMotion } from '../../motion'
 import { usePlayback } from './usePlayback'
 import { Seed } from './Seed'
 import { Formula } from './Formula'
@@ -22,7 +24,7 @@ import { Fixations } from './Fixations'
 import { Midpoint } from './Midpoint'
 import { Averages, averagesCatalog } from './Averages'
 import { Survival } from './Survival'
-import { PairedCrops, pairedCropsCatalog } from './PairedCrops'
+import { PairedCrops, decomposeAlign, pairedCropsCatalog } from './PairedCrops'
 import { DynamicExplainer, parseExplainerSpec } from './DynamicExplainer'
 import type { DynamicExplainerSpec } from './DynamicExplainer'
 
@@ -84,24 +86,28 @@ export function planScene(item: Item): Plan | null {
   return hasCrops && pair!.panel_a_label && pair!.panel_b_label ? { source: 'crops' } : null
 }
 
+export function isImagePlan(plan: Plan): boolean {
+  return plan.source === 'crops' ||
+    (plan.source === 'spec' && plan.spec.kind === 'paired_crops') ||
+    (plan.source === 'catalog' && plan.scene === 'pair')
+}
+
 export function ListScene({ item, fallback }: { item: Item; fallback: React.ReactNode }) {
   const [failed, setFailed] = useState(false)
   const plan = failed ? null : planScene(item)
   if (!plan) return fallback
   const onError = () => setFailed(true)
   const pair = item.image_compare!
+  if (isImagePlan(plan)) {
+    return <ImageStepPlayer item={item} plan={plan} pair={pair} onError={onError} />
+  }
   return (
     <Player item={item}>
       {progress => {
         if (plan.source === 'spec') return <DynamicExplainer spec={plan.spec} item={item} progress={progress} onError={onError} />
-        if (plan.source === 'crops') {
-          return <PairedCrops id={item.id} pair={pair} progress={progress} onError={onError}
-            labelA={shortLabel(pair.panel_a_label)} labelB={shortLabel(pair.panel_b_label)} />
-        }
+        if (plan.source === 'crops' || plan.scene === 'pair') return null
         const Scene = plan.scene
-        return Scene === 'pair'
-          ? <PairedCrops id={item.id} pair={pair} progress={progress} onError={onError} />
-          : <Scene id={item.id} progress={progress} />
+        return <Scene id={item.id} progress={progress} />
       }}
     </Player>
   )
@@ -109,6 +115,172 @@ export function ListScene({ item, fallback }: { item: Item; fallback: React.Reac
 
 // Panel titles are centred over 160 units at 14px.
 const shortLabel = (label: string) => label.length > 18 ? label.slice(0, 17).trimEnd() + '…' : label
+
+function ImageStepPlayer({
+  item, plan, pair, onError,
+}: {
+  item: Item
+  plan: Plan
+  pair: NonNullable<Item['image_compare']>
+  onError: () => void
+}) {
+  const reduced = useReducedMotion()
+  const align = pair.align
+  const dec = useMemo(() => (align ? decomposeAlign(align) : null), [align])
+  const steps = dec?.steps ?? null
+  const lastStep = steps ? steps.length - 1 : 0
+
+  const [targetStep, setTargetStep] = useState(0)
+  const [displayPos, setDisplayPos] = useState(0)
+  const [stepping, setStepping] = useState(false)
+  const [compareMode, setCompareMode] = useState<'split' | 'fade'>('split')
+  const [compareSplit, setCompareSplit] = useState(0.5)
+  const [legacyFade, setLegacyFade] = useState(false)
+  const posRef = useRef(0)
+
+  // Smoothly ease displayPos toward targetStep whenever the user clicks a step pill.
+  useEffect(() => {
+    if (!steps) return
+    if (reduced) {
+      posRef.current = targetStep
+      setDisplayPos(targetStep)
+      return
+    }
+    const from = posRef.current
+    if (Math.abs(from - targetStep) < 0.001) return
+    const dist = Math.abs(targetStep - from)
+    const duration = Math.min(900, Math.max(320, dist * 380))
+    const start = performance.now()
+    let frame = 0
+    function tick(now: number) {
+      const raw = Math.min(1, Math.max(0, (now - start) / duration))
+      const eased = raw * raw * (3 - 2 * raw)
+      const next = from + (targetStep - from) * eased
+      posRef.current = next
+      setDisplayPos(next)
+      if (raw < 1) frame = requestAnimationFrame(tick)
+    }
+    frame = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(frame)
+  }, [targetStep, reduced, steps])
+
+  // Optional click-triggered sequential walkthrough (never auto-plays on scroll).
+  useEffect(() => {
+    if (!stepping || !steps) return
+    if (targetStep >= lastStep) {
+      setStepping(false)
+      return
+    }
+    const timer = window.setTimeout(() => {
+      setTargetStep(s => Math.min(lastStep, s + 1))
+    }, reduced ? 450 : 950)
+    return () => window.clearTimeout(timer)
+  }, [stepping, targetStep, lastStep, reduced, steps])
+
+  const spec = plan.source === 'spec' && plan.spec.kind === 'paired_crops' ? plan.spec : null
+  const labelA = spec ? spec.labelA : plan.source === 'crops' ? shortLabel(pair.panel_a_label) : undefined
+  const labelB = spec ? spec.labelB : plan.source === 'crops' ? shortLabel(pair.panel_b_label) : undefined
+  const alignedFade = spec ? spec.alignedFade : undefined
+  const hasLegacyFade = !steps && Boolean(alignedFade || pair.overlay_aligned)
+  const onCompare = Boolean(steps && steps[targetStep]?.kind === 'compare')
+
+  function startWalkthrough() {
+    if (!steps) return
+    posRef.current = 0
+    setDisplayPos(0)
+    setTargetStep(0)
+    setStepping(true)
+    window.setTimeout(() => setTargetStep(1), 60)
+  }
+
+  return (
+    <div className="record-media">
+      <ForesightLink className={'scene' + (steps || hasLegacyFade ? ' scene-with-controls' : '')}
+        to={'/finding/' + item.id}>
+        <PairedCrops
+          id={item.id}
+          pair={pair}
+          progress={hasLegacyFade ? (legacyFade ? 0.52 : 0) : 0}
+          onError={onError}
+          labelA={labelA}
+          labelB={labelB}
+          alignedFade={alignedFade}
+          interactive={Boolean(steps)}
+          stepIndex={displayPos}
+          compareSplit={compareSplit}
+          compareMode={compareMode}
+        />
+      </ForesightLink>
+      {steps ? (
+        <div className="scene-controls" role="group" aria-label="Image comparison steps">
+          <div className="scene-steps-row">
+            {steps.map((step, i) => (
+              <button
+                key={step.kind + '-' + i}
+                type="button"
+                aria-pressed={targetStep === i}
+                className={'scene-step-btn' + (targetStep === i ? ' active' : '')}
+                onClick={() => { setStepping(false); setTargetStep(i) }}
+              >
+                {step.label}
+              </button>
+            ))}
+            <button
+              type="button"
+              className="scene-step-play"
+              aria-label="Step through transformations"
+              title="Step through transformations"
+              onClick={startWalkthrough}
+            >
+              <Play size={11} aria-hidden="true" />
+            </button>
+          </div>
+          {onCompare && (
+            <div className="scene-compare-bar">
+              <div className="scene-mode-tabs" role="group" aria-label="Compare mode">
+                <button
+                  type="button"
+                  className={'scene-mode-btn' + (compareMode === 'split' ? ' active' : '')}
+                  onClick={() => setCompareMode('split')}
+                >
+                  Split
+                </button>
+                <button
+                  type="button"
+                  className={'scene-mode-btn' + (compareMode === 'fade' ? ' active' : '')}
+                  onClick={() => setCompareMode('fade')}
+                >
+                  Fade
+                </button>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={Math.round(compareSplit * 100)}
+                aria-label={compareMode === 'split' ? 'Split wipe position' : 'Overlay opacity'}
+                onChange={e => setCompareSplit(Number(e.target.value) / 100)}
+              />
+            </div>
+          )}
+        </div>
+      ) : hasLegacyFade ? (
+        <div className="scene-controls" role="group" aria-label="Image comparison view">
+          <div className="scene-steps-row">
+            <button type="button" className={'scene-step-btn' + (!legacyFade ? ' active' : '')}
+              onClick={() => setLegacyFade(false)}>
+              Side by side
+            </button>
+            <button type="button" className={'scene-step-btn' + (legacyFade ? ' active' : '')}
+              onClick={() => setLegacyFade(true)}>
+              Compare
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  )
+}
 
 function Player({ item, children }: { item: Item; children: (progress: number) => React.ReactNode }) {
   const { grid, progress, replay } = usePlayback(1)
@@ -119,6 +291,11 @@ function Player({ item, children }: { item: Item; children: (progress: number) =
         onFocus={() => replay(0)}>
         {children(progress[0])}
       </ForesightLink>
+      <button type="button" className="scene-replay"
+        onClick={e => { e.preventDefault(); e.stopPropagation(); replay(0, true) }}
+        aria-label="Replay animation" title="Replay">
+        <RotateCcw size={13} aria-hidden="true" />
+      </button>
     </div>
   )
 }

@@ -135,9 +135,9 @@ export function Curves({ progress }: { progress: number }) {
         <clipPath id={clip}><rect x="18" y="-10" width={324 * draw} height="133" /></clipPath>
       </defs>
       <g fontWeight="600">
-        <path d="M20 20H38" stroke={teal} strokeWidth="3" />
+        <path d="M20 20H38" stroke={teal} strokeWidth="2" />
         <text x="45" y="25">500 fs</text>
-        <path d="M105 20H123" stroke={orange} strokeWidth="3" />
+        <path d="M105 20H123" stroke={orange} strokeWidth="2" />
         <text x="130" y="25">10 ps</text>
       </g>
       <text x="340" y="25" fontSize="13" textAnchor="end" fill="#716878">Wavelength (nm)</text>
@@ -152,7 +152,7 @@ export function Curves({ progress }: { progress: number }) {
       <path d="M20 172H340 M20 199H340" stroke="#d4cdbc" />
       {[teal, orange].map((color, i) => (
         <g key={color} transform={`translate(0 ${i ? secondY : firstY}) scale(1 ${scale})`}
-          fill="none" stroke={color} strokeLinejoin="round" strokeWidth={i ? 1.6 : 1.6 + 2.1 * align}>
+          fill="none" stroke={color} strokeLinejoin="round" strokeWidth={i ? 1.05 : 1.2 + 0.85 * align}>
           <polyline points={points} vectorEffect="non-scaling-stroke" opacity="0.64" />
           <polyline points={points} vectorEffect="non-scaling-stroke" clipPath={`url(#${clip})`} />
         </g>

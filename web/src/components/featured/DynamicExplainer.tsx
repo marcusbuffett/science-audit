@@ -363,10 +363,10 @@ function Recordings({ data, progress }: { data: RecordingsData; progress: number
                   <g transform={`translate(${x} ${labelHeight + 4})`}>
                     {data.marks === 'dots' ? (
                       <path d={pts.map(([cx, cy]) => `M${cx.toFixed(2)} ${(cy * h).toFixed(2)}h0.01`).join('')}
-                        stroke={color} strokeWidth={j ? 2.5 : 2.5 + 2 * align} strokeLinecap="round" />
+                        stroke={color} strokeWidth={j ? 1.8 : 1.8 + 1.0 * align} strokeLinecap="round" />
                     ) : (
                       <polyline points={pts.map(([cx, cy]) => `${cx.toFixed(2)},${(cy * h).toFixed(2)}`).join(' ')}
-                        stroke={color} strokeWidth={j ? 1.7 : 1.7 + 2.6 * align} fill="none" strokeLinejoin="round"
+                        stroke={color} strokeWidth={j ? 1.05 : 1.15 + 0.8 * align} fill="none" strokeLinejoin="round"
                         strokeLinecap="round" />
                     )}
                   </g>
@@ -407,7 +407,7 @@ function Scaled({ data, progress }: { data: ScaledData; progress: number }) {
             return (
               <polyline key={j} points={polyline(pts)} fill="none" stroke={j ? orange : teal}
                 transform={`translate(0 ${zeroY * (1 - factor)}) scale(1 ${factor})`}
-                strokeWidth={j ? 1.65 : 2.5 + 2 * align} vectorEffect="non-scaling-stroke"
+                strokeWidth={j ? 1.05 : 1.25 + 0.85 * align} vectorEffect="non-scaling-stroke"
                 strokeLinejoin="round" strokeLinecap="round" />
             )
           })}
@@ -454,7 +454,7 @@ function Overlay({ data, progress: p }: { data: OverlayData; progress: number })
         {[teal, orange].map((color, i) => (
           <polyline key={color} points={points}
             transform={`translate(0 ${66 + i * offset}) scale(1 ${shift ? height / 100 : 1 - offset / 100})`}
-            fill="none" stroke={color} strokeWidth={2 + (i ? 0 : 2.5 * align)}
+            fill="none" stroke={color} strokeWidth={i ? 1.1 : 1.25 + 0.85 * align}
             vectorEffect="non-scaling-stroke" strokeLinejoin="round" strokeLinecap="round"
             opacity={0.6 + 0.4 * ease(p, 0, 0.22)} />
         ))}
@@ -494,12 +494,12 @@ function CurveComparison({ data, progress }: { data: CurveCheckData; progress: n
             <path d={`M0 -82V0H${width}`} stroke="#d4cdbc" fill="none" />
             <path d={`M0 -41H${width}`} stroke="#dfd8cd" strokeDasharray="2 4" />
             <g fill="none" strokeLinejoin="round" strokeLinecap="round" transform="scale(1 -1)">
-              <polyline points={polyline(lines[1])} stroke={teal} strokeWidth={2.6 + 2 * align} />
-              <polyline points={polyline(lines[0])} stroke={orange} strokeWidth="1.9"
+              <polyline points={polyline(lines[1])} stroke={teal} strokeWidth={1.25 + 0.85 * align} />
+              <polyline points={polyline(lines[0])} stroke={orange} strokeWidth="1.05"
                 transform={`translate(${shiftX * align} ${rise * align}) scale(${1 + (scaleX - 1) * align} ${1 + (scaleY - 1) * align})`} />
               {releasePath && <g opacity={scan}>
-                <path d={releasePath} stroke={teal} strokeWidth="6" />
-                <path d={releasePath} stroke="#fffcf4" strokeWidth="2.7" />
+                <path d={releasePath} stroke={teal} strokeWidth="3.2" />
+                <path d={releasePath} stroke="#fffcf4" strokeWidth="1.3" />
               </g>}
             </g>
             {scan > 0 && scan < 1 && <path d={`M${width * scan} -84v87`} stroke="#21172a" />}

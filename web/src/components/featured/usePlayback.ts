@@ -47,8 +47,8 @@ export function usePlayback(count: number) {
     return () => cancelAnimationFrame(frame)
   }, [active, reduced])
 
-  function replay(index: number) {
-    if (reduced || progress[index] !== 1) return
+  function replay(index: number, force = false) {
+    if (reduced || (!force && progress[index] !== 1)) return
     setPriority(index)
     setProgress(values => values.map((p, i) => i === index ? 0 : p))
   }
