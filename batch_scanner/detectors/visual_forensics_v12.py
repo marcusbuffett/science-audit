@@ -1,0 +1,1450 @@
+"""Track 4C: High-yield visual forensics detectors (v12).
+
+Four targeted detectors for fluorescence channel-mismatch reuse, scale-bar
+magnification conflicts, mirrored/anisotropic affine microscopy duplicates, and
+duplicated Western-blot densitometry number strips.
+
+All detectors return JSON-serializable hit dicts compatible with
+``batch_scanner/worker.py`` (``rule``, ``module``, ``scanner_name``, ``score``,
+``summary``, ``evidence_json``).
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import shutil
+import subprocess
+import tempfile
+from functools import lru_cache
+from itertools import combinations
+from pathlib import Path
+from typing import Any
+
+import cv2 as cv
+import numpy as np
+from PIL import Image
+
+MODULE = "visual_v12"
+V12_RULES = {
+    "dapi_channel_mismatch",
+    "scale_bar_conflict",
+    "mirror_affine_overlap",
+    "blot_densitometry_dup",
+}
+
+# Caption guard for benign co-staining / RNAscope HiPlex / channel-split figures.
+COSTAIN_CAPTION_RX = re.compile(
+    r"\b(?:"
+    r"hiplex|"
+    r"sequential\s+rounds?|"
+    r"cyclic(?:\s+immunofluorescence|\s+staining|\s+imaging)?|"
+    r"co[-\s]?stain(?:ed|ing)?|"
+    r"same\s+section|"
+    r"single[-\s]?channels?|"
+    r"split[-\s]?channels?|"
+    r"merg(?:e|ed|ing)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Caption guard for symmetric Hi-C / contact-matrix figures.
+HIC_CAPTION_RX = re.compile(
+    r"\b(?:hi[-\s]?c|contact\s+(?:map|matrix|matrices)|"
+    r"correlation\s+matrix|interaction\s+matrix)\b",
+    re.IGNORECASE,
+)
+
+# Scale-bar label parser (e.g. "50 µm", "100 um", "0.5 mm", "200 nm").
+SCALE_LABEL_RX = re.compile(
+    r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(µm|μm|um|mm|nm)\b",
+    re.IGNORECASE,
+)
+
+_UNIT_TO_UM = {
+    "nm": 1e-3,
+    "um": 1.0,
+    "µm": 1.0,
+    "μm": 1.0,
+    "mm": 1e3,
+}
+
+# Standard protein molecular-weight ladder values (kDa).
+STANDARD_MW_LADDER = frozenset(
+    {
+        10, 11, 15, 17, 20, 25, 26, 30, 34, 35, 37, 40, 43, 45, 50, 55, 60,
+        65, 70, 72, 75, 80, 90, 95, 100, 110, 120, 130, 135, 140, 150, 170,
+        180, 200, 245, 250, 260, 300,
+    }
+)
+
+# Unit/axis tokens that indicate a line is a ladder, dose, or axis, not densitometry.
+NON_DENSITOMETRY_LINE_RX = re.compile(
+    r"\b(?:kda|kd|mw|marker|ladder|bp|kb|µm|μm|um|mm|nm|µg|μg|ug|mg|ng|"
+    r"ml|µl|μl|ul|min|hr|hrs|sec|days?|weeks?|months?|years?|°c|kd\b)\b",
+    re.IGNORECASE,
+)
+
+# Standalone numeric token (not glued to letters or units).
+NUMBER_TOKEN_RX = re.compile(
+    r"(?<![A-Za-z0-9._-])(\d+(?:\.\d+)?)(?![A-Za-z0-9._-])"
+)
+
+
+# ---------------------------------------------------------------------------
+# Shared image, masking, segmentation, and correlation helpers
+# ---------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=1)
+def tesseract_available() -> bool:
+    """Return True if the ``tesseract`` CLI binary is installed on PATH."""
+    return shutil.which("tesseract") is not None
+
+
+def _load_image(image_or_path: str | Path | np.ndarray) -> tuple[np.ndarray, str]:
+    """Load a BGR uint8 numpy array from a path or pass through an existing array."""
+    if isinstance(image_or_path, np.ndarray):
+        img = image_or_path
+        if img.ndim == 2:
+            img = cv.cvtColor(img, cv.COLOR_GRAY2BGR)
+        elif img.shape[2] == 4:
+            img = cv.cvtColor(img, cv.COLOR_BGRA2BGR)
+        return img, ""
+
+    path = Path(image_or_path)
+    img = cv.imread(str(path), cv.IMREAD_COLOR)
+    if img is None:
+        with Image.open(path) as src:
+            img = cv.cvtColor(np.asarray(src.convert("RGB")), cv.COLOR_RGB2BGR)
+    return img, path.name
+
+
+def _lightness(image: np.ndarray) -> np.ndarray:
+    """HSL lightness plane: preserves structure across stain hue changes."""
+    if image.ndim == 2:
+        return image
+    b, g, r = cv.split(image)
+    hi = cv.max(cv.max(b, g), r)
+    lo = cv.min(cv.min(b, g), r)
+    return cv.addWeighted(hi, 0.5, lo, 0.5, 0)
+
+
+def _highpass(plane: np.ndarray, sigma: float = 2.5) -> np.ndarray:
+    """Zero-mean local high-pass filter removing illumination gradients."""
+    f = plane.astype(np.float32)
+    return f - cv.GaussianBlur(f, (0, 0), sigma)
+
+
+def _zncc(
+    x: np.ndarray,
+    y: np.ndarray,
+    mask: np.ndarray,
+    *,
+    min_pixels: int = 400,
+    min_std: float = 1.5,
+) -> float:
+    """Masked zero-mean normalized cross-correlation."""
+    if cv.countNonZero(mask) < min_pixels:
+        return -1.0
+    (mx,), (sx,) = cv.meanStdDev(x, mask=mask)
+    (my,), (sy,) = cv.meanStdDev(y, mask=mask)
+    if min(float(sx[0]), float(sy[0])) < min_std:
+        return -1.0
+    cov = cv.mean(cv.multiply(x, y), mask=mask)[0] - float(mx[0]) * float(my[0])
+    return float(cov / (float(sx[0]) * float(sy[0])))
+
+
+def _shifted_null_max(
+    x: np.ndarray,
+    y: np.ndarray,
+    mask: np.ndarray,
+    shifts: tuple[int, ...] = (-17, 17),
+) -> float:
+    """Maximum absolute ZNCC across spatial shifts (shifted-offset null control)."""
+    vals = []
+    for axis in (0, 1):
+        for k in shifts:
+            m = mask & np.roll(mask, k, axis=axis)
+            c = _zncc(x, np.roll(y, k, axis=axis), m)
+            if c > -0.99:
+                vals.append(abs(c))
+    return max(vals) if vals else 0.0
+
+
+def _annotation_mask(image: np.ndarray, *, trim_frac: float = 0.045) -> np.ndarray:
+    """Return 255 on specimen pixels and 0 on corner text, scale bars, and borders."""
+    h, w = image.shape[:2]
+    if image.ndim == 2:
+        bgr = cv.cvtColor(image, cv.COLOR_GRAY2BGR)
+    else:
+        bgr = image
+    lo = bgr.min(axis=2)
+    hi = bgr.max(axis=2)
+    lum = _lightness(bgr)
+    side = min(h, w)
+    ksize = max(3, min(21, (side // 8) | 1))
+    bg = cv.medianBlur(lum, ksize)
+    contrast = cv.absdiff(lum, bg) >= 55
+
+    white = lo >= 205
+    black = (hi <= 30) if float(lum.mean()) > 90 else np.zeros_like(white)
+    vivid = (hi >= 230) & (lo <= 40)
+    ink = ((white | black | vivid) & contrast).astype(np.uint8)
+
+    _, labels, stats, _ = cv.connectedComponentsWithStats(ink, connectivity=8)
+    bw = stats[:, cv.CC_STAT_WIDTH].astype(np.float64)
+    bh = stats[:, cv.CC_STAT_HEIGHT].astype(np.float64)
+    area = stats[:, cv.CC_STAT_AREA].astype(np.float64)
+    fill = area / np.maximum(bw * bh, 1.0)
+    short = np.minimum(bw, bh)
+    long_ = np.maximum(bw, bh)
+
+    bar = (short <= max(4, 0.035 * side)) & (long_ >= 3.0 * short) & (long_ >= 8)
+    outline = (fill < 0.22) & (long_ >= 0.15 * side)
+    small = (area >= 6) & (bh <= 0.25 * h) & (bw <= 0.50 * w)
+    glyph = small & ((fill < 0.65) | (long_ >= 2.5 * short))
+
+    keep = bar | outline | glyph
+    if len(keep):
+        keep[0] = False
+    overlay = keep[labels].astype(np.uint8) * 255
+    dil = max(7, int(0.04 * side) | 1)
+    overlay = cv.dilate(overlay, np.ones((dil, dil), np.uint8))
+
+    valid = cv.bitwise_not(overlay)
+    edge = max(4, int(round(trim_frac * side)))
+    if edge * 2 < h:
+        valid[:edge, :] = 0
+        valid[-edge:, :] = 0
+    if edge * 2 < w:
+        valid[:, :edge] = 0
+        valid[:, -edge:] = 0
+    return valid
+
+
+def _split_by_gutters(
+    image: np.ndarray,
+    box: tuple[int, int, int, int],
+    *,
+    min_panel: int = 52,
+) -> list[tuple[int, int, int, int]]:
+    """Split a composite box along uniform white or black horizontal/vertical gutters."""
+    x0, y0, w, h = box
+    crop = image[y0 : y0 + h, x0 : x0 + w]
+    gray = cv.cvtColor(crop, cv.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+
+    def _find_cuts(line_white: np.ndarray, line_black: np.ndarray, length: int) -> list[tuple[int, int]]:
+        is_gutter = (line_white >= 0.94) | (line_black >= 0.98)
+        # Keep contiguous non-gutter segments >= min_panel
+        segs: list[tuple[int, int]] = []
+        start = None
+        for idx, flag in enumerate(is_gutter):
+            if not flag and start is None:
+                start = idx
+            elif flag and start is not None:
+                if idx - start >= min_panel:
+                    segs.append((start, idx))
+                start = None
+        if start is not None and length - start >= min_panel:
+            segs.append((start, length))
+        return segs
+
+    row_white = (gray >= 242).mean(axis=1)
+    row_black = (gray <= 3).mean(axis=1)
+    col_white = (gray >= 242).mean(axis=0)
+    col_black = (gray <= 3).mean(axis=0)
+
+    y_segs = _find_cuts(row_white, row_black, h)
+    x_segs = _find_cuts(col_white, col_black, w)
+
+    if len(y_segs) <= 1 and len(x_segs) <= 1:
+        return [box]
+
+    boxes = []
+    for ys, ye in (y_segs or [(0, h)]):
+        for xs, xe in (x_segs or [(0, w)]):
+            boxes.append((x0 + xs, y0 + ys, xe - xs, ye - ys))
+    return boxes
+
+
+def extract_panels(
+    image: np.ndarray,
+    panel_boxes: list[tuple[int, int, int, int]] | None = None,
+    *,
+    min_side: int = 52,
+) -> list[tuple[tuple[int, int, int, int], np.ndarray]]:
+    """Extract subpanels from a composite figure as ``((x, y, w, h), crop)``."""
+    h, w = image.shape[:2]
+    if panel_boxes is not None:
+        out = []
+        for x, y, bw, bh in panel_boxes:
+            x1 = max(0, min(w, int(x)))
+            y1 = max(0, min(h, int(y)))
+            x2 = max(x1, min(w, int(x + bw)))
+            y2 = max(y1, min(h, int(y + bh)))
+            if x2 - x1 >= min_side and y2 - y1 >= min_side:
+                out.append(((x1, y1, x2 - x1, y2 - y1), image[y1:y2, x1:x2]))
+        return out
+
+    factor = max(1, int(math.ceil(max(h, w) / 1800)))
+    thumb = (
+        cv.resize(image, (w // factor, h // factor), interpolation=cv.INTER_AREA)
+        if factor > 1
+        else image
+    )
+    ink = cv.bitwise_not(cv.inRange(thumb, (242, 242, 242), (255, 255, 255)))
+    opened = cv.morphologyEx(ink, cv.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    contours, _ = cv.findContours(opened, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+
+    raw_boxes: list[tuple[int, int, int, int]] = []
+    for c in contours:
+        cx, cy, cw, ch = cv.boundingRect(c)
+        if min(cw, ch) * factor < min_side:
+            continue
+        if cv.contourArea(c) < 0.50 * cw * ch:
+            continue
+        if cv.mean(ink[cy : cy + ch, cx : cx + cw])[0] < 165:
+            continue
+        bx = min(w - 1, cx * factor)
+        by = min(h - 1, cy * factor)
+        bw = min(w - bx, cw * factor)
+        bh = min(h - by, ch * factor)
+        raw_boxes.append((bx, by, bw, bh))
+
+    # If white-gutter contour finding returned a single merged grid, try internal gutter split.
+    if len(raw_boxes) == 1:
+        refined = _split_by_gutters(image, raw_boxes[0], min_panel=min_side)
+    elif len(raw_boxes) > 1:
+        refined = raw_boxes
+    else:
+        refined = _split_by_gutters(image, (0, 0, w, h), min_panel=min_side)
+
+    panels: list[tuple[tuple[int, int, int, int], np.ndarray]] = []
+    for bx, by, bw, bh in sorted(refined, key=lambda b: (b[1], b[0])):
+        if min(bw, bh) < min_side or max(bw, bh) > 3.2 * min(bw, bh):
+            continue
+        crop = image[by : by + bh, bx : bx + bw]
+        panels.append(((bx, by, bw, bh), crop))
+    return panels
+
+
+def _is_dark_fluorescence(crop: np.ndarray) -> bool:
+    """Return True if crop looks like a dark-background fluorescence micrograph."""
+    if crop.ndim != 3 or crop.shape[2] < 3:
+        return False
+    gray = cv.cvtColor(crop, cv.COLOR_BGR2GRAY)
+    mean_gray = float(gray.mean())
+    if mean_gray >= 110.0:
+        return False
+    chroma = float(np.ptp(crop, axis=2).mean())
+    if chroma <= 3.5:
+        return False
+    b = crop[:, :, 0]
+    return float(b.std()) >= 6.0
+
+
+def _is_text_or_flat_panel(crop: np.ndarray) -> bool:
+    """Reject near-flat panels or white-background text/plot panels."""
+    gray = cv.cvtColor(crop, cv.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    if float(gray.std()) < 8.0:
+        return True
+    if float((gray > 235).mean()) > 0.78:
+        return True
+    return False
+
+
+def _make_hit(
+    *,
+    rule: str,
+    score: float,
+    summary: str,
+    evidence: dict[str, Any],
+) -> dict[str, Any]:
+    """Build a worker.py-compatible hit dict."""
+    return {
+        "rule": rule,
+        "module": MODULE,
+        "scanner_name": f"batch_v12/{rule}",
+        "score": round(float(score), 4),
+        "summary": summary,
+        "evidence_json": evidence,
+    }
+
+
+def _inlier_hull_area(pts: np.ndarray) -> float:
+    if len(pts) < 3:
+        return 0.0
+    hull = cv.convexHull(pts.astype(np.float32))
+    return float(cv.contourArea(hull))
+
+
+def _homography_linear_sv(mat: np.ndarray) -> tuple[float, float, float]:
+    """Return (s_max, s_min, det) of the 2x2 linear part of a 2x3 or 3x3 matrix."""
+    a = np.asarray(mat, dtype=np.float64)[:2, :2]
+    if mat.shape == (3, 3) and abs(float(mat[2, 2])) > 1e-9:
+        a = a / float(mat[2, 2])
+    _, sv, _ = np.linalg.svd(a)
+    det = float(np.linalg.det(a))
+    return float(sv[0]), float(sv[1]), det
+
+
+# ---------------------------------------------------------------------------
+# Detector 1: CLAHE Blue/DAPI-Channel-Only SIFT + Non-DAPI Channel-Diff
+# ---------------------------------------------------------------------------
+
+
+def _same_row_channel_split(
+    box_a: tuple[int, int, int, int],
+    box_b: tuple[int, int, int, int],
+    crop_a: np.ndarray,
+    crop_b: np.ndarray,
+    mat: np.ndarray,
+) -> bool:
+    """Return True if (a, b) is a benign same-row exact-grid DAPI / merge split."""
+    xa, ya, wa, ha = box_a
+    xb, yb, wb, hb = box_b
+    if abs(ya - yb) > 0.08 * max(ha, hb):
+        return False
+    if abs(wa - wb) > max(3, 0.04 * max(wa, wb)):
+        return False
+    if abs(ha - hb) > max(3, 0.04 * max(ha, hb)):
+        return False
+
+    # Check near-identity transform (same field, unshifted).
+    corners = np.float32([[[0, 0], [wb, 0], [0, hb], [wb, hb]]])
+    warped = cv.perspectiveTransform(corners, mat)
+    shift = np.abs(warped - corners)
+    if float(shift.max()) > 4.0:
+        return False
+
+    # Benign DAPI-only vs Merge split: one panel has negligible non-DAPI signal
+    # (pure blue channel), while the other has strong non-DAPI fluorescence.
+    non_dapi_std_a = max(float(crop_a[:, :, 1].std()), float(crop_a[:, :, 2].std()))
+    non_dapi_std_b = max(float(crop_b[:, :, 1].std()), float(crop_b[:, :, 2].std()))
+    one_is_pure_dapi = min(non_dapi_std_a, non_dapi_std_b) < 5.0
+    other_has_marker = max(non_dapi_std_a, non_dapi_std_b) >= 8.0
+    return one_is_pure_dapi and other_has_marker
+
+
+def detect_dapi_channel_mismatch(
+    image: str | Path | np.ndarray,
+    *,
+    caption: str = "",
+    panel_boxes: list[tuple[int, int, int, int]] | None = None,
+    figure_name: str = "",
+) -> list[dict[str, Any]]:
+    """Detect DAPI-channel reuse with identical or divergent non-DAPI channels.
+
+    Isolates dark-background fluorescence panels, applies CLAHE
+    (``clipLimit=3.0, tileGridSize=(8, 8)``) to the Blue/DAPI channel, masks
+    corner text/scale bars, and runs SIFT + RANSAC matching across distinct
+    subpanels. Verifies aligned DAPI match via border-trimmed high-pass ZNCC
+    against a shifted-offset null, then measures Red & Green correlation at the
+    exact DAPI-aligned transform.
+    """
+    if caption and COSTAIN_CAPTION_RX.search(caption):
+        return []
+
+    img, loaded_name = _load_image(image)
+    fig_name = figure_name or loaded_name
+    panels = extract_panels(img, panel_boxes=panel_boxes)
+
+    clahe = cv.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+    sift = cv.SIFT_create(nfeatures=600)
+
+    prepared = []
+    for box, crop in panels:
+        if not _is_dark_fluorescence(crop):
+            continue
+        mask = _annotation_mask(crop)
+        blue = crop[:, :, 0]
+        blue_eq = clahe.apply(blue)
+        kps, desc = sift.detectAndCompute(blue_eq, mask)
+        if desc is None or len(kps) < 12:
+            continue
+        xy = np.asarray([k.pt for k in kps], dtype=np.float32)
+        prepared.append((box, crop, blue, mask, xy, desc))
+
+    if len(prepared) < 2:
+        return []
+
+    matcher = cv.BFMatcher(cv.NORM_L2)
+    hits: list[dict[str, Any]] = []
+
+    for (box_a, crop_a, blue_a, mask_a, xy_a, desc_a), (
+        box_b,
+        crop_b,
+        blue_b,
+        mask_b,
+        xy_b,
+        desc_b,
+    ) in combinations(prepared, 2):
+        pairs = matcher.knnMatch(desc_b, desc_a, k=2)
+        good = [m for m, n in pairs if m.distance < 0.75 * n.distance]
+        if len(good) < 12:
+            continue
+
+        src = np.float32([xy_b[m.queryIdx] for m in good])
+        dst = np.float32([xy_a[m.trainIdx] for m in good])
+        mat, inlier_mask = cv.findHomography(src, dst, cv.RANSAC, 3.0)
+        if mat is None or inlier_mask is None:
+            continue
+        inl = inlier_mask.ravel() > 0
+        n_inliers = int(inl.sum())
+        if n_inliers < 12:
+            continue
+        if _inlier_hull_area(src[inl]) < 400.0 or _inlier_hull_area(dst[inl]) < 400.0:
+            continue
+
+        s_max, s_min, _ = _homography_linear_sv(mat)
+        if s_min < 0.4 or s_max > 2.5:
+            continue
+
+        if _same_row_channel_split(box_a, box_b, crop_a, crop_b, mat):
+            continue
+
+        ha, wa = blue_a.shape[:2]
+        warped_b = cv.warpPerspective(blue_b, mat, (wa, ha))
+        warped_mask_b = cv.warpPerspective(
+            mask_b, mat, (wa, ha), flags=cv.INTER_NEAREST
+        )
+        valid = (mask_a > 0) & (warped_mask_b > 0)
+        valid_u8 = valid.astype(np.uint8) * 255
+        if cv.countNonZero(valid_u8) < 900:
+            continue
+
+        hp_a = _highpass(blue_a)
+        hp_b = _highpass(warped_b)
+        dapi_zncc = _zncc(hp_a, hp_b, valid_u8)
+        if dapi_zncc < 0.65:
+            continue
+        dapi_null = _shifted_null_max(hp_a, hp_b, valid_u8)
+        dapi_margin = dapi_zncc - dapi_null
+        if dapi_margin < 0.25:
+            continue
+
+        # Evaluate Red & Green channels at the exact DAPI-aligned transform.
+        non_dapi_scores: dict[str, float] = {}
+        for ch_name, ch_idx in (("green", 1), ("red", 2)):
+            ch_a = crop_a[:, :, ch_idx]
+            ch_b = cv.warpPerspective(crop_b[:, :, ch_idx], mat, (wa, ha))
+            std_a = float(cv.meanStdDev(ch_a, mask=valid_u8)[1][0, 0])
+            std_b = float(cv.meanStdDev(ch_b, mask=valid_u8)[1][0, 0])
+            if max(std_a, std_b) < 4.0:
+                continue
+            if min(std_a, std_b) < 2.0:
+                # One panel has signal, the other has none -> channel removed/added.
+                non_dapi_scores[ch_name] = 0.0
+            else:
+                non_dapi_scores[ch_name] = _zncc(
+                    _highpass(ch_a), _highpass(ch_b), valid_u8, min_std=1.0
+                )
+
+        if non_dapi_scores:
+            non_dapi_zncc = max(non_dapi_scores.values())
+        else:
+            non_dapi_zncc = 0.0
+
+        if non_dapi_zncc < 0.25:
+            subtype = "channel_divergent_reuse"
+            score = min(0.99, 0.80 + 0.19 * max(0.0, dapi_zncc - 0.65) / 0.35)
+        elif non_dapi_zncc >= 0.50:
+            subtype = "full_fluorescence_reuse"
+            score = min(0.98, 0.78 + 0.20 * max(0.0, dapi_zncc - 0.65) / 0.35)
+        else:
+            if dapi_zncc < 0.72 or dapi_margin < 0.30:
+                continue
+            subtype = "partial_non_dapi_reuse"
+            score = min(0.95, 0.75 + 0.20 * max(0.0, dapi_zncc - 0.72) / 0.28)
+
+        evidence = {
+            "figure": fig_name,
+            "subtype": subtype,
+            "box_a": list(box_a),
+            "box_b": list(box_b),
+            "inliers": n_inliers,
+            "dapi_hp_zncc": round(dapi_zncc, 4),
+            "dapi_null_max": round(dapi_null, 4),
+            "dapi_margin": round(dapi_margin, 4),
+            "non_dapi_zncc": round(non_dapi_zncc, 4),
+            "green_zncc": round(non_dapi_scores["green"], 4) if "green" in non_dapi_scores else None,
+            "red_zncc": round(non_dapi_scores["red"], 4) if "red" in non_dapi_scores else None,
+            "matrix": [[round(float(v), 6) for v in row] for row in mat],
+        }
+        summary = (
+            f"DAPI channel match ({subtype}): dapi_hp_zncc={dapi_zncc:.2f} "
+            f"(margin={dapi_margin:.2f}), non_dapi_zncc={non_dapi_zncc:.2f}"
+        )
+        hits.append(
+            _make_hit(
+                rule="dapi_channel_mismatch",
+                score=score,
+                summary=summary,
+                evidence=evidence,
+            )
+        )
+
+    return hits
+
+
+# ---------------------------------------------------------------------------
+# Detector 2: Scale-Bar Conflict Detector
+# ---------------------------------------------------------------------------
+
+
+def parse_scale_label_um(text: str | None) -> tuple[float, str] | None:
+    """Parse scale-bar text into ``(value_in_um, matched_label)`` or ``None``."""
+    if not text:
+        return None
+    m = SCALE_LABEL_RX.search(text)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if val <= 0 or unit not in _UNIT_TO_UM:
+        return None
+    return val * _UNIT_TO_UM[unit], m.group(0).strip()
+
+
+def _ocr_scale_label_from_crop(crop: np.ndarray) -> str | None:
+    """Extract a scale-bar text label from corner ROIs using tesseract if installed."""
+    if not tesseract_available():
+        return None
+    h, w = crop.shape[:2]
+    rh = max(24, int(round(0.32 * h)))
+    rw = max(48, int(round(0.45 * w)))
+    corners = [
+        crop[h - rh : h, w - rw : w],  # bottom-right (most common)
+        crop[h - rh : h, 0:rw],        # bottom-left
+        crop[0:rh, w - rw : w],        # top-right
+        crop[0:rh, 0:rw],              # top-left
+    ]
+    for roi in corners:
+        gray = cv.cvtColor(roi, cv.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
+        up = cv.resize(gray, None, fx=3.0, fy=3.0, interpolation=cv.INTER_CUBIC)
+        # Try both polarities (white text on dark, black text on bright).
+        candidates = [
+            cv.threshold(up, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)[1],
+            cv.threshold(255 - up, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)[1],
+        ]
+        for proc in candidates:
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmp:
+                cv.imwrite(tmp.name, proc)
+                try:
+                    res = subprocess.run(
+                        ["tesseract", tmp.name, "stdout", "--psm", "6"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    return None
+                if res.returncode == 0 and parse_scale_label_um(res.stdout):
+                    return res.stdout.strip()
+    return None
+
+
+def measure_scale_bar_px(crop: np.ndarray) -> float | None:
+    """Measure the pixel length of a horizontal scale bar in corner ROIs."""
+    h, w = crop.shape[:2]
+    if min(h, w) < 24:
+        return None
+    bgr = cv.cvtColor(crop, cv.COLOR_GRAY2BGR) if crop.ndim == 2 else crop
+    rh = max(24, int(round(0.35 * h)))
+    rw = max(40, int(round(0.55 * w)))
+    corners = [
+        (0, bgr[h - rh : h, w - rw : w]),  # bottom-right
+        (1, bgr[h - rh : h, 0:rw]),        # bottom-left
+        (2, bgr[0:rh, w - rw : w]),        # top-right
+        (3, bgr[0:rh, 0:rw]),              # top-left
+    ]
+
+    best_score = -1.0
+    best_len: float | None = None
+
+    for priority, roi in corners:
+        roi_h, roi_w = roi.shape[:2]
+        lo = roi.min(axis=2)
+        hi = roi.max(axis=2)
+        mean_lum = float(cv.cvtColor(roi, cv.COLOR_BGR2GRAY).mean())
+
+        masks = [(lo >= 210).astype(np.uint8)]
+        if mean_lum > 80.0:
+            masks.append((hi <= 40).astype(np.uint8))
+
+        for binary in masks:
+            n_labels, _, stats, _ = cv.connectedComponentsWithStats(binary, connectivity=8)
+            for idx in range(1, n_labels):
+                bw = int(stats[idx, cv.CC_STAT_WIDTH])
+                bh = int(stats[idx, cv.CC_STAT_HEIGHT])
+                area = int(stats[idx, cv.CC_STAT_AREA])
+                if bw < 12 or bw > int(0.70 * roi_w):
+                    continue
+                if bh < 1 or bh > max(14, int(0.10 * h)):
+                    continue
+                aspect = bw / max(bh, 1)
+                if aspect < 4.0:
+                    continue
+                fill = area / max(bw * bh, 1)
+                if fill < 0.72:
+                    continue
+                # Prefer solid, elongated bars in bottom-right / bottom-left corners.
+                cand_score = fill * math.log1p(bw) * (1.25 if priority < 2 else 1.0)
+                if cand_score > best_score:
+                    best_score = cand_score
+                    best_len = float(bw)
+
+    return best_len
+
+
+def detect_scale_bar_conflict(
+    crop_a: np.ndarray,
+    crop_b: np.ndarray,
+    homography_scale: float,
+    *,
+    label_a: str | None = None,
+    label_b: str | None = None,
+    bar_px_a: float | None = None,
+    bar_px_b: float | None = None,
+    box_a: tuple[int, int, int, int] | None = None,
+    box_b: tuple[int, int, int, int] | None = None,
+    figure_name: str = "",
+) -> dict[str, Any] | None:
+    """Detect magnification conflict between SIFT homography and printed scale bars.
+
+    Parameters
+    ----------
+    crop_a, crop_b:
+        Matched panel crops (BGR or grayscale numpy arrays).
+    homography_scale:
+        Ratio of feature pixel size in ``crop_b`` relative to ``crop_a``
+        (``> 1`` means features in B appear larger in pixels than in A).
+    label_a, label_b:
+        Optional pre-extracted OCR scale labels (e.g. ``"100 µm"``, ``"50 µm"``).
+        When omitted, falls back to ``tesseract`` if installed.
+    bar_px_a, bar_px_b:
+        Optional pre-measured scale-bar pixel widths. When omitted, measured
+        automatically from corner ROIs.
+    """
+    if homography_scale <= 0 or not math.isfinite(homography_scale):
+        return None
+
+    txt_a = label_a if label_a is not None else _ocr_scale_label_from_crop(crop_a)
+    txt_b = label_b if label_b is not None else _ocr_scale_label_from_crop(crop_b)
+    parsed_a = parse_scale_label_um(txt_a)
+    parsed_b = parse_scale_label_um(txt_b)
+    if parsed_a is None or parsed_b is None:
+        return None
+
+    um_a, raw_label_a = parsed_a
+    um_b, raw_label_b = parsed_b
+
+    px_a = bar_px_a if bar_px_a is not None else measure_scale_bar_px(crop_a)
+    px_b = bar_px_b if bar_px_b is not None else measure_scale_bar_px(crop_b)
+
+    assumed_equal_bar = False
+    if px_a is not None and px_b is not None and px_a > 0 and px_b > 0:
+        implied_scale_ratio = (px_b / um_b) / (px_a / um_a)
+    elif abs(um_a - um_b) > 1e-9:
+        # Fallback when bar lines couldn't be measured: assume equal bar pixel lengths.
+        implied_scale_ratio = um_a / um_b
+        assumed_equal_bar = True
+    else:
+        return None
+
+    if implied_scale_ratio <= 0:
+        return None
+
+    discrepancy = max(
+        implied_scale_ratio / homography_scale,
+        homography_scale / implied_scale_ratio,
+    )
+    if discrepancy < 1.8:
+        return None
+
+    score = min(0.99, 0.85 + 0.14 * min(1.0, (discrepancy - 1.8) / 2.2))
+    evidence = {
+        "figure": figure_name,
+        "box_a": list(box_a) if box_a is not None else None,
+        "box_b": list(box_b) if box_b is not None else None,
+        "label_a": raw_label_a,
+        "label_b": raw_label_b,
+        "um_a": round(um_a, 4),
+        "um_b": round(um_b, 4),
+        "bar_px_a": round(px_a, 2) if px_a is not None else None,
+        "bar_px_b": round(px_b, 2) if px_b is not None else None,
+        "bar_length_assumed_equal": assumed_equal_bar,
+        "homography_scale": round(float(homography_scale), 4),
+        "implied_scale_ratio": round(float(implied_scale_ratio), 4),
+        "discrepancy_ratio": round(float(discrepancy), 4),
+    }
+    summary = (
+        f"Scale-bar conflict ({raw_label_a} vs {raw_label_b}): "
+        f"implied_scale={implied_scale_ratio:.2f}x vs homography={homography_scale:.2f}x "
+        f"(discrepancy={discrepancy:.2f}x)"
+    )
+    return _make_hit(
+        rule="scale_bar_conflict",
+        score=score,
+        summary=summary,
+        evidence=evidence,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Detector 3: Mirror + Anisotropic Affine Microscopy Grid Pass
+# ---------------------------------------------------------------------------
+
+
+def _is_diagonal_transpose_matrix(a_eff: np.ndarray) -> bool:
+    """Return True if 2x2 matrix A_eff is close to [[0, ±1], [±1, 0]] up to scale."""
+    det = abs(float(np.linalg.det(a_eff)))
+    if det < 1e-6:
+        return False
+    norm = a_eff / math.sqrt(det)
+    diag_small = abs(norm[0, 0]) < 0.25 and abs(norm[1, 1]) < 0.25
+    off_unit = abs(abs(norm[0, 1]) - 1.0) < 0.25 and abs(abs(norm[1, 0]) - 1.0) < 0.25
+    return diag_small and off_unit
+
+
+def _is_symmetric_matrix_panel(crop: np.ndarray) -> bool:
+    """Return True if a panel is symmetric across its main or anti-diagonal (Hi-C)."""
+    h, w = crop.shape[:2]
+    if max(h, w) > 1.25 * min(h, w):
+        return False
+    gray = cv.cvtColor(crop, cv.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    side = min(128, h, w)
+    sq = cv.resize(gray, (side, side), interpolation=cv.INTER_AREA).astype(np.float32)
+    if float(sq.std()) < 5.0:
+        return False
+    # Trim border ticks/labels
+    t = max(4, side // 12)
+    core = sq[t:-t, t:-t]
+    if float(core.std()) < 4.0:
+        return False
+    main_corr = float(np.corrcoef(core.ravel(), core.T.ravel())[0, 1])
+    anti = np.rot90(core.T, 2)
+    anti_corr = float(np.corrcoef(core.ravel(), anti.ravel())[0, 1])
+    return max(main_corr, anti_corr) >= 0.65
+
+
+def detect_mirror_affine_overlap(
+    image: str | Path | np.ndarray,
+    *,
+    caption: str = "",
+    panel_boxes: list[tuple[int, int, int, int]] | None = None,
+    figure_name: str = "",
+) -> list[dict[str, Any]]:
+    """Detect mirrored (det(A) < 0) and anisotropic affine microscopy overlaps.
+
+    Tests SIFT against original, horizontally-flipped, and vertically-flipped
+    copies of each subpanel, estimates a 2D affine transform via RANSAC,
+    verifies high-pass ZNCC against a shifted-offset null, and excludes
+    symmetric Hi-C diagonal transpose self-matches and dark-background
+    low-margin false positives.
+    """
+    img, loaded_name = _load_image(image)
+    fig_name = figure_name or loaded_name
+    hic_caption = bool(caption and HIC_CAPTION_RX.search(caption))
+    panels = extract_panels(img, panel_boxes=panel_boxes)
+
+    clahe = cv.createCLAHE(clipLimit=2.5, tileGridSize=(4, 4))
+    sift = cv.SIFT_create(nfeatures=600)
+
+    prepared = []
+    for box, crop in panels:
+        if _is_text_or_flat_panel(crop):
+            continue
+        lum = _lightness(crop)
+        mask = _annotation_mask(crop)
+        norm = clahe.apply(lum)
+
+        # Precompute SIFT on original, hflip, and vflip.
+        orientations = {}
+        for mode, flip_code in (("none", None), ("hflip", 1), ("vflip", 0)):
+            im_o = norm if flip_code is None else cv.flip(norm, flip_code)
+            m_o = mask if flip_code is None else cv.flip(mask, flip_code)
+            kps, desc = sift.detectAndCompute(im_o, m_o)
+            if desc is not None and len(kps) >= 16:
+                xy = np.asarray([k.pt for k in kps], dtype=np.float32)
+                orientations[mode] = (xy, desc)
+        if "none" not in orientations:
+            continue
+        mean_lum = float(lum.mean())
+        sym_matrix = _is_symmetric_matrix_panel(crop)
+        prepared.append((box, crop, lum, mask, orientations, mean_lum, sym_matrix))
+
+    if len(prepared) < 2:
+        return []
+
+    matcher = cv.BFMatcher(cv.NORM_L2)
+    hits: list[dict[str, Any]] = []
+
+    for (
+        box_a,
+        _crop_a,
+        lum_a,
+        mask_a,
+        orient_a,
+        mean_a,
+        sym_a,
+    ), (
+        box_b,
+        _crop_b,
+        lum_b,
+        mask_b,
+        orient_b,
+        mean_b,
+        sym_b,
+    ) in combinations(prepared, 2):
+        xy_a, desc_a = orient_a["none"]
+        ha, wa = lum_a.shape[:2]
+
+        best_hit: dict[str, Any] | None = None
+
+        for mode, flip_code in (("hflip", 1), ("vflip", 0), ("none", None)):
+            if mode not in orient_b:
+                continue
+            xy_b, desc_b = orient_b[mode]
+            pairs = matcher.knnMatch(desc_b, desc_a, k=2)
+            good = [m for m, n in pairs if m.distance < 0.75 * n.distance]
+            if len(good) < 16:
+                continue
+
+            src = np.float32([xy_b[m.queryIdx] for m in good])
+            dst = np.float32([xy_a[m.trainIdx] for m in good])
+            mat, inlier_mask = cv.estimateAffine2D(
+                src, dst, method=cv.RANSAC, ransacReprojThreshold=3.0
+            )
+            if mat is None or inlier_mask is None:
+                continue
+            inl = inlier_mask.ravel() > 0
+            n_inliers = int(inl.sum())
+            if n_inliers < 16:
+                continue
+            if _inlier_hull_area(src[inl]) < 500.0 or _inlier_hull_area(dst[inl]) < 500.0:
+                continue
+
+            # Compose flip matrix into effective linear transform A_eff (unflipped B -> A).
+            a_lin = np.asarray(mat[:, :2], dtype=np.float64)
+            if mode == "hflip":
+                f_mat = np.array([[-1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
+            elif mode == "vflip":
+                f_mat = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.float64)
+            else:
+                f_mat = np.eye(2, dtype=np.float64)
+            a_eff = a_lin @ f_mat
+
+            s_max, s_min, det_a = _homography_linear_sv(a_eff)
+            if s_min < 0.5 or s_max > 2.2:
+                continue
+            anisotropy = s_max / max(s_min, 1e-6)
+
+            is_mirror = mode in ("hflip", "vflip") and det_a < 0.0
+            is_anisotropic = mode == "none" and det_a > 0.0 and anisotropy >= 1.08
+            if not (is_mirror or is_anisotropic):
+                continue
+
+            # Exclude symmetric Hi-C diagonal transpose matches.
+            if _is_diagonal_transpose_matrix(a_eff) and (
+                sym_a or sym_b or hic_caption
+            ):
+                continue
+
+            lum_b_o = lum_b if flip_code is None else cv.flip(lum_b, flip_code)
+            mask_b_o = mask_b if flip_code is None else cv.flip(mask_b, flip_code)
+            warped_b = cv.warpAffine(lum_b_o, mat, (wa, ha))
+            warped_mb = cv.warpAffine(
+                mask_b_o, mat, (wa, ha), flags=cv.INTER_NEAREST
+            )
+            valid_u8 = (((mask_a > 0) & (warped_mb > 0)).astype(np.uint8)) * 255
+            if cv.countNonZero(valid_u8) < 1200:
+                continue
+
+            hp_a = _highpass(lum_a)
+            hp_b = _highpass(warped_b)
+            hp_zncc = _zncc(hp_a, hp_b, valid_u8)
+            null_max = _shifted_null_max(hp_a, hp_b, valid_u8)
+            margin = hp_zncc - null_max
+
+            # Stricter threshold for dark-background panels to suppress low-margin FPs.
+            is_dark = min(mean_a, mean_b) < 60.0
+            min_zncc = 0.72 if is_dark else 0.65
+            min_margin = 0.30 if is_dark else 0.25
+            if hp_zncc < min_zncc or margin < min_margin:
+                continue
+
+            if is_mirror:
+                t_type = "mirror_horizontal" if mode == "hflip" else "mirror_vertical"
+                if anisotropy >= 1.08:
+                    t_type += "_anisotropic"
+            else:
+                t_type = "anisotropic_affine"
+
+            score = min(
+                0.99,
+                0.80 + 0.12 * max(0.0, hp_zncc - min_zncc) / (1.0 - min_zncc)
+                + 0.07 * min(1.0, (margin - min_margin) / 0.35),
+            )
+            evidence = {
+                "figure": fig_name,
+                "transform_type": t_type,
+                "box_a": list(box_a),
+                "box_b": list(box_b),
+                "det": round(det_a, 4),
+                "singular_values": [round(s_max, 4), round(s_min, 4)],
+                "anisotropy": round(anisotropy, 4),
+                "inliers": n_inliers,
+                "hp_zncc": round(hp_zncc, 4),
+                "null_max": round(null_max, 4),
+                "margin": round(margin, 4),
+                "affine_matrix": [[round(float(v), 6) for v in row] for row in mat],
+            }
+            summary = (
+                f"Mirror/anisotropic overlap ({t_type}): hp_zncc={hp_zncc:.2f} "
+                f"(margin={margin:.2f}), sv=[{s_max:.2f}, {s_min:.2f}], det={det_a:.2f}"
+            )
+            cand = _make_hit(
+                rule="mirror_affine_overlap",
+                score=score,
+                summary=summary,
+                evidence=evidence,
+            )
+            if best_hit is None or cand["score"] > best_hit["score"]:
+                best_hit = cand
+
+        if best_hit is not None:
+            hits.append(best_hit)
+
+    return hits
+
+
+# ---------------------------------------------------------------------------
+# Detector 4: Western-Blot Densitometry Number-Strip Duplicate Detector
+# ---------------------------------------------------------------------------
+
+
+def _is_nontrivial_decimal(raw_token: str) -> bool:
+    """Return True if token is an explicit non-integer decimal (e.g. '3.6', '0.3')."""
+    if "." not in raw_token:
+        return False
+    try:
+        val = float(raw_token)
+    except ValueError:
+        return False
+    return abs(val - round(val)) > 1e-9
+
+
+def _is_trivial_sequence(values: list[float], raw_tokens: list[str]) -> bool:
+    """Exclude monotonic sequences (1 2 3 4), arithmetic/dose ladders, and MW ladders."""
+    n = len(values)
+    if n < 3:
+        return True
+    # Constant sequence (e.g. 1.0, 1.0, 1.0)
+    if max(values) - min(values) < 1e-9:
+        return True
+
+    # Arithmetic progression (e.g. 1 2 3 4, 0 0.5 1.0 1.5, 0.1 0.2 0.3 0.4)
+    diffs = [values[i + 1] - values[i] for i in range(n - 1)]
+    if max(abs(d - diffs[0]) for d in diffs) <= 1e-6:
+        return True
+
+    # Strictly monotonic geometric / power-of-10 / dose ladder
+    if all(v > 0 for v in values):
+        ratios = [values[i + 1] / values[i] for i in range(n - 1)]
+        if max(abs(r - ratios[0]) for r in ratios) <= 1e-4:
+            return True
+
+    # Standard molecular-weight ladder or pure monotonic integer sequence
+    all_int = all(not _is_nontrivial_decimal(tok) for tok in raw_tokens)
+    if all_int:
+        int_vals = [int(round(v)) for v in values]
+        if all(d > 0 for d in diffs) or all(d < 0 for d in diffs):
+            return True
+        mw_hits = sum(1 for v in int_vals if v in STANDARD_MW_LADDER)
+        if mw_hits >= math.ceil(0.75 * n):
+            return True
+
+    return False
+
+
+def _parse_densitometry_row(text: str) -> tuple[tuple[float, ...], list[str], int] | None:
+    """Parse a text line into ``(canonical_floats, raw_tokens, nontrivial_dec_count)``."""
+    if not text or NON_DENSITOMETRY_LINE_RX.search(text):
+        return None
+    raw_tokens = NUMBER_TOKEN_RX.findall(text)
+    if len(raw_tokens) < 3:
+        return None
+    values = [round(float(t), 4) for t in raw_tokens]
+    nontrivial = sum(1 for t in raw_tokens if _is_nontrivial_decimal(t))
+    if nontrivial < 2:
+        return None
+    if _is_trivial_sequence(values, raw_tokens):
+        return None
+    return tuple(values), raw_tokens, nontrivial
+
+
+def _normalize_bbox(entry: dict[str, Any], fallback_idx: int) -> tuple[float, float, float, float]:
+    """Return ``(x, y, w, h)`` from an OCR line dict."""
+    box = entry.get("bbox") or entry.get("box")
+    if box is None or len(box) != 4:
+        return (0.0, float(fallback_idx * 30), 100.0, 20.0)
+    x, y, w, h = (float(v) for v in box)
+    return (x, y, max(w, 1.0), max(h, 1.0))
+
+
+def _bbox_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ax1, ay1, aw, ah = a
+    bx1, by1, bw, bh = b
+    ax2, ay2 = ax1 + aw, ay1 + ah
+    bx2, by2 = bx1 + bw, by1 + bh
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0:
+        return 0.0
+    union = aw * ah + bw * bh - inter
+    return inter / max(union, 1e-6)
+
+
+def _extract_ocr_lines_from_image(image: np.ndarray) -> list[dict[str, Any]]:
+    """Run tesseract TSV OCR on a figure image if tesseract is installed."""
+    if not tesseract_available():
+        return []
+    gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmp:
+        cv.imwrite(tmp.name, gray)
+        try:
+            res = subprocess.run(
+                ["tesseract", tmp.name, "stdout", "--psm", "11", "tsv"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+    if res.returncode != 0 or not res.stdout:
+        return []
+
+    grouped: dict[tuple[str, str, str], list[tuple[int, int, int, int, str]]] = {}
+    for line in res.stdout.splitlines()[1:]:
+        parts = line.split("\t")
+        if len(parts) < 12:
+            continue
+        text = parts[11].strip()
+        if not text:
+            continue
+        key = (parts[2], parts[3], parts[4])  # block_num, par_num, line_num
+        try:
+            x, y, w, h = int(parts[6]), int(parts[7]), int(parts[8]), int(parts[9])
+        except ValueError:
+            continue
+        grouped.setdefault(key, []).append((x, y, w, h, text))
+
+    out: list[dict[str, Any]] = []
+    for words in grouped.values():
+        words.sort(key=lambda t: t[0])
+        x0 = min(w[0] for w in words)
+        y0 = min(w[1] for w in words)
+        x1 = max(w[0] + w[2] for w in words)
+        y1 = max(w[1] + w[3] for w in words)
+        out.append(
+            {
+                "text": " ".join(w[4] for w in words),
+                "bbox": [x0, y0, x1 - x0, y1 - y0],
+            }
+        )
+    return out
+
+
+def _cluster_rows_into_blocks(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Group parsed densitometry rows into distinct blot blocks/panels."""
+    # If callers provided explicit panel/block labels, honor them directly.
+    if all(r.get("block_id") is not None for r in rows):
+        blocks: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            blocks.setdefault(str(r["block_id"]), []).append(r)
+        return blocks
+
+    # Step 1: cluster into columns by horizontal x-overlap.
+    cols: list[list[dict[str, Any]]] = []
+    for r in sorted(rows, key=lambda item: (item["bbox"][0], item["bbox"][1])):
+        rx, _, rw, _ = r["bbox"]
+        placed = False
+        for col in cols:
+            cx0 = min(item["bbox"][0] for item in col)
+            cx1 = max(item["bbox"][0] + item["bbox"][2] for item in col)
+            overlap = min(rx + rw, cx1) - max(rx, cx0)
+            if overlap > 0.25 * min(rw, cx1 - cx0):
+                col.append(r)
+                placed = True
+                break
+        if not placed:
+            cols.append([r])
+
+    # Step 2: within each column, split on large vertical gaps or repeated sequences.
+    blocks = {}
+    b_idx = 0
+    for col in cols:
+        col.sort(key=lambda item: item["bbox"][1])
+        gaps = [
+            col[i + 1]["bbox"][1] - (col[i]["bbox"][1] + col[i]["bbox"][3])
+            for i in range(len(col) - 1)
+        ]
+        pos_gaps = [g for g in gaps if g > 0]
+        med_gap = float(np.median(pos_gaps)) if pos_gaps else 0.0
+        gap_thresh = max(120.0, 2.8 * med_gap) if med_gap > 0 else 120.0
+
+        cur: list[dict[str, Any]] = []
+        seen_in_cur: set[tuple[float, ...]] = set()
+        for i, item in enumerate(col):
+            split_here = False
+            if cur:
+                prev_gap = gaps[i - 1]
+                if prev_gap > gap_thresh or item["seq"] in seen_in_cur:
+                    split_here = True
+            if split_here:
+                blocks[f"block_{b_idx}"] = cur
+                b_idx += 1
+                cur = []
+                seen_in_cur = set()
+            cur.append(item)
+            seen_in_cur.add(item["seq"])
+        if cur:
+            blocks[f"block_{b_idx}"] = cur
+            b_idx += 1
+    return blocks
+
+
+def detect_blot_densitometry_dup(
+    image: str | Path | np.ndarray | None = None,
+    *,
+    ocr_lines: list[dict[str, Any]] | None = None,
+    figure_name: str = "",
+) -> list[dict[str, Any]]:
+    """Detect duplicated Western-blot densitometry number strips across panels.
+
+    Flags when two distinct blot blocks/panels in the same figure share:
+    - ``>= 2`` identical multi-number rows of length ``>= 3`` (each with ``>= 2``
+      non-trivial decimals), OR
+    - a single identical row of length ``>= 5`` with ``>= 4`` non-trivial decimals.
+
+    Excludes trivial monotonic sequences (``1 2 3 4``), arithmetic/dose ladders,
+    and standard molecular-weight ladders (``25 35 55 70 100 130 kDa``).
+    """
+    fig_name = figure_name
+    lines = ocr_lines
+    if lines is None:
+        if image is None:
+            return []
+        img, loaded_name = _load_image(image)
+        if not fig_name:
+            fig_name = loaded_name
+        lines = _extract_ocr_lines_from_image(img)
+
+    if not lines:
+        return []
+
+    parsed_rows: list[dict[str, Any]] = []
+    for idx, entry in enumerate(lines):
+        text = str(entry.get("text", "")).strip()
+        parsed = _parse_densitometry_row(text)
+        if parsed is None:
+            continue
+        seq, raw_tokens, nontrivial = parsed
+        bbox = _normalize_bbox(entry, idx)
+        block_id = entry.get("panel") if entry.get("panel") is not None else entry.get("block")
+
+        # Deduplicate overlapping duplicate OCR detections of the exact same box.
+        if any(
+            r["seq"] == seq and _bbox_iou(r["bbox"], bbox) >= 0.5
+            for r in parsed_rows
+        ):
+            continue
+
+        parsed_rows.append(
+            {
+                "seq": seq,
+                "raw_tokens": raw_tokens,
+                "nontrivial_decimals": nontrivial,
+                "text": text,
+                "bbox": bbox,
+                "block_id": block_id,
+            }
+        )
+
+    if len(parsed_rows) < 2:
+        return []
+
+    blocks = _cluster_rows_into_blocks(parsed_rows)
+    if len(blocks) < 2:
+        return []
+
+    hits: list[dict[str, Any]] = []
+    for (id_a, rows_a), (id_b, rows_b) in combinations(blocks.items(), 2):
+        map_a = {r["seq"]: r for r in rows_a}
+        map_b = {r["seq"]: r for r in rows_b}
+        shared_seqs = sorted(set(map_a) & set(map_b))
+        if not shared_seqs:
+            continue
+
+        multi_row_match = len(shared_seqs) >= 2
+        long_single_match = any(
+            len(s) >= 5 and map_a[s]["nontrivial_decimals"] >= 4
+            for s in shared_seqs
+        )
+        if not (multi_row_match or long_single_match):
+            continue
+
+        matched_details = [
+            {
+                "sequence": list(s),
+                "text_a": map_a[s]["text"],
+                "text_b": map_b[s]["text"],
+                "bbox_a": [round(v, 1) for v in map_a[s]["bbox"]],
+                "bbox_b": [round(v, 1) for v in map_b[s]["bbox"]],
+                "length": len(s),
+                "nontrivial_decimals": map_a[s]["nontrivial_decimals"],
+            }
+            for s in shared_seqs
+        ]
+        score = min(0.99, 0.88 + 0.04 * min(3, len(shared_seqs)))
+        evidence = {
+            "figure": fig_name,
+            "block_a": id_a,
+            "block_b": id_b,
+            "shared_row_count": len(shared_seqs),
+            "trigger": "multi_row" if multi_row_match else "long_single_row",
+            "matched_rows": matched_details,
+        }
+        seq_preview = "; ".join(
+            "/".join(map_a[s]["raw_tokens"]) for s in shared_seqs[:3]
+        )
+        summary = (
+            f"Duplicate blot densitometry strip between {id_a} and {id_b}: "
+            f"{len(shared_seqs)} identical row(s) [{seq_preview}]"
+        )
+        hits.append(
+            _make_hit(
+                rule="blot_densitometry_dup",
+                score=score,
+                summary=summary,
+                evidence=evidence,
+            )
+        )
+
+    return hits
+
+
+# ---------------------------------------------------------------------------
+# Unified Figure Entry Point
+# ---------------------------------------------------------------------------
+
+
+def _scale_from_hit(hit: dict[str, Any]) -> float | None:
+    """Extract B-vs-A homography scale ratio from a SIFT/v12 hit dict."""
+    ev = hit.get("evidence_json", hit)
+    if "homography_scale" in ev and ev["homography_scale"]:
+        return float(ev["homography_scale"])
+    if "homography_scale" in hit and hit["homography_scale"]:
+        return float(hit["homography_scale"])
+    mat = ev.get("matrix") or ev.get("affine_matrix") or hit.get("matrix")
+    if mat is None:
+        return None
+    arr = np.asarray(mat, dtype=np.float64)
+    if arr.shape[0] < 2 or arr.shape[1] < 2:
+        return None
+    det = abs(float(np.linalg.det(arr[:2, :2])))
+    if arr.shape == (3, 3) and abs(float(arr[2, 2])) > 1e-9:
+        det /= float(arr[2, 2]) ** 2
+    if det <= 1e-9:
+        return None
+    # B -> A homography shrinks B by 1/scale; so feature size ratio (B / A) is 1 / sqrt(|det|).
+    return 1.0 / math.sqrt(det)
+
+
+def _crop_from_box(image: np.ndarray, box: list[int] | tuple[int, int, int, int]) -> np.ndarray | None:
+    h, w = image.shape[:2]
+    x, y, bw, bh = (int(round(v)) for v in box)
+    x1 = max(0, min(w, x))
+    y1 = max(0, min(h, y))
+    x2 = max(x1, min(w, x + bw))
+    y2 = max(y1, min(h, y + bh))
+    if x2 - x1 < 24 or y2 - y1 < 24:
+        return None
+    return image[y1:y2, x1:x2]
+
+
+def scan_figure_v12(
+    image_path: str | Path | np.ndarray,
+    caption: str = "",
+    existing_sift_hits: list[dict[str, Any]] | None = None,
+    ocr_lines: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Run all four v12 visual forensics detectors on a single figure.
+
+    Returns a list of worker.py-compatible hit dicts.
+    """
+    img, fig_name = _load_image(image_path)
+    hits: list[dict[str, Any]] = []
+
+    dapi_hits = detect_dapi_channel_mismatch(img, caption=caption, figure_name=fig_name)
+    hits.extend(dapi_hits)
+
+    mirror_hits = detect_mirror_affine_overlap(img, caption=caption, figure_name=fig_name)
+    hits.extend(mirror_hits)
+
+    blot_hits = detect_blot_densitometry_dup(img, ocr_lines=ocr_lines, figure_name=fig_name)
+    hits.extend(blot_hits)
+
+    # Check scale-bar conflicts on any existing SIFT hits (and newly found v12 pairs).
+    candidate_pairs: list[dict[str, Any]] = []
+    if existing_sift_hits:
+        candidate_pairs.extend(existing_sift_hits)
+    candidate_pairs.extend(dapi_hits)
+    candidate_pairs.extend(mirror_hits)
+
+    seen_box_pairs: set[tuple[tuple[int, ...], tuple[int, ...]]] = set()
+    for pair in candidate_pairs:
+        ev = pair.get("evidence_json", pair)
+        box_a = ev.get("box_a")
+        box_b = ev.get("box_b")
+        if box_a is None and isinstance(pair.get("a"), (list, tuple)) and len(pair["a"]) == 2:
+            box_a = pair["a"][1]
+        if box_b is None and isinstance(pair.get("b"), (list, tuple)) and len(pair["b"]) == 2:
+            box_b = pair["b"][1]
+        if box_a is None or box_b is None:
+            continue
+
+        key = (tuple(int(round(v)) for v in box_a), tuple(int(round(v)) for v in box_b))
+        if key in seen_box_pairs:
+            continue
+        seen_box_pairs.add(key)
+
+        h_scale = _scale_from_hit(pair)
+        if h_scale is None:
+            continue
+        crop_a = _crop_from_box(img, box_a)
+        crop_b = _crop_from_box(img, box_b)
+        if crop_a is None or crop_b is None:
+            continue
+
+        sb_hit = detect_scale_bar_conflict(
+            crop_a,
+            crop_b,
+            h_scale,
+            label_a=ev.get("label_a") or pair.get("label_a"),
+            label_b=ev.get("label_b") or pair.get("label_b"),
+            bar_px_a=ev.get("bar_px_a") or pair.get("bar_px_a"),
+            bar_px_b=ev.get("bar_px_b") or pair.get("bar_px_b"),
+            box_a=key[0],
+            box_b=key[1],
+            figure_name=fig_name,
+        )
+        if sb_hit is not None:
+            hits.append(sb_hit)
+
+    return hits
