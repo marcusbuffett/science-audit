@@ -916,6 +916,23 @@ def _is_vector_or_low_entropy_panel(crop: np.ndarray) -> bool:
     return float(np.sort(hist)[-3:].sum()) > 0.85
 
 
+MIRROR_WHITE_LEVEL = 252
+MIRROR_MAX_WHITE_FRACTION = 0.45
+NEURO_HEMISPHERE_CAPTION_RX = re.compile(
+    r"\b(?:left|right)\s+hemispheres?\b|\bfNIRS\b|\bFreeSurfer\b|\btractography\b|"
+    r"\bMNI\b|\bcortical\s+surface\b",
+    re.IGNORECASE,
+)
+
+
+def _pure_white_fraction(crop: np.ndarray) -> float:
+    """Fraction of clipped pure-digital-white pixels (all channels >= 252)."""
+    white = crop >= MIRROR_WHITE_LEVEL
+    if white.ndim == 3:
+        white = white.all(axis=2)
+    return float(white.mean())
+
+
 def _self_symmetry(lum: np.ndarray, mask: np.ndarray, flip_code: int) -> float:
     """High-pass ZNCC of a panel against its own flip (glyph/icon/tile symmetry)."""
     hp = _highpass(lum)
@@ -943,6 +960,7 @@ def detect_mirror_affine_overlap(
     if GRAPHICAL_ABSTRACT_RX.search(fig_name):
         return []
     hic_caption = bool(caption and HIC_CAPTION_RX.search(caption))
+    neuro_caption = bool(caption and NEURO_HEMISPHERE_CAPTION_RX.search(caption))
     panels = extract_panels(
         img, panel_boxes=panel_boxes, min_side=MIRROR_MIN_PANEL_SIDE
     )
@@ -971,7 +989,7 @@ def detect_mirror_affine_overlap(
             continue
         mean_lum = float(lum.mean())
         sym_matrix = _is_symmetric_matrix_panel(crop)
-        prepared.append((box, crop, lum, mask, orientations, mean_lum, sym_matrix))
+        prepared.append((box, crop, lum, mask, orientations, mean_lum, sym_matrix, _pure_white_fraction(crop)))
 
     if len(prepared) < 2:
         return []
@@ -987,6 +1005,7 @@ def detect_mirror_affine_overlap(
         orient_a,
         mean_a,
         sym_a,
+        white_a,
     ), (
         box_b,
         _crop_b,
@@ -995,6 +1014,7 @@ def detect_mirror_affine_overlap(
         orient_b,
         mean_b,
         sym_b,
+        white_b,
     ) in combinations(prepared, 2):
         xy_a, desc_a = orient_a["none"]
         ha, wa = lum_a.shape[:2]
@@ -1079,6 +1099,18 @@ def detect_mirror_affine_overlap(
                 or hp_zncc < 0.45
                 or hp_zncc < 4.0 * max(null_max, 0.03)
             ):
+                continue
+
+            if is_mirror and neuro_caption:  # a flip composed with a 180-degree rotation reads as the other axis
+                continue
+            if is_mirror and (
+                (
+                    min(white_a, white_b) >= MIRROR_MAX_WHITE_FRACTION
+                )
+            ):
+                # WM-V12-595: bilateral brain hemispheres / 3D crystals / orbitals on a
+                # clipped #ffffff canvas (or captioned as such) mirror by construction.
+                # anisotropic_affine is deliberately exempt.
                 continue
 
             if is_mirror:

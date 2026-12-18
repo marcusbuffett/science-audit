@@ -565,3 +565,83 @@ def test_within_column_arithmetic_progression_rejected(tmp_path):
     vals = [base[i] for i in (3, 0, 5, 1, 7, 2, 6, 4)]
     vals = [round(v, 5) for v in vals] + [round(base[0] + 100.0, 5), round(base[1] + 100.0, 5)]
     assert not by_rule(scan_only(tmp_path, {"Fig": _col_rows(vals)}, "gitt.xlsx"), WC)
+
+
+# ---------------------------------------------------------------------------
+# Track 4N: keyboard binomial enrichment gate; fractional_tail WM-592/593 guards
+# ---------------------------------------------------------------------------
+
+
+def _random_floats(n, seed):
+    rng = np.random.default_rng(seed)
+    return [float(f"{v:.15g}") for v in rng.uniform(1.0, 9.0, n)]
+
+
+def test_keyboard_enrichment_rejects_mid_float_substrings_in_large_sheet(tmp_path):
+    vals = _random_floats(10000, 21)
+    for i, d in enumerate(("123456", "234567", "345678", "987654", "876543")):
+        # 6-digit run buried mid-float, 6+ random digits after it.
+        vals[i * 1000] = float(f"1.{'31'}{d}{'7041825'}")
+    rows = _col_rows(vals, "Group 1")
+    assert not by_rule(scan_only(tmp_path, {"Fig": rows}, "bigrand.xlsx"), KB)
+
+
+def test_keyboard_tail_anchor_drops_mid_float_runs(tmp_path):
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    assert [r for e, r in v10._keyboard_run_spans("45678912")] == ["456789"]
+    assert v10._keyboard_run_spans("45678912")[0][0] == 6  # 2 digits after the run: kept
+    assert v10._keyboard_run_spans("121098736366138")[0][0] == 7  # 9 after: dropped
+
+
+def test_keyboard_emits_p_value_and_n_long_cells(tmp_path):
+    rows = _kb_sheet([10.12345678, 3.5432109, 0.12345678, 7.6543210987, 5.12345678])
+    (h,) = by_rule(scan_only(tmp_path, {"Fig": rows}, "pv.xlsx"), KB)
+    assert h["p_value"] < 1e-6 and h["n_long_cells"] >= 5
+
+
+def test_keyboard_9824_tail_anchored_in_100_cell_sheet(tmp_path):
+    vals = _noise(100, 22)
+    typed = ["120.45678912", "15.1234567", "58.7890123", "1.93456789", "1.978901234"]
+    for i in range(32):
+        vals[i * 3] = float(typed[i % 5]) + (i // 5) * 1e-0 * 0 + (i // 5) * 100.0
+    (h,) = by_rule(scan_only(tmp_path, {"Fig": _col_rows(vals, "Group 1")}, "t9824.xlsx"), KB)
+    assert h["p_value"] < 1e-30
+
+
+def _ft_two(tmp_path, a, b, hdrs, extra=()):
+    return by_rule(_dt_book(tmp_path, "g.xlsx", [a, b, *extra], hdrs), FT)
+
+
+def test_ft_underflow_rejected(tmp_path):
+    a = [0.0] + [round(1e-51 * (i + 2), 55) for i in range(11)]
+    b = [1e-51 * (i + 1) for i in range(12)]
+    assert not _ft_two(tmp_path, a, b, ["P-value A", "P-value B"])
+
+
+@pytest.mark.parametrize("kind", ["x100", "x0.01", "x1000p1"])
+def test_ft_exact_scaling_rejected(tmp_path, kind):
+    a, _ = _shifted_pair_cols(seed=31)
+    f = {"x100": lambda v: round(v * 100, 7), "x0.01": lambda v: round(v * 0.01, 7), "x1000p1": lambda v: round(1000 * v + 1, 5)}[kind]
+    assert not _ft_two(tmp_path, a, [f(v) for v in a], ["Control", "Treated"])
+
+
+def test_ft_sii_nlr_rejected(tmp_path):
+    a, b = _shifted_pair_cols(seed=32)
+    assert _ft_two(tmp_path, a, b, ["Control", "Treated"])
+    assert not _ft_two(tmp_path, a, b, ["SII", "NLR"])
+    assert not _ft_two(tmp_path, a, b, ["TG/HDL", "LDL/HDL"])
+
+
+@pytest.mark.parametrize("h", ["TotalGrayVol", "CortexVol", "Range", "Error", "Latitude", "Longitude", "Magnetic field", "Barycenter", "Lin centrality", "dPSI"])
+def test_ft_new_benign_headers_rejected(tmp_path, h):
+    a, b = _shifted_pair_cols(seed=33)
+    assert not _ft_two(tmp_path, a, b, [h, "Signal"])
+
+
+def test_ft_shared_blank_subtraction_rejected(tmp_path):
+    rng = np.random.default_rng(34)
+    n = 24
+    blank = [round(float(v), 5) for v in rng.uniform(0, 1, n)]
+    cols = [[round(float(rng.integers(1, 40)) + bl, 5) for bl in blank] for _ in range(4)]
+    assert not by_rule(_dt_book(tmp_path, "blank.xlsx", cols, ["A", "B", "C", "D"]), FT)

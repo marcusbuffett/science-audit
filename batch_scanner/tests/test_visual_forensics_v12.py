@@ -712,3 +712,45 @@ def test_scan_figure_v12_unified_and_json_serializable(tmp_path: Path):
         assert 0.0 <= h["score"] <= 1.0
         assert isinstance(h["summary"], str) and h["summary"]
         assert isinstance(h["evidence_json"], dict)
+
+
+# ---------------------------------------------------------------------------
+# WM-V12-595: pure-digital-white render guard on mirror_horizontal / mirror_vertical
+# ---------------------------------------------------------------------------
+
+
+def _white_render(seed: int) -> np.ndarray:
+    """Textured object occupying the lower-left of a clipped #ffffff canvas (3D render look)."""
+    img = _make_textured_microscopy(seed=seed).copy()
+    img[:, 130:] = 255
+    img[130:, :] = 255
+    return img
+
+
+def test_mirror_pure_white_render_rejected():
+    a = _white_render(501)
+    assert (a >= 252).all(axis=2).mean() >= 0.45
+    for flip in (1, 0):
+        fig = _pack_panels_side_by_side([a, cv.flip(a, flip)])
+        boxes = [(24, 24, 240, 240), (288, 24, 240, 240)]
+        assert v12.detect_mirror_affine_overlap(fig, panel_boxes=boxes) == []
+        # Same pair is a genuine hit once the white guard is off.
+        v12.MIRROR_MAX_WHITE_FRACTION = 2.0
+        try:
+            assert len(v12.detect_mirror_affine_overlap(fig, panel_boxes=boxes)) == 1
+        finally:
+            v12.MIRROR_MAX_WHITE_FRACTION = 0.45
+
+
+def test_mirror_neuro_caption_rejected():
+    panel = _make_textured_microscopy(seed=403)
+    fig = _pack_panels_side_by_side([panel, cv.flip(panel, 1)])
+    assert v12.detect_mirror_affine_overlap(fig, caption="Left hemisphere and right hemisphere FreeSurfer surface") == []
+    assert len(v12.detect_mirror_affine_overlap(fig, caption="Representative micrographs")) == 1
+
+
+def test_textured_mirror_still_detected_and_white_guard_exempts_anisotropic():
+    panel = _make_textured_microscopy(seed=404)
+    assert (panel >= 252).all(axis=2).mean() < 0.45
+    assert v12._pure_white_fraction(_white_render(502)) >= 0.45
+    assert v12._pure_white_fraction(panel[:, :, 0]) < 0.45

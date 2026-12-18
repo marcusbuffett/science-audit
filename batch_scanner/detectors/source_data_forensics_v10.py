@@ -982,7 +982,9 @@ def _coarse_or_noise_column(col):
 
 _FT_XAXIS_HDR = re.compile(
     r"binding\s*energy|current\s*density|wavenumbers?|wavelengths?|raman\s*shift|2\s*-?\s*theta|2θ|"
-    r"m\s*/\s*z|retention\s*time|voltage|potential\s*\(\s*v\s*\)",
+    r"m\s*/\s*z|retention\s*time|voltage|potential\s*\(\s*v\s*\)|"
+    r"(?<![a-z])(?:range|error|latitude|longitude|barycenter|dpsi)(?![a-z])|magnetic\s*field|"
+    r"total\s*gray\s*vol|cortex\s*vol|lin\s*centrality",
     re.IGNORECASE,
 )
 _FT_DELTA_HDR = re.compile(r"(?:^|[^a-z])(?:delta[_\s]?ct|dct|diff(?:erence)?)(?=$|[^a-z])|Δ\s*ct", re.IGNORECASE)
@@ -1008,8 +1010,68 @@ def _is_derived_difference(a, b, columns, tol=1e-4, share=0.8):
     return False
 
 
+_FT_UNDERFLOW = 1e-6
+_FT_SCALE_SHARE = 0.8
+_FT_BLANK_MIN_COLS, _FT_BLANK_SHARE, _FT_BLANK_TOL = 4, 0.5, 1e-5
+_FT_RATIO_DENOM = re.compile(r"/\s*\(?\s*(lymphocytes?|hdl|tg|creatinine)(?![a-z])", re.IGNORECASE)
+_FT_SII = re.compile(r"(?<![a-z])sii(?![a-z])", re.IGNORECASE)
+_FT_NLR_PLR = re.compile(r"(?<![a-z])(?:nlr|plr)(?![a-z])", re.IGNORECASE)
+
+
+def _is_shared_denominator_ratio(a, b):
+    """WM-592/593: clinical ratios sharing a denominator (SII vs NLR/PLR, X/HDL vs Y/HDL)."""
+    la, lb = a.label, b.label
+    for p, q in ((la, lb), (lb, la)):
+        if _FT_SII.search(p) and _FT_NLR_PLR.search(q):
+            return True
+    da = {m.lower().rstrip("s") for m in _FT_RATIO_DENOM.findall(la)}
+    db = {m.lower().rstrip("s") for m in _FT_RATIO_DENOM.findall(lb)}
+    return bool(da & db)
+
+
+def _is_exact_scaling(x, y, share=_FT_SCALE_SHARE):
+    """y = 100x, 0.01x, or a 1000x + 1 pseudocount fold-change (either direction) on most rows."""
+    ok = np.isfinite(x) & np.isfinite(y) & (x != 0) & (y != 0)
+    if ok.sum() < 6:
+        return False
+    xs, ys = x[ok], y[ok]
+    r = ys / xs
+    tests = [
+        abs(r - 100.0) <= 1e-6 * 100.0,
+        abs(r - 0.01) <= 1e-6 * 0.01,
+        abs(ys - (1000.0 * xs + 1.0)) <= 1e-6 * abs(ys) + 1e-9,
+        abs(xs - (1000.0 * ys + 1.0)) <= 1e-6 * abs(xs) + 1e-9,
+    ]
+    return any(float(np.mean(t)) >= share for t in tests)
+
+
+def _is_shared_blank_subtraction(a, b, ia, matched):
+    """188051: >= 4 columns in the same rows share one fractional tail (single blank vector subtracted)."""
+    if a.sheet is not b.sheet:
+        return False
+    V = a.sheet.values
+    rows = a.start - 1 + ia[matched]
+    rows = rows[(rows >= 0) & (rows < V.shape[0])]
+    if len(rows) == 0:
+        return False
+    ref = np.mod(V[rows, a.index - 1], 1.0)
+    agree = np.zeros(len(rows), dtype=int)
+    cols_hit = 0
+    for c in range(V.shape[1]):
+        t = np.mod(V[rows, c], 1.0)
+        d = np.abs(t - ref)
+        same = np.isfinite(t) & np.isfinite(ref) & (np.minimum(d, 1.0 - d) < _FT_BLANK_TOL)
+        if c == a.index - 1:
+            continue
+        if float(same.mean()) >= _FT_BLANK_SHARE:
+            cols_hit += 1
+    return cols_hit + 1 >= _FT_BLANK_MIN_COLS
+
+
 def fractional_tail_null_scored(a, b, columns, background, emit):
     if _rational_column(a) or _rational_column(b):
+        return False
+    if _is_shared_denominator_ratio(a, b):
         return False
     if any(_FT_XAXIS_HDR.search(c.label) or _FT_DELTA_HDR.search(c.label) for c in (a, b)):
         return False
@@ -1017,9 +1079,12 @@ def fractional_tail_null_scored(a, b, columns, background, emit):
         x, y = a.x[ia], b.x[ib]
         if is_linear_in_index(y - x):
             continue  # constant-slope row offset, e.g. sloped baselines
-        hp = (a.dec[ia] >= 4) & (b.dec[ib] >= 4)
+        # Scientific-notation underflow (1e-51 vs 0) is not a tail match.
+        hp = (a.dec[ia] >= 4) & (b.dec[ib] >= 4) & (abs(x) >= _FT_UNDERFLOW) & (abs(y) >= _FT_UNDERFLOW)
         n = int(hp.sum())
         if n < 6:
+            continue
+        if _is_exact_scaling(x, y):
             continue
         for attr, unit in (("t1", 1.0), ("t01", 0.1)):
             if attr == "t01" and (_coarse_or_noise_column(a) or _coarse_or_noise_column(b)):
@@ -1048,6 +1113,8 @@ def fractional_tail_null_scored(a, b, columns, background, emit):
             if p_value >= 1e-8:
                 continue
             if _is_derived_difference(a, b, columns):
+                return False
+            if _is_shared_blank_subtraction(a, b, ia, matched):
                 return False
             rest = hp & ~same & (x != 0) & (y != 0)
             tenfold = int(np.sum(rest & ((abs(y - 10 * x) <= 1e-9 * abs(y)) | (abs(x - 10 * y) <= 1e-9 * abs(x)))))
@@ -2691,6 +2758,9 @@ def within_column_shifted_tails(sheet, emit):
 
 _KB_MIN_RUN, _KB_LONG_RUN, _KB_MIN_CELLS = 6, 7, 3
 _KB_MAX_Q = 200
+_KB_TAIL_SLACK = 2  # typed runs end within this many digits of the end
+_KB_P_WIN, _KB_P_WIN_LONG = 2e-5, 2e-6  # 20/10^6 and 20/10^7
+_KB_MAX_P_VALUE = 1e-6
 
 
 def _fraction_digits(v):
@@ -2712,6 +2782,24 @@ def _keyboard_runs(digits, minimum=_KB_MIN_RUN):
     return out
 
 
+def _keyboard_run_spans(digits, minimum=_KB_MIN_RUN):
+    """(end_index, run) for each maximal +1/-1 (mod 10) run; end_index is exclusive."""
+    out = []
+    for step in (1, 9):
+        start = 0
+        for i in range(1, len(digits) + 1):
+            if i == len(digits) or (int(digits[i]) - int(digits[i - 1])) % 10 != step:
+                if i - start >= minimum:
+                    out.append((i, digits[start:i]))
+                start = i
+    return out
+
+
+def _kb_cell_null(dp):
+    """Upper bound on P(cell with dp random digits holds a qualifying tail/long run)."""
+    return min(3, dp - 5) * _KB_P_WIN + max(0, dp - 6) * _KB_P_WIN_LONG
+
+
 def _is_small_rational(v, digits, max_q=_KB_MAX_Q):
     """v (or 10v, 100v) is k/q for q <= 200 to its printed precision: 10/81 = .12345679, 80/81 = .98765432."""
     dp = len(digits)
@@ -2731,6 +2819,7 @@ def keyboard_decimal_tail_run(sheet, emit):
         return
     V = sheet.values
     cells, seen = [], set()
+    n_long_cells, expected = 0, 0.0
     candidates = _column_candidates(sheet, extra_exclude=_DA_EXCLUDE_HDR, min_n=1)
     for c in candidates:
         fin = np.flatnonzero(np.isfinite(V[:, c]))
@@ -2745,7 +2834,13 @@ def keyboard_decimal_tail_run(sheet, emit):
             digits = _fraction_digits(v)
             if len(digits) < _KB_MIN_RUN:
                 continue
-            found = _keyboard_runs(digits)
+            n_long_cells += 1
+            expected += _kb_cell_null(len(digits))
+            found = [
+                run
+                for end, run in _keyboard_run_spans(digits)
+                if end >= len(digits) - _KB_TAIL_SLACK or len(run) >= _KB_LONG_RUN
+            ]
             if not found or _is_small_rational(v, digits):
                 continue
             cells.append((int(r) + 1, c + 1, float(v), max(found, key=len)))
@@ -2754,6 +2849,11 @@ def keyboard_decimal_tail_run(sheet, emit):
         return
     long_cells = [t for t in cells if len(t[3]) >= _KB_LONG_RUN]
     if len(cells) < _KB_MIN_CELLS and len(long_cells) < 2:
+        return
+    # Exact sheet-size enrichment: random 15-digit floats hold qualifying runs by chance.
+    p_mean = min(0.5, expected / max(1, n_long_cells))
+    p_value = float(binom.sf(len(cells) - 1, n_long_cells, max(p_mean, 1e-6)))
+    if p_value >= _KB_MAX_P_VALUE:
         return
     first = min(cells, key=lambda t: (t[1], t[0]))
     emit(
@@ -2764,6 +2864,8 @@ def keyboard_decimal_tail_run(sheet, emit):
         sheet=sheet.name,
         n_cells=len(cells),
         n_distinct=len(seen),
+        n_long_cells=n_long_cells,
+        p_value=p_value,
         examples=[[r, c, v] for r, c, v, _ in cells[:12]],
         runs=sorted({t[3] for t in cells}, key=lambda r: (-len(r), r))[:12],
     )
