@@ -179,7 +179,11 @@ fn self_pair(row: &str, fwd: &str, rev: &str) -> Option<String> {
     }
     if fwd == rev {
         Some("identical".into())
-    } else if fwd == rc(rev) && PRIMER_CTX.is_match(row) && !MUTAGENESIS.is_match(row) {
+    } else if fwd == rc(rev)
+        && fwd.len() <= 26
+        && PRIMER_CTX.is_match(row)
+        && !MUTAGENESIS.is_match(row)
+    {
         Some("reverse_complement".into())
     } else {
         None
