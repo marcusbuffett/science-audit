@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import hashlib
 import math
 import re
 import shutil
@@ -82,6 +83,82 @@ CELL_GAP = 10
 def normalize_asset_name(name: str) -> str:
     """Strip leading numeric archive index prefix (e.g. '5-nihms316493f3.jpg' -> 'nihms316493f3.jpg')."""
     return re.sub(r"^\d+-", "", Path(str(name)).name)
+
+
+TF_VARIANT_RX = re.compile(r"^(?P<stem>.+?)(?:_(?:oc|pb))?$", re.IGNORECASE)
+ELIFE_RESPONSE_RX = re.compile(
+    r"-sa\d+-fig|-resp-fig|author-response|decision-letter", re.IGNORECASE
+)
+
+
+def _tf_variant_key(name: str) -> tuple[str, str]:
+    """(stem without Taylor & Francis _OC/_PB suffix, extension), lower-cased."""
+    p = Path(normalize_asset_name(name))
+    m = TF_VARIANT_RX.match(p.stem)
+    return (m.group("stem") if m else p.stem).lower(), p.suffix.lower()
+
+
+def is_tf_color_print_duplicate(name_a: str, name_b: str) -> bool:
+    """Two different filenames that differ only by T&F _OC/_PB suffix or by file format."""
+    a, b = normalize_asset_name(name_a), normalize_asset_name(name_b)
+    if a.lower() == b.lower():
+        return False
+    return _tf_variant_key(a)[0] == _tf_variant_key(b)[0]
+
+
+def is_elife_response_figure(name: str) -> bool:
+    """eLife author-response / decision-letter figure filename."""
+    return bool(ELIFE_RESPONSE_RX.search(normalize_asset_name(name)))
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def detect_diagonal_mirror_self_match(
+    matrix: Any,
+    box_a: tuple[int, int, int, int],
+    box_b: tuple[int, int, int, int],
+    *,
+    scale: float,
+    same_figure: bool,
+    mode: str = "high_yield",
+) -> bool:
+    """Symmetric Hi-C / correlation matrix: same-figure pair whose homography is a pure
+    transpose (reflection across +/-45 deg, scale ~1) AND whose boxes are mirror images
+    across a common diagonal. Horizontal/vertical flips and rot90/rot180 never match.
+    """
+    if mode != "high_yield" or not same_figure:
+        return False
+    if not (0.9 <= scale <= 1.1):
+        return False
+    try:
+        H = np.asarray(matrix, dtype=np.float64)
+        if H.shape != (3, 3) or not np.all(np.isfinite(H)) or abs(H[2, 2]) < 1e-9:
+            return False
+        H = H / H[2, 2]
+    except (TypeError, ValueError):
+        return False
+    l00, l01, l10, l11 = H[0, 0], H[0, 1], H[1, 0], H[1, 1]
+    if max(abs(l00), abs(l11)) > 0.1:
+        return False
+    if abs(abs(l01) - 1.0) > 0.1 or abs(abs(l10) - 1.0) > 0.1:
+        return False
+    if l01 * l10 <= 0.0:  # opposite signs => rot90, not a reflection
+        return False
+    xa, ya, wa, ha = box_a
+    xb, yb, wb, hb = box_b
+    tol = max(8.0, 0.1 * max(wa, ha, wb, hb))
+    if abs(wa - hb) > tol or abs(ha - wb) > tol:
+        return False
+    if l01 > 0:  # reflection across y = x + c
+        return abs((yb - xa) - (ya - xb)) <= tol
+    # reflection across y = -x + c
+    return abs((xa + yb + hb) - (ya + xb + wb)) <= tol
 
 
 def short_fig_label(name: str, max_len: int = 22) -> str:
@@ -372,6 +449,14 @@ def prefilter_pair(
     asset_b = normalize_asset_name(file_b)
     same_figure = asset_a == asset_b
 
+    # eLife author-response / decision-letter figures embed cropped copies of main figures
+    if is_elife_response_figure(asset_a) or is_elife_response_figure(asset_b):
+        return False, "elife_author_response", {}
+
+    # Taylor & Francis colour (_OC) vs print-grayscale (_PB) duplicates / same stem in other format
+    if not same_figure and is_tf_color_print_duplicate(asset_a, asset_b):
+        return False, "tf_color_print_duplicate", {}
+
     # Reject obvious non-experimental figure filenames (tables, TOC icons, logos, schemes)
     if ARTIFACT_NAME_RX.search(asset_a) and ARTIFACT_NAME_RX.search(asset_b):
         return False, "artifact_filename", {}
@@ -394,6 +479,16 @@ def prefilter_pair(
         return False, "bad_homography", {}
     if geom["overlap_area"] < 1600.0 or geom["overlap_frac"] < 0.10:
         return False, "low_homography_overlap", {}
+
+    if detect_diagonal_mirror_self_match(
+        pair.get("matrix"),
+        box_a,
+        box_b,
+        scale=geom["scale"],
+        same_figure=same_figure,
+        mode=mode,
+    ):
+        return False, "diagonal_mirror_self_match", {}
 
     channels = pair.get("channels") or ["lightness", "lightness"]
     mirror = bool(pair.get("mirror", False))
@@ -1194,10 +1289,10 @@ def _zncc_1d(u: np.ndarray, v: np.ndarray) -> float:
     return float((u * v).sum() / denom)
 
 
-def compute_overlap_zncc_homography(
+def _overlap_zncc_homography(
     crop_a: np.ndarray, crop_b: np.ndarray, H: np.ndarray
 ) -> tuple[float, float]:
-    """Warp crop_b into crop_a via 3x3 homography H and compute best ZNCC + overlap fraction."""
+    """Warp crop_b into crop_a via 3x3 homography H and compute best ZNCC + overlap fraction (single pass)."""
     ah, aw = crop_a.shape[:2]
     bh, bw = crop_b.shape[:2]
     warped = cv2.warpPerspective(
@@ -1239,6 +1334,36 @@ def compute_overlap_zncc_homography(
     )
     gz = _zncc_1d(grad_a[mask], grad_b[mask])
     return max(best, gz), overlap_frac
+
+
+CROSS_RES_SCALE_RATIO = 1.5
+
+
+def compute_overlap_zncc_homography(
+    crop_a: np.ndarray, crop_b: np.ndarray, H: np.ndarray
+) -> tuple[float, float]:
+    """Best ZNCC + overlap fraction; for cross-resolution pairs (|scale| ratio > 1.5)
+    also scores a scale-matched Gaussian-blurred variant and keeps the max."""
+    raw, overlap = _overlap_zncc_homography(crop_a, crop_b, H)
+    try:
+        Hn = np.asarray(H, dtype=np.float64)
+        Hn = Hn / Hn[2, 2]
+        ratio = math.sqrt(abs(float(Hn[0, 0] * Hn[1, 1] - Hn[0, 1] * Hn[1, 0])))
+    except Exception:
+        return raw, overlap
+    if not np.isfinite(ratio) or ratio <= 0.0:
+        return raw, overlap
+    if ratio > CROSS_RES_SCALE_RATIO:  # crop_a is the higher-resolution one
+        sigma = min(4.0, 0.5 * ratio)
+        blurred = cv2.GaussianBlur(crop_a, (0, 0), sigma)
+        z, ov = _overlap_zncc_homography(blurred, crop_b, H)
+    elif ratio < 1.0 / CROSS_RES_SCALE_RATIO:  # crop_b is the higher-resolution one
+        sigma = min(4.0, 0.5 / ratio)
+        blurred = cv2.GaussianBlur(crop_b, (0, 0), sigma)
+        z, ov = _overlap_zncc_homography(crop_a, blurred, H)
+    else:
+        return raw, overlap
+    return (z, ov) if z > raw else (raw, overlap)
 
 
 def compute_aligned_zncc(
@@ -1464,6 +1589,11 @@ def process_candidate(
     )
     if pair["asset_a"] not in assets or pair["asset_b"] not in assets:
         return None, "download_missing"
+
+    if pair["asset_a"] != pair["asset_b"] and file_sha256(assets[pair["asset_a"]]) == file_sha256(
+        assets[pair["asset_b"]]
+    ):
+        return None, "identical_file_bytes"
 
     img_a = load_image_bgr(assets[pair["asset_a"]])
     img_b = img_a if pair["asset_a"] == pair["asset_b"] else load_image_bgr(assets[pair["asset_b"]])

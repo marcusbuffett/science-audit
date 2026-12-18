@@ -866,3 +866,184 @@ def test_v3_high_yield_5_tier_priority_order():
     t5 = scs.high_yield_rank_tier(same_figure=True, rotated_or_mirrored=False, is_non_dark=False)
     assert (t1, t2, t3, t4, t5) == (5, 4, 3, 2, 1)
     assert t1 > t2 > t3 > t4 > t5
+
+
+# ---------------------------------------------------------------------------
+# V3.1 filter polish
+# ---------------------------------------------------------------------------
+
+
+def _cross_pair(name_a: str, name_b: str, **overrides) -> dict:
+    return _base_pair(
+        a=[name_a, [40, 40, 160, 140]], b=[name_b, [260, 40, 160, 140]], **overrides
+    )
+
+
+@pytest.mark.parametrize(
+    "name_a,name_b",
+    [
+        ("0-ABC_A_12345_F0001_OC.jpg", "1-ABC_A_12345_F0001_PB.jpg"),
+        ("ABC_A_12345_F0001_oc.jpg", "ABC_A_12345_F0001_PB.jpg"),
+        ("ABC_A_12345_F0001.jpg", "ABC_A_12345_F0001.png"),
+    ],
+)
+def test_v31_tf_color_print_duplicates_rejected(name_a, name_b):
+    ok, reason, _ = scs.prefilter_pair(_cross_pair(name_a, name_b))
+    assert (ok, reason) == (False, "tf_color_print_duplicate")
+
+
+def test_v31_tf_different_figures_preserved():
+    ok, reason, _ = scs.prefilter_pair(
+        _cross_pair("ABC_A_12345_F0001_OC.jpg", "ABC_A_12345_F0002_OC.jpg")
+    )
+    assert (ok, reason) == (True, "ok")
+    ok, _, _ = scs.prefilter_pair(
+        _cross_pair("ABC_A_12345_F0001_OC.jpg", "ABC_A_12345_F0002_PB.jpg")
+    )
+    assert ok is True
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["elife-12345-sa2-fig1.jpg", "elife-12345-resp-fig1.jpg", "elife-12345-Author-Response-fig3.jpg",
+     "elife-12345-decision-letter-fig1.jpg"],
+)
+def test_v31_elife_author_response_rejected(name):
+    for pair in (
+        _cross_pair("elife-12345-fig1.jpg", name),
+        _cross_pair(name, "elife-12345-fig2.jpg"),
+    ):
+        ok, reason, _ = scs.prefilter_pair(pair)
+        assert (ok, reason) == (False, "elife_author_response")
+
+
+def test_v31_elife_normal_and_supplement_figures_preserved():
+    ok, reason, _ = scs.prefilter_pair(
+        _cross_pair("elife-12345-fig1.jpg", "elife-12345-fig1-figsupp1.jpg")
+    )
+    assert (ok, reason) == (True, "ok")
+
+
+def _lin_h(a, b, c, d, tx=0.0, ty=0.0):
+    return [[a, b, tx], [c, d, ty], [0.0, 0.0, 1.0]]
+
+
+def test_v31_hic_transpose_diagonal_self_match_rejected():
+    # box_b is the transpose of box_a across the main diagonal of one square matrix
+    pair = _base_pair(
+        a=["5-hic.jpg", [200, 40, 100, 100]],
+        b=["5-hic.jpg", [40, 200, 100, 100]],
+        matrix=_lin_h(0, 1, 1, 0),
+        mirror=True,
+    )
+    assert scs.prefilter_pair(pair)[:2] == (False, "diagonal_mirror_self_match")
+    # anti-diagonal reflection: (x, y) -> (c - y, c - x), c = 500
+    pair = _base_pair(
+        a=["5-hic.jpg", [500 - 140 - 100, 500 - 40 - 100, 100, 100]],
+        b=["5-hic.jpg", [40, 140, 100, 100]],
+        matrix=_lin_h(0, -1, -1, 0, tx=100, ty=100),
+        mirror=True,
+    )
+    assert scs.prefilter_pair(pair)[:2] == (False, "diagonal_mirror_self_match")
+    # not applied outside high_yield mode
+    pair = _base_pair(
+        a=["5-hic.jpg", [200, 40, 100, 100]],
+        b=["5-hic.jpg", [40, 200, 100, 100]],
+        matrix=_lin_h(0, 1, 1, 0),
+    )
+    assert scs.prefilter_pair(pair, mode="strict")[0] is True
+
+
+@pytest.mark.parametrize(
+    "name,matrix,mirror",
+    [
+        ("flip_x", _lin_h(-1, 0, 0, 1, tx=160), True),
+        ("flip_y", _lin_h(1, 0, 0, -1, ty=140), True),
+        ("rot180", _lin_h(-1, 0, 0, -1, tx=160, ty=140), False),
+        ("rot90", _lin_h(0, -1, 1, 0, tx=140), False),
+        ("rot90_ccw", _lin_h(0, 1, -1, 0, ty=160), False),
+    ],
+)
+def test_v31_genuine_mirrors_and_rotations_not_diagonal_rejected(name, matrix, mirror):
+    # Same-figure side-by-side panels, plus the transposed-box layout as worst case
+    for box_a, box_b in (
+        ([40, 40, 140, 140], [260, 40, 140, 140]),
+        ([200, 40, 100, 100], [40, 200, 100, 100]),
+    ):
+        pair = _base_pair(
+            a=["5-fig.jpg", box_a], b=["5-fig.jpg", box_b], matrix=matrix, mirror=mirror
+        )
+        _, reason, _ = scs.prefilter_pair(pair)
+        assert reason != "diagonal_mirror_self_match", name
+
+
+def test_v31_transpose_in_different_figures_not_rejected():
+    pair = _base_pair(
+        a=["5-hic.jpg", [200, 40, 100, 100]],
+        b=["7-other.jpg", [40, 200, 100, 100]],
+        matrix=_lin_h(0, 1, 1, 0),
+    )
+    assert scs.prefilter_pair(pair)[0] is True
+
+
+def _install_fake_assets(monkeypatch, files: dict[str, Path]):
+    monkeypatch.setattr(scs, "make_http_session", lambda: object())
+    monkeypatch.setattr(scs, "fetch_paper_assets", lambda *a, **k: dict(files))
+
+
+def _process_item(tmp_path: Path, asset_a: str, asset_b: str):
+    _, _, info = scs.prefilter_pair(_cross_pair(asset_a, asset_b))
+    item = {"pair": info, "paper_id": "P1", "hit_id": 1}
+    return scs.process_candidate(
+        item, crops_dir=tmp_path / "crops", cache_dir=tmp_path / "cache", min_zncc=0.45
+    )
+
+
+def test_v31_identical_sha256_cross_file_rejected(tmp_path: Path):
+    img = np.concatenate([_make_textured_panel(3, 480, 240)] * 1)
+    pa, pb = tmp_path / "a.jpg", tmp_path / "b.jpg"
+    cv2.imwrite(str(pa), img)
+    pb.write_bytes(pa.read_bytes())
+
+    mp = pytest.MonkeyPatch()
+    try:
+        _install_fake_assets(mp, {"fig1.jpg": pa, "fig7.jpg": pb})
+        res, reason = _process_item(tmp_path, "5-fig1.jpg", "7-fig7.jpg")
+        assert res is None and reason == "identical_file_bytes"
+        # same content, different bytes (re-encoded) is NOT a byte duplicate
+        cv2.imwrite(str(pb), img, [cv2.IMWRITE_JPEG_QUALITY, 60])
+        _, reason = _process_item(tmp_path, "5-fig1.jpg", "7-fig7.jpg")
+        assert reason != "identical_file_bytes"
+    finally:
+        mp.undo()
+
+
+def test_v31_scale_normalized_zncc_rescues_cross_resolution_duplicate():
+    rng = np.random.default_rng(0)
+    # Native high-res figure (blobs + fine grain); the low-res copy is its area-downsample.
+    base = cv2.resize(_make_textured_panel(seed=5, w=100, h=90), (250, 225), interpolation=cv2.INTER_CUBIC)
+    noisy = np.clip(base.astype(np.int16) + rng.normal(0, 110, base.shape), 0, 255).astype(np.uint8)
+    low = cv2.resize(noisy, (100, 90), interpolation=cv2.INTER_AREA)
+    H = np.array([[2.5, 0, 0], [0, 2.5, 0], [0, 0, 1.0]])  # low (B) -> high (A)
+    raw, _ = scs._overlap_zncc_homography(noisy, low, H)
+    fixed, ov = scs.compute_overlap_zncc_homography(noisy, low, H)
+    assert fixed > raw + 0.1
+    assert fixed >= 0.75 and raw < 0.70
+    assert ov > 0.5
+    # reversed direction (B is the high-res crop) is symmetric
+    fixed_rev, _ = scs.compute_overlap_zncc_homography(low, noisy, np.linalg.inv(H))
+    assert fixed_rev >= 0.45
+
+    # mismatched random content is still rejected
+    other = _make_textured_panel(seed=77, w=100, h=90)
+    z_other, _ = scs.compute_overlap_zncc_homography(noisy, other, H)
+    assert z_other < 0.45
+    rnd = rng.integers(0, 255, noisy.shape, dtype=np.uint8)
+    z_noise, _ = scs.compute_overlap_zncc_homography(rnd, low, H)
+    assert z_noise < 0.45
+
+
+def test_v31_scale_normalization_inactive_for_similar_scale():
+    a = _make_textured_panel(seed=21, w=180, h=150)
+    H = np.array(_identity_h(4.0, -3.0))
+    assert scs.compute_overlap_zncc_homography(a, a, H) == scs._overlap_zncc_homography(a, a, H)
