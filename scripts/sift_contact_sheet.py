@@ -630,6 +630,7 @@ def query_candidates(
     max_fetch: int = 300,
     include_methods: bool = False,
     mode: str = "high_yield",
+    skip_corrected: bool = False,
 ) -> list[dict[str, Any]]:
     """Query untouched batch_v3/sift_overlap hits from Postgres (max 1 hit per paper)."""
     journal_clause = ""
@@ -652,6 +653,9 @@ def query_candidates(
         )
     elif journal != "all":
         raise ValueError(f"Unsupported --journal value: {journal!r}")
+
+    if skip_corrected:
+        journal_clause += "\n              AND NOT COALESCE(p.has_correction, false)"
 
     if mode == "high_yield":
         rot_or_mirror_sql = """(
@@ -1278,6 +1282,431 @@ def detect_channel_subset_merge(
     return False, "ok"
 
 
+# ---------------------------------------------------------------------------
+# V3.2: compound-subpanel gutters, ROI zoom boxes, high-pass ZNCC null, text mask
+# ---------------------------------------------------------------------------
+
+GUTTER_MIN_SPAN = 0.85
+GUTTER_MIN_PX = 2
+GUTTER_MAX_FRAC = 0.12
+GUTTER_ZONE = (0.20, 0.80)
+
+
+def _find_gutters(crop: np.ndarray) -> dict[str, list[tuple[int, int]]]:
+    """Find straight uniform white (>=240) / pure-black (<=10) divider bands.
+
+    Returns {'h': [(start_row, end_row_exclusive), ...], 'v': [(start_col, end_col), ...]}.
+    A band must span >= 85% of the crop's width/height, be >= 2 px thick (and
+    <= 12% of the dimension, so an all-black background is not a "gutter"), and
+    lie entirely inside the middle [20%, 80%] of the crop.
+    """
+    out: dict[str, list[tuple[int, int]]] = {"h": [], "v": []}
+    if crop.ndim != 3 or min(crop.shape[:2]) < 24:
+        return out
+    white = np.all(crop >= 240, axis=2)
+    black = np.all(crop <= 10, axis=2)
+    for axis, key in ((1, "h"), (0, "v")):
+        length = crop.shape[0] if key == "h" else crop.shape[1]
+        span = crop.shape[1] if key == "h" else crop.shape[0]
+        lo, hi = GUTTER_ZONE[0] * length, GUTTER_ZONE[1] * length
+        w_flags = white.mean(axis=axis) >= GUTTER_MIN_SPAN
+        b_flags = black.mean(axis=axis) >= GUTTER_MIN_SPAN
+        flags = w_flags | b_flags  # white and black rows adjoining each other form one divider
+        row_mean = crop.mean(axis=(1, 2) if key == "h" else (0, 2))
+        i = 0
+        while i < length:
+            if not flags[i]:
+                i += 1
+                continue
+            j = i
+            while j < length and flags[j]:
+                j += 1
+            thick = j - i
+            if GUTTER_MIN_PX <= thick <= GUTTER_MAX_FRAC * length and i >= lo and j <= hi:
+                is_white = int(w_flags[i:j].sum()) >= GUTTER_MIN_PX
+                # A black-only band must stand out from both neighbours; otherwise it is
+                # just the empty background between objects of a dark panel.
+                if is_white or (
+                    i >= 3 and j + 3 <= length
+                    and row_mean[i - 3 : i].mean() - row_mean[i:j].mean() >= 6.0
+                    and row_mean[j : j + 3].mean() - row_mean[i:j].mean() >= 6.0
+                ):
+                    out[key].append((i, j))
+            i = j
+    out["h"].sort()
+    out["v"].sort()
+    return out
+
+
+def _split_by_gutters(crop: np.ndarray, gutters: dict[str, list[tuple[int, int]]]) -> list[np.ndarray]:
+    """Cut a crop into raster-ordered sub-panels along its gutters."""
+    def segments(bands: list[tuple[int, int]], length: int) -> list[tuple[int, int]]:
+        segs, prev = [], 0
+        for a, b in bands:
+            segs.append((prev, a))
+            prev = b
+        segs.append((prev, length))
+        return [(a, b) for a, b in segs if b - a >= 8]
+
+    rows = segments(gutters["h"], crop.shape[0])
+    cols = segments(gutters["v"], crop.shape[1])
+    return [crop[r0:r1, c0:c1] for r0, r1 in rows for c0, c1 in cols]
+
+
+def _dominant_channel(crop: np.ndarray) -> int | None:
+    fg = np.max(crop, axis=2) > 25
+    if int(fg.sum()) < 20:
+        return None
+    means = crop[fg].mean(axis=0)
+    top = int(np.argmax(means))
+    # Near-equal channels (grayscale / white) carry no dominant colour.
+    if float(means[top] - np.median(means)) < 12.0:
+        return None
+    return top
+
+
+def split_compound_subpanel_merge(
+    crop_a: np.ndarray,
+    crop_b: np.ndarray,
+    *,
+    same_figure: bool,
+    rotation: float,
+    det: float,
+    box_a: tuple[int, int, int, int] | None = None,
+    box_b: tuple[int, int, int, int] | None = None,
+    shift_frac: float | None = None,
+    matrix: Any | None = None,
+    mode: str = "high_yield",
+    allow_same_row_fluorescence: bool = False,
+) -> tuple[bool, str]:
+    """Reject 2-up / 2x2 fluorescence channel-split compounds (V3.2).
+
+    Both crops must contain the same straight white/black gutter layout inside a
+    dark-background fluorescence figure, with ~identity geometry (det ~ 1, ~0
+    rotation, no FOV shift) and different dominant colour channels in at least
+    one pair of matching sub-panels. Shifted / rotated cross-condition
+    duplicates are preserved.
+    """
+    if mode != "high_yield" or allow_same_row_fluorescence or not same_figure:
+        return False, "ok"
+    if abs(det - 1.0) > 0.15 or abs(rotation) >= 3.0:
+        return False, "ok"
+    if not (_is_dark_fluorescence(crop_a) and _is_dark_fluorescence(crop_b)):
+        return False, "ok"
+    eff_shift = _compute_shift_frac(matrix, crop_a, crop_b, shift_frac=shift_frac)
+    if eff_shift is not None and eff_shift >= 0.12:
+        return False, "ok"
+
+    ga, gb = _find_gutters(crop_a), _find_gutters(crop_b)
+    if not (ga["h"] or ga["v"]) or not (gb["h"] or gb["v"]):
+        return False, "ok"
+    if len(ga["h"]) != len(gb["h"]) or len(ga["v"]) != len(gb["v"]):
+        return False, "ok"
+    # Same relative gutter positions => same grid geometry.
+    for key, ia in (("h", 0), ("v", 1)):
+        la, lb = crop_a.shape[ia], crop_b.shape[ia]
+        for (a0, a1), (b0, b1) in zip(ga[key], gb[key]):
+            if abs((a0 + a1) / (2.0 * la) - (b0 + b1) / (2.0 * lb)) > 0.08:
+                return False, "ok"
+
+    subs_a, subs_b = _split_by_gutters(crop_a, ga), _split_by_gutters(crop_b, gb)
+    if len(subs_a) != len(subs_b) or len(subs_a) < 2:
+        return False, "ok"
+    for sa, sb in zip(subs_a, subs_b):
+        da, db = _dominant_channel(sa), _dominant_channel(sb)
+        if da is not None and db is not None and da != db:
+            return True, "compound_subpanel_split"
+    return False, "ok"
+
+
+ZOOM_ROI_SCALE_RANGE = (1.35, 6.0)
+_STROKE_PAD = 4  # extra sampled lines on each side used only as contrast references
+
+
+def _edge_has_stroke(samples: np.ndarray) -> bool:
+    """samples: (n_lines, L, 3) BGR lines running parallel to a projected edge.
+
+    Candidate stroke lines are those at least _STROKE_PAD from either end; the
+    outer lines serve as the contrast reference.
+    """
+    n = samples.shape[0]
+    classes = (
+        np.all(samples >= 200, axis=2),                                                # white
+        (samples[..., 0] < 110) & (samples[..., 1] >= 170) & (samples[..., 2] >= 170),  # yellow
+        (samples[..., 2] >= 170) & (samples[..., 0] < 100) & (samples[..., 1] < 100),   # red
+        np.all(samples <= 40, axis=2),                                                 # black
+    )
+    for cls in classes:
+        frac = cls.mean(axis=1)  # share of the edge matching the stroke colour (dashed ~0.5-0.7)
+        frac[:_STROKE_PAD] = 0.0
+        frac[n - _STROKE_PAD :] = 0.0
+        k = int(np.argmax(frac))
+        if frac[k] < 0.55:
+            continue
+        stroke_px = samples[k][cls[k]].mean(axis=0)
+        side = 0.5 * (samples[k - _STROKE_PAD].mean(axis=0) + samples[k + _STROKE_PAD].mean(axis=0))
+        if float(np.max(np.abs(stroke_px - side))) >= 50.0:
+            return True
+    return False
+
+
+def detect_zoom_inset_roi_box(
+    crop_a: np.ndarray,
+    crop_b: np.ndarray,
+    H: Any,
+    *,
+    same_figure: bool,
+    mode: str = "high_yield",
+    allow_zoom_insets: bool = False,
+    search_px: int = 4,
+) -> tuple[bool, str]:
+    """Reject same-figure zoom insets whose low-mag panel draws an explicit ROI rectangle.
+
+    H maps crop_b pixels into crop_a. The higher-magnification crop's bounds are
+    projected into the lower-magnification crop and the four projected edges are
+    checked for a uniform, high-contrast axis-aligned stroke (solid or dashed
+    white / yellow / red / black); >= 3 of 4 edges must show one. Unboxed
+    overlaps (e.g. unboxed ~1.35x cross-condition) are preserved.
+    """
+    if mode != "high_yield" or allow_zoom_insets or not same_figure:
+        return False, "ok"
+    try:
+        Hn = np.asarray(H, dtype=np.float64)
+        Hn = Hn / Hn[2, 2]
+        s = math.sqrt(abs(float(np.linalg.det(Hn[:2, :2]))))
+        if not np.all(np.isfinite(Hn)) or s <= 0:
+            return False, "ok"
+        if not (ZOOM_ROI_SCALE_RANGE[0] <= max(s, 1.0 / s) <= ZOOM_ROI_SCALE_RANGE[1]):
+            return False, "ok"
+        # x_a = s * x_b: crop_a is the zoomed crop when s > 1, so the ROI box lives in crop_b.
+        high, low, T = (crop_a, crop_b, np.linalg.inv(Hn)) if s >= 1.0 else (crop_b, crop_a, Hn)
+        hh, hw = high.shape[:2]
+        lh, lw = low.shape[:2]
+        corners = np.float32([[[0, 0], [hw, 0], [hw, hh], [0, hh]]])
+        pts = cv2.perspectiveTransform(corners, T)[0]
+    except Exception:
+        return False, "ok"
+    xs, ys = pts[:, 0], pts[:, 1]
+    x0, x1, y0, y1 = float(xs.min()), float(xs.max()), float(ys.min()), float(ys.max())
+    if (x1 - x0) < 12 or (y1 - y0) < 12:
+        return False, "ok"
+    skew = max(
+        float(np.ptp(xs[[0, 3]])), float(np.ptp(xs[[1, 2]])),
+        float(np.ptp(ys[[0, 1]])), float(np.ptp(ys[[2, 3]])),
+    )
+    if skew > 0.07 * max(x1 - x0, y1 - y0):  # not axis-aligned
+        return False, "ok"
+    m = search_px + _STROKE_PAD
+    if x0 < m or y0 < m or x1 > lw - 1 - m or y1 > lh - 1 - m:
+        return False, "ok"  # no room to see a stroke around the box
+
+    ix0, ix1, iy0, iy1 = (int(round(v)) for v in (x0, x1, y0, y1))
+    tx0, tx1 = ix0 + (ix1 - ix0) // 10, ix1 - (ix1 - ix0) // 10
+    ty0, ty1 = iy0 + (iy1 - iy0) // 10, iy1 - (iy1 - iy0) // 10
+    offs = range(-(search_px + _STROKE_PAD), search_px + _STROKE_PAD + 1)
+    edges = (
+        np.stack([low[iy0 + d, tx0:tx1] for d in offs]),
+        np.stack([low[iy1 + d, tx0:tx1] for d in offs]),
+        np.stack([low[ty0:ty1, ix0 + d] for d in offs]),
+        np.stack([low[ty0:ty1, ix1 + d] for d in offs]),
+    )
+    hits = sum(1 for e in edges if e.shape[1] > 0 and _edge_has_stroke(e))
+    return (True, "zoom_inset_roi_box") if hits >= 3 else (False, "ok")
+
+
+def _text_scalebar_mask(crop: np.ndarray) -> np.ndarray:
+    """Boolean mask of in-panel text / scale-bar pixels (True = text).
+
+    Extreme-contrast (pure white, or pure black on bright panels) small connected
+    components lying wholly inside the outer 12% border strips are text/scale
+    bars; they are dilated slightly to cover anti-aliased halos.
+    """
+    h, w = crop.shape[:2]
+    mask = np.zeros((h, w), dtype=bool)
+    if min(h, w) < 24:
+        return mask
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    med = float(np.median(gray))
+    bh, bw = max(1, int(round(0.12 * h))), max(1, int(round(0.12 * w)))
+    max_area = 0.04 * h * w
+    extreme = [gray >= 245]
+    if med >= 60.0:
+        extreme.append(gray <= 10)
+    for ext in extreme:
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(ext.astype(np.uint8), connectivity=8)
+        for i in range(1, n):
+            x, y, cw, ch, area = (int(v) for v in stats[i])
+            if area > max_area or area < 3:
+                continue
+            in_strip = x + cw <= bw or x >= w - bw or y + ch <= bh or y >= h - bh
+            if not in_strip:
+                continue
+            mask |= labels == i
+    if mask.any():
+        mask = cv2.dilate(mask.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    return mask
+
+
+HP_SIGMA = 3.0
+HP_BORDER_TRIM = 0.06
+NULL_MARGIN_MIN = 0.20
+
+
+def _highpass(gray: np.ndarray) -> np.ndarray:
+    g = gray.astype(np.float32)
+    return g - cv2.GaussianBlur(g, (0, 0), HP_SIGMA)
+
+
+def compute_highpass_zncc_with_null(
+    crop_a: np.ndarray, crop_b: np.ndarray, H: Any
+) -> tuple[float, float]:
+    """(hp_zncc, shift_null_max): border-trimmed high-pass ZNCC in the aligned overlap,
+    and the max high-pass ZNCC over a deterministic ring of shifted decoy offsets.
+
+    Returns (nan, nan) when the overlap is too small to score. A real overlap
+    scores well above its decoys; smooth dark-background glow / frame artifacts
+    score about as high at wrong offsets.
+    """
+    nan = float("nan")
+    try:
+        Hn = np.asarray(H, dtype=np.float64)
+        if Hn.shape != (3, 3) or not np.all(np.isfinite(Hn)):
+            return nan, nan
+        ah, aw = crop_a.shape[:2]
+        bh, bw = crop_b.shape[:2]
+        gb = cv2.cvtColor(crop_b, cv2.COLOR_BGR2GRAY)
+        warped = cv2.warpPerspective(gb, Hn, (aw, ah), flags=cv2.INTER_LINEAR)
+        valid = cv2.warpPerspective(np.full((bh, bw), 255, np.uint8), Hn, (aw, ah), flags=cv2.INTER_NEAREST) > 127
+    except Exception:
+        return nan, nan
+    ga = cv2.cvtColor(crop_a, cv2.COLOR_BGR2GRAY)
+    # Mask: valid warp (eroded past the high-pass kernel), trimmed outer borders, no text.
+    k = int(2 * math.ceil(2 * HP_SIGMA) + 1)
+    valid = cv2.erode(valid.astype(np.uint8), np.ones((k, k), np.uint8)) > 0
+    ty, tx = int(round(HP_BORDER_TRIM * ah)), int(round(HP_BORDER_TRIM * aw))
+    valid[:ty] = False
+    valid[ah - ty :] = False
+    valid[:, :tx] = False
+    valid[:, aw - tx :] = False
+    valid &= ~_text_scalebar_mask(crop_a)
+    if int(valid.sum()) < 400:
+        return nan, nan
+    hpa, hpb = _highpass(ga), _highpass(warped)
+    hp = _zncc_1d(hpa[valid], hpb[valid])
+
+    r = max(8, int(round(0.15 * min(aw, ah))))
+    offsets = [
+        (int(round(r * math.cos(t))), int(round(r * math.sin(t))))
+        for t in (i * math.pi / 4.0 for i in range(8))
+    ] + [(2 * dx, 2 * dy) for dx, dy in ((r, 0), (0, r), (-r, 0), (0, -r))]
+    null_max = -1.0
+    for dx, dy in offsets:
+        M = np.float32([[1, 0, dx], [0, 1, dy]])
+        shifted = cv2.warpAffine(hpb, M, (aw, ah))
+        sv = cv2.warpAffine(valid.astype(np.uint8), M, (aw, ah)) > 0
+        m = valid & sv
+        if int(m.sum()) < 400:
+            continue
+        null_max = max(null_max, _zncc_1d(hpa[m], shifted[m]))
+    if null_max < -0.999:
+        return nan, nan
+    return hp, null_max
+
+
+def detect_dark_bg_null_fail(
+    crop_a: np.ndarray,
+    crop_b: np.ndarray,
+    hp_zncc: float,
+    null_max: float,
+    *,
+    margin_min: float = NULL_MARGIN_MIN,
+) -> tuple[bool, str]:
+    """Dark-background (median luminance < 45) pairs must beat shifted decoys by margin_min."""
+    if not (math.isfinite(hp_zncc) and math.isfinite(null_max)):
+        return False, "ok"
+    meds = [float(np.median(cv2.cvtColor(c, cv2.COLOR_BGR2GRAY))) for c in (crop_a, crop_b)]
+    if not all(m < 45.0 for m in meds):
+        return False, "ok"
+    if hp_zncc - null_max < margin_min:
+        return True, "dark_bg_null_fail"
+    return False, "ok"
+
+
+# --- V3.2 pre-triage correction filter -------------------------------------
+
+CORRECTION_NOTICE_TYPES = frozenset(
+    {"corrected-article", "retracted-article", "correction", "retraction", "erratum"}
+)
+
+
+def _norm_doi(raw: Any) -> str:
+    d = str(raw or "").strip().lower()
+    d = re.sub(r"^(https?://)?(dx\.)?doi\.org/", "", d)
+    return d.removeprefix("doi:").strip()
+
+
+def _norm_pmcid(raw: Any) -> str:
+    m = re.search(r"(\d+)", str(raw or ""))
+    return m.group(1) if m else ""
+
+
+def filter_matching_notices(
+    target_doi: str | None,
+    target_pmcid: str | None,
+    related_articles: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep only correction/retraction notices whose *target* is this paper.
+
+    Each related article is {'type', 'doi'?, 'pmcid'?, 'href'?}. Notice-direction
+    links (corrected-article / retracted-article ...) are accepted only when
+    their DOI or PMCID equals target_doi / target_pmcid. Forward links and links
+    to other papers (retraction-forward, generic related-article) are ignored.
+    """
+    t_doi, t_pmc = _norm_doi(target_doi), _norm_pmcid(target_pmcid)
+    out: list[dict[str, Any]] = []
+    for ra in related_articles or []:
+        if str(ra.get("type") or "").strip().lower() not in CORRECTION_NOTICE_TYPES:
+            continue
+        r_doi = _norm_doi(ra.get("doi") or ra.get("href"))
+        r_pmc = _norm_pmcid(ra.get("pmcid")) if ra.get("pmcid") else ""
+        if (t_doi and r_doi and r_doi == t_doi) or (t_pmc and r_pmc and r_pmc == t_pmc):
+            out.append(ra)
+    return out
+
+
+def parse_related_articles(xml_text: str) -> list[dict[str, Any]]:
+    """Extract JATS <related-article> elements as dicts."""
+    try:
+        root = ET.fromstring(xml_text)
+    except Exception:
+        return []
+    out = []
+    for el in root.iter("related-article"):
+        attrs = {k.split("}")[-1]: v for k, v in el.attrib.items()}
+        ids = attrs.get("href", "")
+        entry: dict[str, Any] = {"type": attrs.get("related-article-type", ""), "href": ids}
+        id_type = attrs.get("ext-link-type", "")
+        if id_type == "pmc" or re.match(r"(?i)^pmc\d+$", ids):
+            entry["pmcid"] = ids
+        elif id_type == "doi" or ids.startswith("10."):
+            entry["doi"] = ids
+        out.append(entry)
+    return out
+
+
+def is_paper_already_corrected(
+    paper_meta: dict[str, Any], xml_or_notices: str | list[dict[str, Any]] | None = None
+) -> bool:
+    """True when the paper has a correction/retraction: DB flag, or a matching notice link."""
+    if paper_meta.get("has_correction") or paper_meta.get("is_retracted"):
+        return True
+    if not xml_or_notices:
+        return False
+    notices = parse_related_articles(xml_or_notices) if isinstance(xml_or_notices, str) else xml_or_notices
+    return bool(filter_matching_notices(paper_meta.get("doi"), paper_meta.get("pmcid"), notices))
+
+
+
 def _zncc_1d(u: np.ndarray, v: np.ndarray) -> float:
     u = u.astype(np.float64)
     v = v.astype(np.float64)
@@ -1312,6 +1741,17 @@ def _overlap_zncc_homography(
     overlap_frac = area / float(aw * ah)
     if area < 400 or overlap_frac < 0.08:
         return 0.0, overlap_frac
+    # V3.2: score only tissue/cell pixels; text and scale bars must not carry the match.
+    text = _text_scalebar_mask(crop_a)
+    text_b = _text_scalebar_mask(crop_b)
+    if text_b.any():
+        text |= (
+            cv2.warpPerspective(text_b.astype(np.uint8) * 255, H, (aw, ah), flags=cv2.INTER_NEAREST) > 127
+        )
+    if text.any():
+        mask = mask & ~text
+        if int(mask.sum()) < 400:
+            return 0.0, overlap_frac
 
     ga_gray = cv2.cvtColor(crop_a, cv2.COLOR_BGR2GRAY)
     gb_gray = cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY)
@@ -1393,7 +1833,9 @@ def compute_aligned_zncc(
         bf = cv2.BFMatcher()
         ga = cv2.cvtColor(crop_a, cv2.COLOR_BGR2GRAY)
         gb = cv2.cvtColor(crop_b, cv2.COLOR_BGR2GRAY)
-        kp_a, des_a = sift.detectAndCompute(ga, None)
+        mask_a = (~_text_scalebar_mask(crop_a)).astype(np.uint8) * 255
+        mask_b = (~_text_scalebar_mask(crop_b)).astype(np.uint8) * 255
+        kp_a, des_a = sift.detectAndCompute(ga, mask_a)
         if des_a is None or len(kp_a) < 8:
             return best_zncc, best_overlap
         bh, bw = gb.shape[:2]
@@ -1404,7 +1846,8 @@ def compute_aligned_zncc(
         ]
         for flip_code, F_mat in flips:
             gb_f = gb if flip_code is None else cv2.flip(gb, flip_code)
-            kp_b, des_b = sift.detectAndCompute(gb_f, None)
+            mb_f = mask_b if flip_code is None else cv2.flip(mask_b, flip_code)
+            kp_b, des_b = sift.detectAndCompute(gb_f, mb_f)
             if des_b is None or len(kp_b) < 8:
                 continue
             matches = bf.knnMatch(des_b, des_a, k=2)
@@ -1615,6 +2058,22 @@ def process_candidate(
     if not ok_a and not ok_b:
         return None, f"both_{reason_a}"
 
+    is_split_fp, split_reason = split_compound_subpanel_merge(
+        crop_a,
+        crop_b,
+        same_figure=pair["same_figure"],
+        rotation=pair["rotation"],
+        det=pair["det"],
+        box_a=pair["box_a"],
+        box_b=pair["box_b"],
+        shift_frac=pair.get("shift_frac"),
+        matrix=pair.get("matrix"),
+        mode=mode,
+        allow_same_row_fluorescence=allow_same_row_fluorescence,
+    )
+    if is_split_fp:
+        return None, split_reason
+
     is_chan_fp, chan_reason = detect_channel_subset_merge(
         crop_a,
         crop_b,
@@ -1657,6 +2116,23 @@ def process_candidate(
     )
     if is_zoom_fp:
         return None, zoom_reason
+
+    is_roi_fp, roi_reason = detect_zoom_inset_roi_box(
+        crop_a,
+        crop_b,
+        pair["matrix"],
+        same_figure=pair["same_figure"],
+        mode=mode,
+        allow_zoom_insets=allow_zoom_insets,
+    )
+    if is_roi_fp:
+        return None, roi_reason
+
+    hp_zncc, null_max = compute_highpass_zncc_with_null(crop_a, crop_b, pair["matrix"])
+    is_null_fp, null_reason = detect_dark_bg_null_fail(crop_a, crop_b, hp_zncc, null_max)
+    if is_null_fp:
+        return None, null_reason
+    finite = math.isfinite(hp_zncc) and math.isfinite(null_max)
 
     med_a = float(np.median(cv2.cvtColor(crop_a, cv2.COLOR_BGR2GRAY)))
     med_b = float(np.median(cv2.cvtColor(crop_b, cv2.COLOR_BGR2GRAY)))
@@ -1726,6 +2202,8 @@ def process_candidate(
         "stored_null_zncc": round(pair["stored_null"], 4),
         "aligned_zncc": round(aligned_zncc, 4),
         "overlap_frac": round(overlap_frac, 4),
+        "hp_zncc": round(hp_zncc, 4) if finite else None,
+        "shift_null_margin": round(hp_zncc - null_max, 4) if finite else None,
         "priority_score": priority_score,
         "crop_a_path": str(crop_a_path),
         "crop_b_path": str(crop_b_path),
@@ -1779,6 +2257,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Disable disclosed same-figure ~2x-4x zoom-inset filter in high_yield mode",
     )
+    parser.add_argument(
+        "--skip-corrected",
+        action="store_true",
+        help="Skip papers already flagged papers.has_correction (default: off)",
+    )
     parser.add_argument("--min-inliers", type=int, default=25, help="Minimum SIFT inliers (default: 25)")
     parser.add_argument("--min-score", type=float, default=0.70, help="Minimum scanner_hits.score (default: 0.70)")
     parser.add_argument("--min-zncc", type=float, default=0.45, help="Minimum post-alignment ZNCC (default: 0.45)")
@@ -1813,6 +2296,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             max_fetch=max_fetch,
             include_methods=include_methods,
             mode=mode,
+            skip_corrected=bool(getattr(args, "skip_corrected", False)),
         )
 
     prefilter_rejected: Counter[str] = Counter()

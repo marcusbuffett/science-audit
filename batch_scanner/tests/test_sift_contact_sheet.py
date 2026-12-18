@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -1047,3 +1048,341 @@ def test_v31_scale_normalization_inactive_for_similar_scale():
     a = _make_textured_panel(seed=21, w=180, h=150)
     H = np.array(_identity_h(4.0, -3.0))
     assert scs.compute_overlap_zncc_homography(a, a, H) == scs._overlap_zncc_homography(a, a, H)
+
+
+# ---------------------------------------------------------------------------
+# V3.2
+# ---------------------------------------------------------------------------
+
+
+def _hcat_gutter(left, right, gut=(255, 255, 255), gw=4):
+    g = np.full((left.shape[0], gw, 3), gut, dtype=np.uint8)
+    return np.concatenate([left, g, right], axis=1)
+
+
+def _vcat_gutter(top, bot, gut=(255, 255, 255), gw=4):
+    g = np.full((gw, top.shape[1], 3), gut, dtype=np.uint8)
+    return np.concatenate([top, g, bot], axis=0)
+
+
+def _two_up(c1, c2, **kw):
+    return _hcat_gutter(
+        _make_fluorescence_panel(c1, seed=5, w=100, h=100),
+        _make_fluorescence_panel(c2, seed=6, w=100, h=100),
+        **kw,
+    )
+
+
+def _split_kwargs(**over):
+    kw = dict(same_figure=True, rotation=0.0, det=1.0, shift_frac=0.0)
+    kw.update(over)
+    return kw
+
+
+def test_v32_find_gutters_white_black_and_zone_rules():
+    img = _two_up(("G",), ("R",))
+    g = scs._find_gutters(img)
+    assert len(g["v"]) == 1 and not g["h"]
+    assert g["v"][0][1] - g["v"][0][0] >= 2
+    blk = _two_up(("G",), ("R",), gut=(0, 0, 0), gw=3)
+    assert len(scs._find_gutters(blk)["v"]) == 1
+    # 1px line too thin; band outside the middle zone is ignored; all-black background is no gutter
+    assert not scs._find_gutters(_two_up(("G",), ("R",), gw=1))["v"]
+    left = _make_fluorescence_panel(("G",), seed=5, w=30, h=100)
+    right = _make_fluorescence_panel(("R",), seed=6, w=170, h=100)
+    assert not scs._find_gutters(_hcat_gutter(left, right))["v"]
+    assert not scs._find_gutters(np.zeros((120, 120, 3), np.uint8))["v"]
+    # 2x2 grid
+    grid = _vcat_gutter(_two_up(("G",), ("R",)), _two_up(("B",), ("G",)))
+    gg = scs._find_gutters(grid)
+    assert len(gg["v"]) == 1 and len(gg["h"]) == 1
+    assert len(scs._split_by_gutters(grid, gg)) == 4
+
+
+@pytest.mark.parametrize("gut", [(255, 255, 255), (0, 0, 0)])
+def test_v32_compound_subpanel_split_rejects_2up_channel_split(gut):
+    a = _two_up(("G",), ("R",), gut=gut)
+    b = _two_up(("R",), ("G",), gut=gut)
+    assert scs.split_compound_subpanel_merge(a, b, **_split_kwargs()) == (True, "compound_subpanel_split")
+
+
+def test_v32_compound_subpanel_split_rejects_2x2_grid():
+    a = _vcat_gutter(_two_up(("G",), ("R",)), _two_up(("B",), ("G",)))
+    b = _vcat_gutter(_two_up(("G",), ("R",)), _two_up(("B",), ("R",)))  # one cell differs
+    assert scs.split_compound_subpanel_merge(a, b, **_split_kwargs())[0] is True
+
+
+def test_v32_compound_subpanel_split_preserves_genuine_duplicates():
+    a = _two_up(("G",), ("R",))
+    b = _two_up(("R",), ("G",))
+    # genuine cross-condition shifted FOV
+    assert scs.split_compound_subpanel_merge(a, b, **_split_kwargs(shift_frac=0.3))[0] is False
+    # rotated
+    assert scs.split_compound_subpanel_merge(a, b, **_split_kwargs(rotation=12.0))[0] is False
+    # det != 1 (rescaled), different figures, mode all, escape flag
+    assert scs.split_compound_subpanel_merge(a, b, **_split_kwargs(det=0.4))[0] is False
+    assert scs.split_compound_subpanel_merge(a, b, **_split_kwargs(same_figure=False))[0] is False
+    assert scs.split_compound_subpanel_merge(a, b, **_split_kwargs(), mode="all")[0] is False
+    assert scs.split_compound_subpanel_merge(
+        a, b, **_split_kwargs(), allow_same_row_fluorescence=True
+    )[0] is False
+    # same channels in matching sub-panels: not a channel split
+    assert scs.split_compound_subpanel_merge(a, a.copy(), **_split_kwargs())[0] is False
+    # no gutters (single panels), brightfield, mismatched grids
+    p = _make_fluorescence_panel(("G",), seed=5)
+    q = _make_fluorescence_panel(("R",), seed=5)
+    assert scs.split_compound_subpanel_merge(p, q, **_split_kwargs())[0] is False
+    bf = _hcat_gutter(_make_brightfield_ihc_panel(1, 100, 100), _make_brightfield_ihc_panel(2, 100, 100))
+    assert scs.split_compound_subpanel_merge(bf, bf.copy(), **_split_kwargs())[0] is False
+    assert scs.split_compound_subpanel_merge(a, _vcat_gutter(p, q), **_split_kwargs())[0] is False
+
+
+def _roi_pair(*, draw=True, color=(0, 255, 255), dashed=False, ratio=2.5, box=(60, 50, 140, 110), bright=False):
+    low = _make_brightfield_ihc_panel(seed=3, w=240, h=180) if bright else _make_textured_panel(seed=3, w=240, h=180)
+    x0, y0, x1, y1 = box
+    region = low[y0:y1, x0:x1]
+    high = cv2.resize(region, None, fx=ratio, fy=ratio, interpolation=cv2.INTER_CUBIC)
+    if draw:
+        if dashed:
+            for x in range(x0, x1, 8):
+                cv2.line(low, (x, y0), (min(x + 4, x1), y0), color, 2)
+                cv2.line(low, (x, y1), (min(x + 4, x1), y1), color, 2)
+            for y in range(y0, y1, 8):
+                cv2.line(low, (x0, y), (x0, min(y + 4, y1)), color, 2)
+                cv2.line(low, (x1, y), (x1, min(y + 4, y1)), color, 2)
+        else:
+            cv2.rectangle(low, (x0, y0), (x1, y1), color, 2)
+    # x_a = ratio * (x_b - x0): crop_b (low) -> crop_a (high)
+    H = np.array([[ratio, 0, -ratio * x0], [0, ratio, -ratio * y0], [0, 0, 1.0]])
+    return high, low, H
+
+
+@pytest.mark.parametrize(
+    "color,dashed",
+    [((0, 255, 255), False), ((255, 255, 255), False), ((0, 0, 255), False), ((0, 0, 0), False), ((0, 255, 255), True)],
+)
+def test_v32_zoom_inset_roi_box_rejects_drawn_rectangle(color, dashed):
+    high, low, H = _roi_pair(color=color, dashed=dashed, bright=(color == (0, 0, 0)))
+    assert scs.detect_zoom_inset_roi_box(high, low, H, same_figure=True) == (True, "zoom_inset_roi_box")
+    # symmetric orientation: crop_a is the low-mag panel
+    assert scs.detect_zoom_inset_roi_box(low, high, np.linalg.inv(H), same_figure=True)[0] is True
+
+
+def test_v32_zoom_inset_roi_box_preserves_unboxed_and_out_of_scope():
+    high, low, H = _roi_pair(draw=False)
+    assert scs.detect_zoom_inset_roi_box(high, low, H, same_figure=True)[0] is False
+    # #9451-like unboxed 1.35x cross-condition overlap
+    h135, l135, H135 = _roi_pair(draw=False, ratio=1.35)
+    assert scs.detect_zoom_inset_roi_box(h135, l135, H135, same_figure=True)[0] is False
+    # boxed but outside the handled scale range / flags / figure
+    hb, lb, Hb = _roi_pair()
+    h12, l12, H12 = _roi_pair(ratio=1.2)
+    assert scs.detect_zoom_inset_roi_box(h12, l12, H12, same_figure=True)[0] is False
+    assert scs.detect_zoom_inset_roi_box(hb, lb, Hb, same_figure=True, allow_zoom_insets=True)[0] is False
+    assert scs.detect_zoom_inset_roi_box(hb, lb, Hb, same_figure=True, mode="all")[0] is False
+    assert scs.detect_zoom_inset_roi_box(hb, lb, Hb, same_figure=False)[0] is False
+    # rectangle drawn somewhere other than the matched region
+    other = lb.copy()
+    other[:] = _make_textured_panel(seed=3, w=240, h=180)
+    cv2.rectangle(other, (150, 20), (220, 70), (0, 255, 255), 2)
+    assert scs.detect_zoom_inset_roi_box(hb, other, Hb, same_figure=True)[0] is False
+    # box whose projection touches the low-mag crop border cannot show a stroke
+    he, le, He = _roi_pair(draw=False, box=(0, 0, 100, 80))
+    assert scs.detect_zoom_inset_roi_box(he, le, He, same_figure=True)[0] is False
+
+
+def _dark_glow(seed, w=160, h=140):
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w]
+    glow = 30.0 * np.exp(-(((xx - w / 2) / (0.6 * w)) ** 2 + ((yy - h / 2) / (0.6 * h)) ** 2))
+    img = glow[..., None] + rng.normal(0, 2.0, (h, w, 3))
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def test_v32_highpass_null_fails_dark_background_glow_inflation():
+    a, b = _dark_glow(1), _dark_glow(2)
+    H = np.eye(3)
+    # plain ZNCC is inflated by the shared vignette...
+    plain, _ = scs._overlap_zncc_homography(a, b, H)
+    assert plain > 0.6
+    hp, null = scs.compute_highpass_zncc_with_null(a, b, H)
+    assert hp - null < 0.20
+    assert scs.detect_dark_bg_null_fail(a, b, hp, null) == (True, "dark_bg_null_fail")
+
+
+def test_v32_highpass_null_preserves_true_dark_overlap_and_trims_frame():
+    a = _make_fluorescence_panel(("G",), seed=41, w=180, h=150)
+    b = cv2.warpAffine(a, np.float32([[1, 0, -4], [0, 1, 3]]), (180, 150))
+    H = np.array(_identity_h(4.0, -3.0))
+    hp, null = scs.compute_highpass_zncc_with_null(a, b, H)
+    assert hp > 0.8 and hp - null >= 0.20
+    assert scs.detect_dark_bg_null_fail(a, b, hp, null) == (False, "ok")
+    # zero-offset frame artifact (#9654-like): identical bright border on unrelated content
+    c, d = _make_fluorescence_panel(("G",), seed=1, w=180, h=150), _make_fluorescence_panel(("G",), seed=2, w=180, h=150)
+    for im in (c, d):
+        cv2.rectangle(im, (0, 0), (179, 149), (255, 255, 255), 3)
+    hp_f, null_f = scs.compute_highpass_zncc_with_null(c, d, np.eye(3))
+    assert hp_f < 0.3
+    # tiny overlap -> not scorable, never rejected
+    assert all(math.isnan(v) for v in scs.compute_highpass_zncc_with_null(a, b, np.array(_identity_h(500.0, 0.0))))
+    assert scs.detect_dark_bg_null_fail(a, b, float("nan"), float("nan"))[0] is False
+
+
+def test_v32_null_fail_not_applied_to_bright_pairs():
+    a = _make_brightfield_ihc_panel(5, 160, 140)
+    assert scs.detect_dark_bg_null_fail(a, a, 0.30, 0.25) == (False, "ok")
+
+
+def test_v32_text_scalebar_mask_targets_border_text_only():
+    img = np.full((140, 160, 3), 20, np.uint8)
+    cv2.putText(img, "Erk1/2", (4, 134), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+    cv2.rectangle(img, (120, 128), (152, 131), (255, 255, 255), -1)  # scale bar
+    cv2.circle(img, (80, 70), 20, (255, 255, 255), -1)  # central bright cell: kept
+    m = scs._text_scalebar_mask(img)
+    assert m[128:136, 4:45].any() and m[128:132, 125:150].all()
+    assert not m[60:80, 70:90].any()
+
+
+def test_v32_text_only_match_fails_and_scale_bar_does_not_hurt_real_overlap():
+    rng = np.random.default_rng(0)
+
+    def labelled(seed):
+        base = np.clip(20 + rng.normal(0, 4, (140, 160)) , 0, 255).astype(np.uint8)
+        im = cv2.merge([base] * 3)
+        cv2.putText(im, "Tac+rKlotho", (3, 12), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
+        cv2.rectangle(im, (100, 124), (150, 130), (255, 255, 255), -1)
+        return im
+
+    a, b = labelled(1), labelled(2)
+    H = np.eye(3)
+    orig = scs._text_scalebar_mask
+    try:
+        scs._text_scalebar_mask = lambda c: np.zeros(c.shape[:2], bool)
+        unmasked, _ = scs.compute_aligned_zncc(a, b, H, fallback_sift=False)
+    finally:
+        scs._text_scalebar_mask = orig
+    masked, _ = scs.compute_aligned_zncc(a, b, H, fallback_sift=False)
+    assert unmasked > 0.45 > masked
+    # SIFT fallback also ignores text keypoints
+    assert scs.compute_aligned_zncc(a, b, H)[0] < 0.45
+
+    # real overlap that happens to carry a scale bar still aligns strongly
+    t1 = _make_textured_panel(seed=12, w=180, h=150)
+    t2 = cv2.warpAffine(t1, np.float32([[1, 0, -3], [0, 1, 2]]), (180, 150))
+    for im in (t1, t2):
+        cv2.rectangle(im, (140, 136), (172, 140), (255, 255, 255), -1)
+    z, _ = scs.compute_aligned_zncc(t1, t2, np.array(_identity_h(3.0, -2.0)), fallback_sift=False)
+    assert z > 0.9
+
+
+def test_v32_filter_matching_notices_related_article_doi_guard():
+    notices = [
+        {"type": "corrected-article", "doi": "10.1000/TARGET"},
+        {"type": "retracted-article", "pmcid": "PMC123"},
+        {"type": "retraction-forward", "doi": "10.1000/target"},  # forward link: never a notice of this paper
+        {"type": "corrected-article", "doi": "10.9999/other"},  # other paper
+        {"type": "retracted-article", "pmcid": "PMC999"},
+        {"type": "commentary", "doi": "10.1000/target"},
+        {"type": "corrected-article"},
+    ]
+    got = scs.filter_matching_notices("https://doi.org/10.1000/target", "PMC123", notices)
+    assert got == notices[:2]
+    assert scs.filter_matching_notices("10.1000/target", None, notices) == [notices[0]]
+    assert scs.filter_matching_notices(None, None, notices) == []
+    assert scs.filter_matching_notices("10.1/x", "PMC1", []) == []
+
+
+def test_v32_is_paper_already_corrected():
+    assert scs.is_paper_already_corrected({"has_correction": True}) is True
+    assert scs.is_paper_already_corrected({"doi": "10.1/x"}) is False
+    xml = (
+        '<article xmlns:xlink="http://www.w3.org/1999/xlink"><front>'
+        '<related-article related-article-type="corrected-article" ext-link-type="doi" xlink:href="10.1/x"/>'
+        "</front></article>"
+    )
+    assert scs.is_paper_already_corrected({"doi": "10.1/x"}, xml) is True
+    assert scs.is_paper_already_corrected({"doi": "10.2/y"}, xml) is False  # CMV-B30-style unrelated link
+    fwd = xml.replace("corrected-article", "retraction-forward")
+    assert scs.is_paper_already_corrected({"doi": "10.1/x"}, fwd) is False
+    assert scs.is_paper_already_corrected({"doi": "10.1/x"}, "<not xml") is False
+    pmc = xml.replace('ext-link-type="doi"', 'ext-link-type="pmc"').replace("10.1/x", "PMC77")
+    assert scs.is_paper_already_corrected({"pmcid": "PMC77"}, pmc) is True
+
+
+def test_v32_skip_corrected_flag_and_sql():
+    assert scs.parse_args([]).skip_corrected is False
+    assert scs.parse_args(["--skip-corrected"]).skip_corrected is True
+    captured: list[str] = []
+
+    class _Cur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params):
+            captured.append(sql)
+
+        def fetchall(self):
+            return []
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+    scs.query_candidates(_Conn())
+    scs.query_candidates(_Conn(), skip_corrected=True)
+    assert "has_correction" not in captured[0]
+    assert "NOT COALESCE(p.has_correction, false)" in captured[1]
+    assert "%s" in captured[1]
+
+
+def test_v32_process_candidate_records_hp_metadata_and_rejects_roi_box(tmp_path: Path):
+    mp = pytest.MonkeyPatch()
+    try:
+        # cross-figure true overlap: manifest cell carries hp_zncc / shift_null_margin
+        patch = _make_textured_panel(5, 160, 140)
+        ca = np.full((240, 480, 3), 30, np.uint8)
+        cb = ca.copy()
+        ca[40:180, 40:200] = patch
+        cb[40:180, 260:420] = cv2.GaussianBlur(patch, (3, 3), 0.6)
+        pa, pb = tmp_path / "a.png", tmp_path / "b.png"
+        cv2.imwrite(str(pa), ca)
+        cv2.imwrite(str(pb), cb)
+        _install_fake_assets(mp, {"fig1.jpg": pa, "fig7.jpg": pb})
+        _, _, info = scs.prefilter_pair(_cross_pair("5-fig1.jpg", "7-fig7.jpg", matrix=_identity_h()))
+        res, reason = scs.process_candidate(
+            {"pair": info, "paper_id": "P1", "hit_id": 1},
+            crops_dir=tmp_path / "crops", cache_dir=tmp_path / "cache", min_zncc=0.45,
+        )
+        assert reason == "ok", reason
+        assert res["hp_zncc"] > 0.5
+        assert res["shift_null_margin"] >= 0.2
+
+        # same-figure zoom inset whose low-mag panel draws an ROI box
+        high, low, H = _roi_pair()
+        fig = np.zeros((200, 600, 3), np.uint8)
+        fig[:180, :240] = low
+        fig[:150, 300:500] = high
+        pf = tmp_path / "fig.png"
+        cv2.imwrite(str(pf), fig)
+        _install_fake_assets(mp, {"5-fig2.png": pf})
+        pair = {
+            "asset_a": "5-fig2.png", "asset_b": "5-fig2.png",
+            "box_a": (300, 0, 200, 150), "box_b": (0, 0, 240, 180),
+            "same_figure": True, "rotation": 0.0, "det": 6.25, "mirror": False,
+            "matrix": H.tolist(), "scale": 2.5, "priority": 1.0, "channels": ["l", "l"],
+            "inliers": 40, "stored_zncc": 0.9, "stored_null": 0.0, "min_cov": 1.0,
+        }
+        item = {"pair": pair, "paper_id": "P1", "hit_id": 2}
+        res, reason = scs.process_candidate(
+            item, crops_dir=tmp_path / "c", cache_dir=tmp_path / "k", min_zncc=0.45
+        )
+        assert (res, reason) == (None, "zoom_inset_roi_box")
+        res, reason = scs.process_candidate(
+            item, crops_dir=tmp_path / "c", cache_dir=tmp_path / "k", min_zncc=0.45, allow_zoom_insets=True
+        )
+        assert reason == "ok"
+    finally:
+        mp.undo()
