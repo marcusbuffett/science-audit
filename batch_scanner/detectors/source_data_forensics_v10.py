@@ -104,6 +104,50 @@ def is_low_denom_grid(values, tol=1e-4, share=0.8):
     return bool(on.mean() >= share)
 
 
+RATIO_DENOMINATORS = (1, 2, 3, 4, 5, 6, 8, 10, 100)
+SUMMARY_COLUMN = re.compile(r"mean|avg|average|total|sum|summary|median|pool", re.IGNORECASE)
+# Symmetric interval / error-bar triads: limma logFC + CI.L/CI.R, lower/upper, min/max/mid, Q1/Q3, +/-.
+SYMMETRIC_BOUNDS = re.compile(
+    r"±|\+/-|(?:^|[^a-z0-9])(?:ci[._\s-]?[lr]|ci|log2?fc|lfc|lower|upper|lwr|upr|lcl|ucl|min|max|mid|q[13])(?=$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def small_ratio_share(values, tol=1e-4):
+    """Share of values within `tol` of k/d for d in RATIO_DENOMINATORS (percentages, means of 3-4 integers)."""
+    x = np.asarray(values, float)
+    x = x[np.isfinite(x)]
+    if not len(x):
+        return 0.0
+    on = np.zeros(len(x), bool)
+    for d in RATIO_DENOMINATORS:
+        on |= abs(x - np.rint(x * d) / d) <= tol
+    return float(on.mean())
+
+
+def is_linear_in_index(v, min_r2=0.999):
+    """R^2 >= min_r2 against row index with a non-zero slope."""
+    v = np.asarray(v, float)
+    if len(v) < 4 or not np.all(np.isfinite(v)) or np.ptp(v) == 0:
+        return False
+    i = np.arange(len(v), dtype=float)
+    slope, icpt = np.polyfit(i, v, 1)
+    if slope == 0:
+        return False
+    resid = v - (slope * i + icpt)
+    return bool(1 - (resid @ resid) / ((v - v.mean()) @ (v - v.mean())) >= min_r2)
+
+
+def has_stepping_tail(tails, mask, tol=1e-4):
+    """Fractional tails on consecutive rows advance by one constant (circular) step: a common linear ramp."""
+    both = mask[1:] & mask[:-1]
+    if both.sum() < 5:
+        return False
+    d = np.mod(np.diff(tails), 1.0)
+    d = (d[both] + 0.5) % 1.0 - 0.5
+    return bool(abs(np.median(d)) > tol and np.ptp(d) <= tol)
+
+
 def is_axis(values):
     """Strictly monotonic and evenly spaced or log-spaced."""
     x = np.asarray(values, float)
@@ -916,18 +960,37 @@ class Background:
         return self.cache[key]
 
 
+def _rational_column(col):
+    if "ratio" not in col.__dict__:
+        col.__dict__["ratio"] = small_ratio_share(col.x) >= 0.75
+    return col.__dict__["ratio"]
+
+
+def _coarse_or_noise_column(col):
+    """Mod-0.1 test is meaningless on near-zero noise or 0.1-quantized measurements."""
+    return bool(np.median(abs(col.x)) < 1e-6 or (col.dec <= 1).mean() >= 0.9)
+
+
 def fractional_tail_null_scored(a, b, columns, background, emit):
+    if _rational_column(a) or _rational_column(b):
+        return False
     for kind, ia, ib in alignments(a, b):
         x, y = a.x[ia], b.x[ib]
+        if is_linear_in_index(y - x):
+            continue  # constant-slope row offset, e.g. sloped baselines
         hp = (a.dec[ia] >= 4) & (b.dec[ib] >= 4)
         n = int(hp.sum())
         if n < 6:
             continue
         for attr, unit in (("t1", 1.0), ("t01", 0.1)):
+            if attr == "t01" and (_coarse_or_noise_column(a) or _coarse_or_noise_column(b)):
+                continue
             tx, ty = getattr(a, attr)[ia], getattr(b, attr)[ib]
             same = hp & (tx == ty)
             matched = same & (x != y)
             if matched.sum() < 6:
+                continue
+            if has_stepping_tail(tx, same):
                 continue
             offsets = np.rint((y - x)[matched] / unit) * unit
             distinct = np.unique(np.round(offsets[offsets != 0], 9))
@@ -1129,9 +1192,33 @@ MIDPOINT_HEADER = re.compile(
 def _block_label_ok(sheet, cols, first):
     for c in cols:
         label = " | ".join(sheet.header_lines(first, c))
-        if is_summary_or_axis_header(label) or sdf.INTERVAL.search(label) or MIDPOINT_HEADER.search(label):
+        if (
+            is_summary_or_axis_header(label)
+            or sdf.INTERVAL.search(label)
+            or MIDPOINT_HEADER.search(label)
+            or SYMMETRIC_BOUNDS.search(label)
+        ):
             return False
     return True
+
+
+def _constant_pair_sum(B, constants=(1.0, 2.0, 100.0), tol=1e-6, share=0.9):
+    """Two columns summing to 1, 2 or 100 on nearly every row (mean-1 / fold-change / percent normalization)."""
+    w = B.shape[1]
+    for i in range(w):
+        for j in range(i + 1, w):
+            s = B[:, i] + B[:, j]
+            for c in constants:
+                if (abs(s - c) <= tol).mean() >= share:
+                    return True
+    return False
+
+
+def _is_smooth_curve(col, max_rel_d2=0.1):
+    d1 = np.diff(col)
+    if len(d1) < 3 or not (np.all(d1 > 0) or np.all(d1 < 0)):
+        return False
+    return bool(np.median(abs(np.diff(d1))) <= max_rel_d2 * np.median(abs(d1)))
 
 
 def midpoint_blocks(sheet, emit):
@@ -1164,6 +1251,9 @@ def midpoint_blocks(sheet, emit):
                     continue
                 if is_low_denom_grid(B.ravel()) or any(is_axis(B[:, j]) for j in range(w)):
                     continue
+                if _constant_pair_sum(B):
+                    continue
+                smooth = all(_is_smooth_curve(B[:, j]) for j in range(w))
                 dec = decimals_array(B)
                 hp = (dec >= 3).all(axis=1) & (abs(B) > 0).all(axis=1)
                 if hp.sum() < 6:
@@ -1178,11 +1268,14 @@ def midpoint_blocks(sheet, emit):
                             continue
                         am = others.mean()
                         kinds = []
-                        if abs(row[j] - am) <= max(tol_abs, 1e-5 * abs(am)):
+                        # Interpolated / resampled curves only count when exact to float precision.
+                        tol_a = 1e-12 * max(1.0, abs(am)) if smooth else max(tol_abs, 1e-5 * abs(am))
+                        if abs(row[j] - am) <= tol_a:
                             kinds.append("arithmetic")
                         if np.all(others > 0):
                             gm = math.exp(np.log(others).mean())
-                            if abs(row[j] - gm) <= max(tol_abs, 1e-5 * gm):
+                            tol_g = 1e-12 * max(1.0, gm) if smooth else max(tol_abs, 1e-5 * gm)
+                            if abs(row[j] - gm) <= tol_g:
                                 kinds.append("geometric")
                         if kinds and (int(l + t + 1), c0 + j + 1) not in sheet.formulas:
                             hits.append((int(l + t + 1), j, kinds))
@@ -1215,6 +1308,66 @@ def midpoint_blocks(sheet, emit):
                     break
             if c0 in used:
                 break
+
+
+# ---------------------------------------------------------------------------
+# Rule 5b: non_adjacent_column_mean
+# ---------------------------------------------------------------------------
+
+NAM_POOL = 32
+NAM_TOL = 1e-12
+
+
+def non_adjacent_column_mean(sheet, columns, emit):
+    """A hardcoded column equal to the exact mean of k >= 3 other columns anywhere in the sheet.
+
+    One least-squares solve per target (target ~ pool columns); an exact fit whose weights are
+    1/k on k columns and 0 elsewhere is then confirmed row by row.
+    """
+    V = sheet.values
+    for t in columns:
+        n = len(t.x)
+        if n < 8 or t.formula_rows.any() or SUMMARY_COLUMN.search(t.label):
+            continue
+        if np.unique(t.x).size < 8 or is_axis(t.x) or np.ptp(t.x) == 0 or is_low_denom_grid(t.x):
+            continue
+        d = np.diff(t.x)
+        if np.all(d >= 0) or np.all(d <= 0):
+            continue
+        block = V[t.start - 1 : t.end]
+        pool = [
+            j
+            for j in np.flatnonzero(np.isfinite(block).all(axis=0))
+            if j != t.index - 1 and np.ptp(block[:, j]) > 0
+        ]
+        if len(pool) < 3:
+            continue
+        if len(pool) > min(NAM_POOL, n - 2):
+            cap = min(NAM_POOL, n - 2)
+            if cap < 3:
+                continue
+            corr = [abs(np.corrcoef(block[:, j], t.x)[0, 1]) for j in pool]
+            pool = [pool[i] for i in np.argsort(corr)[::-1][:cap]]
+        A = block[:, pool]
+        w, *_ = np.linalg.lstsq(A, t.x, rcond=None)
+        chosen = np.flatnonzero(abs(w) > 1e-3)
+        k = len(chosen)
+        if k < 3 or np.any(abs(w[chosen] - 1 / k) > 1e-6):
+            continue
+        dev = float(np.max(abs(A[:, chosen].mean(axis=1) - t.x)))
+        if dev > NAM_TOL * max(1.0, float(np.max(abs(t.x)))):
+            continue
+        members = [pool[i] + 1 for i in chosen]
+        if any(np.array_equal(block[:, m - 1], t.x) for m in members):
+            continue
+        emit(
+            "non_adjacent_column_mean",
+            t,
+            members=members,
+            k=k,
+            n=n,
+            max_abs_dev=dev,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2100,6 +2253,7 @@ class Paper:
                 stdev_includes_mean(sheet, emit)
                 opposing_group_offset_formula(sheet, emit)
             midpoint_blocks(sheet, emit)
+            non_adjacent_column_mean(sheet, [c for c in self.columns if c.sheet is sheet], emit)
             rank1_synthetic_replicates(sheet, emit)
             prism_duplicate_fit_stats(sheet, self.columns, emit)
         self.current = ""

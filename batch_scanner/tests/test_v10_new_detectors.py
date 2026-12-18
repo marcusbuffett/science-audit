@@ -448,3 +448,167 @@ def test_prefilter_value_inspect_helpers():
 
     # FDR .9999 ceiling
     assert tp.is_fdr_ceiling_series(np.array([0.9999] * 8 + [0.12, 0.34]))
+
+
+# ---------------------------------------------------------------------------
+# Track 4B: v10 precision filters and non_adjacent_column_mean
+# ---------------------------------------------------------------------------
+
+FTN = "fractional_tail_null_scored"
+MID = "any_position_midpoint_and_sd_mean"
+NAM = "non_adjacent_column_mean"
+
+
+def _tbl(headers, *cols):
+    return [list(headers)] + [[float(v) for v in row] for row in zip(*cols)]
+
+
+def _fabricated_pair(rng, n=14):
+    x = rng.uniform(1, 9, n).round(5)
+    y = rng.uniform(1, 9, n).round(5)
+    y[:8] = (x[:8] + np.array([1, -1, 2, -2, 3, -3, 1, -1])).round(5)
+    return x, y
+
+
+def test_ftn_true_positive_preserved(tmp_path):
+    x, y = _fabricated_pair(np.random.default_rng(1))
+    assert by_rule(scan_only(tmp_path, {"S": _tbl(["WT", "KO"], x, y)}), FTN)
+
+
+def test_ftn_small_integer_ratio_columns_skipped(tmp_path):
+    rng = np.random.default_rng(2)
+    n = 40
+    x = (rng.integers(1, 300, n) / 3).round(4)  # means of 3 integers share spurious tails
+    x[:10] = rng.uniform(1, 9, 10).round(5)  # ~77% ratios: below the 0.8 shared grid filter
+    y = (x + rng.choice([-2, -1, 1, 2, 3], n)).round(5)
+    assert 0.75 <= v10.small_ratio_share(x) < 0.8 and not v10.is_low_denom_grid(x)
+    assert not by_rule(scan_only(tmp_path, {"S": _tbl(["A", "B"], x, y)}), FTN)
+
+
+def test_filter_helpers():
+    rng = np.random.default_rng(6)
+    assert v10.small_ratio_share([0.25, 0.5, 0.75, 1 / 3, 2 / 3, 0.0713]) == pytest.approx(5 / 6)
+    assert v10.small_ratio_share(rng.uniform(1, 9, 50).round(5)) < 0.1
+    assert v10.is_linear_in_index(3.0 * np.arange(20) + 1)
+    assert not v10.is_linear_in_index(np.ones(20)) and not v10.is_linear_in_index(rng.uniform(0, 1, 20))
+    ramp = (0.37123 * np.arange(30)) % 1.0
+    assert v10.has_stepping_tail(ramp, np.ones(30, bool))
+    assert not v10.has_stepping_tail(rng.uniform(0, 1, 30), np.ones(30, bool))
+    B = np.c_[np.ones(10), np.linspace(0.2, 1.8, 10), 2 - np.linspace(0.2, 1.8, 10)]
+    assert v10._constant_pair_sum(B) and not v10._constant_pair_sum(rng.uniform(1, 9, (10, 3)))
+    assert v10.SYMMETRIC_BOUNDS.search("CI.L") and v10.SYMMETRIC_BOUNDS.search("logFC")
+    assert not v10.SYMMETRIC_BOUNDS.search("Rep 2")
+
+
+def test_ftn_linear_ramp_baseline_skipped(tmp_path):
+    rng = np.random.default_rng(3)
+    n = 60
+    ramp = 0.37123 * np.arange(n) + 5.12345
+    a = (rng.integers(100, 5000, n) + ramp).round(5)
+    b = (rng.integers(100, 5000, n) + ramp).round(5)
+    assert not by_rule(scan_only(tmp_path, {"XRD": _tbl(["Sample A", "Sample B"], a, b)}), FTN)
+
+
+def test_ftn_linear_row_offset_skipped(tmp_path):
+    rng = np.random.default_rng(4)
+    x = rng.uniform(1, 9, 30).round(5)
+    y = (x + 2.0 * np.arange(30)).round(5)  # difference is exactly linear in row
+    assert not by_rule(scan_only(tmp_path, {"S": _tbl(["A", "B"], x, y)}), FTN)
+
+
+def test_ftn_tenth_quantized_and_noise_scale_skipped(tmp_path):
+    rng = np.random.default_rng(5)
+    x = rng.integers(100, 900, 20) / 10  # x mod 0.1 == 0 trivially
+    y = x + rng.choice([-2.0, -1.0, 1.0, 3.0], 20)
+    assert not by_rule(scan_only(tmp_path, {"S": _tbl(["A", "B"], x, y)}), FTN)
+    x = rng.uniform(1, 9, 20).round(5) * 1e-9  # near-zero float noise
+    y = x + rng.choice([-2, -1, 1, 3], 20) * 1e-9
+    assert not by_rule(scan_only(tmp_path, {"S": _tbl(["A", "B"], x, y)}), FTN)
+
+
+def _midpoint_rows(rng, n=10, headers=("Rep 1", "Rep 2", "Rep 3")):
+    rows = [list(headers)]
+    for _ in range(n):
+        a, c = rng.uniform(1, 9, 2).round(6)
+        rows.append([float(a), round(float((a + c) / 2), 6), float(c)])
+    return rows
+
+
+def test_midpoint_true_positive_preserved(tmp_path):
+    assert by_rule(scan_only(tmp_path, {"S": _midpoint_rows(np.random.default_rng(10))}), MID)
+
+
+def test_midpoint_limma_ci_triad_skipped(tmp_path):
+    rows = _midpoint_rows(np.random.default_rng(11), headers=("CI.L", "logFC", "CI.R"))
+    assert not by_rule(scan_only(tmp_path, {"S": rows}), MID)
+    rows = _midpoint_rows(np.random.default_rng(12), headers=("Q1", "Value", "Q3"))
+    assert not by_rule(scan_only(tmp_path, {"S": rows}), MID)
+
+
+def test_midpoint_exact_one_normalization_skipped(tmp_path):
+    rng = np.random.default_rng(13)
+    rows = [["R1", "R2", "R3"]]
+    for _ in range(12):
+        r2 = round(float(rng.uniform(0.2, 1.8)), 6)
+        rows.append([1.0, r2, round(2.0 - r2, 6)])
+    assert not by_rule(scan_only(tmp_path, {"S": rows}), MID)
+
+
+def test_midpoint_smooth_curve_requires_float_exactness(tmp_path):
+    t = np.linspace(0, 1, 40)
+    lo = 1 + 5 * t**2
+    hi = lo + 3 + 0.2 * t
+    rounded = _tbl(["S1", "S2", "S3"], lo.round(8), ((lo + hi) / 2).round(6), hi.round(8))
+    assert not by_rule(scan_only(tmp_path, {"S": rounded}), MID)
+
+
+def _nam_cols(rng, n=12, count=7):
+    return [rng.uniform(1, 9, n).round(5) for _ in range(count)]
+
+
+def test_non_adjacent_column_mean_true_positive(tmp_path):
+    rng = np.random.default_rng(20)
+    cols = _nam_cols(rng)
+    cols.insert(5, np.mean([cols[0], cols[2], cols[4]], axis=0))
+    headers = [f"Rep {i}" for i in range(len(cols))]
+    headers[5] = "Condition B"
+    (hit,) = by_rule(scan_only(tmp_path, {"S": _tbl(headers, *cols)}), NAM)
+    assert hit["k"] == 3 and hit["n"] == 12 and hit["max_abs_dev"] <= 1e-12
+    assert hit["members"] == [1, 3, 5]
+
+
+def test_non_adjacent_column_mean_four_members(tmp_path):
+    rng = np.random.default_rng(21)
+    cols = _nam_cols(rng, 15)
+    rows = _tbl([f"R{i}" for i in range(8)], *cols, np.mean([cols[i] for i in (0, 2, 3, 6)], axis=0))
+    (hit,) = by_rule(scan_only(tmp_path, {"S": rows}), NAM)
+    assert hit["k"] == 4
+
+
+@pytest.mark.parametrize("case", ["summary_header", "rounded", "two_members", "small_ints", "monotonic", "too_few_rows"])
+def test_non_adjacent_column_mean_controls(tmp_path, case):
+    rng = np.random.default_rng(22)
+    n = 7 if case == "too_few_rows" else 12
+    cols = _nam_cols(rng, n, 6)
+    if case == "small_ints":
+        cols = [rng.integers(1, 5, n).astype(float) for _ in range(6)]
+    if case == "monotonic":
+        cols = [np.sort(c) for c in cols]
+    members = (0, 2) if case == "two_members" else (0, 2, 4)
+    target = np.mean([cols[i] for i in members], axis=0)
+    if case == "rounded":
+        target = target.round(3)
+    header = "Mean of reps" if case == "summary_header" else "Cond B"
+    rows = _tbl([f"R{i}" for i in range(6)] + [header], *cols, target)
+    assert not by_rule(scan_only(tmp_path, {"S": rows}), NAM)
+
+
+def test_non_adjacent_column_mean_random_sheet_is_quiet_and_fast(tmp_path):
+    import time
+
+    rng = np.random.default_rng(23)
+    cols = _nam_cols(rng, 2000, 60)
+    t0 = time.time()
+    hits = scan_only(tmp_path, {"S": _tbl([f"C{i}" for i in range(60)], *cols)})
+    assert not by_rule(hits, NAM)
+    assert time.time() - t0 < 20
