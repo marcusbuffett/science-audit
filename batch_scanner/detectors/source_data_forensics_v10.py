@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 from openpyxl.utils import column_index_from_string, range_boundaries
 from openpyxl.worksheet.formula import ArrayFormula
-from scipy.stats import binom
+from scipy.stats import binom, chi2, fisher_exact
 
 from . import source_data_forensics as sdf
 from . import source_data_forensics_v8 as v8
@@ -32,6 +32,8 @@ V10_NEW_RULES = {
     "opposing_group_offset_formula",
     "rank1_synthetic_replicates",
     "paired_curve_xshift_or_isotherm_grid",
+    "low_rank_replicate_matrix",
+    "digit_alphabet_precision_anomaly",
 }
 V10_RULES = {
     "cross_panel_sd_scaling",
@@ -1981,6 +1983,349 @@ def rank1_synthetic_replicates(sheet, emit):
             if hit_here:
                 break
 
+# ---------------------------------------------------------------------------
+# Rule 11: low_rank_replicate_matrix  (X[i, j] = mean[i] + a[i] * b[j])
+# ---------------------------------------------------------------------------
+
+_LR_SUMMARY_HDR = re.compile(
+    r"(?:^|[^a-z0-9])(?:mean|avg|average|sd|std|stdev|sem|sum|total|min|max|median|cv)(?=$|[^a-z0-9])"
+    r"|^\s*(?:n|count|cv)\s*$",
+    re.IGNORECASE,
+)
+_LR_MODEL_HDR = re.compile(
+    r"(?:^|[^a-z0-9])(?:pca|svd|eigen\w*|projection\w*|model\w*|simulat\w*|theor\w*|synthetic|fit|fitted|"
+    r"predict\w*|calibrat\w*|normali[sz]ed|standard[\s_-]?curve|lookup|grid|heat[\s_-]?map|matrix|"
+    r"covariance|correlation|weights?|loadings?|pc\d+)(?=$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_LR_MIN_ROWS, _LR_MIN_COLS, _LR_MIN_CELLS = 6, 4, 24
+_LR_MAX_RATIO = 1e-5
+
+
+def _strictly_monotonic(x):
+    d = np.diff(x)
+    return len(d) >= 5 and bool(np.all(d > 0) or np.all(d < 0))
+
+
+def _sheet_context(sheet):
+    return sheet.name + " " + " ".join(t for (r, _), t in sheet.text.items() if r <= 5)
+
+
+def _column_candidates(sheet, extra_exclude=None, min_n=6):
+    """Per-column header text for formula-free, non-summary, non-axis numeric columns (else None)."""
+    V = sheet.values
+    formula_cols = {c for (_, c) in sheet.formulas}
+    out = {}
+    for c in range(V.shape[1]):
+        col = V[:, c]
+        fin = np.isfinite(col)
+        if fin.sum() < min_n or (c + 1) in formula_cols:
+            continue
+        first = int(np.argmax(fin)) + 1
+        header = " | ".join(sheet.header_lines(first, c + 1))
+        x = col[fin]
+        if _LR_SUMMARY_HDR.search(header) or HEADER.search(header) or _strictly_monotonic(x) or date_serials(x):
+            continue
+        if extra_exclude is not None and extra_exclude.search(header):
+            continue
+        out[c] = header
+    return out
+
+
+def _consecutive_groups(indices):
+    group = []
+    for c in indices:
+        if group and c != group[-1] + 1:
+            yield group
+            group = []
+        group.append(c)
+    if group:
+        yield group
+
+
+def _lowrank_block(sheet, cols, headers, emit):
+    V = sheet.values
+    block = V[:, cols]
+    full = np.isfinite(block).all(axis=1)
+    for l, r in runs(full):
+        if r - l < _LR_MIN_ROWS:
+            continue
+        B = block[l:r]
+        n, w = B.shape
+        if B.size < _LR_MIN_CELLS:
+            continue
+        scale = float(np.max(np.abs(B)))
+        if scale <= 0 or np.unique(np.round(B, 12)).size < 10:
+            continue
+        if np.mean(np.abs(B - np.rint(B)) > 1e-9) < 0.70 or is_low_denom_grid(B.ravel()):
+            continue
+        if np.any(np.ptp(B, axis=0) <= 1e-12 * max(scale, 1.0)):
+            continue
+        if np.unique(np.round(B, 12), axis=1).shape[1] < w:
+            continue
+        rm = B.mean(axis=1)
+        active = np.ptp(B, axis=1) > 1e-9 * max(scale, 1.0)
+        if np.ptp(rm) <= 1e-12 or active.sum() < _LR_MIN_ROWS:
+            continue
+        R = B - rm[:, None]
+        U, S, Vt = np.linalg.svd(R, full_matrices=False)
+        s1, s2 = float(S[0]), float(S[1]) if len(S) > 1 else 0.0
+        if not (s1 > 1e-9 and s1 > 1e-8 * np.linalg.norm(B) and s2 / s1 < _LR_MAX_RATIO):
+            continue
+        a, b = U[:, 0], Vt[0] * s1
+        bmax = float(np.max(np.abs(b)))
+        if bmax <= 0:
+            continue
+        loadings = np.unique(np.round(b[np.abs(b) > 1e-6 * bmax] / bmax, 6))
+        if loadings.size < 3:
+            continue
+        # benign rescaling: X[:, j] = k_j * X[:, j0]
+        j0 = int(np.argmax(np.abs(B).mean(axis=0)))
+        ok = np.abs(B[:, j0]) > 1e-9 * scale
+        if ok.sum() >= max(_LR_MIN_ROWS, n // 2):
+            ratio = B[ok] / B[ok, j0][:, None]
+            med = np.median(ratio, axis=0)
+            if np.all(np.max(np.abs(ratio - med), axis=0) <= 1e-4 * np.maximum(1.0, np.abs(med))):
+                continue
+        # benign constant offsets: X[:, j] = X[:, j0] + c_j
+        if np.all(np.ptp(B - B[:, [j0]], axis=0) <= 1e-6 * max(scale, 1.0)):
+            continue
+        err = float(np.max(np.abs(R - s1 * np.outer(a, Vt[0]))))
+        ratio_ = max(s2 / s1, 1e-16)
+        strength = -math.log10(ratio_)
+        score = round(min(0.995, 0.80 + 0.01 * strength + 0.03 * math.log10(max(n * w, 10))), 4)
+        lo, hi = int(l) + 1, int(r)
+        rows = [[int(lo + i)] + [float(v) for v in B[i, :4]] for i in range(min(3, n))]
+        emit(
+            "low_rank_replicate_matrix",
+            None,
+            a=[sheet.name, "block", cols[0] + 1, lo, hi, " | ".join(headers)],
+            score=score,
+            confidence=score,
+            sheet=sheet.name,
+            columns=[int(c) + 1 for c in cols],
+            n_rows=int(n),
+            n_cols=int(w),
+            s1=s1,
+            s2=s2,
+            s2_over_s1=s2 / s1,
+            max_rank1_abs_err=err,
+            distinct_loadings=int(loadings.size),
+            sample_rows=rows,
+        )
+        return True
+    return False
+
+
+def low_rank_replicate_matrix(sheet, emit):
+    """Hardcoded replicate columns whose row-centred residual is exactly rank 1."""
+    V = sheet.values
+    if V.shape[0] < _LR_MIN_ROWS or V.shape[1] < _LR_MIN_COLS:
+        return
+    if _LR_MODEL_HDR.search(_sheet_context(sheet)):
+        return
+    cand = _column_candidates(sheet, _LR_MODEL_HDR)
+    for group in _consecutive_groups(sorted(cand)):
+        L = len(group)
+        if L < _LR_MIN_COLS:
+            continue
+        top = min(L, 40)
+        used = set()
+        for w in [top] + [x for x in (20, 16, 12, 10, 8, 6, 5, 4) if x < top]:
+            for s0 in range(0, L - w + 1, 1 if w == L else max(1, w // 4)):
+                cols = group[s0 : s0 + w]
+                if used.intersection(cols):
+                    continue
+                if _lowrank_block(sheet, cols, [cand[c] for c in cols], emit):
+                    used.update(cols)
+
+
+# ---------------------------------------------------------------------------
+# Rule 12: digit_alphabet_precision_anomaly
+# ---------------------------------------------------------------------------
+
+_DA_EXCLUDE_HDR = re.compile(
+    r"(?:^|[^a-z0-9])(?:p|pval\w*|p_?value|fdr|padj|qval\w*|lat\w*|lon\w*|x|y|z|time|conc\w*|dose|mw|mz|m/z|rt|"
+    r"ratio|pct|percent\w*)(?=$|[^a-z0-9])|%",
+    re.IGNORECASE,
+)
+_DA_MIN_DIGITS, _DA_MIN_CELLS = 40, 20
+_DA_WINDOW = 6  # restricted alphabet width; uniform null mass 0.6
+
+
+def _tail_digits(v):
+    """(non-leading fractional digits, decimal places) of a float, immune to IEEE-754 repr noise."""
+    r = round(abs(float(v)), 10)
+    s = format(Decimal(repr(r)), "f")
+    if "." not in s:
+        return "", 0
+    ip, fp = s.split(".", 1)
+    fp = fp.rstrip("0")
+    if not fp:
+        return "", 0
+    if ip.strip("0"):
+        return fp, len(fp)
+    return fp.lstrip("0")[1:], len(fp)
+
+
+def _near_small_rational(x, max_den=20, tol=1e-7):
+    x = np.abs(np.asarray(x, float))
+    hit = np.zeros(len(x), bool)
+    for d in range(1, max_den + 1):
+        hit |= np.abs(x * d - np.rint(x * d)) <= tol * d
+    return float(hit.mean())
+
+
+@dataclass(eq=False)
+class _DigitColumn:
+    index: int
+    header: str
+    values: np.ndarray
+    counts: np.ndarray  # digit histogram
+    cells: int  # cells contributing at least one digit
+    dp: np.ndarray  # decimal places per non-integer cell
+
+
+def _digit_column(index, header, x):
+    counts = np.zeros(10, int)
+    cells, dp = 0, []
+    for v in x:
+        t, d = _tail_digits(v)
+        dp.append(d)
+        if t:
+            cells += 1
+            for ch in t:
+                counts[ord(ch) - 48] += 1
+    return _DigitColumn(index, header, x, counts, cells, np.array(dp))
+
+
+def _best_window(counts):
+    n = int(counts.sum())
+    best = max(range(10 - _DA_WINDOW + 1), key=lambda s: counts[s : s + _DA_WINDOW].sum())
+    k = int(counts[best : best + _DA_WINDOW].sum())
+    p = float(binom.sf(k - 1, n, _DA_WINDOW / 10)) * (10 - _DA_WINDOW + 1) if n else 1.0
+    return best, k, min(p, 1.0)
+
+
+def _uniform_like(counts):
+    n = int(counts.sum())
+    if n < _DA_MIN_DIGITS or int((counts > 0).sum()) < 8:
+        return False
+    exp = n / 10
+    return float(chi2.sf(float(((counts - exp) ** 2 / exp).sum()), 9)) > 0.01
+
+
+def _digit_contrast(sus, ctl):
+    """Mode 1 / mode 2 statistics for suspect vs control column sets, or None."""
+    sc = sum(c.counts for c in sus)
+    cc = sum(c.counts for c in ctl)
+    s_cells, c_cells = sum(c.cells for c in sus), sum(c.cells for c in ctl)
+    ns = int(sc.sum())
+    if ns < 20 or s_cells < 20:
+        return None
+    start, k, p_null = _best_window(sc)
+    if k / ns < 0.85 or p_null >= 1e-5:  # cheap digit-count prefilter before touching values
+        return None
+    sx = np.concatenate([c.values for c in sus])
+    if np.unique(sx).size < 0.6 * len(sx) or _near_small_rational(sx) >= 0.5 or is_low_denom_grid(sx):
+        return None
+    nc = int(cc.sum())
+    if nc < 20:
+        return None
+    kc = int(cc[start : start + _DA_WINDOW].sum())
+    if kc / nc > 0.75:
+        return None
+    p_fisher = float(fisher_exact([[k, ns - k], [kc, nc - kc]])[1])
+    sdp = np.concatenate([c.dp for c in sus])
+    cdp = np.concatenate([c.dp for c in ctl])
+    s_low, c_hi = float(np.mean(sdp <= 2)), float(np.mean(cdp >= 3))
+    s_rows = [[int((sdp <= 2).sum()), int((sdp > 2).sum())], [int((cdp <= 2).sum()), int((cdp >= 3).sum())]]
+    mode = None
+    if (
+        ns >= _DA_MIN_DIGITS
+        and s_cells >= _DA_MIN_CELLS
+        and k / ns >= 0.85
+        and _uniform_like(cc)
+        and p_null < 1e-8
+        and p_fisher < 1e-7
+    ):
+        mode = "restricted_alphabet_vs_uniform_sibling"
+    elif c_hi >= 0.85 and s_low >= 0.60 and p_null < 1e-5 and k / ns >= 0.85:
+        p_prec = float(fisher_exact([[s_rows[0][0], s_rows[0][1]], [s_rows[1][0], s_rows[1][1]]])[1])
+        if p_prec < 1e-6:
+            mode = "precision_shift_and_digit_skew"
+    if mode is None:
+        return None
+    return dict(
+        mode=mode,
+        window=(start, start + _DA_WINDOW - 1),
+        restricted_fraction=k / ns,
+        binomial_p=p_null,
+        fisher_p=p_fisher,
+        suspect_counts=sc.tolist(),
+        control_counts=cc.tolist(),
+        precision=dict(
+            suspect_share_le2dp=s_low,
+            control_share_ge3dp=c_hi,
+            suspect_median_dp=float(np.median(sdp)),
+            control_median_dp=float(np.median(cdp)),
+        ),
+        n_cells=s_cells + c_cells,
+    )
+
+
+def digit_alphabet_precision_anomaly(sheet, emit):
+    """Replicate columns whose trailing digits are confined to a window their uniform siblings escape."""
+    V = sheet.values
+    if V.shape[1] < 2:
+        return
+    cand = _column_candidates(sheet, _DA_EXCLUDE_HDR)
+    cols = {}
+    for c, header in cand.items():
+        x = V[:, c][np.isfinite(V[:, c])]
+        if np.mean(np.abs(x - np.rint(x)) > 1e-9) < 0.70:
+            continue
+        cols[c] = _digit_column(c + 1, header, x)
+    for group in _consecutive_groups(sorted(cols)):
+        group = group[:48]
+        L = len(group)
+        if L < 2:
+            continue
+        best = None
+        for i in range(L):
+            for j in range(i + 1, L + 1):
+                sus = [cols[c] for c in group[i:j]]
+                if j - i == L or sum(c.cells for c in sus) < _DA_MIN_CELLS:
+                    continue
+                ctl = [cols[c] for c in group[:i] + group[j:]]
+                res = _digit_contrast(sus, ctl)
+                if res and (best is None or res["fisher_p"] < best[0]["fisher_p"]):
+                    best = res, sus, ctl
+        if best is None:
+            continue
+        res, sus, ctl = best
+        lo = min(int(np.argmax(np.isfinite(V[:, c.index - 1]))) + 1 for c in sus + ctl)
+        hi = max(int(len(V) - np.argmax(np.isfinite(V[::-1, c.index - 1]))) for c in sus + ctl)
+        emit(
+            "digit_alphabet_precision_anomaly",
+            None,
+            a=[sheet.name, "block", group[0] + 1, lo, hi, " | ".join(c.header for c in sus)],
+            score=0.97,
+            sheet=sheet.name,
+            mode=res["mode"],
+            suspect_columns=[[c.index, c.header] for c in sus],
+            control_columns=[[c.index, c.header] for c in ctl],
+            suspect_digit_counts=res["suspect_counts"],
+            control_digit_counts=res["control_counts"],
+            restricted_alphabet=f"{res['window'][0]}-{res['window'][1]}",
+            restricted_fraction=res["restricted_fraction"],
+            binomial_p=res["binomial_p"],
+            fisher_p=res["fisher_p"],
+            precision_summary=res["precision"],
+            n_cells=res["n_cells"],
+        )
+
+
 
 # ---------------------------------------------------------------------------
 # Rule 10: paired_curve_xshift_or_isotherm_grid
@@ -2234,6 +2579,7 @@ class Paper:
 
     def emit(self, rule, segment, **evidence):
         ref = evidence.pop("a", None) or (segment.ref if segment is not None else None)
+        score = evidence.pop("score", 0.98)
         asset = segment.sheet.asset if segment is not None else self.current
         key = rule, asset, json_key(ref), json_key(evidence.get("b"))
         if key in self.keys:
@@ -2242,7 +2588,7 @@ class Paper:
         if len(self.hits[rule]) >= EMIT_CAP:
             self.drops[rule] += 1
             return
-        self.hits[rule].append(dict(rule=rule, module=MODULE, asset=asset, score=0.98, a=ref, **evidence))
+        self.hits[rule].append(dict(rule=rule, module=MODULE, asset=asset, score=score, a=ref, **evidence))
 
     def run(self):
         emit = self.emit
@@ -2255,6 +2601,8 @@ class Paper:
             midpoint_blocks(sheet, emit)
             non_adjacent_column_mean(sheet, [c for c in self.columns if c.sheet is sheet], emit)
             rank1_synthetic_replicates(sheet, emit)
+            low_rank_replicate_matrix(sheet, emit)
+            digit_alphabet_precision_anomaly(sheet, emit)
             prism_duplicate_fit_stats(sheet, self.columns, emit)
         self.current = ""
         cross_panel_sd_scaling(error_columns(self.columns), emit)

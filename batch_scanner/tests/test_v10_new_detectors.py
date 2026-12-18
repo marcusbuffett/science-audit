@@ -342,6 +342,8 @@ def test_worker_registers_new_v10_rules(tmp_path, monkeypatch):
         "opposing_group_offset_formula",
         "rank1_synthetic_replicates",
         "paired_curve_xshift_or_isotherm_grid",
+        "low_rank_replicate_matrix",
+        "digit_alphabet_precision_anomaly",
     }
     assert expected <= worker.V10_RULES
     assert worker.V10_NEW_RULES == expected
