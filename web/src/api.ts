@@ -83,10 +83,30 @@ export interface Overview {
   grade_s_a_papers: number
   confirmed_findings: number
 }
+export interface RelatedItem extends Item {
+  match_reason:
+    | 'same_issue_and_field'
+    | 'same_issue'
+    | 'same_field'
+    | 'same_journal'
+    | 'high_impact'
+}
+export interface PoolEntry {
+  id: number
+  paper_id: string
+  issue_type: string
+  effective_severity: string
+  has_explainer_spec: boolean
+  has_visual_proof: boolean
+  has_image_compare: boolean
+  outcome_changing: boolean
+  is_eligible_for_scene: boolean
+}
 export interface Filters {
   page: number
+  page_size?: number
   q: string
-  sort: 'impact' | 'real_world_impact' | 'citations' | 'newest'
+  sort: 'impact' | 'relevance' | 'real_world_impact' | 'citations' | 'newest'
   impact_grades?: ImpactGrade[]
   exclude_legacy_cell_lines: boolean
   only_with_visuals: boolean
@@ -120,6 +140,8 @@ export interface Methods {
       sibling_findings: Item[]
     },
   ]
+  'findings.related': [{ id: number }, { items: RelatedItem[] }]
+  'findings.pool': [Record<string, never>, { items: PoolEntry[] }]
   'papers.get': [
     { pmcid: string },
     {
@@ -149,6 +171,7 @@ const inflight = new Map<string, Promise<unknown>>()
 function isDefaultFilters(f: Filters): boolean {
   return (
     f.page === 1 &&
+    (!f.page_size || f.page_size === 20) &&
     !f.q &&
     f.sort === 'impact' &&
     f.exclude_legacy_cell_lines &&
@@ -167,7 +190,9 @@ function isDefaultFilters(f: Filters): boolean {
 function cacheKey<K extends keyof Methods>(method: K, request: Methods[K][0]): string {
   if (method === 'stats.overview') return 'stats.overview'
   if (method === 'filters.options') return 'filters.options'
+  if (method === 'findings.pool') return 'findings.pool'
   if (method === 'findings.get') return `findings.get:${(request as { id: number }).id}`
+  if (method === 'findings.related') return `findings.related:${(request as { id: number }).id}`
   if (method === 'papers.get') return `papers.get:${(request as { pmcid: string }).pmcid}`
   if (method === 'findings.list' && isDefaultFilters(request as Filters)) {
     return 'findings.list:default'
@@ -211,9 +236,11 @@ hydrateInitialData()
 
 function buildRpcUrl<K extends keyof Methods>(method: K, request: Methods[K][0]): string {
   const base = '/rpc/' + method
-  if (method === 'stats.overview' || method === 'filters.options') return base
+  if (method === 'stats.overview' || method === 'filters.options' || method === 'findings.pool') {
+    return base
+  }
   const params = new URLSearchParams()
-  if (method === 'findings.get') {
+  if (method === 'findings.get' || method === 'findings.related') {
     params.set('id', String((request as { id: number }).id))
   } else if (method === 'papers.get') {
     params.set('pmcid', (request as { pmcid: string }).pmcid)
@@ -234,6 +261,7 @@ function buildRpcUrl<K extends keyof Methods>(method: K, request: Methods[K][0])
     if (f.only_outcome_changing) params.set('only_outcome_changing', '1')
     if (f.only_with_visuals) params.set('only_with_visuals', '1')
     if (f.page > 1) params.set('page', String(f.page))
+    if (f.page_size && f.page_size !== 20) params.set('page_size', String(f.page_size))
     const q = f.q?.trim()
     if (q) params.set('q', q)
     appendSorted('severities', f.severities)
@@ -282,6 +310,8 @@ async function fetchRpc<K extends keyof Methods>(
   return promise
 }
 
+export { fetchRpc }
+
 export function prefetchRpc<K extends keyof Methods>(method: K, request: Methods[K][0]) {
   void fetchRpc(method, request).catch(() => {})
 }
@@ -292,7 +322,9 @@ export function prefetchRoute(to: string) {
   const path = clean.split('?')[0]
   const findingMatch = /^\/finding\/(\d+)$/.exec(path)
   if (findingMatch) {
-    prefetchRpc('findings.get', { id: Number(findingMatch[1]) })
+    const id = Number(findingMatch[1])
+    prefetchRpc('findings.get', { id })
+    prefetchRpc('findings.related', { id })
     return
   }
   const paperMatch = /^\/paper\/([^/]+)$/.exec(path)

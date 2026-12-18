@@ -13,7 +13,11 @@ function subscribe(listener: () => void) {
 }
 
 export function useReducedMotion() {
-  return useSyncExternalStore(subscribe, () => reduced().matches)
+  return useSyncExternalStore(
+    subscribe,
+    () => reduced().matches,
+    () => false,
+  )
 }
 
 export function scrollToFindings() {

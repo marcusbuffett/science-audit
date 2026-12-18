@@ -226,6 +226,11 @@ fn app(state: AppState, dir: PathBuf) -> Router {
         .route("/stats.overview", get(findings::overview).post(findings::overview))
         .route("/findings.list", get(findings::list_get).post(findings::list))
         .route("/findings.get", get(findings::detail_get).post(findings::detail))
+        .route(
+            "/findings.related",
+            get(findings::related_findings_get).post(findings::related_findings),
+        )
+        .route("/findings.pool", get(findings::pool).post(findings::pool))
         .route("/papers.get", get(findings::paper_get).post(findings::paper))
         .route(
             "/analytics.concentration",
@@ -428,6 +433,7 @@ async fn main() -> anyhow::Result<()> {
         let _ = tokio::join!(
             findings::overview_bytes(&warm_state),
             findings::default_list_bytes(&warm_state),
+            findings::pool_bytes(&warm_state),
             analytics::options_bytes(&warm_state),
             analytics::default_concentration_bytes(&warm_state),
         );
@@ -547,6 +553,8 @@ mod tests {
             ("POST", "/rpc/findings.get", 422),
             ("GET", "/rpc/findings.get", 400),
             ("GET", "/rpc/findings.get?id=0", 404),
+            ("GET", "/rpc/findings.related", 400),
+            ("GET", "/rpc/findings.related?id=0", 404),
             ("GET", "/og/default.png", 200),
             ("GET", "/og/finding/0.png", 404),
             ("GET", "/og/paper/invalid%20id.png", 404),

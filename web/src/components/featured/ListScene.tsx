@@ -62,14 +62,16 @@ register(streamsCatalog, Streams)
 register(pairedCropsCatalog, 'pair')
 register(offsetsCatalog, Offsets)
 
-type Plan =
+export const catalogFindingIds = new Set<number>(Object.keys(catalog).map(Number))
+
+export type ScenePlan =
   | { source: 'catalog'; scene: Scene | 'pair' }
   | { source: 'spec'; spec: DynamicExplainerSpec }
   | { source: 'crops' }
 
 // Hand-built scenes win. Only findings without one fall through to database specs,
 // then to the crops themselves. Returns null when the plain fallback should show.
-export function planScene(item: Item): Plan | null {
+export function planScene(item: Item): ScenePlan | null {
   if (item.effective_verdict !== 'confirmed' || item.is_retracted || item.has_expression_of_concern ||
       (item.has_correction && item.correction_status !== 'separate_issue')) return null
   const pair = item.image_compare
@@ -84,25 +86,42 @@ export function planScene(item: Item): Plan | null {
   return hasCrops && pair!.panel_a_label && pair!.panel_b_label ? { source: 'crops' } : null
 }
 
+export function renderScenePlan(
+  plan: ScenePlan,
+  item: Item,
+  progress: number,
+  onError: () => void,
+): React.ReactNode {
+  const pair = item.image_compare!
+  if (plan.source === 'spec') {
+    return <DynamicExplainer spec={plan.spec} item={item} progress={progress} onError={onError} />
+  }
+  if (plan.source === 'crops') {
+    return (
+      <PairedCrops
+        id={item.id}
+        pair={pair}
+        progress={progress}
+        onError={onError}
+        labelA={shortLabel(pair.panel_a_label)}
+        labelB={shortLabel(pair.panel_b_label)}
+      />
+    )
+  }
+  const Scene = plan.scene
+  return Scene === 'pair'
+    ? <PairedCrops id={item.id} pair={pair} progress={progress} onError={onError} />
+    : <Scene id={item.id} progress={progress} />
+}
+
 export function ListScene({ item, fallback }: { item: Item; fallback: React.ReactNode }) {
   const [failed, setFailed] = useState(false)
   const plan = failed ? null : planScene(item)
   if (!plan) return fallback
   const onError = () => setFailed(true)
-  const pair = item.image_compare!
   return (
     <Player item={item}>
-      {progress => {
-        if (plan.source === 'spec') return <DynamicExplainer spec={plan.spec} item={item} progress={progress} onError={onError} />
-        if (plan.source === 'crops') {
-          return <PairedCrops id={item.id} pair={pair} progress={progress} onError={onError}
-            labelA={shortLabel(pair.panel_a_label)} labelB={shortLabel(pair.panel_b_label)} />
-        }
-        const Scene = plan.scene
-        return Scene === 'pair'
-          ? <PairedCrops id={item.id} pair={pair} progress={progress} onError={onError} />
-          : <Scene id={item.id} progress={progress} />
-      }}
+      {progress => renderScenePlan(plan, item, progress, onError)}
     </Player>
   )
 }

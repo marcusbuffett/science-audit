@@ -4,13 +4,16 @@ import { StructuredVisual } from './components/StructuredVisual'
 import { ImageComparator } from './components/ImageComparator'
 import { ForesightLink } from './components/ForesightLink'
 import { FindingDetailSkeleton, PaperDetailSkeleton } from './components/Skeletons'
+import { DetailExplainer } from './components/featured/DetailExplainer'
+import { RandomFindingButton } from './components/RandomFindingButton'
 import { getReaderBrief, type ReaderBrief } from './readerBrief'
 import { ExternalLink } from './components/ExternalLink'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useParams } from 'react-router-dom'
-import { ArrowLeft, ArrowUpRight, Copy } from 'lucide-react'
-import { useRpc, type LinkedPaper, type Paper } from './api'
-import { Badges, title, summary, label, number, Status, ProofImage, Related, Tier, cleanMarkup } from './common'
+import { ArrowLeft, ArrowUpRight, Check, Copy, Link2 } from 'lucide-react'
+import { useRpc, type LinkedPaper, type Paper, type RelatedItem } from './api'
+import { Badges, Card, title, summary, label, number, Status, ProofImage, Related, Tier, cleanMarkup } from './common'
+import { filterUnseenRelated, getLastFeedUrl, getVisitedPapers, recordVisitedPaper } from './history'
 
 function parseCorrectionNotice(paper: Paper, brief: ReaderBrief | null) {
   if (!paper.has_correction && !brief?.correction_status) return null
@@ -190,21 +193,78 @@ function Script({ script, hash }: { script: string; hash: string | null }) {
 }
 
 function Back() {
+  const target = getLastFeedUrl()
+  const filtered = target.includes('?')
   return (
-    <ForesightLink className="text-link mb-8" to="/#findings">
-      <ArrowLeft size={16} /> All findings
+    <ForesightLink className="text-link" to={target}>
+      <ArrowLeft size={16} /> {filtered ? 'Back to results' : 'All findings'}
     </ForesightLink>
   )
 }
 
+function CopyLinkButton() {
+  const [copied, setCopied] = useState(false)
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(window.location.href)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 2000)
+    } catch {
+      setCopied(false)
+    }
+  }
+  return (
+    <button type="button" className="fd-action-btn" onClick={copy}>
+      {copied ? <Check size={14} aria-hidden="true" /> : <Link2 size={14} aria-hidden="true" />}
+      <span>{copied ? 'Copied link' : 'Copy link'}</span>
+    </button>
+  )
+}
+
+function matchReasonLabel(item: RelatedItem): string {
+  switch (item.match_reason) {
+    case 'same_issue_and_field':
+      return `Same anomaly & field · ${label(item.issue_type)}`
+    case 'same_issue':
+      return `Same anomaly · ${label(item.issue_type)}`
+    case 'same_field':
+      return `Same field · ${label(item.field_canonical)}`
+    case 'same_journal':
+      return `Same journal · ${item.journal_canonical}`
+    default:
+      return 'High-impact audit'
+  }
+}
+
 export function FindingDetail() {
   const { id } = useParams()
-  const { data, error } = useRpc('findings.get', { id: Number(id) })
+  const findingId = Number(id)
+  const { data, error } = useRpc('findings.get', { id: findingId })
+  const relatedRes = useRpc('findings.related', { id: findingId })
+  // Snapshot visited studies once per finding navigation so the related list stays stable while reading.
+  const seenBeforeVisit = useMemo(() => getVisitedPapers(), [findingId])
+
   useEffect(() => {
     if (data?.finding) {
       document.title = `${title(data.finding)} — Audit Science`
     }
   }, [data])
+
+  useEffect(() => {
+    if (data?.paper.pmcid) {
+      recordVisitedPaper(data.paper.pmcid)
+    }
+  }, [data?.paper.pmcid])
+
+  const unseenRelated = useMemo(() => {
+    if (!relatedRes.data?.items.length || !data) return []
+    const excludeCurrent = new Set<string>([
+      data.paper.pmcid,
+      ...(data.linked_papers?.map((lp) => lp.pmcid) ?? []),
+    ])
+    return filterUnseenRelated(relatedRes.data.items, seenBeforeVisit, excludeCurrent, 3)
+  }, [relatedRes.data, data, seenBeforeVisit])
+
   if (error) return <Status error={error} />
   if (!data) return <FindingDetailSkeleton />
   const { finding: f, paper, reviews, sibling_findings: siblings } = data
@@ -226,15 +286,41 @@ export function FindingDetail() {
 
   return (
     <div className="inner reading fd-stack">
-      <Back />
+      <div className="fd-topbar">
+        <Back />
+        <div className="fd-topbar-actions">
+          <CopyLinkButton />
+          <RandomFindingButton
+            currentPaperId={paper.pmcid}
+            labelText="Random finding"
+            className="fd-action-btn"
+          />
+        </div>
+      </div>
 
       {/* 0. UNIFIED HEADER CARD: Paper first, issue callout paired cleanly underneath */}
       <section className="fd-card fd-hero-card">
         <div className="fd-meta-row">
-          <strong>{paper.journal_canonical}</strong>
+          {paper.journal_canonical && (
+            <ForesightLink
+              className="fd-meta-link"
+              to={`/?journal=${encodeURIComponent(paper.journal_canonical)}#findings`}
+            >
+              <strong>{paper.journal_canonical}</strong>
+            </ForesightLink>
+          )}
           {paper.year && <span>{paper.year}</span>}
           <span>{number(paper.citations)} citations</span>
-          {brief?.study_type && <span>{brief.study_type}</span>}
+          {paper.field_canonical && paper.field_canonical !== 'other' ? (
+            <ForesightLink
+              className="fd-meta-link"
+              to={`/?field=${encodeURIComponent(paper.field_canonical)}#findings`}
+            >
+              {brief?.study_type || label(paper.field_canonical)}
+            </ForesightLink>
+          ) : (
+            brief?.study_type && <span>{brief.study_type}</span>
+          )}
           <span className="font-mono">{paper.pmcid}</span>
         </div>
         <h1 className="fd-paper-title">
@@ -259,6 +345,9 @@ export function FindingDetail() {
         {/* Top notices: only Retracted, Expression of Concern, or corrections addressing THIS finding */}
         <NoticeBanners paper={paper} brief={brief} placement="top" />
       </section>
+
+      {/* Animated explainer video right below the hero card (including paired crops alongside interactive ImageComparator below) */}
+      <DetailExplainer finding={f} />
 
       {/* 1. THE STUDY: What the paper tried to show + 3-step visual experiment map */}
       {hasStudySection && brief && (
@@ -492,11 +581,49 @@ export function FindingDetail() {
 
       {/* 8. Other findings on this paper — ONLY shown when sibling findings exist */}
       {siblings.length > 0 && (
-        <>
-          <h2 className="mt-12">Other critical findings on this paper</h2>
+        <section className="fd-related-section">
+          <h2 className="mt-8">Other critical findings on this paper</h2>
           <Related headline={siblings} diagnostics={[]} other={[]} />
-        </>
+        </section>
       )}
+
+      {/* 9. Related findings from other studies, excluding papers viewed this session */}
+      <section className="fd-related-section" aria-label="Related findings">
+        <div className="fd-related-head">
+          <div>
+            <h2>Related findings</h2>
+            <p className="fd-related-sub">
+              Similar anomalies and fields across other audited papers — studies you’ve viewed this session are hidden.
+            </p>
+          </div>
+          <RandomFindingButton
+            currentPaperId={paper.pmcid}
+            labelText="See a random finding"
+            className="fd-action-btn"
+          />
+        </div>
+        {unseenRelated.length > 0 ? (
+          <div className="fd-related-list">
+            {unseenRelated.map((item) => (
+              <div key={item.id} className="fd-related-item">
+                <div className="fd-related-reason">{matchReasonLabel(item)}</div>
+                <Card item={item} />
+              </div>
+            ))}
+          </div>
+        ) : relatedRes.isFetching ? (
+          <div className="status">Loading related findings…</div>
+        ) : (
+          <div className="fd-related-empty">
+            <span>You’ve already explored the closest related studies in this session.</span>
+            <RandomFindingButton
+              currentPaperId={paper.pmcid}
+              labelText="Jump to a random unseen finding"
+              className="fd-action-btn"
+            />
+          </div>
+        )}
+      </section>
     </div>
   )
 }
@@ -507,13 +634,24 @@ export function PaperDetail() {
   useEffect(() => {
     if (data?.paper) {
       document.title = `${cleanMarkup(data.paper.title)} — Audit Science`
+      recordVisitedPaper(data.paper.pmcid)
     }
   }, [data])
   if (error) return <Status error={error} />
   if (!data) return <PaperDetailSkeleton />
   return (
     <div className="inner reading">
-      <Back />
+      <div className="fd-topbar mb-6">
+        <Back />
+        <div className="fd-topbar-actions">
+          <CopyLinkButton />
+          <RandomFindingButton
+            currentPaperId={data.paper.pmcid}
+            labelText="Random finding"
+            className="fd-action-btn"
+          />
+        </div>
+      </div>
       <PaperContext paper={data.paper} dossier />
       <ImpactCard paper={data.paper} />
       <h2 className="mt-12">Critical findings</h2>

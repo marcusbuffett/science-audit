@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react'
 import { scrollToFindings, useReducedMotion } from './motion'
-import { ArrowDownRight, ArrowLeft, ArrowRight, ChevronDown, Search, Eye, Globe, Landmark, Quote, Target } from 'lucide-react'
+import { ArrowDownRight, ArrowLeft, ArrowRight, ChevronDown, Search, Eye, Globe, Landmark, Quote, Target, X } from 'lucide-react'
 import { useSearchParams } from 'react-router-dom'
 import { FeedSkeleton } from './components/Skeletons'
 import { ForesightLink } from './components/ForesightLink'
+import { RandomFindingButton } from './components/RandomFindingButton'
 import { useRpc, type Overview, type Result, type Filters, type Facet } from './api'
 import { FeaturedFindings } from './components/featured/FeaturedFindings'
 import { number, label, Status, Card } from './common'
+import { recordLastFeedUrl } from './history'
 
 function AuditTotals({ overview }: { overview?: Overview }) {
   const reduced = useReducedMotion()
@@ -107,12 +109,43 @@ function Feed({ overview }: { overview?: Overview }) {
   const get = (key: string) => params.get(key) || ''
   const on = (key: string) => get(key) === '1'
   const array = (key: string) => (get(key) ? [get(key)] : undefined)
+  const qParam = get('q')
+  const [searchInput, setSearchInput] = useState(qParam)
+  useEffect(() => {
+    setSearchInput(qParam)
+  }, [qParam])
+  useEffect(() => {
+    recordLastFeedUrl(params.toString())
+  }, [params])
+  useEffect(() => {
+    const trimmed = searchInput.trim()
+    if (trimmed === qParam) return
+    const timer = window.setTimeout(() => {
+      const next = new URLSearchParams(params)
+      next.delete('page')
+      if (trimmed) {
+        next.set('q', trimmed)
+      } else {
+        next.delete('q')
+        if (next.get('sort') === 'relevance') next.delete('sort')
+      }
+      setParams(next, { replace: true })
+    }, 320)
+    return () => window.clearTimeout(timer)
+  }, [searchInput, qParam, params, setParams])
+
   const sort = get('sort')
   const issue = get('issue') === 'legacy_cell_line' ? '' : get('issue')
+  const effectiveSort: Filters['sort'] =
+    sort === 'newest' || sort === 'citations' || sort === 'real_world_impact' || sort === 'impact'
+      ? sort
+      : sort === 'relevance' || qParam
+        ? 'relevance'
+        : 'impact'
   const request: Filters = {
     page: Math.max(1, Math.min(1e7, parseInt(get('page'), 10) || 1)),
-    q: get('q'),
-    sort: sort === 'newest' || sort === 'citations' || sort === 'real_world_impact' ? sort : 'impact',
+    q: qParam,
+    sort: effectiveSort,
     exclude_legacy_cell_lines: true,
     impact_grades: on('impact') ? ['S', 'A'] : undefined,
     only_with_visuals: on('visuals'),
@@ -130,10 +163,23 @@ function Feed({ overview }: { overview?: Overview }) {
     next.delete('page')
     if (value) next.set(key, value)
     else next.delete(key)
+    if (key === 'q' && !value && next.get('sort') === 'relevance') {
+      next.delete('sort')
+    }
     setParams(next)
     if (key === 'page') scrollToFindings()
   }
   const toggle = (key: string) => change(key, on(key) ? '' : '1')
+  const hasSecondaryFilters = Boolean(
+    get('field') ||
+      get('journal') ||
+      issue ||
+      on('outcome') ||
+      on('impact') ||
+      on('visuals') ||
+      on('flagship') ||
+      on('cited'),
+  )
   const pills = [
     ['outcome', 'Outcome-changing', Target],
     ['impact', 'Grade S or A', Globe],
@@ -147,28 +193,39 @@ function Feed({ overview }: { overview?: Overview }) {
     <section id="findings">
       <div className="heading">
         <h2>Critical findings</h2>
+        <RandomFindingButton labelText="See a random finding" className="fd-action-btn" />
       </div>
       <div className="controls">
         <form
           className="search"
           onSubmit={(e) => {
             e.preventDefault()
-            change('q', String(new FormData(e.currentTarget).get('q')).trim())
+            change('q', searchInput.trim())
           }}
         >
           <Search size={19} />
           <input
-            key={get('q')}
             type="search"
             aria-label="Search findings"
-            placeholder="Search findings, papers, journals or PMC IDs"
+            placeholder="Search findings, authors, journals, DOIs, or paste a paper URL"
             name="q"
-            defaultValue={get('q')}
-            onChange={(e) => {
-              if (!e.target.value && get('q')) change('q', '')
-            }}
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
           />
-          <button>Search</button>
+          {searchInput && (
+            <button
+              type="button"
+              className="search-clear"
+              aria-label="Clear search"
+              onClick={() => {
+                setSearchInput('')
+                if (qParam) change('q', '')
+              }}
+            >
+              <X size={15} />
+            </button>
+          )}
+          <button type="submit">Search</button>
         </form>
         <Select
           name="Field"
@@ -225,6 +282,7 @@ function Feed({ overview }: { overview?: Overview }) {
         <label className="select">
           Sort
           <select value={request.sort} onChange={(e) => change('sort', e.target.value)}>
+            {qParam && <option value="relevance">Most relevant</option>}
             <option value="impact">Severity &amp; impact</option>
             <option value="real_world_impact">Paper influence</option>
             <option value="citations">Most cited</option>
@@ -241,10 +299,46 @@ function Feed({ overview }: { overview?: Overview }) {
         <div className={isFetching ? 'feed-updating' : undefined}>
           {data.items.length === 0 && (
             <div className="status">
-              No findings on this page.{' '}
-              <button className="underline" onClick={() => setParams({})}>
-                Clear filters
-              </button>
+              {qParam ? (
+                <>
+                  No findings matched &ldquo;{qParam}&rdquo;
+                  {hasSecondaryFilters ? ' with the current filters.' : '.'}{' '}
+                  {hasSecondaryFilters && (
+                    <>
+                      <button
+                        className="underline"
+                        onClick={() => setParams({ q: qParam, sort: 'relevance' })}
+                      >
+                        Search all findings for &ldquo;{qParam}&rdquo;
+                      </button>{' '}
+                      or{' '}
+                    </>
+                  )}
+                  <button
+                    className="underline"
+                    onClick={() => {
+                      setSearchInput('')
+                      setParams({})
+                    }}
+                  >
+                    clear all filters
+                  </button>
+                  .
+                </>
+              ) : (
+                <>
+                  No findings on this page.{' '}
+                  <button
+                    className="underline"
+                    onClick={() => {
+                      setSearchInput('')
+                      setParams({})
+                    }}
+                  >
+                    Clear filters
+                  </button>
+                </>
+              )}
             </div>
           )}
           {data.items.map((f) => (
