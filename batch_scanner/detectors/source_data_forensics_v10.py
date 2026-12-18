@@ -34,6 +34,7 @@ V10_NEW_RULES = {
     "paired_curve_xshift_or_isotherm_grid",
     "low_rank_replicate_matrix",
     "digit_alphabet_precision_anomaly",
+    "within_column_shifted_tails",
 }
 V10_RULES = {
     "cross_panel_sd_scaling",
@@ -1196,11 +1197,21 @@ MIDPOINT_HEADER = re.compile(
 )
 
 
+# Log-scale estimate triplets (OR/HR/RR + CI bounds, mle|cilow|cihigh): the estimate is the
+# geometric/arithmetic midpoint of its CI by construction.
+_ESTIMATE_CI_HDR = re.compile(
+    r"(?:^|[^a-z0-9])(?:or|hr|rr|odds[\s_-]?ratio|hazard[\s_-]?ratio|risk[\s_-]?ratio|mle|estimate|ci|cilow|cihigh|"
+    r"ci_low|ci_high|lcl|ucl|lower[\s_-]?95|upper[\s_-]?95|lb95|ub95)(?=$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+
+
 def _block_label_ok(sheet, cols, first):
     for c in cols:
         label = " | ".join(sheet.header_lines(first, c))
         if (
-            is_summary_or_axis_header(label)
+            _ESTIMATE_CI_HDR.search(label)
+            or is_summary_or_axis_header(label)
             or sdf.INTERVAL.search(label)
             or MIDPOINT_HEADER.search(label)
             or SYMMETRIC_BOUNDS.search(label)
@@ -2204,6 +2215,18 @@ def _tail_digits(v):
     return fp.lstrip("0")[1:], len(fp)
 
 
+def _uniform_step_ramp(x, share=0.8):
+    """Monotonic/sweep ramps (DAC/ADC grids): most consecutive steps equal the median step."""
+    x = np.asarray(x, float)
+    if len(x) < 4:
+        return False
+    d = np.diff(x)
+    med = float(np.median(d))
+    if med == 0:
+        return False
+    return bool(np.mean(np.abs(d - med) <= 1e-3 * max(abs(med), 1e-6)) >= share)
+
+
 def _near_small_rational(x, max_den=20, tol=1e-7):
     x = np.abs(np.asarray(x, float))
     hit = np.zeros(len(x), bool)
@@ -2410,7 +2433,7 @@ def digit_alphabet_precision_anomaly(sheet, emit):
                 for c in group:
                     x = V[l:r, c]
                     x = x[np.isfinite(x)]
-                    if len(x) < 6 or np.mean(np.abs(x - np.rint(x)) > 1e-9) < 0.70:
+                    if len(x) < 6 or np.mean(np.abs(x - np.rint(x)) > 1e-9) < 0.70 or _uniform_step_ramp(x):
                         continue
                     bcols.append(_digit_column(c + 1, cand[c], x))
                 if len(bcols) >= 2:
@@ -2422,7 +2445,7 @@ def digit_alphabet_precision_anomaly(sheet, emit):
         cols = []
         for c in group:
             x = V[:, c][np.isfinite(V[:, c])]
-            if np.mean(np.abs(x - np.rint(x)) > 1e-9) < 0.70:
+            if np.mean(np.abs(x - np.rint(x)) > 1e-9) < 0.70 or _uniform_step_ramp(x):
                 continue
             cols.append(_digit_column(c + 1, cand[c], x))
         if len(cols) >= 2:
@@ -2430,6 +2453,93 @@ def digit_alphabet_precision_anomaly(sheet, emit):
             hi = max(int(len(V) - np.argmax(np.isfinite(V[::-1, c.index - 1]))) for c in cols)
             _scan_digit_group(sheet, cols, lo, hi, emit)
 
+
+
+# ---------------------------------------------------------------------------
+# Rule 11: within_column_shifted_tails
+# ---------------------------------------------------------------------------
+
+_WCS_MIN_DP, _WCS_MAX_ROWS, _WCS_P_BOUND = 4, 50, 5e-6
+
+
+def _on_quantized_grid(x, tol=1e-6, share=0.8):
+    """Values on k/N (N <= 40) or k/2^m (m <= 6) for most cells."""
+    on = np.zeros(len(x), bool)
+    for n in [*range(1, 41), 64]:
+        on |= np.abs(x - np.rint(x * n) / n) <= tol
+    return bool(on.mean() >= share)
+
+
+def _shifted_pairs(x, dp):
+    """Greedy disjoint pairs differing by an exact multiple of 0.1 with long shared trailing digits."""
+    n = len(x)
+    cand = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = x[i] - x[j]
+            if abs(d) < 0.099 or abs(d * 10 - round(d * 10)) > 1e-8:
+                continue
+            m = int(min(dp[i], dp[j]))
+            integer = abs(d - round(d)) < 1e-9
+            k = min(m if integer else m - 1, 7)
+            if k >= _WCS_MIN_DP:
+                cand.append((k, i, j))
+    cand.sort(key=lambda t: (-t[0], t[1], t[2]))
+    used, pairs = set(), []
+    for k, i, j in cand:
+        if i not in used and j not in used:
+            used.update((i, j))
+            pairs.append((i, j, k))
+    return pairs
+
+
+def within_column_shifted_tails(sheet, emit):
+    """A 4-50 row column of high-precision decimals holding >= 2 disjoint pairs that differ by
+    exact multiples of 0.1 and share >= 4 trailing digits, with >= 2 distinct tails (#9814 Fig 5f)."""
+    V = sheet.values
+    cand = _column_candidates(sheet, _DA_EXCLUDE_HDR, min_n=4)
+    for c, header in cand.items():
+        for l, r in runs(np.isfinite(V[:, c])):
+            n = int(r - l)
+            if not 4 <= n <= _WCS_MAX_ROWS:
+                continue
+            x = V[l:r, c].astype(float)
+            dp = np.array([_tail_digits(v)[1] for v in x])
+            if np.mean(dp >= _WCS_MIN_DP) < 0.8:
+                continue
+            if date_serials(x) or is_low_denom_grid(x) or _on_quantized_grid(x):
+                continue
+            if _repeating_third_share(x, dp) >= 0.35:
+                continue
+            if _uniform_step_ramp(x, share=0.6):
+                continue
+            pairs = _shifted_pairs(x, dp)
+            m = len(pairs)
+            if m < 2:
+                continue
+            tails = {round(math.fmod(abs(float(x[i])) * 10, 1.0), 6) for i, j, _ in pairs}
+            if len(tails) < 2:
+                continue
+            p_pair = 10.0 ** -min(k for _, _, k in pairs)
+            p_bound = (n * (n - 1) / 2 * p_pair) ** m / math.factorial(m)
+            if p_bound >= _WCS_P_BOUND:
+                continue
+            emit(
+                "within_column_shifted_tails",
+                None,
+                a=[sheet.name, "column", c + 1, int(l) + 1, int(r), header],
+                score=0.98,
+                sheet=sheet.name,
+                column=c + 1,
+                header=header,
+                row_start=int(l) + 1,
+                row_end=int(r),
+                n_rows=n,
+                n_pairs=m,
+                n_distinct_tails=len(tails),
+                pairs=[[int(l + i) + 1, float(x[i]), int(l + j) + 1, float(x[j]), round(float(x[i] - x[j]), 8), k] for i, j, k in pairs],
+                p_bound=p_bound,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -2708,6 +2818,7 @@ class Paper:
             rank1_synthetic_replicates(sheet, emit)
             low_rank_replicate_matrix(sheet, emit)
             digit_alphabet_precision_anomaly(sheet, emit)
+            within_column_shifted_tails(sheet, emit)
             prism_duplicate_fit_stats(sheet, self.columns, emit)
         self.current = ""
         cross_panel_sd_scaling(error_columns(self.columns), emit)

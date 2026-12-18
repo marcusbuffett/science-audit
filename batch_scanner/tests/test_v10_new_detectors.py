@@ -345,6 +345,7 @@ def test_worker_registers_new_v10_rules(tmp_path, monkeypatch):
         "paired_curve_xshift_or_isotherm_grid",
         "low_rank_replicate_matrix",
         "digit_alphabet_precision_anomaly",
+        "within_column_shifted_tails",
     }
     assert expected <= worker.V10_RULES
     assert worker.V10_NEW_RULES == expected
@@ -636,3 +637,25 @@ def test_midpoint_pvalue_underflow_columns_skipped(tmp_path):
         a, c = 10.0 ** rng.uniform(-112, -62, 2)
         rows.append([float(a), float(math.sqrt(a * c)), float(c)])
     assert not by_rule(scan_only(tmp_path, {"S": rows}), MID)
+
+
+def test_midpoint_log_ci_estimate_triplets_skipped(tmp_path):
+    for i, headers in enumerate([("OR", "lower 95% CI", "upper 95% CI"), ("mle", "cilow", "cihigh")]):
+        rng = np.random.default_rng(20 + i)
+        rows = [list(headers)]
+        for _ in range(10):
+            lo, hi = rng.uniform(1, 9, 2).round(6)
+            rows.append([float((lo + hi) / 2), float(lo), float(hi)])
+        assert not by_rule(scan_only(tmp_path, {"S": rows}, f"ci{i}.xlsx"), MID)
+
+
+def test_digit_alphabet_uniform_step_dac_ramp_skipped(tmp_path):
+    rng = np.random.default_rng(31)
+    n = 30
+    # A repeated setpoint makes the sweep non-strictly-monotonic, so only the uniform-step guard rejects it.
+    sweep = list(range(12)) + [11] + list(range(12, n - 1))
+    ramps = [[round(0.5 * k + 3e-4 + off, 5) for k in sweep] for off in (0.0, 15.0)]
+    ctl = [[round(float(rng.uniform(0.1, 9.99)), 6) for _ in range(n)] for _ in range(4)]
+    cols = ctl + ramps
+    rows = [[f"R{j}" for j in range(len(cols))]] + [list(r) for r in zip(*cols)]
+    assert not by_rule(scan_only(tmp_path, {"S": rows}), "digit_alphabet_precision_anomaly")

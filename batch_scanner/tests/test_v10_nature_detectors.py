@@ -278,3 +278,60 @@ def test_low_rank_wide_row_amplitude_still_detected(tmp_path):
     X = mean[:, None] + np.outer(a, b)
     rows = [[f"Rep {j + 1}" for j in range(w)]] + [[float(v) for v in r] for r in X]
     assert by_rule(scan_only(tmp_path, {"Fig": rows}, "wide_amp.xlsx"), LR)
+
+
+# ---------------------------------------------------------------------------
+# within_column_shifted_tails (#9814 Fig 5f)
+# ---------------------------------------------------------------------------
+
+WC = "within_column_shifted_tails"
+
+
+def _col_rows(vals, header="Group 1"):
+    return [[header]] + [[v] for v in vals]
+
+
+MEANS = [94.63466, 45.63466, 62.33992, 52.33992, 71.08127, 18.4469]
+SDS = [1.63453, 1.83453, 2.23568, 2.63568, 0.51277, 3.90142]
+
+
+@pytest.mark.parametrize("vals", [MEANS, SDS])
+def test_within_column_shifted_tails_9814(tmp_path, vals):
+    hits = by_rule(scan_only(tmp_path, {"Fig": _col_rows(vals)}), WC)
+    assert len(hits) == 1
+    h = hits[0]
+    assert h["n_pairs"] == 2 and h["n_distinct_tails"] == 2 and h["n_rows"] == 6
+    assert h["p_bound"] < 5e-6 and (h["row_start"], h["row_end"]) == (2, 7)
+
+
+def test_within_column_shifted_tails_negatives(tmp_path):
+    rng = np.random.default_rng(5)
+    cases = {
+        "universal_baseline": [round(0.1 * k + 0.03453, 5) for k in (7, 3, 12, 9, 25, 4, 18, 31)],
+        "two_decimals": [94.63, 45.63, 62.34, 52.34, 71.08, 18.45],
+        "single_pair": [94.63466, 45.63466, 62.33992, 53.11827, 71.08127, 18.4469],
+        "random_5dp": [round(float(v), 5) for v in rng.uniform(1, 100, 30)],
+        "linear_ramp": [round(0.1 * k + 1.00001, 5) for k in range(12)],
+    }
+    for name, vals in cases.items():
+        assert not by_rule(scan_only(tmp_path, {"Fig": _col_rows(vals)}, f"{name}.xlsx"), WC), name
+
+
+def test_within_column_shifted_tails_formula_rejected(tmp_path):
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Fig"
+    ws.append(["Group 1"])
+    for v in MEANS:
+        ws.append([v])
+    ws["A8"] = "=SUM(A2:A7)"
+    wb.save(tmp_path / "f.xlsx")
+    assert not by_rule(v10_scan(tmp_path / "f.xlsx"), WC)
+
+
+def v10_scan(path):
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    return v10.scan_paper([path], only=True)
