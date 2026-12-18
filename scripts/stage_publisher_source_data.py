@@ -77,7 +77,9 @@ def _fetch_candidates(db, corpus, doi_clause, doi_params, excluded, count):
         params.extend(doi_params)
     order = (
         f"ORDER BY {worker.FILTERS['blast_radius_springer']} DESC, "
-        "(predicted_grade='S') DESC NULLS LAST,priority_score DESC,citations DESC,pmcid"
+        "(predicted_grade='S') DESC NULLS LAST, "
+        "(COALESCE(year, 0) >= 2018) DESC, "
+        "priority_score DESC,citations DESC,pmcid"
     )
     if count == 1:
         row = db.execute(

@@ -10,7 +10,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONPATH=/home/marcus/projects/science-audit:/home/marcus/projects/science-audit/python
 Environment=PATH=/home/marcus/.local/share/science-audit-scanner/venv/bin:/home/marcus/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=GCP_PROJECT=mbuffett-personal
-ExecStart=/home/marcus/.local/share/science-audit-scanner/venv/bin/python /home/marcus/projects/science-audit/scripts/stage_publisher_source_data.py --corpus springer_all --doi-prefix 10.1038/s --concurrency 2 --min-interval 2.5 --max-interval 30 --continuous --cooldown-sec 300 --idle-sleep 600 --lock-id 99002 --reset-429 --local-dir /home/marcus/.cache/staged_publisher --gcs-bucket mbuffett-science-audit-corpus
+ExecStart=/home/marcus/.local/share/science-audit-scanner/venv/bin/python /home/marcus/projects/science-audit/scripts/stage_publisher_source_data.py --corpus springer_all --doi-prefix 10.1038/s --concurrency 4 --min-interval 1.0 --max-interval 30 --continuous --cooldown-sec 300 --idle-sleep 600 --lock-id 99002 --reset-429 --local-dir /home/marcus/.cache/staged_publisher --gcs-bucket mbuffett-science-audit-corpus
 Restart=always
 RestartSec=30
 Nice=10
