@@ -49,7 +49,50 @@ fn is_alias_pair(claimed: &str, matched: &str) -> bool {
             | ("SRA1", "MSR1")
             | ("SR-A1", "MSR1")
             | ("FAS", "FASN")
+            | ("NAT1", "EIF4G2")
+            | ("EIF4G2", "NAT1")
+            | ("M6PR", "IGF2R")
+            | ("IGF2R", "M6PR")
     )
+}
+
+/// WM-590 parser misattributions: a SYMBOL match that is really an oligo ID, a receptor
+/// label named after its ligand, or the tail of a numeric/Greek-prefixed name.
+fn is_misparsed_symbol(text: &str, start: usize, end: usize) -> bool {
+    let raw = &text[start..end];
+    let before = &text[..start];
+    let after = &text[end..];
+    // "(F3)", "(R2)": oligo IDs in parentheses, not gene symbols.
+    let b = raw.as_bytes();
+    if b.len() >= 2
+        && matches!(b[0], b'F' | b'R')
+        && b[1..].iter().all(u8::is_ascii_digit)
+        && before.ends_with('(')
+        && after.starts_with(')')
+    {
+        return true;
+    }
+    // "PTH receptor" is PTH1R, not the ligand PTH.
+    let rest = after.trim_start();
+    if rest.len() >= 8
+        && after.starts_with(char::is_whitespace)
+        && rest.is_char_boundary(8)
+        && rest[..8].eq_ignore_ascii_case("receptor")
+        && !rest[8..].starts_with(|c: char| c.is_alphanumeric())
+    {
+        return true;
+    }
+    // "12-LOX" (ALOX12), "β1-AR" (ADRB1), "5-LOX": the prefix before '-' is part of the name.
+    if let Some(prefix) = before.strip_suffix('-') {
+        if prefix
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_digit() || (c.is_alphabetic() && !c.is_ascii()))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn canonical_symbol(raw: &str) -> String {
@@ -243,6 +286,7 @@ fn group(s: &str, table: bool) -> Option<Claim> {
         let canonical = HRS.replace_all(label, "HGS");
         let names = SYMBOL
             .find_iter(&canonical)
+            .filter(|m| !is_misparsed_symbol(&canonical, m.start(), m.end()))
             .map(|m| canonical_symbol(m.as_str()))
             .filter(|s| {
                 !matches!(
@@ -614,6 +658,33 @@ mod tests {
         let drp = claims(&format!("siRNA hDrp1 {A}"));
         assert_eq!(drp.len(), 1);
         assert_eq!(drp[0].label, "DNM1L");
+    }
+
+    #[test]
+    fn wm590_alias_pairs_and_parser_misattributions() {
+        for (a, b) in [("NAT1", "EIF4G2"), ("EIF4G2", "NAT1"), ("M6PR", "IGF2R"), ("IGF2R", "M6PR")] {
+            assert!(is_alias_pair(a, b), "{a}/{b}");
+        }
+        assert!(!is_alias_pair("NAT1", "NAT2"));
+        let label = |s: &str| claims(&format!("{s} {A} {B}")).first().map(|c| c.label.clone());
+        // Parenthetical oligo IDs never replace the gene symbol.
+        assert_eq!(label("SERINC2 forward (F3)").as_deref(), Some("SERINC2"));
+        assert_eq!(label("ALPHA (F1)").as_deref(), Some("ALPHA"));
+        assert_eq!(label("ALPHA (R2)").as_deref(), Some("ALPHA"));
+        assert_eq!(label("F3").as_deref(), Some("F3")); // bare F3 (coagulation factor) is a gene
+        // Receptor labels named after the ligand are ambiguous.
+        assert_eq!(label("PTH receptor"), None);
+        assert_eq!(label("pth receptor"), None);
+        assert_eq!(label("PTH1R").as_deref(), Some("PTH1R"));
+        assert_eq!(label("PTHrP").as_deref(), None);
+        // Numeric / Greek prefixed names keep their prefix.
+        assert_eq!(label("12-LOX"), None);
+        assert_eq!(label("5-LOX"), None);
+        assert_eq!(label("β1-AR"), None);
+        assert_eq!(label("α1-AR"), None);
+        assert_eq!(label("β2-AR"), None);
+        assert_eq!(label("ALPHA-LOX").as_deref(), Some("ALPHA-LOX"));
+        assert_eq!(label("LOX").as_deref(), Some("LOX"));
     }
 
     #[test]

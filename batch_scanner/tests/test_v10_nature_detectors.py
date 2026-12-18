@@ -431,3 +431,137 @@ def test_low_rank_recording_id_row_does_not_mask_real_rank1(tmp_path):
     rows.insert(1, [23529007.0 + j for j in range(8)])
     hits = by_rule(scan_only(tmp_path, {"Fig": rows}, "idmask.xlsx"), LR)
     assert hits and hits[0]["n_rows"] == 17
+
+
+# ---------------------------------------------------------------------------
+# Track 4M: keyboard_decimal_tail_run (#9824 / #9845) + WM-590 / WM-591 guards
+# ---------------------------------------------------------------------------
+
+KB = "keyboard_decimal_tail_run"
+FT = "fractional_tail_null_scored"
+
+
+def _noise(n, seed, lo=1.0, hi=90.0, dp=5):
+    rng = np.random.default_rng(seed)
+    return [round(float(v), dp) for v in rng.uniform(lo, hi, n)]
+
+
+def _kb_sheet(planted, n=12, seed=1):
+    vals = _noise(n, seed)
+    for i, v in enumerate(planted):
+        vals[i * 2] = v
+    return _col_rows(vals, "Group 1")
+
+
+def test_keyboard_tail_9824_style(tmp_path):
+    rows = _kb_sheet([10.12345678, 3.5432109, 0.12345678, 7.6543210987, 5.12345678])
+    hits = by_rule(scan_only(tmp_path, {"Fig": rows}), KB)
+    assert len(hits) == 1
+    h = hits[0]
+    assert h["score"] == 0.99 and h["n_cells"] == 5 and h["n_distinct"] == 5
+    assert "12345678" in h["runs"] and "5432109" in h["runs"]
+
+
+def test_keyboard_tail_9845_style_across_columns(tmp_path):
+    rows = [["S2C", "S2F", "S4"]] + [[None, None, None] for _ in range(8)]
+    plant = {(1, 0): 2.78901234, (3, 1): 4.98765432, (5, 2): 1.12345678}
+    noise = _noise(24, 3)
+    for r in range(8):
+        for c in range(3):
+            rows[r + 1][c] = plant.get((r, c), noise[r * 3 + c])
+    assert by_rule(scan_only(tmp_path, {"Fig.S2": rows}), KB)
+
+
+def test_keyboard_tail_two_cells_with_seven_digit_runs(tmp_path):
+    rows = _kb_sheet([3.1234567, 8.4321098])
+    assert by_rule(scan_only(tmp_path, {"Fig": rows}), KB)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["k_over_81", "k_over_810", "constant_placeholder", "two_short_cells", "step_column", "few_digits", "metadata_sheet"],
+)
+def test_keyboard_tail_negative_controls(tmp_path, case):
+    sheet = "Fig"
+    if case == "k_over_81":
+        # 1/81 = .012345679..., 10/81 = .12345679..., 80/81 = .98765432...: arithmetic, not typing.
+        vals = [round(k / 81, 9) for k in (1, 10, 80, 9, 0.1)] + [round(k / 810, 10) for k in (1, 100)] + _noise(6, 4)
+    elif case == "k_over_810":
+        vals = [round(k / 810, 10) for k in (1, 10, 80, 100, 800)] + _noise(6, 5)
+    elif case == "constant_placeholder":
+        vals = [0.123456] * 5 + _noise(8, 6)
+    elif case == "two_short_cells":
+        vals = [10.123456, 3.987654] + _noise(8, 7)
+    elif case == "step_column":
+        vals = [round(0.123456 * i, 6) for i in range(1, 12)]
+    elif case == "few_digits":
+        vals = [0.12345, 0.98765, 0.54321, 0.23456] + _noise(6, 8)
+    else:
+        vals = [10.12345678, 3.9876543, 0.12345678, 5.12345678] + _noise(6, 9)
+        sheet = "senseInfo"
+    assert not by_rule(scan_only(tmp_path, {sheet: _col_rows(vals)}, f"{case}.xlsx"), KB), case
+
+
+def test_keyboard_helpers():
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    assert v10._fraction_digits(0.12345678) == "12345678"
+    assert v10._keyboard_runs("0123450") == ["012345"]
+    assert v10._keyboard_runs("987654") == ["987654"]
+    assert v10._keyboard_runs("321098") == ["321098"]
+    assert v10._keyboard_runs("12345") == []
+    assert v10._is_small_rational(10 / 81 + 0, "12345679") and not v10._is_small_rational(0.12345678, "12345678")
+    assert v10._is_small_rational(round(80 / 81, 8), "98765432")
+
+
+def _dt_book(tmp_path, name, cols, headers):
+    rows = [headers] + [list(r) for r in zip(*cols)]
+    return scan_only(tmp_path, {"Fig": rows}, name)
+
+
+def _shifted_pair_cols(seed=11, n=24):
+    rng = np.random.default_rng(seed)
+    a = [round(float(v), 5) for v in rng.uniform(1, 40, n)]
+    b = [round(v + 0.1 * int(rng.integers(1, 40)), 5) for v in a]
+    return a, b
+
+
+def test_fractional_tail_positive_control(tmp_path):
+    a, b = _shifted_pair_cols()
+    assert by_rule(_dt_book(tmp_path, "pos.xlsx", [a, b], ["Control", "Treated"]), FT)
+
+
+def test_fractional_tail_derived_difference_column_rejected(tmp_path):
+    a, b = _shifted_pair_cols(seed=12)
+    d = [round(x - y, 5) for x, y in zip(a, b)]
+    assert not by_rule(_dt_book(tmp_path, "diff.xlsx", [a, b, d], ["Control", "Treated", "Group"]), FT)
+
+
+@pytest.mark.parametrize("hdrs", [["Delta_CT", "GAPDH_Cq"], ["A", "dCT"], ["difference", "B"]])
+def test_fractional_tail_delta_headers_rejected(tmp_path, hdrs):
+    a, b = _shifted_pair_cols(seed=13)
+    assert not by_rule(_dt_book(tmp_path, "hdr.xlsx", [a, b], hdrs), FT)
+
+
+@pytest.mark.parametrize(
+    "h",
+    ["Binding energy (eV)", "Current density (mA/cm2)", "Wavenumber (cm-1)", "Wavelength (nm)", "Raman shift", "2Theta", "m/z", "Retention time", "Voltage (V)", "Potential (V)"],
+)
+def test_fractional_tail_xaxis_headers_rejected(tmp_path, h):
+    a, b = _shifted_pair_cols(seed=14)
+    assert not by_rule(_dt_book(tmp_path, "x.xlsx", [a, b], [h, "Signal"]), FT)
+
+
+def test_within_column_log10_cfu_dilution_rejected(tmp_path):
+    vals = [6.53466, 5.53466, 7.33992, 4.33992, 3.08127, 8.4469]
+    assert by_rule(scan_only(tmp_path, {"Fig": _col_rows(vals, "Group 1")}, "ctl.xlsx"), WC)
+    for hdr in ("log10(CFU/mL)", "CFU"):
+        assert not by_rule(scan_only(tmp_path, {"Fig": _col_rows(vals, hdr)}, f"cfu{len(hdr)}.xlsx"), WC)
+
+
+def test_within_column_arithmetic_progression_rejected(tmp_path):
+    # GITT OCV grid: 10.0 mAh/g steps with jittered tails, stored out of order.
+    base = [10.0 * k + 0.12345 for k in range(1, 9)]
+    vals = [base[i] for i in (3, 0, 5, 1, 7, 2, 6, 4)]
+    vals = [round(v, 5) for v in vals] + [round(base[0] + 100.0, 5), round(base[1] + 100.0, 5)]
+    assert not by_rule(scan_only(tmp_path, {"Fig": _col_rows(vals)}, "gitt.xlsx"), WC)

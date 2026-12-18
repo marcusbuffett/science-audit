@@ -35,6 +35,7 @@ V10_NEW_RULES = {
     "low_rank_replicate_matrix",
     "digit_alphabet_precision_anomaly",
     "within_column_shifted_tails",
+    "keyboard_decimal_tail_run",
 }
 V10_RULES = {
     "cross_panel_sd_scaling",
@@ -979,8 +980,38 @@ def _coarse_or_noise_column(col):
     return bool(np.median(abs(col.x)) < 1e-6 or (col.dec <= 1).mean() >= 0.9)
 
 
+_FT_XAXIS_HDR = re.compile(
+    r"binding\s*energy|current\s*density|wavenumbers?|wavelengths?|raman\s*shift|2\s*-?\s*theta|2θ|"
+    r"m\s*/\s*z|retention\s*time|voltage|potential\s*\(\s*v\s*\)",
+    re.IGNORECASE,
+)
+_FT_DELTA_HDR = re.compile(r"(?:^|[^a-z])(?:delta[_\s]?ct|dct|diff(?:erence)?)(?=$|[^a-z])|Δ\s*ct", re.IGNORECASE)
+
+
+def _is_derived_difference(a, b, columns, tol=1e-4, share=0.8):
+    """WM-590: a third column in the same sheet equals a - b (or b - a) on most shared rows."""
+    if a.sheet is not b.sheet:
+        return False
+    V = a.sheet.values
+    va, vb = V[:, a.index - 1], V[:, b.index - 1]
+    for c in range(V.shape[1]):
+        if c + 1 in (a.index, b.index):
+            continue
+        vk = V[:, c]
+        ok = np.isfinite(va) & np.isfinite(vb) & np.isfinite(vk)
+        if ok.sum() < 6:
+            continue
+        d = va[ok] - vb[ok]
+        for sign in (1.0, -1.0):
+            if float(np.mean(np.abs(sign * d - vk[ok]) < tol)) >= share:
+                return True
+    return False
+
+
 def fractional_tail_null_scored(a, b, columns, background, emit):
     if _rational_column(a) or _rational_column(b):
+        return False
+    if any(_FT_XAXIS_HDR.search(c.label) or _FT_DELTA_HDR.search(c.label) for c in (a, b)):
         return False
     for kind, ia, ib in alignments(a, b):
         x, y = a.x[ia], b.x[ib]
@@ -1016,6 +1047,8 @@ def fractional_tail_null_scored(a, b, columns, background, emit):
             p_value = float(binom.sf(int(matched.sum()) - 1, n, max(p_null, 1e-3)))
             if p_value >= 1e-8:
                 continue
+            if _is_derived_difference(a, b, columns):
+                return False
             rest = hp & ~same & (x != 0) & (y != 0)
             tenfold = int(np.sum(rest & ((abs(y - 10 * x) <= 1e-9 * abs(y)) | (abs(x - 10 * y) <= 1e-9 * abs(x)))))
             rows = np.flatnonzero(matched)
@@ -2563,6 +2596,19 @@ def _decimal_suffix(v, k):
     return frac[-k:]
 
 
+_WCS_DILUTION_CTX = re.compile(r"log\s*10|log_?10|cfu", re.IGNORECASE)
+
+
+def _on_arithmetic_progression(v, share=0.6, tol=1e-6):
+    """Sorted distinct values whose adjacent gaps are mostly one constant step (e.g. a 10.0 mAh/g grid)."""
+    v = np.unique(np.round(np.asarray(v, float), 9))
+    if len(v) < 4:
+        return False
+    d = np.diff(v)
+    med = float(np.median(d))
+    return bool(med > 0 and np.mean(np.abs(d - med) <= tol * max(1.0, med)) >= share)
+
+
 def within_column_shifted_tails(sheet, emit):
     """A 4-50 row column of high-precision decimals holding >= 2 disjoint pairs that differ by
     exact multiples of 0.1 and share >= 4 trailing digits, with >= 2 distinct tails (#9814 Fig 5f)."""
@@ -2604,6 +2650,16 @@ def within_column_shifted_tails(sheet, emit):
             m = len(pairs)
             if m < 2:
                 continue
+            # WM-590: 10-fold serial dilution log10(CFU) differs by whole log units by construction.
+            if _WCS_DILUTION_CTX.search(header + " " + _sheet_context(sheet)) and all(
+                0 < abs(x[i] - x[j]) <= 3.0 + 1e-9 and abs(abs(x[i] - x[j]) - round(abs(x[i] - x[j]))) < 1e-9
+                for i, j, _ in pairs
+            ):
+                continue
+            # WM-590: stepped grids (GITT 10.0 mAh/g OCV steps), in any row order.
+            flagged = [v for i, j, _ in pairs for v in (x[i], x[j])]
+            if _on_arithmetic_progression(x) or _on_arithmetic_progression(flagged):
+                continue
             tails = {round(math.fmod(abs(float(x[i])) * 10, 1.0), 6) for i, j, _ in pairs}
             if len(tails) < 2:
                 continue
@@ -2627,6 +2683,90 @@ def within_column_shifted_tails(sheet, emit):
                 pairs=[[int(l + i) + 1, float(x[i]), int(l + j) + 1, float(x[j]), round(float(x[i] - x[j]), 8), k] for i, j, k in pairs],
                 p_bound=p_bound,
             )
+
+
+# ---------------------------------------------------------------------------
+# Rule 12: keyboard_decimal_tail_run
+# ---------------------------------------------------------------------------
+
+_KB_MIN_RUN, _KB_LONG_RUN, _KB_MIN_CELLS = 6, 7, 3
+_KB_MAX_Q = 200
+
+
+def _fraction_digits(v):
+    """Fractional digit string of the shortest repr of |v| (no float-noise digits), else ''."""
+    s = format(Decimal(repr(abs(float(v)))), "f")
+    return s.split(".", 1)[1].rstrip("0") if "." in s else ""
+
+
+def _keyboard_runs(digits, minimum=_KB_MIN_RUN):
+    """Maximal contiguous +1 / -1 (mod 10) digit runs of length >= minimum."""
+    out = []
+    for step in (1, 9):
+        start = 0
+        for i in range(1, len(digits) + 1):
+            if i == len(digits) or (int(digits[i]) - int(digits[i - 1])) % 10 != step:
+                if i - start >= minimum:
+                    out.append(digits[start:i])
+                start = i
+    return out
+
+
+def _is_small_rational(v, digits, max_q=_KB_MAX_Q):
+    """v (or 10v, 100v) is k/q for q <= 200 to its printed precision: 10/81 = .12345679, 80/81 = .98765432."""
+    dp = len(digits)
+    for m in (1, 10, 100):
+        t = abs(float(v)) * m
+        tol = 0.5 * 10.0 ** -dp * m + 1e-12
+        for q in range(2, max_q + 1):
+            if abs(t * q - round(t * q)) <= tol * q:
+                return True
+    return False
+
+
+def keyboard_decimal_tail_run(sheet, emit):
+    """>= 3 distinct-valued cells (or 2 with 7-digit runs) whose decimals contain a typed-in
+    123456 / 987654 digit run (#9824 .12345678, #9845 98765432)."""
+    if _is_metadata_sheet(sheet.name):
+        return
+    V = sheet.values
+    cells, seen = [], set()
+    candidates = _column_candidates(sheet, extra_exclude=_DA_EXCLUDE_HDR, min_n=1)
+    for c in candidates:
+        fin = np.flatnonzero(np.isfinite(V[:, c]))
+        x = V[fin, c].astype(float)
+        if len(x) >= 4:
+            d = np.diff(x)
+            if np.ptp(d) <= 1e-9 * max(1.0, abs(float(np.median(d)))) or _uniform_step_ramp(x, share=0.9):
+                continue
+        for r, v in zip(fin, x):
+            if abs(v) >= 1e9:
+                continue
+            digits = _fraction_digits(v)
+            if len(digits) < _KB_MIN_RUN:
+                continue
+            found = _keyboard_runs(digits)
+            if not found or _is_small_rational(v, digits):
+                continue
+            cells.append((int(r) + 1, c + 1, float(v), max(found, key=len)))
+            seen.add(float(v))
+    if len(seen) < 2:
+        return
+    long_cells = [t for t in cells if len(t[3]) >= _KB_LONG_RUN]
+    if len(cells) < _KB_MIN_CELLS and len(long_cells) < 2:
+        return
+    first = min(cells, key=lambda t: (t[1], t[0]))
+    emit(
+        "keyboard_decimal_tail_run",
+        None,
+        a=[sheet.name, "cell", first[1], first[0], first[0], ""],
+        score=0.99,
+        sheet=sheet.name,
+        n_cells=len(cells),
+        n_distinct=len(seen),
+        examples=[[r, c, v] for r, c, v, _ in cells[:12]],
+        runs=sorted({t[3] for t in cells}, key=lambda r: (-len(r), r))[:12],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2906,6 +3046,7 @@ class Paper:
             low_rank_replicate_matrix(sheet, emit)
             digit_alphabet_precision_anomaly(sheet, emit)
             within_column_shifted_tails(sheet, emit)
+            keyboard_decimal_tail_run(sheet, emit)
             prism_duplicate_fit_stats(sheet, self.columns, emit)
         self.current = ""
         cross_panel_sd_scaling(error_columns(self.columns), emit)
