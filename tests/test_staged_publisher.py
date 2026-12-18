@@ -386,6 +386,7 @@ def test_stage_a_pushes_doi_prefix_to_sql_and_skips_10_1007(tmp_path, monkeypatc
     assert reset_params == ("%HTTP 429%", "10.1038/%", "doi\\_10.1038\\_%")
 
     select_sql, select_params = db.execute.call_args_list[2].args
+    assert "(COALESCE(year, 0) >= 2018) DESC" in select_sql
     assert "priority_score DESC,citations DESC,pmcid" in select_sql
     assert "lower(COALESCE(doi, '')) LIKE %s ESCAPE '\\'" in select_sql
     assert select_params == ([], "10.1038/%", "doi\\_10.1038\\_%")

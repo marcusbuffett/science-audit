@@ -352,9 +352,9 @@ function Overlay({ data, p, showWells }: { data: Trace; p: number; showWells: bo
   return (
     <>
       <g fontWeight="600">
-        <path d="M20 47H38" stroke={teal} strokeWidth="3" />
+        <path d="M20 47H38" stroke={teal} strokeWidth="2" />
         <text x="45" y="52">{data.a}</text>
-        <path d="M182 47H200" stroke={orange} strokeWidth="3" />
+        <path d="M182 47H200" stroke={orange} strokeWidth="2" />
         <text x="207" y="52">{data.b}{data.shift && align === 1 ? ' + ' + data.shiftLabel : ''}</text>
       </g>
       <g transform={`translate(0 ${26 * expand}) scale(1 ${1 - 0.42 * expand})`}>
@@ -365,7 +365,7 @@ function Overlay({ data, p, showWells }: { data: Trace; p: number; showWells: bo
         {[teal, orange].map((color, i) => (
           <polyline key={color} points={data.points}
             transform={`translate(0 ${66 + i * offset}) scale(1 ${data.shift ? height / 100 : 1 - offset / 100})`}
-            fill="none" stroke={color} strokeWidth={2 + (i ? 0 : 2.5 * align)}
+            fill="none" stroke={color} strokeWidth={i ? 1.1 : 1.25 + 0.85 * align}
             vectorEffect="non-scaling-stroke" strokeLinejoin="round" strokeLinecap="round"
             opacity={0.6 + 0.4 * ease(p, 0, 0.22)} />
         ))}
@@ -416,10 +416,10 @@ function Recordings({ data, progress }: { data: NonNullable<typeof recordings[nu
                   <g transform={`translate(${x} ${labelHeight + 4})`}>
                     {data.marks === 'dots' ? (
                       <path d={points.map(([cx, cy]) => `M${cx.toFixed(2)} ${(cy * h).toFixed(2)}h0.01`).join('')}
-                        stroke={color} strokeWidth={j ? 2.5 : 2.5 + 2 * align} strokeLinecap="round" />
+                        stroke={color} strokeWidth={j ? 1.8 : 1.8 + 1.0 * align} strokeLinecap="round" />
                     ) : (
                       <polyline points={points.map(([cx, cy]) => `${cx.toFixed(2)},${(cy * h).toFixed(2)}`).join(' ')}
-                        stroke={color} strokeWidth={j ? 1.7 : 1.7 + 2.6 * align} fill="none" strokeLinejoin="round"
+                        stroke={color} strokeWidth={j ? 1.05 : 1.15 + 0.8 * align} fill="none" strokeLinejoin="round"
                         strokeLinecap="round" />
                     )}
                   </g>
@@ -446,7 +446,7 @@ function ScaledLines({ lines, scales, last, low, high, align, width = 148, heigh
     return (
       <polyline key={j} points={points} fill="none" stroke={j ? orange : teal}
         transform={`scale(${width / last} ${height / (high - low)}) translate(0 ${high}) scale(1 ${-factor})`}
-        strokeWidth={j ? 1.65 : 2.5 + 2 * align} vectorEffect="non-scaling-stroke"
+        strokeWidth={j ? (height <= 45 ? 0.95 : 1.05) : (height <= 45 ? 1.15 + 0.65 * align : 1.25 + 0.85 * align)} vectorEffect="non-scaling-stroke"
         strokeLinejoin="round" strokeLinecap="round" />
     )
   })
@@ -461,9 +461,9 @@ function Scaled({ data, progress }: { data: NonNullable<typeof scaled[number]>; 
       aria-label={`${title}. ${a} and ${b}. ${operation}. ${plots.map(p => p.label).join(', ')}. ${result}. ${tolerance}.`}
       fontFamily="DM Sans, sans-serif" fontSize="14" fill="#21172a">
       <text x="20" y="24" fontSize="15" fontWeight="650">{title}</text>
-      <path d="M20 45h18" stroke={teal} strokeWidth="3" />
+      <path d="M20 45h18" stroke={teal} strokeWidth="2" />
       <text x="45" y="50" fontWeight="600">{a}</text>
-      <path d="M158 45h18" stroke={orange} strokeWidth="3" />
+      <path d="M158 45h18" stroke={orange} strokeWidth="2" />
       <text x="183" y="50" fontWeight="600">{align === 1 ? data.scaledLabel : b}</text>
       {plots.map(({ label, last, low, high, lines }, i) => (
         <g key={label} transform={`translate(${20 + i * 172} 65)`}>
@@ -532,9 +532,9 @@ function OxygenSpectra({ progress }: { progress: number }) {
       aria-label="O 1s spectra. Fig. 1C e-CN times 1.05 and 1.02 matches dark e-FCN and dark e-CN. Fig. 1C e-FCN times 0.95 and 0.92 matches light e-FCN and light e-CN. Each matches at 667 energies within 0.000501."
       fontFamily="DM Sans, sans-serif" fontSize="14" fill="#21172a">
       <text x="20" y="22" fontWeight="650">O 1s</text>
-      <path d="M68 17h16" stroke={orange} strokeWidth="3" />
+      <path d="M68 17h16" stroke={orange} strokeWidth="2" />
       <text x="90" y="22">Fig. 1C × factor</text>
-      <path d="M198 17h16" stroke={teal} strokeWidth="4" />
+      <path d="M198 17h16" stroke={teal} strokeWidth="2" />
       <text x="220" y="22">Dark or light test</text>
       <g textAnchor="middle" fontWeight="600">
         <text x="144" y="45">e-CN → dark</text>
@@ -579,14 +579,14 @@ function Diffraction({ progress }: { progress: number }) {
       aria-label="Fig. 1e. Bleached WO₃. All 3,751 intensities at 15 nm match 60 nm after removing the two-unit stacking offset. The 15 nm angles are 0.045° larger. Only 4 of 3,751 intensities at 30 nm match 60 nm."
       fontFamily="DM Sans, sans-serif" fontSize="14" fill="#21172a">
       <text x="20" y="23" fontWeight="650">Fig. 1e · Bleached WO₃ diffraction</text>
-      <path d="M20 42h18" stroke={teal} strokeWidth="4" />
+      <path d="M20 42h18" stroke={teal} strokeWidth="2" />
       <text x="44" y="47">60 nm</text>
-      <path d="M118 42h18" stroke={orange} strokeWidth="3" />
+      <path d="M118 42h18" stroke={orange} strokeWidth="2" />
       <text x="142" y="47">15 nm · +2 units, +0.045°</text>
       {[teal, orange].map((color, i) => (
         <polyline key={color} points={diffraction} fill="none" stroke={color}
           transform={`translate(${20 + i * 0.045 * width * (1 - align)} ${151 - i * 2 * height * (1 - align)}) scale(${0.02 * width} ${-height})`}
-          strokeWidth={i ? 1.5 : 2 + 2.5 * align} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+          strokeWidth={i ? 1.05 : 1.2 + 0.85 * align} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
       ))}
       {scan > 0 && scan < 1 && <path d={`M${20 + 320 * scan} 56v99`} stroke="#21172a" />}
       <g fill={muted} fontSize="13">
@@ -618,19 +618,19 @@ function Coherence({ progress }: { progress: number }) {
       aria-label="Supp. Fig. 4Ai. Six stationary coherence segments from three female rats match 50 of the male rat’s 101 values within 10⁻¹⁵ after adding constants. Two segments also shift in frequency."
       fontFamily="DM Sans, sans-serif" fontSize="14" fill="#21172a">
       <text x="20" y="22" fontWeight="650">Supp. Fig. 4Ai · Stationary coherence</text>
-      <path d="M20 40h18" stroke={teal} strokeWidth="4" />
+      <path d="M20 40h18" stroke={teal} strokeWidth="2" />
       <text x="45" y="45">Male NCL0248</text>
-      <path d="M164 40h18" stroke={orange} strokeWidth="3" />
+      <path d="M164 40h18" stroke={orange} strokeWidth="2" />
       <text x="189" y="45">Female rats’ traces</text>
       <g stroke="#dfd8cd" strokeDasharray="2 4">
         {[20, 100, 180, 260, 340].map(x => <path key={x} d={`M${x} 55v101`} />)}
       </g>
       <g fill="none" strokeLinejoin="round" strokeLinecap="round">
-        <polyline points={stationary} stroke={teal} strokeWidth="5" />
+        <polyline points={stationary} stroke={teal} strokeWidth="2.1" />
         {segments.map(({ points, dx, dy }, i) => {
           const start = [0.09, 0.38, 0.63][Math.min(i, 2)]
           const align = ease(progress, start, start + 0.18)
-          return <polyline key={i} points={points} stroke={orange} strokeWidth="2.5"
+          return <polyline key={i} points={points} stroke={orange} strokeWidth="1.1"
             opacity={ease(progress, start - 0.09, start)}
             transform={`translate(${dx * align} ${dy * align})`} />
         })}
@@ -661,14 +661,14 @@ function Resistance({ progress }: { progress: number }) {
       fontFamily="DM Sans, sans-serif" fontSize="14" fill="#21172a">
       <text x="20" y="22" fontWeight="650">Heating · Sheet resistance (Ω/□, log scale)</text>
       <g fontSize="13" fontWeight="600">
-        <path d="M20 40h14" stroke={teal} strokeWidth="4" />
+        <path d="M20 40h14" stroke={teal} strokeWidth="2" />
         <text x="40" y="45">4d · Transferred</text>
-        <path d="M159 40h14" stroke={orange} strokeWidth="3" />
+        <path d="M159 40h14" stroke={orange} strokeWidth="2" />
         <text x="179" y="45">S17a · As-grown, 10 cycles</text>
       </g>
       <path d="M20 61H340M20 103H340M20 145H340" stroke="#dfd8cd" strokeDasharray="2 4" />
       {filmLines.map((points, i) => (
-        <polyline key={i} points={points} fill="none" stroke={i ? orange : teal} strokeWidth={i ? 2 : 4.5}
+        <polyline key={i} points={points} fill="none" stroke={i ? orange : teal} strokeWidth={i ? 1.1 : 2.1}
           strokeLinejoin="round" strokeLinecap="round" />
       ))}
       <path d={`M${row.x} 56V152`} stroke="#21172a" />
@@ -718,11 +718,11 @@ function Durability({ progress }: { progress: number }) {
               return (
                 <g key={j}>
                   <g transform={`translate(${j ? 188 : 20} 14)`}>
-                    <path d="M0 0h14" stroke={color} strokeWidth="3" />
+                    <path d="M0 0h14" stroke={color} strokeWidth="2" />
                     <text x="20" y="4" fontSize="13">{labels[j]}</text>
                   </g>
                   <g transform={`translate(0 ${27 - j * rise * align})`}>
-                    <polyline points={points} stroke={color} strokeWidth={j ? 2 : 2.5 + 2.5 * align}
+                    <polyline points={points} stroke={color} strokeWidth={j ? 1.1 : 1.25 + 0.85 * align}
                       fill="none" strokeLinejoin="round" strokeLinecap="round" />
                     {showFirst && <circle cx="20" cy={firstY[j]} r="3" fill={color} />}
                   </g>
@@ -751,7 +751,7 @@ function Switching({ progress }: { progress: number }) {
       fontFamily="DM Sans, sans-serif" fontSize="14" fill="#21172a">
       <text x="20" y="22" fontWeight="650">Fig. 4c · Light transmission at 633 nm</text>
       <text x="340" y="22" textAnchor="end" fill={muted} fontSize="13">32.80 s</text>
-      <polyline points={points} fill="none" stroke="#a09995" strokeWidth="1.8" strokeLinejoin="round" />
+      <polyline points={points} fill="none" stroke="#a09995" strokeWidth="1.15" strokeLinejoin="round" />
       {cycles.map((cycle, i) => {
         const x = 58 + 122 * i
         const reveal = i === 0 ? 1 : ease(progress, 0.04 + (i - 1) * 0.14, 0.17 + (i - 1) * 0.14)
@@ -760,8 +760,8 @@ function Switching({ progress }: { progress: number }) {
           <g key={i}>
             <text x={x} y="97" textAnchor="middle" fontWeight="600">Cycle {i + 1}</text>
             <g opacity={reveal}>
-              <polyline points={cycle.points.slice(0, index + 1).join(' ')} stroke={teal} strokeWidth="4" fill="none" />
-              <circle cx={cx} cy={cy} r="3.5" fill={orange} />
+              <polyline points={cycle.points.slice(0, index + 1).join(' ')} stroke={teal} strokeWidth="2.0" fill="none" />
+              <circle cx={cx} cy={cy} r="2.6" fill={orange} />
               <g fontFamily="IBM Plex Mono, monospace" textAnchor="middle">
                 {i > 0 && <text x={x - 61} y="97" fill="#cb3916">{i === 1 ? '−0.12' : '+0.06'}</text>}
                 <text x={x} y="119">{cycle.values[0].toFixed(5)}%</text>
@@ -862,8 +862,8 @@ function Poplar({ progress }: { progress: number }) {
             <text x="342" textAnchor="end" fill={teal} fontWeight="650"
               opacity={ease(progress, start + 0.17, start + 0.23)}>{matches} / {count}</text>
             <g strokeLinecap="round" transform="translate(22 21) scale(1 -1)">
-              <path d={dots[0]} stroke={teal} strokeWidth={3 + 1.6 * align} />
-              <path d={dots[1]} stroke={orange} strokeWidth="2.4"
+              <path d={dots[0]} stroke={teal} strokeWidth={2.2 + 0.9 * align} />
+              <path d={dots[1]} stroke={orange} strokeWidth="1.7"
                 transform={`translate(0 ${-18 * (1 - align) - rise * align})`} />
             </g>
           </g>
@@ -933,21 +933,21 @@ function CurveComparison({ data, progress }: { data: NonNullable<typeof curveChe
       aria-label={`${title}. ${labels.join(' and ')}. ${plots.map(p => p.caption).join('. ')}. ${operation}. ${result}. ${detail}.`}
       fontFamily="DM Sans, sans-serif" fontSize="14" fill="#21172a">
       <text x="20" y="22" fontWeight="650" fontSize="15">{title}</text>
-      <path d="M20 41h16" stroke={orange} strokeWidth="3" />
+      <path d="M20 41h16" stroke={orange} strokeWidth="2" />
       <text x="42" y="46" fontWeight="600">{labels[0]}</text>
-      <path d="M158 41h16" stroke={teal} strokeWidth="4" />
+      <path d="M158 41h16" stroke={teal} strokeWidth="2" />
       <text x="180" y="46" fontWeight="600">{labels[1]}</text>
       {plots.map(({ lines, caption, shiftX = 0, scaleX = 1, scaleY = 1, rise = 0, release }, i) => (
         <g key={caption} transform={`translate(${20 + i * 172} 139)`}>
           <path d={`M0 -82V0H${width}`} stroke="#d4cdbc" fill="none" />
           <path d={`M0 -41H${width}`} stroke="#dfd8cd" strokeDasharray="2 4" />
           <g fill="none" strokeLinejoin="round" strokeLinecap="round" transform="scale(1 -1)">
-            <polyline points={lines[1]} stroke={teal} strokeWidth={2.6 + 2 * align} />
-            <polyline points={lines[0]} stroke={orange} strokeWidth="1.9"
+            <polyline points={lines[1]} stroke={teal} strokeWidth={1.25 + 0.85 * align} />
+            <polyline points={lines[0]} stroke={orange} strokeWidth="1.05"
               transform={`translate(${shiftX * align} ${rise * align}) scale(${1 + (scaleX - 1) * align} ${1 + (scaleY - 1) * align})`} />
             {release && <g opacity={scan}>
-              <path d={release} stroke={teal} strokeWidth="6" />
-              <path d={release} stroke="#fffcf4" strokeWidth="2.7" />
+              <path d={release} stroke={teal} strokeWidth="3.2" />
+              <path d={release} stroke="#fffcf4" strokeWidth="1.3" />
             </g>}
           </g>
           {scan > 0 && scan < 1 && <path d={`M${width * scan} -84v87`} stroke="#21172a" />}
