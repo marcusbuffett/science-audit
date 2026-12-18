@@ -1386,3 +1386,110 @@ def test_v32_process_candidate_records_hp_metadata_and_rejects_roi_box(tmp_path:
         assert reason == "ok"
     finally:
         mp.undo()
+
+
+# ---------------------------------------------------------------------------
+# V3.3: sparse-channel same-field split, corner-label inliers, --min-citations
+# ---------------------------------------------------------------------------
+
+
+def _sparse_kwargs(**over):
+    kw = dict(
+        same_figure=True, rotation=0.2, det=1.0, matrix=_identity_h(1.5, -1.0),
+        box_a=(40, 40, 160, 140), box_b=(220, 42, 160, 140), mirror=False,
+    )
+    kw.update(over)
+    return kw
+
+
+def _sparse_merge(dapi: np.ndarray, seed: int = 5) -> np.ndarray:
+    """DAPI panel plus ~1% sparse bright red/green dots."""
+    merge = dapi.copy()
+    rng = np.random.default_rng(seed)
+    h, w = merge.shape[:2]
+    for _ in range(4):
+        cx, cy = int(rng.integers(10, w - 10)), int(rng.integers(10, h - 10))
+        cv2.circle(merge, (cx, cy), 4, (0, 200, 220), -1)
+    return merge
+
+
+def test_v33_sparse_channel_dapi_vs_sparse_merge_rejected():
+    dapi = _make_fluorescence_panel(("B",), seed=31)
+    merge = _sparse_merge(dapi)
+    assert scs.detect_sparse_channel_subset_merge(dapi, merge, **_sparse_kwargs()) == (
+        True, "sparse_channel_subset_merge")
+    assert scs.detect_sparse_channel_subset_merge(
+        dapi, merge, **_sparse_kwargs(allow_same_row_fluorescence=True)) == (False, "ok")
+
+
+def test_v33_sparse_channel_red_dapi_vs_green_dapi_rejected():
+    red = _make_fluorescence_panel(("R", "B"), seed=32)
+    green = _make_fluorescence_panel(("G", "B"), seed=32)
+    assert scs.detect_sparse_channel_subset_merge(
+        red, green, **_sparse_kwargs(matrix=_identity_h(3.0, 2.0))
+    ) == (True, "sparse_channel_subset_merge")
+
+
+def test_v33_sparse_channel_exact_copy_survives():
+    a = _make_fluorescence_panel(("G", "B"), seed=33)
+    assert scs.detect_sparse_channel_subset_merge(a, a.copy(), **_sparse_kwargs()) == (False, "ok")
+
+
+def test_v33_sparse_channel_shifted_or_rotated_duplicate_survives():
+    dapi = _make_fluorescence_panel(("B",), seed=34)
+    merge = _sparse_merge(dapi)
+    assert scs.detect_sparse_channel_subset_merge(
+        dapi, merge, **_sparse_kwargs(matrix=_identity_h(35.0, 0.0))) == (False, "ok")
+    assert scs.detect_sparse_channel_subset_merge(
+        dapi, merge, **_sparse_kwargs(rotation=90.0)) == (False, "ok")
+    # different figure never rejected
+    assert scs.detect_sparse_channel_subset_merge(
+        dapi, merge, **_sparse_kwargs(same_figure=False)) == (False, "ok")
+
+
+def _label_panel(tissue_seed: int, w=240, h=200) -> np.ndarray:
+    rng = np.random.default_rng(tissue_seed)
+    img = cv2.GaussianBlur(rng.integers(60, 200, (h, w, 3), dtype=np.uint8), (0, 0), 2.0)
+    img[: int(0.22 * h), : int(0.45 * w)] = 255
+    cv2.putText(img, "WT/KO", (6, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 2)
+    cv2.putText(img, "Cre+/-", (6, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+    return img
+
+
+def test_v33_corner_label_only_inliers_rejected_and_real_overlap_survives():
+    a, b = _label_panel(1), _label_panel(2)
+    assert scs.detect_corner_label_inliers_only(a, b, _identity_h()) == (
+        True, "corner_label_inliers_only")
+    # identical tissue + label: inliers spread everywhere -> survives
+    assert scs.detect_corner_label_inliers_only(a, a.copy(), _identity_h()) == (False, "ok")
+
+
+def test_v33_min_citations_cli_and_sql():
+    assert scs.parse_args([]).min_citations == 0
+    assert scs.parse_args(["--min-citations", "50"]).min_citations == 50
+    captured: list[tuple[str, tuple]] = []
+
+    class _Cur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params):
+            captured.append((sql, params))
+
+        def fetchall(self):
+            return []
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+    scs.query_candidates(_Conn(), journal="all")
+    scs.query_candidates(_Conn(), journal="all", min_citations=50, max_fetch=77)
+    assert "COALESCE(p.citations, g.citations, 0) >= %s" not in captured[0][0]
+    sql, params = captured[1]
+    assert "COALESCE(p.citations, g.citations, 0) >= %s" in sql
+    assert params[-2:] == (50, 77)
+    assert sql.count("%s") == len(params)

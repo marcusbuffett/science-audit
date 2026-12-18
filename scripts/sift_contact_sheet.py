@@ -631,6 +631,7 @@ def query_candidates(
     include_methods: bool = False,
     mode: str = "high_yield",
     skip_corrected: bool = False,
+    min_citations: int = 0,
 ) -> list[dict[str, Any]]:
     """Query untouched batch_v3/sift_overlap hits from Postgres (max 1 hit per paper)."""
     journal_clause = ""
@@ -656,6 +657,11 @@ def query_candidates(
 
     if skip_corrected:
         journal_clause += "\n              AND NOT COALESCE(p.has_correction, false)"
+
+    cite_params: list[Any] = []
+    if min_citations > 0:
+        journal_clause += "\n              AND COALESCE(p.citations, g.citations, 0) >= %s"
+        cite_params.append(int(min_citations))
 
     if mode == "high_yield":
         rot_or_mirror_sql = """(
@@ -746,7 +752,7 @@ def query_candidates(
         LIMIT %s
     """
     with conn.cursor() as cur:
-        cur.execute(sql, (min_score, min_inliers, *extra_params, max_fetch))
+        cur.execute(sql, (min_score, min_inliers, *extra_params, *cite_params, max_fetch))
         return list(cur.fetchall())
 
 
@@ -1194,6 +1200,164 @@ def _compute_shift_frac(
         return None
 
 
+# ---------------------------------------------------------------------------
+# V3.3: sparse-channel same-field split filter, corner-label inlier guard
+# ---------------------------------------------------------------------------
+
+SPARSE_CHANNEL_PRESENT_P995 = 25.0
+SPARSE_CHANNEL_ABSENT_P995 = 10.0
+
+
+def _channel_excess_p995(crop: np.ndarray) -> tuple[float, float, float]:
+    """p99.5 of per-pixel channel excess (R-0.5B, G-0.5B, B-0.5max(R,G)).
+
+    Catches a sparse (>=0.5% coverage) extra channel that mean/fraction tests miss.
+    """
+    b = crop[:, :, 0].astype(np.float32)
+    g = crop[:, :, 1].astype(np.float32)
+    r = crop[:, :, 2].astype(np.float32)
+    return (
+        float(np.percentile(r - 0.5 * b, 99.5)),
+        float(np.percentile(g - 0.5 * b, 99.5)),
+        float(np.percentile(b - 0.5 * np.maximum(r, g), 99.5)),
+    )
+
+
+def _origin_translation_and_scale(matrix: Any | None) -> tuple[float, float, float] | None:
+    """(dx, dy, scale) of crop-B origin in crop-A coordinates from homography B->A."""
+    if matrix is None:
+        return None
+    try:
+        H = np.asarray(matrix, dtype=np.float64)
+        if H.shape != (3, 3) or not np.all(np.isfinite(H)) or abs(H[2, 2]) < 1e-9:
+            return None
+        H = H / H[2, 2]
+        det = float(H[0, 0] * H[1, 1] - H[0, 1] * H[1, 0])
+        if det <= 0.0:
+            return None
+        return float(H[0, 2]), float(H[1, 2]), math.sqrt(det)
+    except Exception:
+        return None
+
+
+def detect_sparse_channel_subset_merge(
+    crop_a: np.ndarray,
+    crop_b: np.ndarray,
+    *,
+    same_figure: bool,
+    rotation: float,
+    det: float,
+    matrix: Any | None,
+    box_a: tuple[int, int, int, int] | None = None,
+    box_b: tuple[int, int, int, int] | None = None,
+    mirror: bool = False,
+    allow_same_row_fluorescence: bool = False,
+) -> tuple[bool, str]:
+    """Reject frame-for-frame same-field fluorescence channel splits (DAPI vs sparse Merge, etc.).
+
+    Fires only for same-figure, same-row/column, same-size, dark-background crops whose
+    homography is ~identity (origin shift <= 6 px, |angle| < 1.5 deg, scale 0.96-1.04) AND
+    where a colour channel is present (excess p99.5 >= 25) in one crop but absent (<= 10)
+    in the other. A true exact copy has identical channel statistics, so it survives.
+    """
+    if allow_same_row_fluorescence or not same_figure or mirror or det <= 0.0:
+        return False, "ok"
+    if abs(rotation) >= 1.5:
+        return False, "ok"
+    geo = _origin_translation_and_scale(matrix)
+    if geo is None:
+        return False, "ok"
+    dx, dy, scale = geo
+    if abs(dx) > 6.0 or abs(dy) > 6.0 or not (0.96 <= scale <= 1.04):
+        return False, "ok"
+
+    ah, aw = crop_a.shape[:2]
+    bh, bw = crop_b.shape[:2]
+    if not (0.92 <= aw / float(max(1, bw)) <= 1.08 and 0.92 <= ah / float(max(1, bh)) <= 1.08):
+        return False, "ok"
+    if box_a is not None and box_b is not None:
+        ax, ay, baw, bah = box_a
+        bx, by, bbw, bbh = box_b
+        same_row = abs(ay - by) <= 0.15 * max(bah, bbh)
+        same_col = abs(ax - bx) <= 0.15 * max(baw, bbw)
+        if not (same_row or same_col):
+            return False, "ok"
+
+    for crop in (crop_a, crop_b):
+        if float(np.median(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY))) >= 55.0:
+            return False, "ok"
+
+    ex_a = _channel_excess_p995(crop_a)
+    ex_b = _channel_excess_p995(crop_b)
+    for va, vb in zip(ex_a, ex_b):
+        if (va >= SPARSE_CHANNEL_PRESENT_P995 and vb <= SPARSE_CHANNEL_ABSENT_P995) or (
+            vb >= SPARSE_CHANNEL_PRESENT_P995 and va <= SPARSE_CHANNEL_ABSENT_P995
+        ):
+            return True, "sparse_channel_subset_merge"
+    return False, "ok"
+
+
+CORNER_STRIP_V = 0.22
+CORNER_STRIP_H = 0.45
+CORNER_INLIER_FRAC = 0.85
+CORNER_MIN_INLIERS = 10
+CORNER_REST_ZNCC_MAX = 0.25
+
+
+def _corner_masks(h: int, w: int) -> dict[str, np.ndarray]:
+    ys, xs = np.mgrid[0:h, 0:w]
+    top, bottom = ys < CORNER_STRIP_V * h, ys >= (1.0 - CORNER_STRIP_V) * h
+    left, right = xs < CORNER_STRIP_H * w, xs >= (1.0 - CORNER_STRIP_H) * w
+    return {"tl": top & left, "tr": top & right, "bl": bottom & left, "br": bottom & right}
+
+
+def _sift_inlier_points_in_a(
+    crop_a: np.ndarray, crop_b: np.ndarray, matrix: Any, *, reproj_px: float = 4.0
+) -> np.ndarray:
+    """SIFT ratio-test matches that agree with homography B->A; returns Nx2 points in A."""
+    empty = np.zeros((0, 2), dtype=np.float32)
+    try:
+        H = np.asarray(matrix, dtype=np.float64)
+        if H.shape != (3, 3) or not np.all(np.isfinite(H)):
+            return empty
+        sift = cv2.SIFT_create(nfeatures=1500, contrastThreshold=0.025)
+        kp_a, des_a = sift.detectAndCompute(cv2.cvtColor(crop_a, cv2.COLOR_BGR2GRAY), None)
+        kp_b, des_b = sift.detectAndCompute(cv2.cvtColor(crop_b, cv2.COLOR_BGR2GRAY), None)
+        if des_a is None or des_b is None or len(kp_a) < 8 or len(kp_b) < 8:
+            return empty
+        matches = cv2.BFMatcher().knnMatch(des_b, des_a, k=2)
+        good = [p[0] for p in matches if len(p) == 2 and p[0].distance < 0.78 * p[1].distance]
+        if not good:
+            return empty
+        pts_b = np.float32([kp_b[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+        pts_a = np.float32([kp_a[m.trainIdx].pt for m in good])
+        proj = cv2.perspectiveTransform(pts_b, H).reshape(-1, 2)
+        err = np.linalg.norm(proj - pts_a, axis=1)
+        return pts_a[err < reproj_px]
+    except Exception:
+        return empty
+
+
+def detect_corner_label_inliers_only(
+    crop_a: np.ndarray, crop_b: np.ndarray, matrix: Any
+) -> tuple[bool, str]:
+    """Reject pairs whose SIFT inliers sit (>=85%) in one corner strip (genotype/text label)
+    while the high-pass ZNCC outside that strip is < 0.25."""
+    pts = _sift_inlier_points_in_a(crop_a, crop_b, matrix)
+    if len(pts) < CORNER_MIN_INLIERS:
+        return False, "ok"
+    ah, aw = crop_a.shape[:2]
+    xi = np.clip(pts[:, 0].astype(int), 0, aw - 1)
+    yi = np.clip(pts[:, 1].astype(int), 0, ah - 1)
+    for mask in _corner_masks(ah, aw).values():
+        if float(mask[yi, xi].mean()) < CORNER_INLIER_FRAC:
+            continue
+        hp, _ = compute_highpass_zncc_with_null(crop_a, crop_b, matrix, exclude_mask=mask)
+        if math.isfinite(hp) and hp < CORNER_REST_ZNCC_MAX:
+            return True, "corner_label_inliers_only"
+    return False, "ok"
+
+
 def detect_channel_subset_merge(
     crop_a: np.ndarray,
     crop_b: np.ndarray,
@@ -1558,7 +1722,10 @@ def _highpass(gray: np.ndarray) -> np.ndarray:
 
 
 def compute_highpass_zncc_with_null(
-    crop_a: np.ndarray, crop_b: np.ndarray, H: Any
+    crop_a: np.ndarray,
+    crop_b: np.ndarray,
+    H: Any,
+    exclude_mask: np.ndarray | None = None,
 ) -> tuple[float, float]:
     """(hp_zncc, shift_null_max): border-trimmed high-pass ZNCC in the aligned overlap,
     and the max high-pass ZNCC over a deterministic ring of shifted decoy offsets.
@@ -1589,6 +1756,9 @@ def compute_highpass_zncc_with_null(
     valid[:, :tx] = False
     valid[:, aw - tx :] = False
     valid &= ~_text_scalebar_mask(crop_a)
+    if exclude_mask is not None:
+        # dilate past the high-pass kernel so label edges don't leak into the scored region
+        valid &= ~(cv2.dilate(exclude_mask.astype(np.uint8), np.ones((k, k), np.uint8)) > 0)
     if int(valid.sum()) < 400:
         return nan, nan
     hpa, hpb = _highpass(ga), _highpass(warped)
@@ -2094,6 +2264,21 @@ def process_candidate(
     if is_chan_fp:
         return None, chan_reason
 
+    is_sparse_fp, sparse_reason = detect_sparse_channel_subset_merge(
+        crop_a,
+        crop_b,
+        same_figure=pair["same_figure"],
+        rotation=pair["rotation"],
+        det=pair["det"],
+        matrix=pair.get("matrix"),
+        box_a=pair["box_a"],
+        box_b=pair["box_b"],
+        mirror=bool(pair["mirror"]),
+        allow_same_row_fluorescence=allow_same_row_fluorescence,
+    )
+    if is_sparse_fp:
+        return None, sparse_reason
+
     aligned_zncc, overlap_frac = compute_aligned_zncc(crop_a, crop_b, pair["matrix"])
     if aligned_zncc < min_zncc:
         return None, "low_aligned_zncc"
@@ -2127,6 +2312,10 @@ def process_candidate(
     )
     if is_roi_fp:
         return None, roi_reason
+
+    is_corner_fp, corner_reason = detect_corner_label_inliers_only(crop_a, crop_b, pair["matrix"])
+    if is_corner_fp:
+        return None, corner_reason
 
     hp_zncc, null_max = compute_highpass_zncc_with_null(crop_a, crop_b, pair["matrix"])
     is_null_fp, null_reason = detect_dark_bg_null_fail(crop_a, crop_b, hp_zncc, null_max)
@@ -2262,6 +2451,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip papers already flagged papers.has_correction (default: off)",
     )
+    parser.add_argument(
+        "--min-citations",
+        type=int,
+        default=0,
+        help="Only hits whose paper has >= N citations (default: 0)",
+    )
     parser.add_argument("--min-inliers", type=int, default=25, help="Minimum SIFT inliers (default: 25)")
     parser.add_argument("--min-score", type=float, default=0.70, help="Minimum scanner_hits.score (default: 0.70)")
     parser.add_argument("--min-zncc", type=float, default=0.45, help="Minimum post-alignment ZNCC (default: 0.45)")
@@ -2297,6 +2492,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             include_methods=include_methods,
             mode=mode,
             skip_corrected=bool(getattr(args, "skip_corrected", False)),
+            min_citations=int(getattr(args, "min_citations", 0) or 0),
         )
 
     prefilter_rejected: Counter[str] = Counter()
