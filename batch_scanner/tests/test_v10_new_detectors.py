@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -614,3 +615,24 @@ def test_non_adjacent_column_mean_random_sheet_is_quiet_and_fast(tmp_path):
     hits = scan_only(tmp_path, {"S": _tbl([f"C{i}" for i in range(60)], *cols)})
     assert not by_rule(hits, NAM)
     assert time.time() - t0 < 20
+
+
+@pytest.mark.parametrize("headers", [("AV", "Avrg", "ctrs_overall"), ("16th percentile", "84th percentile", "Overall")])
+def test_summary_headers_av_avrg_overall_skipped(tmp_path, headers):
+    rows = _midpoint_rows(np.random.default_rng(30), headers=headers)
+    assert not by_rule(scan_only(tmp_path, {"S": rows}), MID)
+    rng = np.random.default_rng(31)
+    cols = _nam_cols(rng, 12, 6)
+    target = np.mean([cols[i] for i in (0, 2, 4)], axis=0)
+    for h in ("AV", "Avrg", "ctrs_overall"):
+        rows = _tbl([f"R{i}" for i in range(6)] + [h], *cols, target)
+        assert not by_rule(scan_only(tmp_path, {"S": rows}), NAM)
+
+
+def test_midpoint_pvalue_underflow_columns_skipped(tmp_path):
+    rng = np.random.default_rng(32)
+    rows = [["Cond A", "Cond B", "Cond C"]]
+    for _ in range(10):
+        a, c = 10.0 ** rng.uniform(-112, -62, 2)
+        rows.append([float(a), float(math.sqrt(a * c)), float(c)])
+    assert not by_rule(scan_only(tmp_path, {"S": rows}), MID)

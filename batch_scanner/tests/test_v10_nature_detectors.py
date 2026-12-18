@@ -207,3 +207,74 @@ def test_digit_alphabet_vertically_stacked_narrow_over_wide_subtables(tmp_path):
     assert len(hits) == 1
     assert hits[0]["restricted_alphabet"] == "0-5"
     assert hits[0]["binomial_p"] < 1e-8 and hits[0]["fisher_p"] < 1e-7
+
+
+# ---------------------------------------------------------------------------
+# Track 4H precision guards (WM-575 / WM-579 live FPs)
+# ---------------------------------------------------------------------------
+
+
+def _third_cols(rng, kind, n=24, w=3):
+    cols = []
+    for _ in range(w):
+        if kind == "sum3":
+            cols.append([round(int(rng.integers(3, 120)) / 3, 4) for _ in range(n)])
+        else:  # counts / 0.3 s, rounded to 2 dp
+            cols.append([round(int(rng.integers(5, 400)) / 0.3, 2) for _ in range(n)])
+    return cols
+
+
+@pytest.mark.parametrize("kind", ["sum3", "counts_per_0p3"])
+def test_digit_alphabet_rejects_repeating_thirds(tmp_path, kind):
+    rng = np.random.default_rng(188227)
+    cols = uniform_cols(rng, 30, 3) + _third_cols(rng, kind)
+    assert not by_rule(scan_only(tmp_path, {"Fig": table(cols)}, f"{kind}.xlsx"), DA)
+
+
+def test_digit_alphabet_rejects_coarse_two_decimal_clustering(tmp_path):
+    rng = np.random.default_rng(190729)
+    cols = [[round(float(rng.uniform(1.0, 1.99)), 2) for _ in range(30)] for _ in range(3)]
+    for _ in range(3):
+        cols.append([float(f"1.{rng.integers(0, 6)}{rng.integers(0, 6)}") for _ in range(24)])
+    assert not by_rule(scan_only(tmp_path, {"Fig": table(cols)}, "coarse.xlsx"), DA)
+
+
+def test_digit_alphabet_9813_replica_still_detected(tmp_path):
+    """Cholesterol Reps 2-3: 7-9 decimals, no zeros, ~91% of digits in {1,4,5,6,8,9}."""
+    rng = np.random.default_rng(9813)
+
+    def sus_val():
+        dp = int(rng.integers(7, 10))
+        pool = [4, 5, 6, 8, 9] if rng.random() < 0.91 else [0, 2, 3, 7]
+        d = [int(rng.choice(pool)) for _ in range(dp)]
+        return float(f"{int(rng.integers(80, 99))}." + "".join(map(str, d)))
+
+    ctl = [[round(float(rng.uniform(80, 99)), 8) for _ in range(30)] for _ in range(3)]
+    sus = [[sus_val() for _ in range(30)] for _ in range(2)]
+    labels = ["Chol Rep 1", "Chol Rep 2", "Chol Rep 3", "Chol Rep 4", "Chol Rep 5"]
+    hits = by_rule(scan_only(tmp_path, {"Fig": table(ctl + sus, labels)}, "r9813.xlsx"), DA)
+    assert len(hits) == 1 and [c[0] for c in hits[0]["suspect_columns"]] == [4, 5]
+
+
+def test_low_rank_rejects_mixed_row_scale(tmp_path):
+    """One 1e4-scale count row above 0.25-0.92 metric rows must not hide full-rank noise."""
+    rng = np.random.default_rng(188552)
+    rows = [[f"Rep {j + 1}" for j in range(4)]]
+    rows.append([float(v) for v in (825.0, 29944.0, 12011.0, 5230.0)])
+    for _ in range(10):
+        rows.append([round(float(v), 4) for v in rng.uniform(0.25, 0.92, 4)])
+    # make the huge row dominate the raw residual and the raw ratio collapse
+    rows += [[float(v) * 1.0 for v in rng.uniform(0.25, 0.92, 4)] for _ in range(2)]
+    rows[1] = [float(v) * 1e6 for v in (0.0825, 0.1944, 0.1511, 0.123)]
+    assert not by_rule(scan_only(tmp_path, {"Fig": rows}, "mixed_rows.xlsx"), LR)
+
+
+def test_low_rank_wide_row_amplitude_still_detected(tmp_path):
+    rng = np.random.default_rng(9792)
+    n, w = 17, 8
+    mean = rng.uniform(1.0, 5.0, n)
+    a = np.geomspace(0.05, 5.0, n) * rng.choice([-1, 1], n)
+    b = rng.normal(0, 1.0, w)
+    X = mean[:, None] + np.outer(a, b)
+    rows = [[f"Rep {j + 1}" for j in range(w)]] + [[float(v) for v in r] for r in X]
+    assert by_rule(scan_only(tmp_path, {"Fig": rows}, "wide_amp.xlsx"), LR)

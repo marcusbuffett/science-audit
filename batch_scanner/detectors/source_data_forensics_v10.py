@@ -66,6 +66,7 @@ PERCENT_DENOMINATORS = (3, 6, 8, 12)
 HEADER = re.compile(
     r"(?:^|[^a-z0-9])(?:mean|means|basemean|average|avg|ave|sd|s\.d\.?|sem|s\.e\.m\.?|stdev|std|st\.?\s*dev|"
     r"median|total|sum|normali[sz]ed|norm|fold|log2?foldchange|padj|p_?val(?:_?adj)?|pct\.?\d*|"
+    r"av|avrg|overall|percentiles?|16th|84th|"
     r"baseline|background|bg|nobg|offset|wavelength|"
     r"time|temp|temperature|mass|m/z|2\s*-?\s*theta|2θ|ppm|bin|bins|coordinates?|position|"
     r"pixels?|age|years?|conc|conc\.|concentration|dose|molar|log\w*|date|days?|hours?|hr|"
@@ -107,7 +108,11 @@ def is_low_denom_grid(values, tol=1e-4, share=0.8):
 
 
 RATIO_DENOMINATORS = (1, 2, 3, 4, 5, 6, 8, 10, 100)
-SUMMARY_COLUMN = re.compile(r"mean|avg|average|total|sum|summary|median|pool", re.IGNORECASE)
+SUMMARY_COLUMN = re.compile(
+    r"mean|avg|average|total|sum|summary|median|pool"
+    r"|(?:^|[^a-z])(?:av|avrg|ave|overall|percentiles?|16th|84th)(?=$|[^a-z])",
+    re.IGNORECASE,
+)
 # Symmetric interval / error-bar triads: limma logFC + CI.L/CI.R, lower/upper, min/max/mid, Q1/Q3, +/-.
 SYMMETRIC_BOUNDS = re.compile(
     r"±|\+/-|(?:^|[^a-z0-9])(?:ci[._\s-]?[lr]|ci|log2?fc|lfc|lower|upper|lwr|upr|lcl|ucl|min|max|mid|q[13])(?=$|[^a-z0-9])",
@@ -1216,6 +1221,18 @@ def _constant_pair_sum(B, constants=(1.0, 2.0, 100.0), tol=1e-6, share=0.9):
     return False
 
 
+def _is_underflow_or_wide_range(B, max_span=1e6, tiny=1e-10):
+    """p-value / FDR style columns: near-zero medians or > 6 orders of magnitude of dynamic range."""
+    for j in range(B.shape[1]):
+        a = np.abs(B[:, j])
+        if np.median(a) < tiny:
+            return True
+        pos = a[a > 0]
+        if len(pos) and pos.max() / pos.min() > max_span:
+            return True
+    return False
+
+
 def _is_smooth_curve(col, max_rel_d2=0.1):
     d1 = np.diff(col)
     if len(d1) < 3 or not (np.all(d1 > 0) or np.all(d1 < 0)):
@@ -1254,6 +1271,8 @@ def midpoint_blocks(sheet, emit):
                 if is_low_denom_grid(B.ravel()) or any(is_axis(B[:, j]) for j in range(w)):
                     continue
                 if _constant_pair_sum(B):
+                    continue
+                if _is_underflow_or_wide_range(B):
                     continue
                 smooth = all(_is_smooth_curve(B[:, j]) for j in range(w))
                 dec = decimals_array(B)
@@ -2078,6 +2097,15 @@ def _lowrank_block(sheet, cols, headers, emit):
         s1, s2 = float(S[0]), float(S[1]) if len(S) > 1 else 0.0
         if not (s1 > 1e-9 and s1 > 1e-8 * np.linalg.norm(B) and s2 / s1 < _LR_MAX_RATIO):
             continue
+        # Row-normalised residuals stay exactly rank 1 for a[i] * b[j] but expose independent
+        # structure hidden beneath one dominant-scale row (mixed count / metric tables).
+        row_norm = np.linalg.norm(R, axis=1)
+        act = row_norm > 1e-9 * scale
+        if act.sum() < _LR_MIN_ROWS:
+            continue
+        Sn = np.linalg.svd(R[act] / row_norm[act, None], compute_uv=False)
+        if len(Sn) > 1 and Sn[1] / Sn[0] >= _LR_MAX_RATIO:
+            continue
         a, b = U[:, 0], Vt[0] * s1
         bmax = float(np.max(np.abs(b)))
         if bmax <= 0:
@@ -2184,6 +2212,18 @@ def _near_small_rational(x, max_den=20, tol=1e-7):
     return float(hit.mean())
 
 
+def _repeating_third_share(x, dp):
+    """Share of cells whose fraction is k/3 or k/6 to their printed precision (sum/3, counts/0.3 ...) or k/30."""
+    x = np.abs(np.asarray(x, float))
+    frac = x - np.floor(x)
+    tol = np.where(dp >= 2, 0.5 * 10.0 ** -np.minimum(dp, 12).astype(float) + 1e-9, 1e-5)
+    hit = np.zeros(len(x), bool)
+    for d in (3, 6):
+        hit |= np.abs(frac - np.rint(frac * d) / d) <= tol
+    hit |= np.abs(frac - np.rint(frac * 30) / 30) <= 1e-5
+    return float(hit.mean())
+
+
 @dataclass(eq=False)
 class _DigitColumn:
     index: int
@@ -2237,6 +2277,9 @@ def _digit_contrast(sus, ctl):
     sx = np.concatenate([c.values for c in sus])
     if np.unique(sx).size < 0.6 * len(sx) or _near_small_rational(sx) >= 0.5 or is_low_denom_grid(sx):
         return None
+    sdp = np.concatenate([c.dp for c in sus])
+    if _repeating_third_share(sx, sdp) >= 0.5:
+        return None
     nc = int(cc.sum())
     if nc < 20:
         return None
@@ -2244,7 +2287,6 @@ def _digit_contrast(sus, ctl):
     if kc / nc > 0.75:
         return None
     p_fisher = float(fisher_exact([[k, ns - k], [kc, nc - kc]])[1])
-    sdp = np.concatenate([c.dp for c in sus])
     cdp = np.concatenate([c.dp for c in ctl])
     s_low, c_hi = float(np.mean(sdp <= 2)), float(np.mean(cdp >= 3))
     s_rows = [[int((sdp <= 2).sum()), int((sdp > 2).sum())], [int((cdp <= 2).sum()), int((cdp >= 3).sum())]]
@@ -2256,6 +2298,7 @@ def _digit_contrast(sus, ctl):
         and _uniform_like(cc)
         and p_null < 1e-8
         and p_fisher < 1e-7
+        and float(np.mean(sdp >= 3)) >= 0.5  # coarse 2-dp values cluster biologically in their leading digit
     ):
         mode = "restricted_alphabet_vs_uniform_sibling"
     elif c_hi >= 0.85 and s_low >= 0.60 and p_null < 1e-5 and k / ns >= 0.85:
