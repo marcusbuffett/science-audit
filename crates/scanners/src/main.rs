@@ -349,6 +349,11 @@ fn scan(
                             emit(&mut out, a, "stats", f)?
                         }
                     }
+                    if enabled(modules, Module::Reagent) {
+                        for (_, f) in reagent::self_pair_findings(&items) {
+                            emit(&mut out, a, "reagent", f)?
+                        }
+                    }
                     if enabled(modules, Module::Reagent) && gencode.is_some() {
                         owners.extend(std::iter::repeat_n(a, items.len()));
                         claims.extend(items)

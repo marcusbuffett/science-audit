@@ -2035,7 +2035,26 @@ _LR_MODEL_HDR = re.compile(
     r"covariance|correlation|weights?|loadings?|pc\d+)(?=$|[^a-z0-9])",
     re.IGNORECASE,
 )
+# WM-589: confidence-interval / ratio / limit columns are derived, not replicates.
+_LR_EXCLUDE_HDR = re.compile(
+    _LR_MODEL_HDR.pattern
+    + r"|confidence|(?:lower|upper)[\s_-]*(?:limit|bound|ci)|(?:^|[^a-z0-9])(?:lcl|ucl|ci[\s_.-]?(?:low\w*|high\w*|up\w*|[lr])|ci)(?=$|[^a-z0-9])"
+    r"|95\s*%\s*ci|(?:^|[^a-z0-9])ratios?(?=$|[^a-z0-9])|\d+\s*:\s*\d+",
+    re.IGNORECASE,
+)
 _LR_MIN_ROWS, _LR_MIN_COLS, _LR_MIN_CELLS = 6, 4, 24
+_LR_ID_ROW_NORM = 1000.0  # a row this many times the median row norm is an ID / timestamp, not a measurement
+_LR_META_WORDS = {"info", "information", "metadata", "meta", "readme", "summary", "notes", "note", "params", "parameters", "settings"}
+_LR_META_FILLER = {"sense", "ro", "hidden", "instrument", "sheet", "run", "file"}
+
+
+def _is_metadata_sheet(name):
+    """Instrument / hidden metadata sheets (senseInfo, ro_HiddenInfo, readme ...), never 'Figure 1' / 'Fig3a'."""
+    spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", str(name))
+    words = [w for w in re.split(r"[^A-Za-z]+", spaced.lower()) if w]
+    return bool(words) and any(w in _LR_META_WORDS for w in words) and all(
+        w in _LR_META_WORDS or w in _LR_META_FILLER for w in words
+    )
 _LR_MAX_RATIO = 1e-5
 
 
@@ -2088,6 +2107,18 @@ def _lowrank_block(sheet, cols, headers, emit):
         if r - l < _LR_MIN_ROWS:
             continue
         B = block[l:r]
+        norms = np.linalg.norm(B, axis=1)
+        id_rows = norms > _LR_ID_ROW_NORM * max(float(np.median(norms)), 1e-300)
+        if id_rows.any():
+            # An unstripped recording ID / timestamp row dominates the SVD. Trim it off the
+            # block edge and judge the genuine measurements alone; interior ID rows reject.
+            keep = np.flatnonzero(~id_rows)
+            if len(keep) == 0 or not np.array_equal(keep, np.arange(keep[0], keep[-1] + 1)):
+                continue
+            l, r = l + int(keep[0]), l + int(keep[-1]) + 1
+            B = block[l:r]
+            if r - l < _LR_MIN_ROWS:
+                continue
         n, w = B.shape
         if B.size < _LR_MIN_CELLS:
             continue
@@ -2176,9 +2207,9 @@ def low_rank_replicate_matrix(sheet, emit):
     V = sheet.values
     if V.shape[0] < _LR_MIN_ROWS or V.shape[1] < _LR_MIN_COLS:
         return
-    if _LR_MODEL_HDR.search(_sheet_context(sheet)):
+    if _LR_MODEL_HDR.search(_sheet_context(sheet)) or _is_metadata_sheet(sheet.name):
         return
-    cand = _column_candidates(sheet, _LR_MODEL_HDR)
+    cand = _column_candidates(sheet, _LR_EXCLUDE_HDR)
     for group in _consecutive_groups(sorted(cand)):
         L = len(group)
         if L < _LR_MIN_COLS:
@@ -2251,6 +2282,10 @@ def _repeating_third_share(x, dp):
     for d in (3, 6):
         hit |= np.abs(frac - np.rint(frac * d) / d) <= tol
     hit |= np.abs(frac - np.rint(frac * 30) / 30) <= 1e-5
+    # WM-589: k/60, k/300, k/3000 ... leave 3x or 6x terminating at <= 3 dp while x itself does not.
+    long_tail = np.abs(np.round(x, 3) - x) > 1e-6
+    for m in (3, 6):
+        hit |= long_tail & (np.abs(np.round(m * x, 3) - m * x) <= 1e-6)
     return float(hit.mean())
 
 
@@ -2482,6 +2517,22 @@ def _on_quantized_grid(x, tol=1e-6, share=0.8):
     return bool(on.mean() >= share)
 
 
+def _common_denominator_share(x, dp, max_q=500, pair_q=100):
+    """Largest share of values sitting on k/q (to their printed precision) for one q <= max_q,
+    or for the best two denominators q <= pair_q (>= 6 values). Shifted copies a/q, (a+m*q)/q share
+    one repeating tail by construction, so such grids carry no evidence of reuse (WM-589)."""
+    x = np.abs(np.asarray(x, float))
+    tol = 0.5 * 10.0 ** -np.minimum(np.asarray(dp), 12).astype(float) + 1e-9
+    q = np.arange(2, max_q + 1, dtype=float)[:, None]
+    hits = np.abs(x[None, :] * q - np.rint(x[None, :] * q)) <= tol[None, :] * q
+    best = float(hits.sum(axis=1).max()) / len(x)
+    if len(x) >= 6:
+        small = hits[: pair_q - 1]
+        union = (small[:, None, :] | small[None, :, :]).sum(axis=2)
+        best = max(best, float(union.max()) / len(x))
+    return best
+
+
 def _shifted_pairs(x, dp):
     """Greedy disjoint pairs differing by an exact multiple of 0.1 with long shared trailing digits."""
     n = len(x)
@@ -2544,6 +2595,8 @@ def within_column_shifted_tails(sheet, emit):
                 if max(suffixes.values()) >= 0.6 * len(nz):
                     continue
             if _repeating_third_share(x, dp) >= 0.35:
+                continue
+            if _common_denominator_share(x, dp) >= 0.8:
                 continue
             if _uniform_step_ramp(x, share=0.6):
                 continue

@@ -85,6 +85,10 @@ pub struct Claim {
     pub kind: Kind,
     pub label: String,
     pub words: Vec<String>,
+    /// Set for a primer pair whose "forward" and "reverse" oligos are identical
+    /// (`"identical"`) or exact reverse complements (`"reverse_complement"`).
+    #[serde(default)]
+    pub self_pair: Option<String>,
 }
 fn rc(s: &str) -> String {
     s.bytes()
@@ -94,6 +98,55 @@ fn rc(s: &str) -> String {
             b'T' => 'A',
             b'G' => 'C',
             _ => 'G',
+        })
+        .collect()
+}
+static NOT_PRIMER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)si[- ]?rna|sh[- ]?rna|mi[- ]?rna|sg[- ]?rna|\bg[- ]?rna|crispr|guide|probe|duplex|oligo|anneal|adapt|linker|hairpin|antisense|\bsense\b|target(?:ing)?\s+sequence|taqman|molecular beacon|blocking").unwrap()
+});
+static PRIMER_CTX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)primer|forward|reverse|\bfwd\b|\brev\b|q?rt-?pcr|qpcr").unwrap()
+});
+
+/// A PCR primer pair cannot amplify when both oligos are the same strand, or
+/// when one is the exact reverse complement of the other (a primer dimer, not
+/// a pair flanking a template). Duplexes (siRNA, probes, annealed oligos) are
+/// excluded by context, as are palindromic and low-complexity oligos.
+fn self_pair(row: &str, fwd: &str, rev: &str) -> Option<String> {
+    let distinct = |s: &str| s.bytes().collect::<BTreeSet<_>>().len();
+    if !(17..=40).contains(&fwd.len())
+        || !(17..=40).contains(&rev.len())
+        || distinct(fwd) < 3
+        || distinct(rev) < 3
+        || fwd == rc(fwd)
+        || NOT_PRIMER.is_match(row)
+    {
+        return None;
+    }
+    if fwd == rev {
+        Some("identical".into())
+    } else if fwd == rc(rev) && PRIMER_CTX.is_match(row) {
+        Some("reverse_complement".into())
+    } else {
+        None
+    }
+}
+pub fn self_pair_findings(claims: &[Claim]) -> Vec<(usize, Finding)> {
+    claims
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let relation = c.self_pair.as_ref()?;
+            (c.kind == Kind::PrimerPair && c.words.len() == 2).then(|| {
+                (
+                    i,
+                    Finding::new(
+                        "identical_fwd_rev_primer",
+                        Tier::High,
+                        json!({"label":c.label,"forward":c.words[0],"reverse":c.words[1],"relation":relation,"claim_index":i}),
+                    ),
+                )
+            })
         })
         .collect()
 }
@@ -147,6 +200,7 @@ fn group(s: &str, table: bool) -> Option<Claim> {
     }
     let normalize = |m: regex::Match| m.as_str().to_ascii_uppercase().replace('U', "T");
     let mut seq = normalize(first);
+    let mut self_rel = None;
     let (kind, words) = if duplex {
         if seq.len() > 40 {
             seq = stem(&seq)?
@@ -177,7 +231,9 @@ fn group(s: &str, table: bool) -> Option<Claim> {
         {
             return None;
         }
-        (Kind::PrimerPair, vec![seq, normalize(second)])
+        let rev = normalize(second);
+        self_rel = self_pair(s, &seq, &rev);
+        (Kind::PrimerPair, vec![seq, rev])
     };
     let label = if control {
         "control".into()
@@ -242,7 +298,12 @@ fn group(s: &str, table: bool) -> Option<Claim> {
             });
         names.last()?
     };
-    Some(Claim { kind, label, words })
+    Some(Claim {
+        kind,
+        label,
+        words,
+        self_pair: self_rel,
+    })
 }
 pub fn extract(article: &Article) -> Vec<Claim> {
     let mut claims = vec![];
@@ -541,6 +602,26 @@ mod tests {
         let drp = claims(&format!("siRNA hDrp1 {A}"));
         assert_eq!(drp.len(), 1);
         assert_eq!(drp[0].label, "DNM1L");
+    }
+
+    #[test]
+    fn identical_fwd_rev_primer() {
+        let hit = |s: &str| self_pair_findings(&claims(s)).len();
+        // identical forward/reverse
+        assert_eq!(hit(&format!("ALPHA primer {A} {A}")), 1);
+        // exact reverse complement in an explicit primer row
+        assert_eq!(hit(&format!("ALPHA forward {A} reverse {}", rc(A))), 1);
+        // reverse complement without primer context, and duplex/probe rows: no flag
+        assert_eq!(hit(&format!("ALPHA {A} {}", rc(A))), 0);
+        assert_eq!(hit(&format!("ALPHA siRNA primer {A} {}", rc(A))), 0);
+        assert_eq!(hit(&format!("ALPHA probe forward {A} {}", rc(A))), 0);
+        assert_eq!(hit(&format!("ALPHA sense antisense forward {A} {A}")), 0);
+        // ordinary distinct pair, palindromic and low-complexity oligos
+        assert_eq!(hit(&format!("ALPHA primer {A} {B}")), 0);
+        let pal = "GAATTCGAATTCGAATTC";
+        assert_eq!(hit(&format!("ALPHA primer {pal} {pal}")), 0);
+        let low = "ACACACACACACACACAC";
+        assert_eq!(hit(&format!("ALPHA primer {low} {low}")), 0);
     }
 
     #[test]

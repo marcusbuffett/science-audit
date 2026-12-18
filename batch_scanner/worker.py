@@ -507,7 +507,7 @@ def scan(root):
         hits = [
             h
             for h in rust(root, fast=True)
-            if h["rule"] in ("duplicate_reagent_sequence", "wrong_gene_primers", "wrong_gene_knockdown")
+            if h["rule"] in ("duplicate_reagent_sequence", "wrong_gene_primers", "wrong_gene_knockdown", "identical_fwd_rev_primer")
         ]
     else:
         hits = [] if rescan else rust(root, fast=fast)

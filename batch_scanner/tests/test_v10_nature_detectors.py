@@ -354,3 +354,80 @@ def test_within_column_shifted_tails_constant_blank_suffix_rejected(tmp_path):
     # Same pair structure as #9814 but every value carries the .xxx667 tail of a "- 0.333667" blank.
     vals = [round(v - 0.333667, 6) for v in (95.03, 46.03, 62.37, 52.37, 71.18, 18.46)]
     assert not by_rule(scan_only(tmp_path, {"Fig": _col_rows(vals)}), WC)
+
+
+# ---------------------------------------------------------------------------
+# Track 4L (WM-588 / WM-589) precision guards
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("q", [12, 24, 37, 60, 360])
+def test_within_column_shifted_tails_rational_grid_rejected(tmp_path, q):
+    # k/q and (k + m*q)/q share one repeating tail, so shifted pairs are arithmetic, not reuse.
+    ks = [5, 5 + 2 * q, 7, 7 + 3 * q, 11, 13, 13 + q, 19]
+    vals = [round(k / q, 6) for k in ks]
+    assert not by_rule(scan_only(tmp_path, {"Fig": _col_rows(vals)}, f"grid{q}.xlsx"), WC)
+
+
+def test_within_column_shifted_tails_real_decimals_survive_denominator_guard():
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    for vals in (MEANS, SDS):
+        dp = np.array([v10._tail_digits(v)[1] for v in vals])
+        assert v10._common_denominator_share(np.array(vals), dp) < 0.8
+    x = np.array([k / 37 for k in (3, 40, 5, 42, 9, 11)])
+    assert v10._common_denominator_share(np.round(x, 6), np.full(6, 6)) == 1.0
+
+
+@pytest.mark.parametrize("den", [300, 3000, 60, 600])
+def test_digit_alphabet_rejects_scaled_repeating_thirds(tmp_path, den):
+    rng = np.random.default_rng(den)
+    cols = uniform_cols(rng, 30, 3)
+    for _ in range(3):
+        cols.append([float(rng.integers(100, 9000)) / den * (1 + (den == 300) * 99) for _ in range(24)])
+    assert not by_rule(scan_only(tmp_path, {"Fig": table(cols)}, f"third{den}.xlsx"), DA)
+
+
+def test_repeating_third_share_scaled_helper():
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    x = np.array([100 / 3, 200 / 3, 1 / 6, 5 / 6, 1 / 300, 7 / 3000])
+    assert v10._repeating_third_share(x, np.full(6, 12)) == 1.0
+    rng = np.random.default_rng(1)
+    r = np.round(rng.uniform(1, 90, 200), 8)
+    assert v10._repeating_third_share(r, np.full(200, 8)) < 0.1
+
+
+@pytest.mark.parametrize("name", ["senseInfo", "ro_HiddenInfo", "metadata", "README", "Parameters"])
+def test_low_rank_skips_metadata_sheets(tmp_path, name):
+    rows, _ = lowrank_rows()
+    assert not by_rule(scan_only(tmp_path, {name: rows}, f"{name}.xlsx"), LR)
+
+
+@pytest.mark.parametrize("name", ["Figure 1", "Fig3a", "Source Data Fig. 2"])
+def test_low_rank_keeps_real_data_sheets(tmp_path, name):
+    rows, _ = lowrank_rows()
+    assert by_rule(scan_only(tmp_path, {name: rows}, "keep.xlsx"), LR)
+
+
+@pytest.mark.parametrize("header", ["Lower limit", "Upper limit", "95% CI", "Ratio", "9:1", "Confidence", "LCL", "ci_high"])
+def test_low_rank_skips_ci_ratio_columns(tmp_path, header):
+    rows, _ = lowrank_rows(header=header)
+    assert not by_rule(scan_only(tmp_path, {"Fig": rows}, "ci.xlsx"), LR)
+
+
+def test_low_rank_recording_id_row_cannot_create_rank1(tmp_path):
+    rng = np.random.default_rng(23529007)
+    w = 6
+    rows = [[f"Rep {j + 1}" for j in range(w)]]
+    rows.append([23529007.0 + 3.0 * j for j in range(w)])  # unstripped recording IDs
+    rows += [[round(float(v), 4) for v in rng.uniform(0.1, 10, w)] for _ in range(12)]
+    assert not by_rule(scan_only(tmp_path, {"Fig": rows}, "idrow.xlsx"), LR)
+
+
+def test_low_rank_recording_id_row_does_not_mask_real_rank1(tmp_path):
+    rows, X = lowrank_rows(w=8, header="Rep")
+    rows = [r[1:] for r in rows]
+    rows.insert(1, [23529007.0 + j for j in range(8)])
+    hits = by_rule(scan_only(tmp_path, {"Fig": rows}, "idmask.xlsx"), LR)
+    assert hits and hits[0]["n_rows"] == 17
