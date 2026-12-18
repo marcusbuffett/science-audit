@@ -222,20 +222,109 @@ def test_dapi_same_row_exact_grid_split_guard():
     assert v12.detect_dapi_channel_mismatch(fig, caption="") == []
 
 
-def test_dapi_different_row_channel_removed_reuse_still_detected():
-    """Channel-removed reuse across different rows (not a same-row split) is flagged."""
+def test_dapi_only_vs_merge_different_row_rejected():
+    """Pure DAPI-only vs Merge is a same-specimen channel split, even across rows (WM-V12-576)."""
     dapi = _make_dapi_nuclei_plane(seed=135)
     zeros = np.zeros_like(dapi)
     green = _make_fluorescence_marker_plane(seed=136)
 
     panel_merge = cv.merge([dapi, green, zeros])
-    panel_removed = cv.merge([dapi, zeros, zeros])
-    fig = _pack_panels_vertical([panel_merge, panel_removed])
+    panel_dapi = cv.merge([dapi, zeros, zeros])
+    fig = _pack_panels_vertical([panel_merge, panel_dapi])
+
+    assert v12.detect_dapi_channel_mismatch(fig, caption="Control vs Treated") == []
+
+
+def test_dapi_red_vs_green_multiplex_split_rejected():
+    """Red+DAPI vs Green+DAPI of the same nuclei is a two-marker multiplex split."""
+    dapi = _make_dapi_nuclei_plane(seed=137)
+    zeros = np.zeros_like(dapi)
+    red_panel = cv.merge([dapi, zeros, _make_fluorescence_marker_plane(138)])
+    green_panel = cv.merge([dapi, _make_fluorescence_marker_plane(139), zeros])
+    fig = _pack_panels_vertical([red_panel, green_panel])
+
+    assert v12.detect_dapi_channel_mismatch(fig, caption="Control vs Treated") == []
+
+
+def test_dapi_nested_overlapping_boxes_rejected():
+    """A compound panel and its own subpanel (nested boxes) must never pair."""
+    dapi = _make_dapi_nuclei_plane(seed=140, h=240, w=240)
+    zeros = np.zeros_like(dapi)
+    compound = cv.merge([dapi, _make_fluorescence_marker_plane(144), zeros])
+    fig = _pack_panels_side_by_side([compound], gutter=24)
+    boxes = [(24, 24, 240, 240), (24, 24, 160, 160)]
+
+    assert v12.detect_dapi_channel_mismatch(fig, panel_boxes=boxes) == []
+
+
+def _green_dapi_panel(dapi_seed: int, green_seed: int) -> np.ndarray:
+    dapi = _make_dapi_nuclei_plane(seed=dapi_seed)
+    return cv.merge(
+        [dapi, _make_fluorescence_marker_plane(green_seed), np.zeros_like(dapi)]
+    )
+
+
+def test_dapi_green_plus_dapi_pair_detected_with_different_stains():
+    """Positive control: shared DAPI, both Green-dominant, unrelated green stains."""
+    shared = _make_dapi_nuclei_plane(seed=160)
+    zeros = np.zeros_like(shared)
+    panel_a = cv.merge([shared, _make_fluorescence_marker_plane(161), zeros])
+    panel_b = cv.merge([shared, _make_fluorescence_marker_plane(162), zeros])
+    fig = _pack_panels_side_by_side([panel_a, panel_b])
 
     hits = v12.detect_dapi_channel_mismatch(fig, caption="Control vs Treated")
     assert len(hits) == 1
-    assert hits[0]["evidence_json"]["subtype"] == "channel_divergent_reuse"
-    assert hits[0]["evidence_json"]["non_dapi_zncc"] < 0.25
+    ev = hits[0]["evidence_json"]
+    assert ev["subtype"] == "channel_divergent_reuse"
+    assert ev["dapi_hp_zncc"] > 0.8
+    assert ev["green_zncc"] < 0.15
+
+
+def test_dapi_red_plus_dapi_pair_detected_with_different_stains():
+    """Positive control: shared DAPI, both Red-dominant, unrelated red stains."""
+    shared = _make_dapi_nuclei_plane(seed=165)
+    zeros = np.zeros_like(shared)
+    panel_a = cv.merge([shared, zeros, _make_fluorescence_marker_plane(166)])
+    panel_b = cv.merge([shared, zeros, _make_fluorescence_marker_plane(167)])
+    fig = _pack_panels_side_by_side([panel_a, panel_b])
+
+    assert len(v12.detect_dapi_channel_mismatch(fig, caption="A vs B")) == 1
+
+
+def _channel_split_grid(rows: int) -> tuple[np.ndarray, list[tuple[int, int, int, int]]]:
+    """rows x 3 grid: col 0 and col 2 share DAPI per row (different green); col 1 unrelated."""
+    gutter, size = 24, 240
+    canvas = np.full(
+        (rows * (size + gutter) + gutter, 3 * (size + gutter) + gutter, 3), 255, np.uint8
+    )
+    boxes = []
+    for r in range(rows):
+        shared = _make_dapi_nuclei_plane(seed=1000 + r)
+        zeros = np.zeros_like(shared)
+        panels = [
+            cv.merge([shared, _make_fluorescence_marker_plane(2000 + 10 * r), zeros]),
+            _green_dapi_panel(3000 + r, 3100 + r),
+            cv.merge([shared, _make_fluorescence_marker_plane(2001 + 10 * r), zeros]),
+        ]
+        for c, panel in enumerate(panels):
+            x = gutter + c * (size + gutter)
+            y = gutter + r * (size + gutter)
+            canvas[y : y + size, x : x + size] = panel
+            boxes.append((x, y, size, size))
+    return canvas, boxes
+
+
+def test_dapi_systematic_three_row_channel_grid_rejected():
+    """Col 0 <-> col 2 blue match on 3 rows is a multi-channel layout, not reuse."""
+    fig, boxes = _channel_split_grid(3)
+    assert v12.detect_dapi_channel_mismatch(fig, panel_boxes=boxes) == []
+
+
+def test_dapi_two_row_channel_grid_not_suppressed():
+    """Axis suppression needs >= 3 rows; two matching rows still report."""
+    fig, boxes = _channel_split_grid(2)
+    hits = v12.detect_dapi_channel_mismatch(fig, panel_boxes=boxes)
+    assert len(hits) == 2
 
 
 def test_dapi_unrelated_panels_no_hit():
@@ -379,16 +468,12 @@ def test_mirror_vertical_overlap_detected():
 
 
 def test_anisotropic_affine_stretch_detected():
-    """Anisotropic stretch (1.26x horizontal vs 1.04x vertical) is detected."""
+    """True anisotropic stretch (1.5x horizontal vs 1.0x vertical) is detected."""
     big = _make_textured_microscopy(seed=403, h=300, w=300)
     panel_a = big[30:270, 30:270].copy()
-    # Apply anisotropic affine stretch (sx=1.26, sy=1.04) and crop 240x240
-    stretched = cv.resize(
-        panel_a,
-        (int(round(240 * 1.26)), int(round(240 * 1.04))),
-        interpolation=cv.INTER_CUBIC,
-    )
-    panel_b = stretched[4:244, 25:265].copy()
+    # Apply anisotropic affine stretch (sx=1.5, sy=1.0) and crop 240x240
+    stretched = cv.resize(panel_a, (360, 240), interpolation=cv.INTER_CUBIC)
+    panel_b = stretched[:, 60:300].copy()
     fig = _pack_panels_side_by_side([panel_a, panel_b])
 
     hits = v12.detect_mirror_affine_overlap(fig)
@@ -396,8 +481,67 @@ def test_anisotropic_affine_stretch_detected():
     ev = hits[0]["evidence_json"]
     assert ev["transform_type"] == "anisotropic_affine"
     assert ev["det"] > 0
-    assert ev["anisotropy"] >= 1.08
+    assert ev["anisotropy"] >= 1.35
     assert ev["margin"] >= 0.25
+
+
+def test_mirror_self_symmetric_patch_rejected():
+    """Horizontally / vertically self-symmetric textured tiles match their own flip."""
+    half = _make_textured_microscopy(seed=410, h=240, w=120)
+    sym_h = np.concatenate([half, cv.flip(half, 1)], axis=1)
+    sym_v = np.concatenate([half.transpose(1, 0, 2), cv.flip(half.transpose(1, 0, 2), 0)], axis=0)
+    for panel in (sym_h, sym_v):
+        # A vs flip(A) is trivially "found" for a self-symmetric tile.
+        fig = _pack_panels_side_by_side([panel, cv.flip(panel, 1)])
+        assert v12.detect_mirror_affine_overlap(fig) == []
+
+
+def test_mirror_tiny_patch_rejected():
+    """Panels under 100 px (text glyphs) are not considered."""
+    a = _make_textured_microscopy(seed=412, h=88, w=88)
+    fig = _pack_panels_side_by_side([a, cv.flip(a, 1)])
+    assert v12.detect_mirror_affine_overlap(fig) == []
+
+
+def test_mirror_flat_bilevel_vector_graphic_rejected():
+    """Bilevel line-art tiles are not photographic texture."""
+    rng = np.random.default_rng(413)
+    art = np.full((240, 240, 3), 255, np.uint8)
+    for _ in range(60):
+        p1 = (int(rng.integers(10, 230)), int(rng.integers(10, 230)))
+        p2 = (int(rng.integers(10, 230)), int(rng.integers(10, 230)))
+        cv.line(art, p1, p2, (0, 0, 0), 2)
+        cv.circle(art, p1, int(rng.integers(3, 12)), (0, 0, 200), -1)
+    fig = _pack_panels_side_by_side([art, cv.flip(art, 1)])
+    assert v12.detect_mirror_affine_overlap(fig) == []
+
+
+def test_mirror_graphical_abstract_filename_skipped():
+    """A genuine mirror pair is skipped for graphical-abstract filenames."""
+    panel_a = _make_textured_microscopy(seed=401, h=240, w=240)
+    fig = _pack_panels_side_by_side([panel_a, cv.flip(panel_a, 1)])
+    assert len(v12.detect_mirror_affine_overlap(fig, figure_name="figs/x.jpg")) == 1
+    for name in ("ga1.jpg", "GA2.png", "dir/graphical_abstract.jpg", "graphical-abstract.png"):
+        assert v12.detect_mirror_affine_overlap(fig, figure_name=name) == []
+
+
+def test_zoom_in_inset_near_isotropic_not_flagged():
+    """A mild (anisotropy ~1.16) zoom-in inset is not an anisotropic-affine duplicate."""
+    big = _make_textured_microscopy(seed=414, h=300, w=300)
+    panel_a = big[30:270, 30:270].copy()
+    stretched = cv.resize(panel_a, (int(round(240 * 1.16)), 240), interpolation=cv.INTER_CUBIC)
+    panel_b = stretched[:, 19:259].copy()
+    fig = _pack_panels_side_by_side([panel_a, panel_b])
+    assert v12.detect_mirror_affine_overlap(fig) == []
+
+
+def test_mirror_isotropic_mirror_detected_at_unit_scale():
+    """A 1.0x mirror (det < 0, anisotropy 1.0) of asymmetric texture still fires."""
+    panel_a = _make_textured_microscopy(seed=415, h=120, w=120)
+    fig = _pack_panels_side_by_side([panel_a, cv.flip(panel_a, 1)])
+    hits = v12.detect_mirror_affine_overlap(fig)
+    assert len(hits) == 1
+    assert hits[0]["evidence_json"]["det"] < 0
 
 
 def test_hic_symmetric_diagonal_transpose_excluded():

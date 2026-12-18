@@ -394,37 +394,98 @@ def _homography_linear_sv(mat: np.ndarray) -> tuple[float, float, float]:
 # ---------------------------------------------------------------------------
 
 
-def _same_row_channel_split(
-    box_a: tuple[int, int, int, int],
-    box_b: tuple[int, int, int, int],
-    crop_a: np.ndarray,
-    crop_b: np.ndarray,
-    mat: np.ndarray,
+MIN_NON_DAPI_ENERGY = 18.0
+CHANNEL_DOMINANCE_RATIO = 2.5
+GRID_AXIS_MIN_LINES = 3
+
+
+def _intersection_area(
+    a: tuple[int, int, int, int], b: tuple[int, int, int, int]
+) -> int:
+    """Pixel overlap of two ``(x, y, w, h)`` boxes (0 when disjoint)."""
+    w = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+    h = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+    return max(0, w) * max(0, h)
+
+
+def _non_dapi_energy(crop: np.ndarray, mask: np.ndarray) -> tuple[float, float]:
+    """Return (red, green) energy: mean of the top 5% of ``R/G - 0.5*B`` (0-255)."""
+    valid = mask > 0
+    if not valid.any():
+        return 0.0, 0.0
+    b = crop[:, :, 0].astype(np.float32)
+    out = []
+    for idx in (2, 1):
+        ex = np.clip(crop[:, :, idx].astype(np.float32) - 0.5 * b, 0, None)[valid]
+        k = max(1, int(round(0.05 * ex.size)))
+        out.append(float(np.partition(ex, ex.size - k)[ex.size - k :].mean()))
+    return out[0], out[1]
+
+
+def _same_marker_channels(
+    energy_a: tuple[float, float], energy_b: tuple[float, float]
 ) -> bool:
-    """Return True if (a, b) is a benign same-row exact-grid DAPI / merge split."""
-    xa, ya, wa, ha = box_a
-    xb, yb, wb, hb = box_b
-    if abs(ya - yb) > 0.08 * max(ha, hb):
-        return False
-    if abs(wa - wb) > max(3, 0.04 * max(wa, wb)):
-        return False
-    if abs(ha - hb) > max(3, 0.04 * max(ha, hb)):
-        return False
+    """True when both panels carry non-DAPI signal in the same dominant channel.
 
-    # Check near-identity transform (same field, unshifted).
-    corners = np.float32([[[0, 0], [wb, 0], [0, hb], [wb, hb]]])
-    warped = cv.perspectiveTransform(corners, mat)
-    shift = np.abs(warped - corners)
-    if float(shift.max()) > 4.0:
+    Rejects DAPI-only vs Merge splits and Red+DAPI vs Green+DAPI multiplex splits.
+    """
+    for r, g in (energy_a, energy_b):
+        if max(r, g) < MIN_NON_DAPI_ENERGY:
+            return False
+    ra, ga = energy_a
+    rb, gb = energy_b
+    k = CHANNEL_DOMINANCE_RATIO
+    if (ra > k * ga and gb > k * rb) or (ga > k * ra and rb > k * gb):
         return False
+    return True
 
-    # Benign DAPI-only vs Merge split: one panel has negligible non-DAPI signal
-    # (pure blue channel), while the other has strong non-DAPI fluorescence.
-    non_dapi_std_a = max(float(crop_a[:, :, 1].std()), float(crop_a[:, :, 2].std()))
-    non_dapi_std_b = max(float(crop_b[:, :, 1].std()), float(crop_b[:, :, 2].std()))
-    one_is_pure_dapi = min(non_dapi_std_a, non_dapi_std_b) < 5.0
-    other_has_marker = max(non_dapi_std_a, non_dapi_std_b) >= 8.0
-    return one_is_pure_dapi and other_has_marker
+
+def _grid_index(values: list[int], tol: float) -> list[int]:
+    """Cluster 1-D positions into consecutive grid indices (gap > tol starts a new one)."""
+    order = sorted(range(len(values)), key=lambda i: values[i])
+    out = [0] * len(values)
+    idx = 0
+    for n, i in enumerate(order):
+        if n and values[i] - values[order[n - 1]] > tol:
+            idx += 1
+        out[i] = idx
+    return out
+
+
+def _systematic_grid_pairs(
+    boxes: list[tuple[int, int, int, int]],
+    matches: list[tuple[int, int]],
+) -> set[tuple[int, int]]:
+    """Return panel-index pairs that belong to a systematic channel-split grid axis.
+
+    ``matches`` are pairs of indices into ``boxes`` with a blue-channel match.
+    A column pair matched on >= 3 distinct rows (or a row pair matched on >= 3
+    distinct columns) is a benign multi-channel figure layout.
+    """
+    if not matches:
+        return set()
+    tol_x = 0.5 * float(np.median([b[2] for b in boxes]))
+    tol_y = 0.5 * float(np.median([b[3] for b in boxes]))
+    col = _grid_index([b[0] for b in boxes], tol_x)
+    row = _grid_index([b[1] for b in boxes], tol_y)
+
+    by_cols: dict[tuple[int, int], set[int]] = {}
+    by_rows: dict[tuple[int, int], set[int]] = {}
+    for i, j in matches:
+        if row[i] == row[j] and col[i] != col[j]:
+            by_cols.setdefault(tuple(sorted((col[i], col[j]))), set()).add(row[i])
+        if col[i] == col[j] and row[i] != row[j]:
+            by_rows.setdefault(tuple(sorted((row[i], row[j]))), set()).add(col[i])
+
+    suppressed: set[tuple[int, int]] = set()
+    for i, j in matches:
+        if row[i] == row[j] and col[i] != col[j]:
+            if len(by_cols[tuple(sorted((col[i], col[j])))]) >= GRID_AXIS_MIN_LINES:
+                suppressed.add((i, j))
+        if col[i] == col[j] and row[i] != row[j]:
+            if len(by_rows[tuple(sorted((row[i], row[j])))]) >= GRID_AXIS_MIN_LINES:
+                suppressed.add((i, j))
+    return suppressed
 
 
 def detect_dapi_channel_mismatch(
@@ -464,22 +525,21 @@ def detect_dapi_channel_mismatch(
         if desc is None or len(kps) < 12:
             continue
         xy = np.asarray([k.pt for k in kps], dtype=np.float32)
-        prepared.append((box, crop, blue, mask, xy, desc))
+        prepared.append((box, crop, blue, mask, xy, desc, _non_dapi_energy(crop, mask)))
 
     if len(prepared) < 2:
         return []
 
     matcher = cv.BFMatcher(cv.NORM_L2)
-    hits: list[dict[str, Any]] = []
+    candidates: list[tuple[int, int, dict[str, Any]]] = []
+    blue_matches: list[tuple[int, int]] = []
 
-    for (box_a, crop_a, blue_a, mask_a, xy_a, desc_a), (
-        box_b,
-        crop_b,
-        blue_b,
-        mask_b,
-        xy_b,
-        desc_b,
-    ) in combinations(prepared, 2):
+    for (ia, (box_a, crop_a, blue_a, mask_a, xy_a, desc_a, energy_a)), (
+        ib,
+        (box_b, crop_b, blue_b, mask_b, xy_b, desc_b, energy_b),
+    ) in combinations(enumerate(prepared), 2):
+        if _intersection_area(box_a, box_b) > 0:
+            continue
         pairs = matcher.knnMatch(desc_b, desc_a, k=2)
         good = [m for m, n in pairs if m.distance < 0.75 * n.distance]
         if len(good) < 12:
@@ -501,9 +561,6 @@ def detect_dapi_channel_mismatch(
         if s_min < 0.4 or s_max > 2.5:
             continue
 
-        if _same_row_channel_split(box_a, box_b, crop_a, crop_b, mat):
-            continue
-
         ha, wa = blue_a.shape[:2]
         warped_b = cv.warpPerspective(blue_b, mat, (wa, ha))
         warped_mask_b = cv.warpPerspective(
@@ -522,6 +579,11 @@ def detect_dapi_channel_mismatch(
         dapi_null = _shifted_null_max(hp_a, hp_b, valid_u8)
         dapi_margin = dapi_zncc - dapi_null
         if dapi_margin < 0.25:
+            continue
+        blue_matches.append((ia, ib))
+
+        # Same-specimen channel splits (DAPI-only vs Merge, Red+DAPI vs Green+DAPI).
+        if not _same_marker_channels(energy_a, energy_b):
             continue
 
         # Evaluate Red & Green channels at the exact DAPI-aligned transform.
@@ -576,16 +638,21 @@ def detect_dapi_channel_mismatch(
             f"DAPI channel match ({subtype}): dapi_hp_zncc={dapi_zncc:.2f} "
             f"(margin={dapi_margin:.2f}), non_dapi_zncc={non_dapi_zncc:.2f}"
         )
-        hits.append(
-            _make_hit(
-                rule="dapi_channel_mismatch",
-                score=score,
-                summary=summary,
-                evidence=evidence,
+        candidates.append(
+            (
+                ia,
+                ib,
+                _make_hit(
+                    rule="dapi_channel_mismatch",
+                    score=score,
+                    summary=summary,
+                    evidence=evidence,
+                ),
             )
         )
 
-    return hits
+    systematic = _systematic_grid_pairs([p[0] for p in prepared], blue_matches)
+    return [hit for ia, ib, hit in candidates if (ia, ib) not in systematic]
 
 
 # ---------------------------------------------------------------------------
@@ -830,6 +897,32 @@ def _is_symmetric_matrix_panel(crop: np.ndarray) -> bool:
     return max(main_corr, anti_corr) >= 0.65
 
 
+GRAPHICAL_ABSTRACT_RX = re.compile(
+    r"(?:^|[/\\])(?:ga\d+|graphical[_-]?abstract)\b", re.IGNORECASE
+)
+MIRROR_MIN_PANEL_SIDE = 100
+MIRROR_MAX_SELF_SYMMETRY = 0.60
+MIRROR_MIN_SELF_SYM_MARGIN = 0.15
+MIRROR_MIN_ANISOTROPY = 1.35
+MIRROR_MAX_NULL = 0.15
+
+
+def _is_vector_or_low_entropy_panel(crop: np.ndarray) -> bool:
+    """Reject flat-colour / bilevel vector art and chart tiles (not photographic texture)."""
+    gray = cv.cvtColor(crop, cv.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    hist = np.bincount(gray.ravel(), minlength=256).astype(np.float64) / gray.size
+    if int((hist >= 2e-4).sum()) < 32:
+        return True
+    return float(np.sort(hist)[-3:].sum()) > 0.85
+
+
+def _self_symmetry(lum: np.ndarray, mask: np.ndarray, flip_code: int) -> float:
+    """High-pass ZNCC of a panel against its own flip (glyph/icon/tile symmetry)."""
+    hp = _highpass(lum)
+    m = ((mask > 0) & (cv.flip(mask, flip_code) > 0)).astype(np.uint8) * 255
+    return _zncc(hp, cv.flip(hp, flip_code), m)
+
+
 def detect_mirror_affine_overlap(
     image: str | Path | np.ndarray,
     *,
@@ -847,15 +940,19 @@ def detect_mirror_affine_overlap(
     """
     img, loaded_name = _load_image(image)
     fig_name = figure_name or loaded_name
+    if GRAPHICAL_ABSTRACT_RX.search(fig_name):
+        return []
     hic_caption = bool(caption and HIC_CAPTION_RX.search(caption))
-    panels = extract_panels(img, panel_boxes=panel_boxes)
+    panels = extract_panels(
+        img, panel_boxes=panel_boxes, min_side=MIRROR_MIN_PANEL_SIDE
+    )
 
     clahe = cv.createCLAHE(clipLimit=2.5, tileGridSize=(4, 4))
     sift = cv.SIFT_create(nfeatures=600)
 
     prepared = []
     for box, crop in panels:
-        if _is_text_or_flat_panel(crop):
+        if _is_text_or_flat_panel(crop) or _is_vector_or_low_entropy_panel(crop):
             continue
         lum = _lightness(crop)
         mask = _annotation_mask(crop)
@@ -943,7 +1040,9 @@ def detect_mirror_affine_overlap(
             anisotropy = s_max / max(s_min, 1e-6)
 
             is_mirror = mode in ("hflip", "vflip") and det_a < 0.0
-            is_anisotropic = mode == "none" and det_a > 0.0 and anisotropy >= 1.08
+            is_anisotropic = (
+                mode == "none" and det_a > 0.0 and anisotropy >= MIRROR_MIN_ANISOTROPY
+            )
             if not (is_mirror or is_anisotropic):
                 continue
 
@@ -975,6 +1074,27 @@ def detect_mirror_affine_overlap(
             min_margin = 0.30 if is_dark else 0.25
             if hp_zncc < min_zncc or margin < min_margin:
                 continue
+            if (
+                null_max >= MIRROR_MAX_NULL
+                or hp_zncc < 0.45
+                or hp_zncc < 4.0 * max(null_max, 0.03)
+            ):
+                continue
+
+            if is_mirror:
+                # Self-symmetric glyphs, icons and tiles trivially match their own flip.
+                # Both axes: RANSAC may compose a 180-degree rotation with the flip,
+                # so a left-right symmetric tile can present as a "vertical" mirror.
+                self_sym = max(
+                    _self_symmetry(lum, msk, code)
+                    for lum, msk in ((lum_a, mask_a), (lum_b, mask_b))
+                    for code in (0, 1)
+                )
+                if (
+                    self_sym > MIRROR_MAX_SELF_SYMMETRY
+                    or hp_zncc - self_sym < MIRROR_MIN_SELF_SYM_MARGIN
+                ):
+                    continue
 
             if is_mirror:
                 t_type = "mirror_horizontal" if mode == "hflip" else "mirror_vertical"
