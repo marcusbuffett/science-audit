@@ -296,7 +296,19 @@ fn group(s: &str, table: bool) -> Option<Claim> {
                         | "OE"
                 )
             });
-        names.last()?
+        match names.last() {
+            Some(name) => name,
+            None if self_rel.is_some() => {
+                let fallback = label
+                    .trim()
+                    .trim_end_matches(|c: char| ":;,-–'′’ ".contains(c));
+                if fallback.is_empty() {
+                    return None;
+                }
+                fallback.chars().take(60).collect()
+            }
+            None => return None,
+        }
     };
     Some(Claim {
         kind,
@@ -609,6 +621,17 @@ mod tests {
         let hit = |s: &str| self_pair_findings(&claims(s)).len();
         // identical forward/reverse
         assert_eq!(hit(&format!("ALPHA primer {A} {A}")), 1);
+        // non-GENCODE / circRNA / lowercase-prefixed label (e.g. PMC12397420 circCDKAL1)
+        let circ_article = Article {
+            tables: vec![vec![
+                vec!["circCDKAL1 (human)".into(), format!("Forward: {A}")],
+                vec![format!("Reverse: {A}")],
+            ]],
+            paragraphs: vec![],
+        };
+        let circ_hits = self_pair_findings(&extract(&circ_article));
+        assert_eq!(circ_hits.len(), 1);
+        assert!(circ_hits[0].1.evidence["label"].as_str().unwrap().contains("circCDKAL1"));
         // exact reverse complement in an explicit primer row
         assert_eq!(hit(&format!("ALPHA forward {A} reverse {}", rc(A))), 1);
         // reverse complement without primer context, and duplex/probe rows: no flag
