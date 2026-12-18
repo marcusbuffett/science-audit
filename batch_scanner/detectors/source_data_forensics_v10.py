@@ -2061,6 +2061,12 @@ def _lowrank_block(sheet, cols, headers, emit):
             continue
         if np.any(np.ptp(B, axis=0) <= 1e-12 * max(scale, 1.0)):
             continue
+        col_rms = np.sqrt(np.mean(B * B, axis=0))
+        col_std = np.std(B, axis=0)
+        if col_rms.min() <= 0 or col_rms.max() / col_rms.min() > 20.0:
+            continue
+        if col_std.min() <= 0 or col_std.max() / col_std.min() > 20.0:
+            continue
         if np.unique(np.round(B, 12), axis=1).shape[1] < w:
             continue
         rm = B.mean(axis=1)
@@ -2075,6 +2081,8 @@ def _lowrank_block(sheet, cols, headers, emit):
         a, b = U[:, 0], Vt[0] * s1
         bmax = float(np.max(np.abs(b)))
         if bmax <= 0:
+            continue
+        if int(np.sum(np.abs(b) >= 0.05 * bmax)) < 3:
             continue
         loadings = np.unique(np.round(b[np.abs(b) > 1e-6 * bmax] / bmax, 6))
         if loadings.size < 3:
@@ -2274,56 +2282,110 @@ def _digit_contrast(sus, ctl):
     )
 
 
+def _scan_digit_group(sheet, cols_list, lo, hi, emit):
+    """Search contiguous suspect column segments inside one subtable block."""
+    L = len(cols_list)
+    if L < 2:
+        return False
+    # Fast prefilter: a contiguous segment cannot reach >= 0.85 window fraction unless
+    # at least one column in the block reaches >= 0.80.
+    col_win_frac = [
+        _best_window(c.counts)[1] / int(c.counts.sum()) if int(c.counts.sum()) > 0 else 0.0
+        for c in cols_list
+    ]
+    if max(col_win_frac) < 0.80:
+        return False
+    best = None
+    for i in range(L):
+        for j in range(i + 1, L + 1):
+            if j - i == L:
+                continue
+            sus = cols_list[i:j]
+            if sum(c.cells for c in sus) < _DA_MIN_CELLS:
+                continue
+            raw_ctl = cols_list[:i] + cols_list[j:]
+            res = _digit_contrast(sus, raw_ctl)
+            ctl = raw_ctl
+            if res is None:
+                # Only exclude other obviously-restricted columns (>= 0.88) when multiple
+                # dose/condition blocks in the same table share the defect (e.g. #9786).
+                clean_ctl = [
+                    cols_list[k]
+                    for k in list(range(i)) + list(range(j, L))
+                    if col_win_frac[k] < 0.88
+                ]
+                if len(clean_ctl) < len(raw_ctl) and sum(int(c.counts.sum()) for c in clean_ctl) >= _DA_MIN_DIGITS:
+                    res = _digit_contrast(sus, clean_ctl)
+                    ctl = clean_ctl
+            if res and (best is None or res["fisher_p"] < best[0]["fisher_p"]):
+                best = res, sus, ctl
+    if best is None:
+        return False
+    res, sus, ctl = best
+    emit(
+        "digit_alphabet_precision_anomaly",
+        None,
+        a=[sheet.name, "block", cols_list[0].index, lo, hi, " | ".join(c.header for c in sus)],
+        score=0.97,
+        sheet=sheet.name,
+        mode=res["mode"],
+        suspect_columns=[[c.index, c.header] for c in sus],
+        control_columns=[[c.index, c.header] for c in ctl],
+        suspect_digit_counts=res["suspect_counts"],
+        control_digit_counts=res["control_counts"],
+        restricted_alphabet=f"{res['window'][0]}-{res['window'][1]}",
+        restricted_fraction=res["restricted_fraction"],
+        binomial_p=res["binomial_p"],
+        fisher_p=res["fisher_p"],
+        precision_summary=res["precision"],
+        n_cells=res["n_cells"],
+    )
+    return True
+
+
 def digit_alphabet_precision_anomaly(sheet, emit):
     """Replicate columns whose trailing digits are confined to a window their uniform siblings escape."""
     V = sheet.values
     if V.shape[1] < 2:
         return
     cand = _column_candidates(sheet, _DA_EXCLUDE_HDR)
-    cols = {}
-    for c, header in cand.items():
-        x = V[:, c][np.isfinite(V[:, c])]
-        if np.mean(np.abs(x - np.rint(x)) > 1e-9) < 0.70:
-            continue
-        cols[c] = _digit_column(c + 1, header, x)
-    for group in _consecutive_groups(sorted(cols)):
-        group = group[:48]
-        L = len(group)
-        if L < 2:
-            continue
-        best = None
-        for i in range(L):
-            for j in range(i + 1, L + 1):
-                sus = [cols[c] for c in group[i:j]]
-                if j - i == L or sum(c.cells for c in sus) < _DA_MIN_CELLS:
+    if len(cand) < 2:
+        return
+    cand_idx = sorted(cand)
+    # Segment vertically stacked subtables first (a narrow panel like Fig 2b above a wider panel
+    # like Fig 2c would otherwise fail all(axis=1) across the union of columns).
+    row_active = np.isfinite(V[:, cand_idx]).sum(axis=1) >= 2
+    bands = [(l, r) for l, r in runs(row_active) if r - l >= 6]
+    if bands:
+        for l, r in bands:
+            band_cols = [c for c in cand_idx if np.isfinite(V[l:r, c]).sum() >= max(6, int(0.8 * (r - l)))]
+            for group in _consecutive_groups(band_cols):
+                group = group[:48]
+                if len(group) < 2:
                     continue
-                ctl = [cols[c] for c in group[:i] + group[j:]]
-                res = _digit_contrast(sus, ctl)
-                if res and (best is None or res["fisher_p"] < best[0]["fisher_p"]):
-                    best = res, sus, ctl
-        if best is None:
-            continue
-        res, sus, ctl = best
-        lo = min(int(np.argmax(np.isfinite(V[:, c.index - 1]))) + 1 for c in sus + ctl)
-        hi = max(int(len(V) - np.argmax(np.isfinite(V[::-1, c.index - 1]))) for c in sus + ctl)
-        emit(
-            "digit_alphabet_precision_anomaly",
-            None,
-            a=[sheet.name, "block", group[0] + 1, lo, hi, " | ".join(c.header for c in sus)],
-            score=0.97,
-            sheet=sheet.name,
-            mode=res["mode"],
-            suspect_columns=[[c.index, c.header] for c in sus],
-            control_columns=[[c.index, c.header] for c in ctl],
-            suspect_digit_counts=res["suspect_counts"],
-            control_digit_counts=res["control_counts"],
-            restricted_alphabet=f"{res['window'][0]}-{res['window'][1]}",
-            restricted_fraction=res["restricted_fraction"],
-            binomial_p=res["binomial_p"],
-            fisher_p=res["fisher_p"],
-            precision_summary=res["precision"],
-            n_cells=res["n_cells"],
-        )
+                bcols = []
+                for c in group:
+                    x = V[l:r, c]
+                    x = x[np.isfinite(x)]
+                    if len(x) < 6 or np.mean(np.abs(x - np.rint(x)) > 1e-9) < 0.70:
+                        continue
+                    bcols.append(_digit_column(c + 1, cand[c], x))
+                if len(bcols) >= 2:
+                    _scan_digit_group(sheet, bcols, int(l) + 1, int(r), emit)
+        return
+    # Fallback to full-column runs only when no aligned multi-column row band exists.
+    for group in _consecutive_groups(cand_idx):
+        group = group[:48]
+        cols = []
+        for c in group:
+            x = V[:, c][np.isfinite(V[:, c])]
+            if np.mean(np.abs(x - np.rint(x)) > 1e-9) < 0.70:
+                continue
+            cols.append(_digit_column(c + 1, cand[c], x))
+        if len(cols) >= 2:
+            lo = min(int(np.argmax(np.isfinite(V[:, c.index - 1]))) + 1 for c in cols)
+            hi = max(int(len(V) - np.argmax(np.isfinite(V[::-1, c.index - 1]))) for c in cols)
+            _scan_digit_group(sheet, cols, lo, hi, emit)
 
 
 

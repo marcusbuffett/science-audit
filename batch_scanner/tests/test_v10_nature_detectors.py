@@ -165,3 +165,45 @@ def test_digit_alphabet_negative_controls(tmp_path, case):
         cols = uniform_cols(rng, 30, 3) + restricted_cols(rng, 22, 3)
         cols = [c[:] for c in cols[:3]] + [[f"=A{i + 2}*0+{v}" for i, v in enumerate(c)] for c in cols[3:]]
     assert not by_rule(scan_only(tmp_path, {"Fig": table(cols, labels)}, f"{case}.xlsx"), DA)
+
+
+def test_low_rank_rejects_mixed_scale_proteomics_columns(tmp_path):
+    """Columns spanning >20x magnitude (e.g. Area ~1e6 vs MW/pI ~10) must not fake rank-1."""
+    rng = np.random.default_rng(2022)
+    n = 30
+    area = rng.uniform(1e5, 5e6, n).tolist()
+    aas = (rng.uniform(100, 900, n) + 0.123).tolist()
+    mw = (rng.uniform(10, 100, n) + 0.456).tolist()
+    pi = (rng.uniform(4.5, 11.0, n) + 0.078).tolist()
+    rows = [["Area", "# AAs", "MW [kDa]", "calc. pI"]] + [
+        [area[i], aas[i], mw[i], pi[i]] for i in range(n)
+    ]
+    assert not by_rule(scan_only(tmp_path, {"Protein Groups": rows}, "mixed_scale.xlsx"), LR)
+
+
+def test_digit_alphabet_vertically_stacked_narrow_over_wide_subtables(tmp_path):
+    """A 12-col Fig 2b subtable with two 3-col restricted blocks stacked above a wider 20-col panel."""
+    rng = np.random.default_rng(97861)
+    def restricted_4dp(n, w):
+        return [
+            [
+                float(f"{int(rng.integers(1, 5))}.{''.join(str(int(rng.integers(1, 6))) for _ in range(4))}")
+                for _ in range(n)
+            ]
+            for _ in range(w)
+        ]
+    def uniform_5dp(n, w):
+        return [[round(float(rng.uniform(1.0, 5.0)), 5) for _ in range(n)] for _ in range(w)]
+    top_cols = uniform_5dp(11, 3) + restricted_4dp(11, 3) + uniform_5dp(11, 3) + restricted_4dp(11, 3)
+    bot_cols = uniform_5dp(10, 20)
+    rows = [["Fig 2b"] + [""] * 19]
+    for r in range(11):
+        rows.append([top_cols[c][r] for c in range(12)] + [None] * 8)
+    rows.append([None] * 20)
+    rows.append(["Fig 2c"] + [""] * 19)
+    for r in range(10):
+        rows.append([bot_cols[c][r] for c in range(20)])
+    hits = by_rule(scan_only(tmp_path, {"Sheet1": rows}, "stacked.xlsx"), DA)
+    assert len(hits) == 1
+    assert hits[0]["restricted_alphabet"] == "0-5"
+    assert hits[0]["binomial_p"] < 1e-8 and hits[0]["fisher_p"] < 1e-7
