@@ -312,6 +312,14 @@ def test_within_column_shifted_tails_negatives(tmp_path):
         "single_pair": [94.63466, 45.63466, 62.33992, 53.11827, 71.08127, 18.4469],
         "random_5dp": [round(float(v), 5) for v in rng.uniform(1, 100, 30)],
         "linear_ramp": [round(0.1 * k + 1.00001, 5) for k in range(12)],
+        "float32_dyadic": [
+            715471.765625,
+            1717115.765625,
+            3841678.98828125,
+            1397052.48828125,
+            4415578.5390625,
+            402554.5390625,
+        ],
     }
     for name, vals in cases.items():
         assert not by_rule(scan_only(tmp_path, {"Fig": _col_rows(vals)}, f"{name}.xlsx"), WC), name

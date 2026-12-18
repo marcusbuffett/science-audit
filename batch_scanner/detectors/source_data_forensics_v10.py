@@ -2463,9 +2463,14 @@ _WCS_MIN_DP, _WCS_MAX_ROWS, _WCS_P_BOUND = 4, 50, 5e-6
 
 
 def _on_quantized_grid(x, tol=1e-6, share=0.8):
-    """Values on k/N (N <= 40) or k/2^m (m <= 6) for most cells."""
+    """Values on k/N (N <= 40), dyadic k/2^m (m <= 12, e.g. summed float32 exports), or exact float32."""
+    if float(np.mean(np.abs(x - x.astype(np.float32).astype(np.float64)) <= 1e-12 * np.maximum(1.0, np.abs(x)))) >= share:
+        return True
+    frac = np.abs(x) % 1.0
+    if float(np.mean(np.abs(frac * 4096 - np.rint(frac * 4096)) <= 1e-5)) >= 0.5:
+        return True
     on = np.zeros(len(x), bool)
-    for n in [*range(1, 41), 64]:
+    for n in (*range(1, 41), 64, 128, 256, 512, 1024):
         on |= np.abs(x - np.rint(x * n) / n) <= tol
     return bool(on.mean() >= share)
 
@@ -2497,9 +2502,18 @@ def within_column_shifted_tails(sheet, emit):
     """A 4-50 row column of high-precision decimals holding >= 2 disjoint pairs that differ by
     exact multiples of 0.1 and share >= 4 trailing digits, with >= 2 distinct tails (#9814 Fig 5f)."""
     V = sheet.values
-    cand = _column_candidates(sheet, _DA_EXCLUDE_HDR, min_n=4)
-    for c, header in cand.items():
-        for l, r in runs(np.isfinite(V[:, c])):
+    formula_cols = {c for (_, c) in sheet.formulas}
+    for c in range(V.shape[1]):
+        if (c + 1) in formula_cols:
+            continue
+        fin = np.isfinite(V[:, c])
+        if fin.sum() < 4:
+            continue
+        first = int(np.argmax(fin)) + 1
+        header = " | ".join(sheet.header_lines(first, c + 1))
+        if _DA_EXCLUDE_HDR.search(header):
+            continue
+        for l, r in runs(fin):
             n = int(r - l)
             if not 4 <= n <= _WCS_MAX_ROWS:
                 continue
