@@ -581,3 +581,20 @@ def test_rotated_duplicate_with_overlays_is_kept(seed, background):
     )
     hits = visual.scan({"a": annotate(base, "DAPI"), "b": annotate(turned, "GFP")})
     assert "sift_overlap" in rules(hits)
+
+
+@pytest.mark.parametrize(
+    "hdr_a,hdr_b",
+    [("log2(iBAQ) A", "log2(iBAQ) B"), ("LFQ intensity 1", "LFQ intensity 2"),
+     ("Perimeter", "Perimeter2"), ("corr_age", "x"), ("Age at visit (weeks)", "x")],
+)
+def test_null_scored_wm594_benign_headers_skipped(tmp_path, hdr_a, hdr_b):
+    rng = np.random.default_rng(30)
+    x = precise(rng, 14)
+    y = precise(rng, 14)
+    y[:8] = (x[:8] + np.array([1, -1, 2, -2, 3, -3, 1, -1])).round(5)
+    hits = scan(tmp_path, {"Panel": table([hdr_a, hdr_b, "Other"], x, y, precise(rng, 14))})
+    assert not only(hits, "fractional_tail_null_scored")
+    # positive control with neutral headers still fires
+    hits = scan(tmp_path, {"Panel": table(["WT", "KO", "Other"], x, y, precise(rng, 14))}, name="pos.xlsx")
+    assert only(hits, "fractional_tail_null_scored")

@@ -754,3 +754,58 @@ def test_textured_mirror_still_detected_and_white_guard_exempts_anisotropic():
     assert (panel >= 252).all(axis=2).mean() < 0.45
     assert v12._pure_white_fraction(_white_render(502)) >= 0.45
     assert v12._pure_white_fraction(panel[:, :, 0]) < 0.45
+
+
+@pytest.mark.parametrize(
+    "caption",
+    ["UMAP of cells", "t-SNE embedding", "PDB 1ABC structure", "Electrostatic surface",
+     "PyMOL render", "ChimeraX model", "IVIS imaging", "In vivo bioluminescence imaging",
+     "Schematic of the workflow", "Graphical abstract", "An illustration"],
+)
+def test_mirror_caption_skips_wm_v12_596(caption):
+    panel_a = _make_textured_microscopy(seed=401, h=240, w=240)
+    fig = _pack_panels_side_by_side([panel_a, cv.flip(panel_a, 1)])
+    assert len(v12.detect_mirror_affine_overlap(fig, caption="Confocal images")) == 1
+    assert v12.detect_mirror_affine_overlap(fig, caption=caption) == []
+    aniso = _pack_panels_side_by_side([panel_a, cv.resize(panel_a, (240, 150))])
+    assert v12.detect_mirror_affine_overlap(aniso, caption=caption) == []
+
+
+def test_mirror_tile_hp_zncc_min_populated_on_positive_control():
+    panel_a = _make_textured_microscopy(seed=401, h=240, w=240)
+    fig = _pack_panels_side_by_side([panel_a, cv.flip(panel_a, 1)])
+    ev = v12.detect_mirror_affine_overlap(fig)[0]["evidence_json"]
+    assert ev["tile_hp_zncc_min"] is not None
+    assert 0.65 <= ev["tile_hp_zncc_min"] <= 1.0
+
+
+def test_reprint_and_correction_helpers():
+    assert v12.is_reprint_or_abstract_figure("12345_2020_Article_Figa_HTML.jpg")
+    assert v12.is_reprint_or_abstract_figure("f1.jpg", "The original figure is shown")
+    assert v12.is_reprint_or_abstract_figure("f1.jpg", "Corrected Figure 2")
+    assert not v12.is_reprint_or_abstract_figure("f1.jpg", "Confocal images")
+    for t in ("correction", "erratum", "retraction"):
+        assert v12.is_correction_article_xml(f'<?xml version="1.0"?><article article-type="{t}">')
+    assert not v12.is_correction_article_xml('<article article-type="research-article">')
+
+
+def test_worker_skips_v12_for_correction_xml_and_reprint_figures(tmp_path, monkeypatch):
+    import cv2
+    from batch_scanner import worker
+    calls = []
+    monkeypatch.delenv("BATCH_SCAN_MODE", raising=False)
+    monkeypatch.setenv("BATCH_SKIP_HIGH_FP", "0")
+    monkeypatch.setattr(worker, "rust", lambda *a, **kw: [])
+    for attr in ("blot_splice_forensics", "visual_sift_forensics", "facs_colony_forensics"):
+        monkeypatch.setattr(worker, attr, type("_M", (), {"scan": staticmethod(lambda imgs: [])})())
+    monkeypatch.setattr(v12, "scan_figure_v12", lambda p, **kw: calls.append(p.name) or [])
+    img = (np.random.default_rng(1).random((300, 300, 3)) * 255).astype("uint8")
+    cv2.imwrite(str(tmp_path / "f1.jpg"), img)
+    cv2.imwrite(str(tmp_path / "x_Figa_HTML.jpg"), img)
+    (tmp_path / "a.xml").write_text('<article article-type="research-article"><body/></article>')
+    worker.scan(tmp_path)
+    assert "f1.jpg" in calls and "x_Figa_HTML.jpg" not in calls
+    calls.clear()
+    (tmp_path / "a.xml").write_text('<article article-type="correction"><body/></article>')
+    worker.scan(tmp_path)
+    assert calls == []

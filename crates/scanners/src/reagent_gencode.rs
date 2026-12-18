@@ -132,6 +132,10 @@ pub struct Claim {
     /// (`"identical"`) or exact reverse complements (`"reverse_complement"`).
     #[serde(default)]
     pub self_pair: Option<String>,
+    /// The article mentions ChIP, so promoter primers under a qRT-PCR heading
+    /// may legitimately match a divergent antisense transcript.
+    #[serde(default)]
+    pub article_mentions_chip: bool,
 }
 fn rc(s: &str) -> String {
     s.bytes()
@@ -147,6 +151,13 @@ fn rc(s: &str) -> String {
 static NOT_PRIMER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)si[- ]?rna|sh[- ]?rna|mi[- ]?rna|sg[- ]?rna|\bg[- ]?rna|crispr|guide|probe|duplex|oligo|anneal|adapt|linker|hairpin|antisense|\bsense\b|target(?:ing)?\s+sequence|taqman|molecular beacon|blocking").unwrap()
 });
+// Site-directed mutagenesis (QuikChange) primer pairs are exact reverse
+// complements by design.
+static MUTAGENESIS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b[ACDEFGHIKLMNPQRSTVWY]\d{1,4}[ACDEFGHIKLMNPQRSTVWY]\b|(?i)\b(?:mut(?:ant|agenesis)?|quikchange|site[- ]?directed|point\s+mutation)\b").unwrap()
+});
+static CHIP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bChIP\b|chromatin immunoprecipitation").unwrap());
 static PRIMER_CTX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)primer|forward|reverse|\bfwd\b|\brev\b|q?rt-?pcr|qpcr").unwrap()
 });
@@ -168,7 +179,7 @@ fn self_pair(row: &str, fwd: &str, rev: &str) -> Option<String> {
     }
     if fwd == rev {
         Some("identical".into())
-    } else if fwd == rc(rev) && PRIMER_CTX.is_match(row) {
+    } else if fwd == rc(rev) && PRIMER_CTX.is_match(row) && !MUTAGENESIS.is_match(row) {
         Some("reverse_complement".into())
     } else {
         None
@@ -359,9 +370,19 @@ fn group(s: &str, table: bool) -> Option<Claim> {
         label,
         words,
         self_pair: self_rel,
+        article_mentions_chip: false,
     })
 }
 pub fn extract(article: &Article) -> Vec<Claim> {
+    let mut claims = extract_claims(article);
+    if article.paragraphs.iter().any(|p| CHIP.is_match(p)) {
+        for c in &mut claims {
+            c.article_mentions_chip = true;
+        }
+    }
+    claims
+}
+fn extract_claims(article: &Article) -> Vec<Claim> {
     let mut claims = vec![];
     for table in &article.tables {
         let mut pending = None;
@@ -506,6 +527,16 @@ pub fn audit(claims: &[Claim], input: impl Read) -> Result<Vec<(usize, Finding)>
         }
         let matched = e.genes.first().unwrap();
         if c.kind != Kind::NegativeControl && is_alias_pair(&c.label, matched) {
+            continue;
+        }
+        // Head-to-head -AS1/-AS2/-DT transcripts overlap the claimed gene's
+        // promoter, which ChIP-qPCR primers legitimately target.
+        if c.kind == Kind::PrimerPair
+            && c.article_mentions_chip
+            && ["AS1", "AS2", "DT"]
+                .iter()
+                .any(|suf| *matched == format!("{}-{suf}", c.label))
+        {
             continue;
         }
         let rule = match c.kind {
@@ -716,6 +747,44 @@ mod tests {
         assert_eq!(hit(&format!("ALPHA primer {pal} {pal}")), 0);
         let low = "ACACACACACACACACAC";
         assert_eq!(hit(&format!("ALPHA primer {low} {low}")), 0);
+    }
+
+    #[test]
+    fn mutagenesis_reverse_complement_guard() {
+        let hit = |s: &str| self_pair_findings(&claims(s)).len();
+        assert_eq!(hit(&format!("ALPHA forward {A} reverse {}", rc(A))), 1);
+        for tag in ["N49A", "K123R", "S198A", "D614G", "quikchange", "site-directed", "point mutation", "mutant"] {
+            assert_eq!(hit(&format!("ALPHA {tag} forward {A} reverse {}", rc(A))), 0, "{tag}");
+        }
+        // identical strings are never suppressed
+        assert_eq!(hit(&format!("ALPHA N49A primer {A} {A}")), 1);
+    }
+
+    #[test]
+    fn divergent_antisense_chip_guard() {
+        let refr = format!(
+            ">tx|1|||tx|RAD21|\n{}\n>ty|2|||ty|RAD21-AS1|\n{A}{}{rev}\n>tz|3|||tz|CD44|\n{}\n",
+            "C".repeat(90),
+            "G".repeat(40),
+            "C".repeat(90),
+            rev = rc(B)
+        );
+        let run = |chip: bool, label: &str| {
+            let para = if chip { "<p>Binding was measured by ChIP.</p>" } else { "<p>Cells were grown.</p>" };
+            let xml = format!("<article>{para}<table><tr><td>{label} {A} {B}</td></tr></table></article>");
+            let cl = extract(&crate::stats_closure::parse(xml.as_bytes()).unwrap());
+            assert!(!cl.is_empty());
+            audit(&cl, refr.as_bytes()).unwrap().len()
+        };
+        assert_eq!(run(false, "RAD21"), 1);
+        assert_eq!(run(true, "RAD21"), 0);
+        // CD44 -> TNF is not a divergent antisense pair: still fires with ChIP
+        let tnf = format!(">tz|3|||tz|CD44|\n{}\n>tw|4|||tw|TNF|\n{A}{}{}\n", "C".repeat(90), "G".repeat(40), rc(B));
+        let xml = format!("<article><p>ChIP was done.</p><table><tr><td>CD44 {A} {B}</td></tr></table></article>");
+        let cl = extract(&crate::stats_closure::parse(xml.as_bytes()).unwrap());
+        assert_eq!(audit(&cl, tnf.as_bytes()).unwrap().len(), 1);
+        let xml = format!("<article><p>chromatin immunoprecipitation done.</p><table><tr><td>RAD21 {A} {B}</td></tr></table></article>");
+        assert!(extract(&crate::stats_closure::parse(xml.as_bytes()).unwrap())[0].article_mentions_chip);
     }
 
     #[test]

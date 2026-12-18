@@ -984,7 +984,10 @@ _FT_XAXIS_HDR = re.compile(
     r"binding\s*energy|current\s*density|wavenumbers?|wavelengths?|raman\s*shift|2\s*-?\s*theta|2θ|"
     r"m\s*/\s*z|retention\s*time|voltage|potential\s*\(\s*v\s*\)|"
     r"(?<![a-z])(?:range|error|latitude|longitude|barycenter|dpsi)(?![a-z])|magnetic\s*field|"
-    r"total\s*gray\s*vol|cortex\s*vol|lin\s*centrality",
+    r"total\s*gray\s*vol|cortex\s*vol|lin\s*centrality|"
+    # WM-594: log2(iBAQ)/log2(LFQ) same-sample pairs, pixel-grid perimeters (a + b*sqrt2),
+    # and visit-age columns derived from days/7.
+    r"(?<![a-z])(?:ibaq|lfq|perimeter|corr_?age)(?![a-z])|(?<![a-z])age.*weeks?",
     re.IGNORECASE,
 )
 _FT_DELTA_HDR = re.compile(r"(?:^|[^a-z])(?:delta[_\s]?ct|dct|diff(?:erence)?)(?=$|[^a-z])|Δ\s*ct", re.IGNORECASE)

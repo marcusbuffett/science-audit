@@ -900,6 +900,65 @@ def _is_symmetric_matrix_panel(crop: np.ndarray) -> bool:
 GRAPHICAL_ABSTRACT_RX = re.compile(
     r"(?:^|[/\\])(?:ga\d+|graphical[_-]?abstract)\b", re.IGNORECASE
 )
+# WM-V12-596: schematics, 3D structure renders, embeddings and whole-animal
+# imaging legitimately repeat/mirror motifs.
+MIRROR_SKIP_CAPTION_RX = re.compile(
+    r"graphical\s+abstract|schematic|illustration|workflow|\bumap\b|t-?sne|\bpdb\b|"
+    r"electrostatic\s+surface|pymol|chimerax|\bivis\b|"
+    r"in\s+vivo\s+(?:fluorescence\s+|bioluminescence\s+)?imaging",
+    re.IGNORECASE,
+)
+# Correction/erratum reprints re-show figures that were already published.
+REPRINT_NAME_RX = re.compile(r"Figa_HTML|graphical[_-]?abstract|(?:^|[/\\])ga\d+\b", re.IGNORECASE)
+REPRINT_CAPTION_RX = re.compile(
+    r"original\s+figure|corrected\s+figure|graphical\s+abstract", re.IGNORECASE
+)
+CORRECTION_ARTICLE_TYPES = frozenset({"correction", "erratum", "retraction"})
+
+
+def is_reprint_or_abstract_figure(figure_name: str = "", caption: str = "") -> bool:
+    """True for graphical abstracts and correction 'original/corrected figure' reprints."""
+    return bool(
+        (figure_name and REPRINT_NAME_RX.search(figure_name))
+        or (caption and REPRINT_CAPTION_RX.search(caption))
+    )
+
+
+def is_correction_article_xml(xml: bytes | str) -> bool:
+    """True if the JATS root article-type is correction/erratum/retraction."""
+    head = xml[:4096] if isinstance(xml, str) else xml[:4096].decode("utf-8", "ignore")
+    m = re.search(r"<article\b[^>]*?\barticle-type\s*=\s*[\"']([^\"']+)[\"']", head)
+    return bool(m and m.group(1).strip().lower() in CORRECTION_ARTICLE_TYPES)
+
+
+def _tile_hp_zncc_min(
+    hp_a: np.ndarray, hp_b: np.ndarray, valid_u8: np.ndarray, min_pixels: int = 100
+) -> float | None:
+    """Minimum high-pass ZNCC over a 2x2 grid of the valid overlap.
+
+    Uniform ~0.95+ means pixel-identical reuse; patchy values (~0.45) suggest
+    serial sections. Tiles with fewer than ``min_pixels`` valid pixels are skipped.
+    """
+    h, w = valid_u8.shape[:2]
+    ys, xs = (0, h // 2, h), (0, w // 2, w)
+    vals = []
+    for i in range(2):
+        for j in range(2):
+            sl = (slice(ys[i], ys[i + 1]), slice(xs[j], xs[j + 1]))
+            tile_mask = np.ascontiguousarray(valid_u8[sl])
+            if cv.countNonZero(tile_mask) < min_pixels:
+                continue
+            z = _zncc(
+                np.ascontiguousarray(hp_a[sl]),
+                np.ascontiguousarray(hp_b[sl]),
+                tile_mask,
+                min_pixels=min_pixels,
+            )
+            if z > -1.0:
+                vals.append(z)
+    return min(vals) if vals else None
+
+
 MIRROR_MIN_PANEL_SIDE = 100
 MIRROR_MAX_SELF_SYMMETRY = 0.60
 MIRROR_MIN_SELF_SYM_MARGIN = 0.15
@@ -958,6 +1017,8 @@ def detect_mirror_affine_overlap(
     img, loaded_name = _load_image(image)
     fig_name = figure_name or loaded_name
     if GRAPHICAL_ABSTRACT_RX.search(fig_name):
+        return []
+    if caption and MIRROR_SKIP_CAPTION_RX.search(caption):
         return []
     hic_caption = bool(caption and HIC_CAPTION_RX.search(caption))
     neuro_caption = bool(caption and NEURO_HEMISPHERE_CAPTION_RX.search(caption))
@@ -1128,6 +1189,7 @@ def detect_mirror_affine_overlap(
                 ):
                     continue
 
+            tile_min = _tile_hp_zncc_min(hp_a, hp_b, valid_u8)
             if is_mirror:
                 t_type = "mirror_horizontal" if mode == "hflip" else "mirror_vertical"
                 if anisotropy >= 1.08:
@@ -1152,6 +1214,9 @@ def detect_mirror_affine_overlap(
                 "hp_zncc": round(hp_zncc, 4),
                 "null_max": round(null_max, 4),
                 "margin": round(margin, 4),
+                "tile_hp_zncc_min": (
+                    None if tile_min is None else round(float(tile_min), 4)
+                ),
                 "affine_matrix": [[round(float(v), 6) for v in row] for row in mat],
             }
             summary = (

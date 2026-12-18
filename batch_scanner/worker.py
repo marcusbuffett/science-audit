@@ -582,10 +582,24 @@ def scan(root):
             xml_fig_captions = captions(f.read_bytes() for f in files if f.suffix.lower() in XML)
         except Exception:
             pass
+        # WM-V12-596: correction/erratum reprints re-show already-published figures.
+        correction_paper = False
+        try:
+            correction_paper = any(
+                visual_forensics_v12.is_correction_article_xml(f.read_bytes())
+                for f in files
+                if f.suffix.lower() in XML
+            )
+        except Exception:
+            pass
         for f in files:
+            if correction_paper:
+                break
             if f.suffix.lower() not in FIGURES or f.name not in images:
                 continue
             fig_caption = xml_fig_captions.get(f.name, "") or xml_fig_captions.get(f.stem, "")
+            if visual_forensics_v12.is_reprint_or_abstract_figure(f.name, fig_caption):
+                continue
             existing_sift = sift_hits_by_fig.get(f.name) or sift_hits_by_fig.get(f.stem)
             try:
                 hits.extend(
