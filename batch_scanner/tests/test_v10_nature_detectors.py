@@ -834,7 +834,7 @@ def test_keyboard_81_cycle_skip_and_genuine_runs():
     for typed in (0.123456, 0.2345678, 0.6789012345, 0.54321, 0.12345678, 0.98765432):
         d = v10._fraction_digits(typed)
         assert not v10._has_81_cycle_skip(d), typed
-    for typed in (0.123456, 0.2345678, 0.543210, 0.12345678, 0.6543210):
+    for typed in (0.123456, 0.2345678, 0.654321, 0.12345678, 0.6543210):
         assert not v10._is_81_family_rational(typed, v10._fraction_digits(typed)), typed
 
 

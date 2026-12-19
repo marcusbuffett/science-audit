@@ -2900,6 +2900,8 @@ def _is_81_family_rational(v, digits):
     The tolerance is the printed precision, so a typed truncation such as .2345678 (19/81 = .2345679)
     is not absorbed; the grid must stay much coarser than the precision to avoid chance matches.
     """
+    if len(digits) < _KB_MIN_RUN:
+        return False
     av = abs(float(v))
     tol = 0.5 * 10.0 ** -len(digits) + 1e-13
     for d in _KB_RATIONAL_DENOMS:
