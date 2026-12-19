@@ -14,6 +14,7 @@ use std::{
 };
 
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)[ACGTU]{17,80}").unwrap());
+static NT_RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b[ACGTU]{4,}\b").unwrap());
 static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:(?:si|sh|sg)(?:rna)?[- ]?)?(?:nc|ntc|ctrl|neg\.?\s*ctrl|scrambl(?:e|ed)|negative control|non[- ]?targeting)\b|\b(?:sh|si)nt\b").unwrap()
 });
@@ -235,7 +236,33 @@ fn stem(s: &str) -> Option<String> {
     }
     (candidates.len() == 1).then(|| candidates.pop_first().unwrap())
 }
+/// Rejoin a printed oligo broken by one stray space ("TCCGAGTAGGC CAAGCAT").
+/// Two runs glue only when at least one side is shorter than a primer
+/// (< 17 nt), so two adjacent full-length primers stay separate. Pairs only.
+fn glue_split_runs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let (mut copied, mut run_end, mut run_len) = (0, 0, 0);
+    for m in NT_RUN.find_iter(s) {
+        let joinable = run_len > 0
+            && m.start() == run_end + 1
+            && s.as_bytes()[run_end] == b' '
+            && (run_len < 17 || m.len() < 17)
+            && run_len + m.len() <= 80;
+        if joinable {
+            out.push_str(&s[copied..run_end]);
+            copied = m.start();
+            run_len = 0; // a glued oligo is closed: never chain onto the next one
+        } else {
+            run_len = m.len();
+        }
+        run_end = m.end();
+    }
+    out.push_str(&s[copied..]);
+    out
+}
 fn group(s: &str, table: bool) -> Option<Claim> {
+    let glued = glue_split_runs(s);
+    let s = glued.as_str();
     let mut matches = WORD.find_iter(s);
     let first = matches.next()?;
     let raw_label = &s[..first.start()];
@@ -396,7 +423,7 @@ fn extract_claims(article: &Article) -> Vec<Claim> {
     for table in &article.tables {
         let mut pending = None;
         for row in table {
-            let s = row.join(" ");
+            let s = glue_split_runs(&row.join(" "));
             if let Some(c) = group(&s, true) {
                 claims.push(c);
                 pending = None;
@@ -650,6 +677,7 @@ fn clean_row(s: &str) -> String {
     let s = s
         .replace(['*', '\u{a0}'], " ")
         .replace(['\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2212}'], "-");
+    let s = glue_split_runs(&s);
     // "dTdT" -> "TT" only where it directly trails a sequence letter run.
     static TAIL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)([ACGTU]{16,})\s*d[Tt]\s*d[Tt]").unwrap());
@@ -1026,6 +1054,22 @@ mod tests {
         assert_eq!(hit(&format!("ALPHA primer {pal} {pal}")), 0);
         let low = "ACACACACACACACACAC";
         assert_eq!(hit(&format!("ALPHA primer {low} {low}")), 0);
+    }
+
+    #[test]
+    fn stray_internal_space_in_primer_is_glued() {
+        let hit = |s: &str| self_pair_findings(&claims(s)).len();
+        // 11 + 7 = 18 nt typo-split primer printed identically as forward and reverse
+        let split = "TCCGAGTAGGC CAAGCAT";
+        let whole = "TCCGAGTAGGCCAAGCAT";
+        assert_eq!(hit(&format!("ALPHA primer {split} {whole}")), 1);
+        assert_eq!(hit(&format!("ALPHA primer {split} {split}")), 1);
+        // two distinct full-length primers separated by a space stay separate
+        assert_eq!(hit(&format!("ALPHA ACTGGACTTAACGTACGAT AGCAAAGGCTATGGCACGT")), 0);
+        assert_eq!(glue_split_runs("ALPHA ACTGGACTTAACGTACGAT AGCAAAGGCTATGGCACGT"), "ALPHA ACTGGACTTAACGTACGAT AGCAAAGGCTATGGCACGT");
+        assert_eq!(glue_split_runs("5'-TCCGAGTAGGC CAAGCAT-3'"), "5'-TCCGAGTAGGCCAAGCAT-3'");
+        // double space is not a typo-space
+        assert_eq!(glue_split_runs("TCCGAGTAGGC  CAAGCAT"), "TCCGAGTAGGC  CAAGCAT");
     }
 
     #[test]

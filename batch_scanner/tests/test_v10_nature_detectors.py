@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from batch_scanner.tests.test_v10_new_detectors import by_rule, scan_only
+from batch_scanner.tests.test_v10_new_detectors import by_rule, make_book, scan_only
 
 LR = "low_rank_replicate_matrix"
 DA = "digit_alphabet_precision_anomaly"
@@ -841,3 +841,169 @@ def test_keyboard_81_cycle_skip_and_genuine_runs():
 def test_keyboard_genuine_runs_still_caught_after_81_guard(tmp_path):
     rows = _kb_sheet([10.2345678, 3.5432109, 0.6543210, 7.12345678, 5.2345678])
     assert by_rule(scan_only(tmp_path, {"Fig": rows}, "g.xlsx"), KB)
+
+
+# ---------------------------------------------------------------------------
+# Track 4S: WM-609 live false-positive hardening
+# ---------------------------------------------------------------------------
+
+
+def _scan_st(tmp_path, cols, headers, name="s.xlsx"):
+    return by_rule(scan_only(tmp_path, {"Sheet1": _st_rows(cols, headers)}, name), ST)
+
+
+def _piecewise_linear(n, seed, seg=30):
+    """Smooth curve of linear segments with varying slopes: many exact [m-d, m, m+d] triplets at 5 dp."""
+    rng = np.random.default_rng(seed)
+    y = [0.5]
+    while len(y) < n:
+        k = round(float(rng.uniform(-0.05, 0.05)), 4)
+        for _ in range(seg):
+            y.append(round(y[-1] + k, 5))
+    return y[:n]
+
+
+def test_st_piecewise_curve_is_flagged_without_guards():
+    """Control: the smooth curve has exact triplets, so the negatives below genuinely exercise the guards."""
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    y = np.array(_piecewise_linear(600, 1))
+    tested, sym = v10._symmetric_blocks(y, v10.decimals_array(y))
+    assert len(sym) >= 4 and len({round(abs(d), 6) for _, d in sym}) >= 3
+
+
+def test_st_smooth_stm_curve_with_bias_axis_rejected(tmp_path):
+    bias = [round(-0.5 + 0.00221 * i, 5) for i in range(452)]
+    assert not _scan_st(tmp_path, [bias, _piecewise_linear(452, 3)], ["Bias (V)", "dI/dV"], "stm.xlsx")
+
+
+def test_st_smooth_curve_without_axis_column_rejected(tmp_path):
+    assert not _scan_st(tmp_path, [_piecewise_linear(600, 1)], ["Absorbance"], "ftir.xlsx")
+
+
+def test_st_radial_grid_rejected(tmp_path):
+    r = [round(0.05 * i, 5) for i in range(1, 300)]
+    assert not _scan_st(tmp_path, [r, _piecewise_linear(299, 2)], ["r [fm]", "rho"], "rad.xlsx")
+
+
+@pytest.mark.parametrize("start", [0, 1])
+def test_st_small_integer_lattice_16s_counts_rejected(tmp_path, start):
+    rng = np.random.default_rng(16)
+    col = []
+    for _ in range(40):
+        n = int(rng.integers(20000, 90000))
+        col += [round((start + k) / n, 6) for k in range(3)]
+    assert not _scan_st(tmp_path, [col], ["Rel. abundance"], f"16s{start}.xlsx")
+
+
+def test_st_lattice_helper_is_what_blocks_16s(tmp_path):
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    assert v10._small_lattice_triplet(0.0, 1 / 31000) and v10._small_lattice_triplet(1 / 31000, 1 / 31000)
+    assert not v10._small_lattice_triplet(0.37, 0.05)
+
+
+def test_st_low_density_coincidences_rejected(tmp_path):
+    rng = np.random.default_rng(7)
+    col = [round(float(rng.uniform(1, 9)), 5) for _ in range(1200)]
+    for base in (60, 360, 720, 900, 1020, 1140):
+        m, d = col[base + 1], round(float(rng.uniform(0.01, 0.4)), 5)
+        col[base : base + 3] = [round(m - d, 5), m, round(m + d, 5)]
+    # 6 / 400 blocks = 1.5 % < 25 %: random-column coincidences, even though p-value alone would pass
+    assert not _scan_st(tmp_path, [col], ["Rep 1"], "low.xlsx")
+
+
+def test_st_9908_style_with_label_column_still_caught(tmp_path):
+    cols = [_progression_column(seed=s, blocks=40) for s in (9908, 9909, 9910)]
+    rows = [["Gene", "DGAT1A 1", "DGAT1A 2", "DGAT1A 3"]] + [[f"gene{i // 3}", *(c[i] for c in cols)] for i in range(120)]
+    assert by_rule(scan_only(tmp_path, {"Sheet1": rows}, "st40.xlsx"), ST)
+
+
+def test_st_helpers():
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    assert v10._is_smooth_curve(np.array(_piecewise_linear(300, 5)))
+    assert not v10._is_smooth_curve(np.array(_progression_column(blocks=20)))
+    assert v10._has_long_x_axis(np.arange(60.0).reshape(-1, 1))
+    assert not v10._has_long_x_axis(np.arange(20.0).reshape(-1, 1))
+
+
+def test_monotone_share_helper():
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    assert v10._monotone_share(np.arange(10.0)) == 1.0
+    assert v10._monotone_share(np.array([1.0, 3, 2, 5, 4, 6, 1])) < 0.9
+
+
+def _sheet_cols(tmp_path, cols, headers, name):
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    path = make_book(tmp_path / name, {"Fig": _st_rows(cols, headers)})
+    (sheet,) = v10.load(path, name, [v10.PAPER_CELLS])
+    return v10, v10.columns_of(sheet)
+
+
+def test_ft_shared_tail_clique_guard_distinguishes_buffer_from_integer_shifts(tmp_path):
+    rng = np.random.default_rng(218405)
+    n = 60
+    blank = rng.random(n)
+    # 218405-style: raw replicates minus one shared buffer; tails agree on ~36 % of rows, diffs arbitrary
+    buf = []
+    for _ in range(6):
+        raw = rng.uniform(1, 40, n)
+        buf.append([round(float(v), 5) for v in np.where(rng.random(n) < 0.6, np.floor(raw) + blank, raw)])
+    v10, cols = _sheet_cols(tmp_path, buf, list("ABCDEF"), "buf.xlsx")
+    a, b = cols[0], cols[1]
+    for kind, ia, ib in v10.alignments(a, b):
+        assert v10._is_nonintegral_shared_tail_clique(a, b, ia)
+        break
+    # #9908-style: six genes shifted by exact integers / 0.1 multiples off one base: never suppressed here
+    base = rng.uniform(1, 40, n)
+    clique = [[round(float(v + 0.1 * rng.integers(0, 50)), 5) for v in base] for _ in range(6)]
+    v10, cols = _sheet_cols(tmp_path, clique, list("ABCDEF"), "int.xlsx")
+    a, b = cols[0], cols[1]
+    for kind, ia, ib in v10.alignments(a, b):
+        assert not v10._is_nonintegral_shared_tail_clique(a, b, ia)
+        break
+
+
+def test_ft_integer_shifted_pair_still_caught_with_many_columns(tmp_path):
+    a, b = _shifted_pair_cols(seed=77)
+    rng = np.random.default_rng(78)
+    noise = [[round(float(v), 5) for v in rng.uniform(1, 40, len(a))] for _ in range(3)]
+    assert by_rule(_dt_book(tmp_path, "keep.xlsx", [a, b, *noise], ["Control", "Treated", "N1", "N2", "N3"]), FT)
+
+
+def test_ft_uniform_step_residual_rejected(tmp_path):
+    rng = np.random.default_rng(219957)
+    n = 40
+    x = [round(0.1 * i, 1) for i in range(n)]
+    a = [round(float(v), 5) for v in rng.uniform(1, 9, n)]
+    b = [round(av + xv, 5) for av, xv in zip(a, x)]
+    # 1-dp residual that is monotonic but not perfectly linear (so is_linear_in_index alone does not catch it)
+    x2 = [round(0.1 * int(i + i * i / 40), 1) for i in range(n)]
+    b2 = [round(av + xv, 5) for av, xv in zip(a, x2)]
+    assert not by_rule(_dt_book(tmp_path, "res.xlsx", [a, b], ["Control", "Treated"]), FT)
+    assert not by_rule(_dt_book(tmp_path, "res2.xlsx", [a, b2], ["Control", "Treated"]), FT)
+
+
+def test_ft_residual_matching_axis_column_rejected(tmp_path):
+    rng = np.random.default_rng(219958)
+    n = 40
+    axis = sorted(round(float(v), 4) for v in rng.uniform(0, 30, n))
+    a = [round(float(v), 5) for v in rng.uniform(1, 9, n)]
+    b = [round(av + xv, 5) for av, xv in zip(a, axis)]
+    assert not by_rule(_dt_book(tmp_path, "res3.xlsx", [a, b, axis], ["Control", "Treated", "Position"]), FT)
+
+
+def test_ft_residual_axis_helper(tmp_path):
+    rng = np.random.default_rng(1)
+    n = 30
+    a = [round(float(v), 5) for v in rng.uniform(1, 9, n)]
+    x2 = [round(0.1 * int(i + i * i / 40), 1) for i in range(n)]
+    v10, cols = _sheet_cols(tmp_path, [a, [round(p + q, 5) for p, q in zip(a, x2)]], ["Control", "Treated"], "h.xlsx")
+    ia = ib = np.arange(n)
+    assert v10._is_residual_axis(cols[0], cols[1], ia, ib)
+    shifted = [round(p + float(v), 5) for p, v in zip(a, rng.uniform(0, 3, n))]
+    v10, cols = _sheet_cols(tmp_path, [a, shifted], ["Control", "Treated"], "h2.xlsx")
+    assert not v10._is_residual_axis(cols[0], cols[1], ia, ib)

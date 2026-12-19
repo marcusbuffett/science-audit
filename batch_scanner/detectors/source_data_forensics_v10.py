@@ -1121,6 +1121,71 @@ def _is_shared_blank_subtraction(a, b, ia, matched):
     return cols_hit + 1 >= _FT_BLANK_MIN_COLS
 
 
+_FT_LOOSE_SHARE = 0.25
+
+
+def _monotone_share(v):
+    """Share of non-zero steps that follow the dominant direction (1.0 = fully monotonic)."""
+    d = np.diff(np.asarray(v, float))
+    d = d[np.isfinite(d) & (d != 0)]
+    if len(d) == 0:
+        return 0.0
+    return max(float(np.mean(d > 0)), float(np.mean(d < 0)))
+
+
+def _is_residual_axis(a, b, ia, ib, tol=1e-6):
+    """219957: b - a is itself an axis (a 1-dp monotonic step grid or another monotonic column of the sheet)."""
+    d = b.x[ib] - a.x[ia]
+    if len(d) < 6 or not np.all(np.isfinite(d)) or np.ptp(d) == 0 or _monotone_share(d) < 0.9:
+        return False
+    if float(np.mean(np.abs(d - np.round(d, 1)) < tol)) >= 0.95:
+        return True
+    if a.sheet is not b.sheet:
+        return False
+    V = a.sheet.values
+    rows = a.start - 1 + ia
+    if rows.min() < 0 or rows.max() >= V.shape[0]:
+        return False
+    for c in range(V.shape[1]):
+        if c + 1 in (a.index, b.index):
+            continue
+        k = V[rows, c]
+        if np.all(np.isfinite(k)) and np.ptp(k) > 0 and _monotone_share(k) >= 0.9 and float(np.mean(np.abs(k - d) < tol)) >= 0.8:
+            return True
+    return False
+
+
+def _is_nonintegral_shared_tail_clique(a, b, ia):
+    """218405: >= 4 columns repeat one fractional tail on >= 25% of rows but differ by non-0.1-multiple amounts.
+
+    A single shared buffer/blank subtracted from every replicate leaves common tails over noisy raw values;
+    #9908 shifts by exact integers / 0.1 multiples, which this does not suppress.
+    """
+    if a.sheet is not b.sheet:
+        return False
+    V = a.sheet.values
+    rows = a.start - 1 + ia
+    rows = rows[(rows >= 0) & (rows < V.shape[0])]
+    if len(rows) < 6:
+        return False
+    va = V[rows, a.index - 1]
+    ref = np.mod(va, 1.0)
+    unclean = []
+    for c in range(V.shape[1]):
+        if c == a.index - 1:
+            continue
+        vc = V[rows, c]
+        t = np.mod(vc, 1.0)
+        d = np.abs(t - ref)
+        ok = np.isfinite(t) & np.isfinite(ref)
+        same = ok & (np.minimum(d, 1.0 - d) < _FT_BLANK_TOL)
+        if float(same.mean()) < _FT_LOOSE_SHARE:
+            continue
+        diff = (vc - va)[ok]
+        unclean.append(float(np.mean(np.abs(diff - np.round(diff, 1)) > 1e-4)))
+    return len(unclean) + 1 >= _FT_BLANK_MIN_COLS and float(np.mean(unclean)) >= 0.5
+
+
 def fractional_tail_null_scored(a, b, columns, background, emit):
     if _rational_column(a) or _rational_column(b):
         return False
@@ -1134,6 +1199,8 @@ def fractional_tail_null_scored(a, b, columns, background, emit):
         x, y = a.x[ia], b.x[ib]
         if is_linear_in_index(y - x):
             continue  # constant-slope row offset, e.g. sloped baselines
+        if _is_residual_axis(a, b, ia, ib):
+            continue
         # Scientific-notation underflow (1e-51 vs 0) is not a tail match.
         hp = (a.dec[ia] >= 4) & (b.dec[ib] >= 4) & (abs(x) >= _FT_UNDERFLOW) & (abs(y) >= _FT_UNDERFLOW)
         n = int(hp.sum())
@@ -1169,7 +1236,7 @@ def fractional_tail_null_scored(a, b, columns, background, emit):
                 continue
             if _is_derived_difference(a, b, columns):
                 return False
-            if _is_shared_blank_subtraction(a, b, ia, matched):
+            if _is_shared_blank_subtraction(a, b, ia, matched) or _is_nonintegral_shared_tail_clique(a, b, ia):
                 return False
             rest = hp & ~same & (x != 0) & (y != 0)
             tenfold = int(np.sum(rest & ((abs(y - 10 * x) <= 1e-9 * abs(y)) | (abs(x - 10 * y) <= 1e-9 * abs(x)))))
@@ -3225,6 +3292,40 @@ _ST_EXCLUDE_HDR = re.compile(
 )
 
 
+_ST_MIN_HIT_SHARE, _ST_SMOOTH_RATIO, _ST_AXIS_MIN_LEN = 0.25, 0.15, 40
+
+
+def _small_lattice_triplet(a, step):
+    """{0, u, 2u} and {u, 2u, 3u}: low-integer multiples of the step (16S rRNA counts / N), not measurements."""
+    if abs(a) <= 1e-12:
+        return True
+    q = a / step
+    return abs(q - round(q)) < 1e-4 and abs(round(q)) <= 3
+
+
+def _is_smooth_curve(col):
+    """Physics/FTIR/climate curves: second differences tiny against first differences. Replicate blocks jump."""
+    y = col[np.isfinite(col)]
+    if len(y) < 12:
+        return False
+    d1 = np.diff(y)
+    d2 = np.diff(y, 2)
+    nz = np.abs(d1[1:]) > 0
+    if nz.sum() < 6:
+        return False
+    return float(np.median(np.abs(d2[nz])) / max(float(np.median(np.abs(d1[1:][nz]))), 1e-12)) < _ST_SMOOTH_RATIO
+
+
+def _has_long_x_axis(V):
+    """First numeric column is a long (>= 40 rows) >= 90 % monotonic axis (Bias, Wavenumber, Year, ...)."""
+    for c in range(V.shape[1]):
+        col = V[:, c]
+        fin = col[np.isfinite(col)]
+        if len(fin):
+            return len(fin) >= _ST_AXIS_MIN_LEN and _monotone_share(fin) >= 0.9
+    return False
+
+
 def _symmetric_blocks(line, dp):
     """Best of three stride-3 alignments on a 1-D line: (tested, [(offset_index, step)])."""
     best = (0, [])
@@ -3238,7 +3339,7 @@ def _symmetric_blocks(line, dp):
             a, b, c = np.sort(tri)
             tested += 1
             d1, d2 = b - a, c - b
-            if abs(d1) > 1e-6 and abs(d1 - d2) <= 1e-7 * max(1.0, abs(b)):
+            if abs(d1) > 1e-6 and abs(d1 - d2) <= 1e-7 * max(1.0, abs(b)) and not _small_lattice_triplet(a, d1):
                 sym.append((i, float(d1)))
         if len(sym) > len(best[1]) or (len(sym) == len(best[1]) and tested > best[0]):
             best = tested, sym
@@ -3254,9 +3355,15 @@ def symmetric_triplicate_progression(sheet, emit):
     for orient in ("rows", "columns"):
         tested, blocks = 0, []
         if orient == "rows":  # three consecutive rows of one column
+            if _has_long_x_axis(V):
+                continue
             for c in sorted(cand):
                 col = V[:, c]
+                if _is_smooth_curve(col):
+                    continue
                 n, sym = _symmetric_blocks(col, decimals_array(np.nan_to_num(col)))
+                if n == 0 or len(sym) / n < _ST_MIN_HIT_SHARE:
+                    continue
                 tested += n
                 blocks += [(i + 1, c + 1, d, [i + 1, i + 3, c + 1, c + 1]) for i, d in sym]
         else:  # three adjacent columns of one row
@@ -3264,11 +3371,17 @@ def symmetric_triplicate_progression(sheet, emit):
                 if len(group) < 3:
                     continue
                 sub = V[:, group[0] : group[-1] + 1]
+                g_tested, g_blocks = 0, []
                 for r in range(sub.shape[0]):
                     line = sub[r]
                     n, sym = _symmetric_blocks(line, decimals_array(np.nan_to_num(line)))
                     tested += n
-                    blocks += [(r + 1, group[0] + i + 1, d, [r + 1, r + 1, group[0] + i + 1, group[0] + i + 3]) for i, d in sym]
+                    g_tested += n
+                    g_blocks += [(r + 1, group[0] + i + 1, d, [r + 1, r + 1, group[0] + i + 1, group[0] + i + 3]) for i, d in sym]
+                if g_tested and len(g_blocks) / g_tested >= _ST_MIN_HIT_SHARE:
+                    blocks += g_blocks
+                else:
+                    tested -= g_tested
         steps = {round(abs(d), 6) for _, _, d, _ in blocks}
         if len(blocks) < _ST_MIN_BLOCKS or len(steps) < _ST_MIN_STEPS:
             continue
