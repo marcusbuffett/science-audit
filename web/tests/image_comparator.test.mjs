@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { runnerImport } from 'vite'
+
+const { module: { ImageComparator } } = await runnerImport('./src/components/ImageComparator.tsx')
+const { module: { PairedCrops } } = await runnerImport('./src/components/featured/PairedCrops.tsx')
+const { module: { buildTransformPlan } } = await runnerImport('./src/components/imageTransform.ts')
+
+const align10111 = {
+  a_w: 948, a_h: 768, b_w: 954, b_h: 768,
+  matrix: [0.98791, 0.1554, -0.1554, 0.98791, 137.74, -313.27],
+  note: 'Aligned for overlay (rot +9°)',
+}
+const base = {
+  panel_a_url: '/a.png', panel_a_label: 'Fig. 4A · OB IN 5d', panel_a_note: 'crop A',
+  panel_b_url: '/b.png', panel_b_label: 'Fig. 4A · OB IN 20d', panel_b_note: 'crop B',
+  caption: 'Looks alike.',
+}
+const html = data => renderToStaticMarkup(createElement(ImageComparator, { data }))
+
+test('aligned comparator renders the step rail from the transform, starting on Original', () => {
+  const out = html({ ...base, align: align10111 })
+  for (const label of ['Original', 'Rotate 8.9° CW', 'Crop overlap', 'Slide to compare']) assert.ok(out.includes(label), label)
+  assert.match(out, /aria-current="step"[^>]*>(?:<span[^>]*>1<\/span>)Original/)
+  assert.match(out, /aria-label="Play walkthrough"/)
+  assert.match(out, /aria-label="Next step"/)
+  assert.match(out, /aria-label="Enlarge comparison"/)
+  assert.match(out, /data-step="0"/)
+  assert.doesNotMatch(out, /NaN|Infinity|undefined/)
+  // Both panels appear raw, uncropped, with dashed outlines on each.
+  assert.match(out, /\/a\.png/); assert.match(out, /\/b\.png/)
+  assert.equal((out.match(/stroke-dasharray="6 4"/g) || []).length, 2, 'dashed overlap outline on both panels')
+  // The wipe controls only exist on the last step.
+  assert.doesNotMatch(out, /role="slider"/)
+  assert.doesNotMatch(out, />Wipe</)
+})
+
+test('both panel headers are always present (equal-height header row)', () => {
+  const out = html({ ...base, align: align10111 })
+  assert.match(out, /class="ic-heads"/)
+  assert.equal((out.match(/class="ic-head"/g) || []).length, 2)
+})
+
+test('color_match adds a tone step; invalid align falls back to the plain comparator', () => {
+  const colored = html({ ...base, align: { ...align10111, color_match: { fe_color_matrix: [1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0], note: 'brightness/contrast matched' } } })
+  assert.ok(colored.includes('Match tone'))
+  const broken = html({ ...base, align: { ...align10111, matrix: [1, 2, 3] } })
+  assert.doesNotMatch(broken, /ic-steps/)
+  assert.match(broken, /Side-by-side/)
+})
+
+test('without align the plain side-by-side keeps true proportions and equal headers', () => {
+  const out = html(base)
+  assert.match(out, /class="ic-grid"/)
+  assert.doesNotMatch(out, /ic-steps/)
+  assert.match(out, /Fade overlay/)
+  assert.doesNotMatch(html({ ...base, overlay_aligned: false }), /Fade overlay/)
+  const css = readFileSync('src/style.css', 'utf8')
+  const rule = css.match(/\.ic-img-btn img \{[^}]*\}/)[0]
+  assert.doesNotMatch(rule, /object-fit:\s*cover/, 'never crop comparison panels')
+  assert.doesNotMatch(rule, /aspect-ratio/, 'never force panels square')
+  assert.match(rule, /object-fit:\s*contain/)
+})
+
+test('PairedCrops video frames walk the same narrative as the interactive stepper', () => {
+  const pair = { ...base, align: align10111 }
+  const plan = buildTransformPlan(align10111)
+  const frame = progress => renderToStaticMarkup(createElement(PairedCrops, { id: 99999, progress, pair, onError: () => {} }))
+  const first = frame(0), mid = frame(0.4), last = frame(1)
+  assert.match(first, /1\/4 · Both panels as published/)
+  assert.equal((first.match(/stroke-dasharray="6 4"/g) || []).length, 2, 'beat 1: dashed overlap outlines')
+  assert.match(last, /4\/4 · Drag the divider/)
+  assert.doesNotMatch(last, /stroke-dasharray="6 4"/, 'outlines gone once framed')
+  assert.notEqual(first, mid); assert.notEqual(mid, last)
+  const captions = new Set()
+  for (let i = 0; i <= 200; i++) {
+    const out = frame(i / 200)
+    assert.doesNotMatch(out, /NaN|Infinity|undefined/, 'p=' + i / 200)
+    captions.add(out.match(/(\d)\/4 ·/)[1])
+  }
+  assert.deepEqual([...captions].sort(), ['1', '2', '3', '4'], 'every beat appears: ' + plan.steps.map(s => s.label))
+  // Deterministic for frame-by-frame export.
+  assert.equal(frame(0.37), frame(0.37))
+})
+
+test('PairedCrops final beat sweeps the wipe divider 50% → 15% → 85% → 50%', () => {
+  const pair = { ...base, align: align10111 }
+  const xs = []
+  for (let i = 0; i <= 400; i++) {
+    const out = renderToStaticMarkup(createElement(PairedCrops, { id: 99999, progress: i / 400, pair, onError: () => {} }))
+    if (!out.includes('4/4 ·')) continue
+    const line = out.match(/<line x1="([\d.]+)"/)
+    if (line) xs.push(Number(line[1]))
+  }
+  const lo = Math.min(...xs), hi = Math.max(...xs)
+  assert.ok(xs.length > 40)
+  assert.ok(Math.abs(xs[xs.length - 1] - (lo + hi) / 2) < 3, 'settles back to the middle')
+  assert.ok(hi - lo > 150, 'sweeps most of the frame width: ' + (hi - lo))
+})
+
+test('PairedCrops with color_match applies an feColorMatrix to panel B only', () => {
+  const inv = [-1, 0, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 1, 0]
+  const align = { ...align10111, color_match: { fe_color_matrix: inv } }
+  const pair = { ...base, align }
+  const out = renderToStaticMarkup(createElement(PairedCrops, { id: 99999, progress: 1, pair, onError: () => {} }))
+  assert.match(out, /<feColorMatrix[^>]*values="-1 0 0 0 1 /)
+  assert.match(out, /color-interpolation-filters="sRGB"/)
+  assert.equal((out.match(/filter="url\(#/g) || []).length, 1)
+  const early = renderToStaticMarkup(createElement(PairedCrops, { id: 99999, progress: 0, pair, onError: () => {} }))
+  assert.doesNotMatch(early, /feColorMatrix/)
+})
+
+test('PairedCrops without align still takes the legacy path', () => {
+  const out = renderToStaticMarkup(createElement(PairedCrops, { id: 99999, progress: 0.5, pair: base, onError: () => {} }))
+  assert.doesNotMatch(out, /matrix\(/)
+  assert.match(out, /preserveAspectRatio="xMidYMid meet"/)
+})

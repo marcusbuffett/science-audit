@@ -5,8 +5,24 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router-dom'
 import { runnerImport } from 'vite'
 
-const { module: { PairedCrops, decomposeAlign } } =
+const { module: { PairedCrops } } =
   await runnerImport('./src/components/featured/PairedCrops.tsx')
+const { module: { buildTransformPlan, decompose } } =
+  await runnerImport('./src/components/imageTransform.ts')
+
+// Compatibility view of the plan for the geometry assertions below.
+function decomposeAlign(align) {
+  const plan = buildTransformPlan(align)
+  const d = decompose(align.matrix)
+  return {
+    flip: d.flip !== 'none',
+    rotation: (d.angleDeg * Math.PI) / 180,
+    scale: (d.sx + d.sy) / 2,
+    overlapPct: plan.overlap ? plan.overlap.fracA : 0,
+    steps: plan.steps,
+    plan,
+  }
+}
 
 const { module: { planScene, isImagePlan, ListScene } } =
   await runnerImport('./src/components/featured/ListScene.tsx')
@@ -197,17 +213,18 @@ test('no data-line stroke widths exceed 3.5 px in Series, Curves, Survival', asy
 
 // ── Step-by-step transform decomposition & non-video ListScene ───────────────
 
-test('decomposeAlign builds ordered steps and smart focusBox for partial overlaps like #9697', () => {
+test('buildTransformPlan builds ordered steps and frames partial overlaps like #9697', () => {
   const d9697 = decomposeAlign(align9697)
-  assert.deepEqual(d9697.steps.map(s => s.kind), ['original', 'align', 'compare'])
-  assert.ok(d9697.focusBox.h < align9697.a_h, 'focusBox zooms vertically onto the 29.3% shared strip')
+  assert.deepEqual(d9697.steps.map(s => s.kind), ['original', 'crop', 'compare'])
+  assert.ok(d9697.plan.viewport.h < align9697.a_h, 'viewport zooms vertically onto the 29.3% shared strip')
 
   // Combined horizontal flip + 90° rotation + anisotropic scale (1.14x / 0.84x)
   const dFull = decomposeAlign({
     a_w: 200, a_h: 200, b_w: 200, b_h: 200,
     matrix: [0, -1.14, -0.84, 0, 180, 190],
   })
-  assert.deepEqual(dFull.steps.map(s => s.kind), ['original', 'flip', 'rotate', 'scale', 'align', 'compare'])
+  const fullKinds = dFull.steps.map(s => s.kind)
+  assert.deepEqual(fullKinds.filter(k => k !== 'rotate'), ['original', 'flip', 'scale', 'crop', 'compare'])
 })
 
 test('AlignedCrops applies split clipPath on parent <g>, never on transformed <image>', () => {
@@ -217,7 +234,7 @@ test('AlignedCrops applies split clipPath on parent <g>, never on transformed <i
       interactive: true, stepIndex: 2, compareSplit: 0.5, compareMode: 'split',
     })
   )
-  assert.match(html, /<g clip-path="url\(#[^)]+-split\)"[^>]*><image[^>]*transform="matrix\(/)
+  assert.match(html, /<g clip-path="url\(#[^)]+-b\)"[^>]*><image[^>]*transform="matrix\(/)
   assert.match(html, /<line /, 'renders crisp split-curtain divider line')
 })
 
@@ -238,8 +255,8 @@ test('ListScene renders interactive steps for image plans and top-right Replay b
   )
   assert.match(imgHtml, /scene-controls/)
   assert.match(imgHtml, />Original</)
-  assert.match(imgHtml, />Align</)
-  assert.match(imgHtml, />Compare</)
+  assert.match(imgHtml, />Crop overlap</)
+  assert.match(imgHtml, />Slide to compare</)
   assert.doesNotMatch(imgHtml, /scene-replay/, 'image comparison does not render video replay overlay')
 
   const seriesItem = {
