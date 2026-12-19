@@ -54,6 +54,8 @@ fn is_alias_pair(claimed: &str, matched: &str) -> bool {
             | ("EIF4G2", "NAT1")
             | ("M6PR", "IGF2R")
             | ("IGF2R", "M6PR")
+            | ("PKD1", "PRKD1")
+            | ("PRKD1", "PKD1")
     )
 }
 
@@ -104,6 +106,22 @@ fn is_misparsed_symbol(text: &str, start: usize, end: usize) -> bool {
     // 233458: "SRY (sex determining region Y)-box 9" is the full name of SOX9, not SRY.
     if raw == "SRY" && after.to_ascii_lowercase().contains("sex determining region") {
         return true;
+    }
+    // 242511: "E-CAD" / "N-CAD" / "P-CAD" / "VE-CAD" abbreviate cadherins (CDH1/CDH2/CDH3/CDH5), not CAD.
+    if raw == "CAD" {
+        if let Some(prefix) = before.strip_suffix('-') {
+            let tail: String = prefix
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if matches!(tail.to_ascii_uppercase().as_str(), "E" | "N" | "P" | "VE") {
+                return true;
+            }
+        }
     }
     false
 }
@@ -336,6 +354,20 @@ fn group(s: &str, table: bool) -> Option<Claim> {
                     .any(|k| label.to_lowercase().contains(k)))
         {
             return None;
+        }
+        // 245798: prose pairing must not cross a sentence boundary (e.g. after skipping a 16-nt reverse primer).
+        if !table {
+            let between = &s[first.end()..second.start()];
+            if let Some((_, after_dot)) = between.rsplit_once(". ") {
+                static SHORT_OLIGO: LazyLock<Regex> =
+                    LazyLock::new(|| Regex::new(r"(?i)\b[ACGTU]{12,16}\b").unwrap());
+                static REV_START: LazyLock<Regex> = LazyLock::new(|| {
+                    Regex::new(r"(?i)^\s*(?:reverse|rev\b|downstream|antisense)").unwrap()
+                });
+                if SHORT_OLIGO.is_match(between) || !REV_START.is_match(after_dot) {
+                    return None;
+                }
+            }
         }
         let rev = normalize(second);
         self_rel = self_pair(s, &seq, &rev);
@@ -881,6 +913,20 @@ pub fn non_complementary_duplex_findings(article: &Article) -> Vec<Finding> {
         {
             continue;
         }
+        // 245703: prose pairing must not bridge across separate sentences or parenthesized duplexes like `), siDu2 (`.
+        if r.table.is_none() {
+            let mut ms = WORD.find_iter(&r.raw);
+            if let (Some(m0), Some(m1)) = (ms.next(), ms.next()) {
+                let between = &r.raw[m0.end()..m1.start()];
+                if between.contains(". ")
+                    || between
+                        .find(')')
+                        .is_some_and(|rp| between[rp + 1..].contains('('))
+                {
+                    continue;
+                }
+            }
+        }
         let (mut best, mut best_cores) = (usize::MAX, None);
         let mut skip = false;
         let ca = cores(&r.seqs[0], 18..=23);
@@ -1291,6 +1337,40 @@ mod tests {
         let s2 = "Sox9 | SRY (sex determining region Y)-box 9";
         let sry_pos = s2.find("SRY").unwrap();
         assert!(is_misparsed_symbol(s2, sry_pos, sry_pos + 3));
+    }
+
+    #[test]
+    fn track4y_pkd1_alias_ecad_and_prose_boundary_guards() {
+        // 244147: PKD1 <-> PRKD1 alias
+        assert!(is_alias_pair("PKD1", "PRKD1"));
+        assert!(is_alias_pair("PRKD1", "PKD1"));
+
+        // 242511: E-CAD / N-CAD / P-CAD must not strip prefix to claim CAD; VE-CAD keeps its full hyphenated label
+        let label = |s: &str| claims(&format!("{s} {A} {B}")).first().map(|c| c.label.clone());
+        assert_eq!(label("E-CAD"), None);
+        assert_eq!(label("N-CAD"), None);
+        assert_eq!(label("P-CAD"), None);
+        assert_eq!(label("VE-CAD").as_deref(), Some("VE-CAD"));
+        assert_eq!(label("CAD").as_deref(), Some("CAD"));
+
+        // 245703: prose pairing must not cross `), siDu2 (` between two duplexes
+        let p_cross = format!(
+            "<article><p>siDu1 (antisense {A}TT), siDu2 (sense {B}TT)</p></article>"
+        );
+        assert!(
+            non_complementary_duplex_findings(
+                &crate::stats_closure::parse(p_cross.as_bytes()).unwrap()
+            )
+            .is_empty()
+        );
+
+        // 245798: prose primer pair must not skip a 16-nt reverse primer and bridge into next sentence
+        let short_rev = "GGCTGGCTGCTGGAAG"; // 16 nt
+        let p_sent = format!(
+            "<article><p>PCR used forward primer {A} and reverse primer {short_rev}. Next, forward primer {A} was re-used.</p></article>"
+        );
+        let c_sent = extract(&crate::stats_closure::parse(p_sent.as_bytes()).unwrap());
+        assert!(self_pair_findings(&c_sent).is_empty());
     }
 
     #[test]

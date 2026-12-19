@@ -984,11 +984,16 @@ def _coarse_or_noise_column(col):
 _FT_XAXIS_HDR = re.compile(
     r"binding\s*energy|current\s*density|wavenumbers?|wavelengths?|raman\s*shift|2\s*-?\s*theta|2θ|"
     r"m\s*/\s*z|retention\s*time|voltage|potential\s*\(\s*v\s*\)|"
-    r"(?<![a-z])(?:range|error|latitude|longitude|barycenter|dpsi)(?![a-z])|magnetic\s*field|"
+    r"(?<![a-z])(?:range|error|latitude|longitude|lat|lng|lon|barycenter|dpsi|pos(?:_?start|_?end)?)(?![a-z])|magnetic\s*field|"
     r"total\s*gray\s*vol|cortex\s*vol|lin\s*centrality|"
+    r"independent\s+variable|(?:^|[^a-z])e[cv]\s*\(\s*ev\s*\)|"
     # WM-594: log2(iBAQ)/log2(LFQ) same-sample pairs, pixel-grid perimeters (a + b*sqrt2),
     # and visit-age columns derived from days/7.
     r"(?<![a-z])(?:ibaq|lfq|perimeter|corr_?age)(?![a-z])|(?<![a-z])age.*weeks?",
+    re.IGNORECASE,
+)
+_FT_CALC_SHEET_CTX = re.compile(
+    r"fitnlcurve|calculated\s+(?:interference|spectr\w*|pattern|profile|band|field|curve|intensity)",
     re.IGNORECASE,
 )
 _FT_DELTA_HDR = re.compile(r"(?:^|[^a-z])(?:delta[_\s]?ct|dct|diff(?:erence)?)(?=$|[^a-z])|Δ\s*ct", re.IGNORECASE)
@@ -1191,14 +1196,44 @@ _F32_SHARE = 0.75
 
 
 def _is_float32_quantized(v):
-    """220704: large non-integers that are exactly float32 values (1/32..1/128 ULP steps from .mzXML / float32 exports)."""
+    """220704/245754: large non-integers that are float32 values or 6-dp rounded dyadics k/1024."""
     v = np.asarray(v, float)
     v = v[np.isfinite(v)]
     if len(v) == 0:
         return False
     f32 = v.astype(np.float32).astype(float)
-    ok = (np.abs(v) >= _F32_MIN_MAG) & (np.abs(v - f32) < 1e-6) & (np.abs(v - np.round(v)) > 1e-3)
+    non_int = np.abs(v - np.round(v)) > 1e-3
+    dyadic_1024 = np.abs(v * 1024.0 - np.rint(v * 1024.0)) <= 1e-2
+    ok = (np.abs(v) >= _F32_MIN_MAG) & non_int & ((np.abs(v - f32) < 1e-6) | dyadic_1024)
     return float(ok.mean()) >= _F32_SHARE
+
+
+def _is_rational_difference_lattice(diff, min_n=12, max_q=60, share=0.95):
+    """244462 (k/23), 244911 (k/21), 245741 (k/2): pairwise differences all sit on k/q for one small q >= 2.
+
+    Excludes 0.1-multiple shifts (#9921) and all-integer shifts (#10215/#10216) so genuine decimal/integer
+    tail-shift fabrication is never suppressed.
+    """
+    d = np.asarray(diff, float)
+    d = d[np.isfinite(d)]
+    if len(d) < min_n:
+        return False
+    # 245741: long instrument curves quantized to half-integers (k/2) with substantial odd-half share.
+    if (
+        len(d) >= 50
+        and float(np.mean(np.abs(d * 2.0 - np.rint(d * 2.0)) <= 1e-4)) >= share
+        and float(np.mean(np.abs(d - np.rint(d)) >= 0.49)) >= 0.30
+    ):
+        return True
+    # 244462 (k/23), 244911 (k/21): require >= 20% genuinely non-0.1-multiple differences.
+    if float(np.mean(np.abs(d * 10.0 - np.rint(d * 10.0)) > 1e-4)) < 0.20:
+        return False
+    for q in range(3, max_q + 1):
+        if 10 % q == 0:
+            continue
+        if float(np.mean(np.abs(d * q - np.rint(d * q)) <= 1e-4 * q)) >= share:
+            return True
+    return False
 
 
 def _is_arithmetic_progression_shift(x, y, min_len=5, share=0.8, tol=1e-6):
@@ -1220,6 +1255,8 @@ def fractional_tail_null_scored(a, b, columns, background, emit):
         return False
     if any(_FT_XAXIS_HDR.search(c.label) or _FT_DELTA_HDR.search(c.label) for c in (a, b)):
         return False
+    if any(_FT_CALC_SHEET_CTX.search(_sheet_context(c.sheet)) for c in (a, b)):
+        return False
     if any(_FT_ENTROPY_HDR.search(c.label) for c in (a, b)) or _is_isotope_d_excess(a, b):
         return False
     for kind, ia, ib in alignments(a, b):
@@ -1234,6 +1271,8 @@ def fractional_tail_null_scored(a, b, columns, background, emit):
         if n < 6:
             continue
         if _is_exact_scaling(x, y) or _is_power_of_ten_conversion(x, y):
+            continue
+        if _is_rational_difference_lattice((y - x)[hp]):
             continue
         # 234124: piecewise-uniform monotonic time/delay/wavelength X-axis grids shifted by 1 index.
         if len(x) >= 10:
@@ -1328,6 +1367,9 @@ def _unique_tails(col, mask):
     return len(t) and np.unique(t).size >= 0.9 * len(t)
 
 
+_NESTED_CUTOFF_HDR = re.compile(r"(?:fc|fold\s*change|log2?fc|p_?val|padj|fdr|q_?val)\s*[<>]=?\s*\d", re.IGNORECASE)
+
+
 def block_reorder(a, b, emit):
     n = min(len(a.x), len(b.x))
     if n < 10:
@@ -1360,6 +1402,9 @@ def block_reorder(a, b, emit):
         return False
     off = np.rint(y[mapped] - x[perm[mapped]])
     nonzero = off != 0
+    # 242640: ranked fold-change list filtered at two nested cutoffs (FC>1.5 vs FC>1.47) with exact zero offsets.
+    if not nonzero.any() and _NESTED_CUTOFF_HDR.search(a.label) and _NESTED_CUTOFF_HDR.search(b.label):
+        return False
     same_sheet = a.sheet is b.sheet and a.label and b.label and a.label != b.label
     if not (nonzero.mean() >= 0.5 and np.unique(off[nonzero]).size >= 2) and not same_sheet:
         return False
@@ -1763,6 +1808,9 @@ def prism_duplicate_fit_stats(sheet, columns, emit):
         rows = sorted(r for r in rows if 1 <= r <= sheet.values.shape[0])
         if len(rows) < 4:
             continue
+        # 245785/245480: proteomics tables with amino-acid 'K' rows repeat one label; real Prism tables have >=4 distinct fit parameters.
+        if len({sheet.text[r, c0].strip().casefold() for r in rows}) < 4:
+            continue
         first = rows[0]
         right = [c for c in range(c0 + 1, min(c0 + 21, sheet.values.shape[1] + 1))]
         vals = {c: np.array([sheet.values[r - 1, c - 1] for r in rows]) for c in right}
@@ -1825,16 +1873,17 @@ _BENIGN_OFFSET_HDR = re.compile(
     r"(?:^|[^a-z0-9])(?:"
     r"blank|blk|bkg|bg|nobg|un-?back|background|baseline|corr(?:ected)?|calibrat\w*|"
     r"net|tare|gross|offset|shift\w*|stacked|waterfall|"
-    r"ddct|dct|d+c[tq]|[Δ△]{1,2}\s*c[tqт]|c[tq]|cт|"
+    r"ddct|dct|d+c[tq]|[Δ△]{1,2}\s*c[tqт]|c[tq]|cт|gapdh|substra?ct\w*|"
     r"cent(?:er|re)d?|norm\w*|z[\s_-]?score|zscore|standardi[sz]\w*|"
     r"temp(?:erature)?|kelvin|celsius|fahrenheit|deg[\s_-]?[cfk]|"
     r"angle|deg(?:ree)?s?|phase|azimuth|orientation|"
-    r"year|yr|age|date|time\d*|rt|position|start|end|coord\w*|index|id|bin|df|"
+    r"year|yr|age|date|time\d*|rt|position|pos\.?|start|end|coord\w*|index|id|bin|df|"
+    r"stratigraph\w*|strat\.?|height|depth|elevat\w*|datum|outcrop|dbcc|dbsc|bark|"
     r"wavelength|wavenumber|raman|2\s*-?\s*theta|2θ|xrd|ftir|m\s*/\s*z|mz|mass|"
     r"potential|voltage|ljp|rhe|she|sce|ag/?agcl|axis|x-?axis|y-?axis|"
     r"intensity|spectr\w*|absorb[ae]nce|od\d*|counts?|a\.?\s*u\.?|arb\.?|"
     r"differences?|measured|true|container|day|adj(?:usted)?|delta|plus\s*\d+|minus\s*\d+|max|min"
-    r")(?=$|[^a-z0-9])",
+    r")(?=$|[^a-z0-9])|r\s*-\s*b(?=$|[^a-z0-9])|\b0\s*s\b|t\s*=\s*0",
     re.IGNORECASE,
 )
 
@@ -1926,7 +1975,18 @@ def opposing_group_offset_formula(sheet, emit):
             offs = np.array([g[1] for g in grp], float)
             lbl = " | ".join(sheet.header_lines(rows[0], col))
             ref_lbl = " | ".join(sheet.header_lines(rows[0], ref_col))
-            if _BENIGN_OFFSET_HDR.search(lbl) or _BENIGN_OFFSET_HDR.search(ref_lbl):
+            # 225124/233943/234707/246156: top-of-sheet column or merged-banner headers above stacked sub-blocks.
+            top_hdr = " | ".join(
+                t
+                for r_top in range(1, min(5, rows[0]))
+                for c_top in (col, ref_col, col - 1)
+                if (t := sheet.text.get((r_top, c_top)))
+            )
+            if (
+                _BENIGN_OFFSET_HDR.search(lbl)
+                or _BENIGN_OFFSET_HDR.search(ref_lbl)
+                or _BENIGN_OFFSET_HDR.search(top_hdr)
+            ):
                 continue
             ref_vals = np.array(
                 [
@@ -1954,10 +2014,19 @@ def opposing_group_offset_formula(sheet, emit):
             for sub, is_const in subgroups:
                 s_rows = [g[0] for g in sub]
                 s_offs = np.array([g[1] for g in sub], float)
+                s_ref_vals = np.array(
+                    [
+                        sheet.values[r - 1, ref_col - 1]
+                        for r in s_rows
+                        if 1 <= r <= sheet.values.shape[0] and 1 <= ref_col <= sheet.values.shape[1]
+                    ],
+                    float,
+                )
+                s_ref_vals = s_ref_vals[np.isfinite(s_ref_vals)]
                 c_val = float(s_offs[0]) if is_const else float(np.median(s_offs))
                 if is_const and c_val > 0:
                     all_pos_consts.append(c_val)
-                if is_const and _is_datum_constant(c_val, ref_vals):
+                if is_const and _is_datum_constant(c_val, s_ref_vals):
                     continue
                 blocks.append(
                     {
@@ -1974,7 +2043,7 @@ def opposing_group_offset_formula(sheet, emit):
                         "label": lbl,
                         "ref_label": ref_lbl,
                         "formula": sub[0][2],
-                        "ref_vals": ref_vals,
+                        "ref_vals": s_ref_vals,
                     }
                 )
 
@@ -2042,6 +2111,14 @@ def opposing_group_offset_formula(sheet, emit):
             if not same_col:
                 continue
             if decimals(b1["c"]) > 2 or decimals(b2["c"]) > 2:
+                continue
+            # 200263: t=0 baseline zeroing where each curve subtracts its own first row's initial value (y[0] == 0).
+            if (
+                len(b1["ref_vals"]) > 0
+                and len(b2["ref_vals"]) > 0
+                and abs(float(b1["ref_vals"][0]) + b1["c"]) <= 1e-6 * max(1.0, abs(float(b1["ref_vals"][0])))
+                and abs(float(b2["ref_vals"][0]) + b2["c"]) <= 1e-6 * max(1.0, abs(float(b2["ref_vals"][0])))
+            ):
                 continue
         else:
             if pos_ladder:
@@ -3042,7 +3119,7 @@ def _is_small_rational(v, digits, max_q=_KB_MAX_Q):
     return False
 
 
-_KB_RATIONAL_DENOMS = (81, 999, 9999)
+_KB_RATIONAL_DENOMS = (81, 999, 9999, 2261)
 _KB_81_CYCLES = ("012345679" * 3, "987654320" * 3)
 _KB_81_SKIP_WINDOWS = {
     cyc[i : i + 8]

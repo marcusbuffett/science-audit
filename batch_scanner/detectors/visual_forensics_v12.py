@@ -455,12 +455,18 @@ def _grid_index(values: list[int], tol: float) -> list[int]:
 def _systematic_grid_pairs(
     boxes: list[tuple[int, int, int, int]],
     matches: list[tuple[int, int]],
+    *,
+    subtypes: dict[tuple[int, int], str] | None = None,
 ) -> set[tuple[int, int]]:
-    """Return panel-index pairs that belong to a systematic channel-split grid axis.
+    """Return panel-index pairs that belong to a systematic channel-split grid axis
+    or a 2x2 wrapped single-specimen channel-split cluster (Track 4Y).
 
     ``matches`` are pairs of indices into ``boxes`` with a blue-channel match.
     A column pair matched on >= 3 distinct rows (or a row pair matched on >= 3
     distinct columns) is a benign multi-channel figure layout.
+    For non-full-reuse pairs (``channel_divergent_reuse`` / ``partial_non_dapi_reuse``),
+    a 2x2 diagonal pair ``(|dr| == 1 and |dc| == 1)`` sharing a blue-channel match with
+    at least one of the other two corners of that 2x2 square is a wrapped channel split.
     """
     if not matches:
         return set()
@@ -471,7 +477,10 @@ def _systematic_grid_pairs(
 
     by_cols: dict[tuple[int, int], set[int]] = {}
     by_rows: dict[tuple[int, int], set[int]] = {}
+    adj: dict[int, set[int]] = {}
     for i, j in matches:
+        adj.setdefault(i, set()).add(j)
+        adj.setdefault(j, set()).add(i)
         if row[i] == row[j] and col[i] != col[j]:
             by_cols.setdefault(tuple(sorted((col[i], col[j]))), set()).add(row[i])
         if col[i] == col[j] and row[i] != row[j]:
@@ -484,6 +493,16 @@ def _systematic_grid_pairs(
                 suppressed.add((i, j))
         if col[i] == col[j] and row[i] != row[j]:
             if len(by_rows[tuple(sorted((row[i], row[j])))]) >= GRID_AXIS_MIN_LINES:
+                suppressed.add((i, j))
+        if (
+            subtypes is not None
+            and subtypes.get((i, j)) != "full_fluorescence_reuse"
+            and abs(row[i] - row[j]) == 1
+            and abs(col[i] - col[j]) == 1
+        ):
+            corners = {(row[i], col[j]), (row[j], col[i])}
+            shared_neighbors = (adj.get(i, set()) | adj.get(j, set())) - {i, j}
+            if any((row[k], col[k]) in corners for k in shared_neighbors):
                 suppressed.add((i, j))
     return suppressed
 
@@ -509,6 +528,8 @@ def detect_dapi_channel_mismatch(
 
     img, loaded_name = _load_image(image)
     fig_name = figure_name or loaded_name
+    if is_reprint_or_abstract_figure(fig_name, caption):
+        return []
     panels = extract_panels(img, panel_boxes=panel_boxes)
 
     clahe = cv.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
@@ -582,8 +603,15 @@ def detect_dapi_channel_mismatch(
             continue
         blue_matches.append((ia, ib))
 
-        # Same-specimen channel splits (DAPI-only vs Merge, Red+DAPI vs Green+DAPI).
+        # Same-specimen channel splits (DAPI-only vs Merge, Red+DAPI vs Green+DAPI,
+        # and Track 4Y single-channel+DAPI vs dual-channel Merge).
         if not _same_marker_channels(energy_a, energy_b):
+            continue
+        ra, ga = energy_a
+        rb, gb = energy_b
+        a_dual_b_single = (ra >= 20.0 and ga >= 20.0) and min(rb, gb) < 8.0
+        b_dual_a_single = (rb >= 20.0 and gb >= 20.0) and min(ra, ga) < 8.0
+        if a_dual_b_single or b_dual_a_single:
             continue
 
         # Evaluate Red & Green channels at the exact DAPI-aligned transform.
@@ -616,6 +644,9 @@ def detect_dapi_channel_mismatch(
             score = min(0.98, 0.78 + 0.20 * max(0.0, dapi_zncc - 0.65) / 0.35)
         else:
             if dapi_zncc < 0.72 or dapi_margin < 0.30:
+                continue
+            # Track 4Y (WM-DAPI-667): require non-DAPI signal well above blue-bleed for partial reuse.
+            if max(ra, ga) < 24.0 or max(rb, gb) < 24.0:
                 continue
             subtype = "partial_non_dapi_reuse"
             score = min(0.95, 0.75 + 0.20 * max(0.0, dapi_zncc - 0.72) / 0.28)
@@ -651,7 +682,10 @@ def detect_dapi_channel_mismatch(
             )
         )
 
-    systematic = _systematic_grid_pairs([p[0] for p in prepared], blue_matches)
+    subtypes = {(ia, ib): hit["evidence_json"]["subtype"] for ia, ib, hit in candidates}
+    systematic = _systematic_grid_pairs(
+        [p[0] for p in prepared], blue_matches, subtypes=subtypes
+    )
     return [hit for ia, ib, hit in candidates if (ia, ib) not in systematic]
 
 
@@ -905,13 +939,15 @@ GRAPHICAL_ABSTRACT_RX = re.compile(
 MIRROR_SKIP_CAPTION_RX = re.compile(
     r"graphical\s+abstract|schematic|illustration|workflow|\bumap\b|t-?sne|\bpdb\b|"
     r"electrostatic\s+surface|pymol|chimerax|\bivis\b|"
-    r"in\s+vivo\s+(?:fluorescence\s+|bioluminescence\s+)?imaging",
+    r"in\s+vivo\s+(?:fluorescence\s+|bioluminescence\s+)?imaging|"
+    r"data\s+augmentation|horizontal\s+flip|parcellation|connectome|\bfmri\b|"
+    r"x-?ray\s+diffraction|2d\s+class\s+averages?|enantiomers?|\bchiral\b",
     re.IGNORECASE,
 )
 # Correction/erratum reprints re-show figures that were already published.
 REPRINT_NAME_RX = re.compile(r"Figa_HTML|graphical[_-]?abstract|(?:^|[/\\])(?:ga|fx)\d+\b", re.IGNORECASE)
 REPRINT_CAPTION_RX = re.compile(
-    r"original\s+figure|corrected\s+figure|graphical\s+abstract", re.IGNORECASE
+    r"original\s+figure|corrected\s+figure|incorrect\s+fig(?:ure)?|graphical\s+abstract", re.IGNORECASE
 )
 CORRECTION_ARTICLE_TYPES = frozenset({"correction", "erratum", "retraction"})
 
@@ -993,6 +1029,16 @@ def _is_pure_horizontal_shear(a_eff: np.ndarray) -> bool:
     )
 
 
+def _is_bimodal_bw_hatching(lum: np.ndarray, valid_u8: np.ndarray) -> bool:
+    """True for black-and-white hatching/line-art: >=70% near white/black WITH >=10% black ink."""
+    vals = lum[valid_u8 > 0]
+    if vals.size == 0:
+        return False
+    dark = float((vals <= 30).mean())
+    bright = float((vals >= 245).mean())
+    return dark >= 0.10 and (dark + bright) >= SHEAR_BIMODAL_FRACTION
+
+
 def _is_bimodal_text_patch(lum: np.ndarray, valid_u8: np.ndarray) -> bool:
     """>=70% of matched pixels are near pure white (>=245) or near pure black (<=30)."""
     vals = lum[valid_u8 > 0]
@@ -1038,7 +1084,7 @@ def detect_mirror_affine_overlap(
     """
     img, loaded_name = _load_image(image)
     fig_name = figure_name or loaded_name
-    if GRAPHICAL_ABSTRACT_RX.search(fig_name):
+    if GRAPHICAL_ABSTRACT_RX.search(fig_name) or is_reprint_or_abstract_figure(fig_name, caption):
         return []
     if caption and MIRROR_SKIP_CAPTION_RX.search(caption):
         return []
@@ -1099,6 +1145,8 @@ def detect_mirror_affine_overlap(
         sym_b,
         white_b,
     ) in combinations(prepared, 2):
+        if _intersection_area(box_a, box_b) > 0:
+            continue
         xy_a, desc_a = orient_a["none"]
         ha, wa = lum_a.shape[:2]
 
@@ -1203,6 +1251,9 @@ def detect_mirror_affine_overlap(
                     continue  # italic black-on-white text sheared against itself
 
             if is_mirror:
+                # Track 4Y: pure black-and-white hatching / vector-line artwork mirrors trivially.
+                if _is_bimodal_bw_hatching(lum_a, valid_u8) and _is_bimodal_bw_hatching(lum_b, mask_b):
+                    continue
                 # Self-symmetric glyphs, icons and tiles trivially match their own flip.
                 # Both axes: RANSAC may compose a 180-degree rotation with the flip,
                 # so a left-right symmetric tile can present as a "vertical" mirror.

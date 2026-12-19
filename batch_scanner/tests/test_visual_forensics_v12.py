@@ -858,3 +858,61 @@ def test_textured_anisotropic_stretch_with_some_white_still_caught():
     b = cv.resize(a, (360, 240), interpolation=cv.INTER_CUBIC)[:, 60:300]
     hits = v12.detect_mirror_affine_overlap(_pack_panels_side_by_side([a, b]))
     assert hits and hits[0]["evidence_json"]["transform_type"] == "anisotropic_affine"
+
+
+# ---------------------------------------------------------------------------
+# Track 4Y: 2x2 wrapped DAPI channel-split suppression, Incorrect Figure guard,
+# mirror overlapping-box & caption guards
+# ---------------------------------------------------------------------------
+
+
+def test_track4y_dapi_2x2_wrapped_channel_split_suppressed_but_full_reuse_preserved():
+    """A 2x2 wrapped channel grid (DAPI/Green/Red/Merge) suppresses diagonal non-full splits,
+    while a 2x2 grid with full-color Merge duplication (#10208 pattern) is still detected."""
+    dapi = _make_dapi_nuclei_plane(seed=801)
+    green = _make_fluorescence_marker_plane(seed=802)
+    red = _make_fluorescence_marker_plane(seed=803)
+    green_alt = _make_fluorescence_marker_plane(seed=804)
+    zeros = np.zeros_like(dapi)
+
+    # 2x2 grid: TL=DAPI+Green, TR=DAPI-only, BL=DAPI+Red, BR=DAPI+Green_alt+Red (channel-divergent)
+    # All 4 share DAPI, so diagonal (0,3) has blue-match neighbors at (0,1)/(1,0).
+    p_tl = cv.merge([dapi, green, zeros])
+    p_tr = cv.merge([dapi, zeros, zeros])
+    p_bl = cv.merge([dapi, zeros, red])
+    p_br = cv.merge([dapi, green_alt, red])
+    top = _pack_panels_side_by_side([p_tl, p_tr], gutter=24)
+    bot = _pack_panels_side_by_side([p_bl, p_br], gutter=24)
+    grid_split = np.vstack([top, bot])
+    assert v12.detect_dapi_channel_mismatch(grid_split, caption="Control group") == []
+
+    # Positive control: 2x2 grid where 3 corners are identical full-color Merges (#10208 pattern)
+    merge_full = cv.merge([dapi, green, red])
+    dapi_other = _make_dapi_nuclei_plane(seed=809)
+    other_full = cv.merge([dapi_other, green_alt, _make_fluorescence_marker_plane(seed=810)])
+    top2 = _pack_panels_side_by_side([merge_full, merge_full], gutter=24)
+    bot2 = _pack_panels_side_by_side([other_full, merge_full], gutter=24)
+    grid_dup = np.vstack([top2, bot2])
+    hits = v12.detect_dapi_channel_mismatch(grid_dup, caption="Control vs Drug A vs Drug B")
+    assert len(hits) >= 1
+    assert all(h["evidence_json"]["subtype"] == "full_fluorescence_reuse" for h in hits)
+
+
+def test_track4y_incorrect_figure_and_mirror_overlap_and_captions_rejected():
+    assert v12.is_reprint_or_abstract_figure("f1.jpg", "Incorrect Figure 3 shown for reference")
+    assert v12.is_reprint_or_abstract_figure("f1.jpg", "Incorrect Fig. 2")
+
+    panel = _make_textured_microscopy(seed=811, h=240, w=240)
+    fig = _pack_panels_side_by_side([panel, cv.flip(panel, 1)])
+    for cap in (
+        "Data augmentation with horizontal flip",
+        "Cortical parcellation and fMRI connectome",
+        "Cryo-EM 2D class averages",
+        "X-ray diffraction pattern of enantiomers",
+        "Incorrect Figure 3",
+    ):
+        assert v12.detect_mirror_affine_overlap(fig, caption=cap) == [], cap
+
+    # Overlapping panel boxes must never pair in detect_mirror_affine_overlap
+    boxes = [(24, 24, 240, 240), (140, 24, 240, 240)]
+    assert v12.detect_mirror_affine_overlap(fig, panel_boxes=boxes) == []

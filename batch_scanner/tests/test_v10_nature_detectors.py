@@ -1232,3 +1232,101 @@ def test_keyboard_summary_mean_row_rejected(tmp_path):
         rows.append([f"T{i}", 0.1 + 0.01 * i, 0.2 + 0.01 * i, 0.3 + 0.01 * i])
     rows.append(["mean", 0.2345678, 1.12345678, 2.3456789])
     assert by_rule(scan_only(tmp_path, {"Res": rows}, "kbmean.xlsx"), KB) == []
+
+
+# ---------------------------------------------------------------------------
+# Track 4Y: Savitzky-Golay 2261 keyboard guard, rational-diff / header / dyadic FT guards,
+# opposing-offset top-header & t=0 zeroing guards, Prism amino-acid 'K' & nested-cutoff guards
+# ---------------------------------------------------------------------------
+
+
+def test_track4y_keyboard_savitzky_golay_2261_rejected_and_tp_preserved():
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    # 246092: BLI sensorgram smoothed with Savitzky-Golay denominator 2261 = 7*17*19
+    fps = [
+        0.388844834321097,
+        0.388373965678904,
+        0.264352343210968,
+        0.0792787565678904,
+        0.304336256789032,
+    ]
+    for fp in fps:
+        assert v10._is_81_family_rational(fp, v10._fraction_digits(fp)), fp
+
+    # #10214 Nature Energy 2026: 9-12-digit typed keyboard runs must remain undetected by rational filter
+    tps = [
+        23.12345678901,
+        24.876543210987,
+        25.98765432109,
+    ]
+    for tp in tps:
+        assert not v10._is_81_family_rational(tp, v10._fraction_digits(tp)), tp
+
+
+def test_track4y_ft_rational_diff_lattice_and_dyadic_and_headers(tmp_path):
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    rng = np.random.default_rng(244462)
+    base = rng.uniform(10.0, 50.0, 60)
+
+    # 245741: 100% half-integer (k/2) differences
+    steps_half = rng.integers(-20, 21, 60) / 2.0
+    assert v10._is_rational_difference_lattice(steps_half)
+
+    # 244462 (k/23) and 244911 (k/21): CCD multi-scan difference lattice
+    assert v10._is_rational_difference_lattice(rng.integers(-50, 51, 60) / 23.0)
+    assert v10._is_rational_difference_lattice(rng.integers(-50, 51, 60) / 21.0)
+
+    # #10215 / #10216 positive controls: all-integer (or 89% integer + random floats) MUST NOT be suppressed!
+    int_shifts = np.array([0, 0, 0, -1, -2, -3, -4, -5, -1, -2, -3, -4], dtype=float)
+    assert not v10._is_rational_difference_lattice(int_shifts)
+    mixed = np.concatenate([rng.integers(-5, 6, 24).astype(float), rng.uniform(0.11111, 0.98765, 3)])
+    assert not v10._is_rational_difference_lattice(mixed)
+
+    # 245754: 6-dp rounded dyadic k/1024 values >= 1e4
+    dyadic = np.array([123456.0 + k / 1024.0 for k in (844, 57 * 16, 123, 455, 777, 901)])
+    dyadic_6dp = np.round(dyadic, 6)
+    assert v10._is_float32_quantized(dyadic_6dp)
+
+    # 246419 (lat/lng), 244788 (Pos/PosStart), 246747 (Ec (eV)/Ev (Ev)), 246203 (Independent Variable)
+    x = [round(float(v), 5) for v in base[:15]]
+    y = [round(v + float(k), 5) for v, k in zip(x, [1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5])]
+    for h1, h2 in [
+        ("lat", "lng"),
+        ("Pos", "PosStart"),
+        ("Ec (eV)", "Ev (Ev)"),
+        ("Independent Variable", "Independent Variable"),
+    ]:
+        assert by_rule(_dt_book(tmp_path, "hdr.xlsx", [x, y], [h1, h2]), FT) == [], (h1, h2)
+
+
+def test_track4y_opposing_offset_top_header_and_t0_zeroing_rejected(tmp_path):
+    # 200263: two growth curves in same column each subtracting their own t=0 value
+    rows = [["Raw", "S2E"]]
+    for i in range(6):
+        r = i + 2
+        rows.append([round(0.04 + 0.03 * i, 4), f"=A{r}-0.04"])
+    for i in range(6):
+        r = i + 8
+        rows.append([round(0.01 + 0.02 * i, 4), f"=A{r}-0.01"])
+    assert by_rule(scan_only(tmp_path, {"Sheet1": rows}, "t0.xlsx"), "opposing_group_offset_formula") == []
+
+    # 246156 / 233943: top-of-sheet banner header ("Composite Strat. Pos. (m)" / "Ct-ave.GAPDH")
+    rows2 = [["Composite Strat. Pos. (m)", None], ["Raw", "Adjusted"]]
+    for i in range(6):
+        r = i + 3
+        rows2.append([10.0 + 1.3 * i, f"=A{r}-44.5"])
+    for i in range(6):
+        r = i + 9
+        rows2.append([10.0 + 1.7 * i, f"=A{r}-15.0"])
+    assert by_rule(scan_only(tmp_path, {"Sheet1": rows2}, "strat.xlsx"), "opposing_group_offset_formula") == []
+
+
+def test_track4y_prism_proteomics_k_rows_rejected(tmp_path):
+    # 245785: MaxQuant table where every row has amino acid 'K' in col 1 (matches PRISM_LABEL 'k')
+    rows = [["Amino acid", "Score", "Delta score"]]
+    for i in range(1, 15):
+        val = round(40.1234 + i * 3.1415, 4)
+        rows.append(["K", val, val])
+    assert by_rule(scan_only(tmp_path, {"K-MUb_site": rows}, "mq.xlsx"), "prism_duplicate_fit_stats") == []
