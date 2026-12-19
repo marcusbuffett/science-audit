@@ -2907,7 +2907,7 @@ def _is_81_family_rational(v, digits):
     for d in _KB_RATIONAL_DENOMS:
         for k in range(9):
             grid = d * 10.0**k
-            if grid * tol > 0.01:
+            if grid * tol > 0.001:
                 break
             t = av * grid
             if abs(t - round(t)) <= grid * tol:
