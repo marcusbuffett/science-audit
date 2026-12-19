@@ -90,7 +90,13 @@ export function SearchModal({ open, onClose }: { open: boolean; onClose: () => v
 
   const suggestions = useMemo<FacetSuggestion[]>(() => {
     if (!facets.data) return []
-    const needle = trimmed.toLowerCase()
+    const needle = trimmed
+      .replace(
+        /\b(?:publication_?date|pub_?date|published|year|date)(?::?(?:<=|>=|<|>|=)|:)\S+/gi,
+        '',
+      )
+      .trim()
+      .toLowerCase()
     const out: FacetSuggestion[] = []
     if (!needle) {
       for (const issue of facets.data.issue_types
@@ -201,7 +207,7 @@ export function SearchModal({ open, onClose }: { open: boolean; onClose: () => v
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Search findings, authors, journals, DOIs, or paste a URL…"
+            placeholder="Search findings, authors, journals, DOIs, or publicationDate<2016…"
             aria-label="Search findings, authors, journals, DOIs, or URLs"
           />
           {query && (

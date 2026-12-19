@@ -208,7 +208,7 @@ function Feed({ overview }: { overview?: Overview }) {
           <input
             type="search"
             aria-label="Search findings"
-            placeholder="Search findings, authors, journals, DOIs, or paste a paper URL"
+            placeholder="Search findings, authors, journals, DOIs, or publicationDate<2016"
             name="q"
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
