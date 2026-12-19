@@ -831,7 +831,7 @@ function wrapCaption(text: string, max: number, lines = 2): string[] {
 // identically) → merged wipe frame. `imageTransform` owns every number; this only chooses the layout.
 function AlignedCrops({
   pair, plan, onError, labelA, labelB, progress,
-  interactive, stepIndex = 0, compareSplit = 0.5, compareMode = 'split',
+  interactive, stepIndex = 0, compareSplit = 0.5, compareMode = 'split', svgOnly,
 }: {
   pair: ImageCompareData
   plan: TransformPlan
@@ -843,6 +843,7 @@ function AlignedCrops({
   stepIndex?: number
   compareSplit?: number
   compareMode?: 'fade' | 'split'
+  svgOnly?: boolean
 }) {
   const { steps } = plan
   const layout = stageLayout(360, 240, { top: 34, bottom: 40, side: 14, gap: 18 })
@@ -870,7 +871,7 @@ function AlignedCrops({
     </>
   )
 
-  if (interactive) {
+  if (!svgOnly) {
     return (
       <AlignedStage
         panelAUrl={pair.panel_a_url}
@@ -901,7 +902,7 @@ function AlignedCrops({
 // Catalogued findings use the labels above. Findings loaded from the database
 // pass labelA, labelB and alignedFade instead, so no catalog entry is needed.
 export function PairedCrops({ id, progress, pair, onError, labelA, labelB, alignedFade,
-  interactive, stepIndex, compareSplit, compareMode }: {
+  interactive, stepIndex, compareSplit, compareMode, svgOnly }: {
   id: number
   progress: number
   pair: ImageCompareData
@@ -913,6 +914,8 @@ export function PairedCrops({ id, progress, pair, onError, labelA, labelB, align
   stepIndex?: number
   compareSplit?: number
   compareMode?: 'fade' | 'split'
+  /** Render pure SVG <image> tags for offline Remotion video export only. Web renders HTML <img> to avoid iOS Safari SVG texture-swap bugs. */
+  svgOnly?: boolean
 }) {
   const plan = useMemo(() => {
     const align = parseImageCompareAlign(pair.align)
@@ -927,18 +930,74 @@ export function PairedCrops({ id, progress, pair, onError, labelA, labelB, align
       pair={pair} plan={plan} onError={onError} labelA={a} labelB={b}
       progress={progress} interactive={interactive}
       stepIndex={stepIndex} compareSplit={compareSplit} compareMode={compareMode}
+      svgOnly={svgOnly}
     />
   }
 
-  // Legacy path — keep exactly as-is for backward compatibility with tests
+  // Legacy path — HTML <img> on web (iOS Safari SVG texture-swap guard), pure SVG when svgOnly is set for video export
   const join = ease(progress, 0.1, 0.3) - ease(progress, 0.75, 0.94)
   const reveal = ease(progress, 0.38, 0.66)
   const emphasis = join * (1 - 2 * reveal)
   const split = aligned ? 0 : 52 * emphasis
+  const ariaLabel = (labelA ?? pair.panel_a_label) + ' and ' + (labelB ?? pair.panel_b_label)
+
+  if (!svgOnly) {
+    return (
+      <div
+        role="img"
+        aria-label={ariaLabel}
+        style={{
+          position: 'relative',
+          width: '100%',
+          aspectRatio: '360 / 240',
+          overflow: 'hidden',
+          display: 'block',
+        }}
+      >
+        <svg viewBox="0 0 360 240" width="100%" height="100%" aria-hidden="true"
+          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', display: 'block', pointerEvents: 'none' }}
+          fontFamily="DM Sans, sans-serif" fill="#21172a" fontSize="14" fontWeight="600">
+          {[a, b].map((label, i) => {
+            const focus = i ? -emphasis : emphasis
+            return (
+              <text key={label + i} x={i ? 266 : 94} y="25" textAnchor="middle"
+                fill={focus > 0.45 ? '#b13216' : '#21172a'}>{label}</text>
+            )
+          })}
+        </svg>
+        {[a, b].map((label, i) => {
+          const overlay = aligned ? join : 0
+          const width = 160 + 164 * overlay + (i ? -split : split)
+          const x = 14 + (i ? 172 * (1 - overlay) + split : 0) + 4 * overlay
+          const url = i ? pair.panel_b_url : pair.panel_a_url
+          return (
+            <img
+              key={label + i + ':' + url}
+              src={url}
+              alt=""
+              draggable={false}
+              decoding="async"
+              onError={onError}
+              style={{
+                position: 'absolute',
+                left: `${(x / 360) * 100}%`,
+                top: `${(40 / 240) * 100}%`,
+                width: `${(width / 360) * 100}%`,
+                height: `${(186 / 240) * 100}%`,
+                objectFit: 'contain',
+                opacity: aligned && i ? 1 - join * (1 - reveal) : 1,
+                pointerEvents: 'none',
+              }}
+            />
+          )
+        })}
+      </div>
+    )
+  }
 
   return (
     <svg viewBox="0 0 360 240" width="100%" display="block" role="img"
-      aria-label={(labelA ?? pair.panel_a_label) + ' and ' + (labelB ?? pair.panel_b_label)}
+      aria-label={ariaLabel}
       fontFamily="DM Sans, sans-serif" fill="#21172a" fontSize="14" fontWeight="600">
       {[a, b].map((label, i) => {
         const overlay = aligned ? join : 0

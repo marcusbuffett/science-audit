@@ -152,7 +152,6 @@ export function AlignedStage({
           alt=""
           draggable={false}
           decoding="async"
-          loading="lazy"
           onError={onError}
           style={{
             position: 'absolute',

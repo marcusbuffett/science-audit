@@ -112,7 +112,7 @@ export function Frame({ clip, source, progress }: { clip: Clip; source: Source; 
   if (Scene === 'pair') {
     const pair = source.finding.image_compare
     if (!pair) throw new Error('Missing comparison for ' + id)
-    return <PairedCrops id={id} progress={progress} pair={pair} onError={() => {}} />
+    return <PairedCrops id={id} progress={progress} pair={pair} onError={() => {}} svgOnly />
   }
   return <Scene id={id} progress={progress} />
 }

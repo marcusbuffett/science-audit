@@ -128,7 +128,8 @@ test('PairedCrops with align: renders without NaN or Infinity', () => {
       createElement(PairedCrops, { id: 99999, progress: p, pair: pairWithAlign, onError: () => {} })
     )
     assert.doesNotMatch(html, /NaN|Infinity|undefined/, 'no bad values at p=' + p)
-    assert.match(html, /<svg[^>]+role="img"/)
+    assert.match(html, /<(?:div|svg)[^>]+role="img"/)
+    assert.doesNotMatch(html, /<image\b/, 'web PairedCrops must not emit inline SVG <image>')
   }
 })
 
@@ -137,7 +138,7 @@ test('PairedCrops with align: affine matrix appears in overlay phase', () => {
     createElement(PairedCrops, { id: 99999, progress: 0.5, pair: pairWithAlign, onError: () => {} })
   )
   // The matrix values should appear in the transform attribute
-  assert.match(html, /matrix\(/, 'uses SVG matrix transform')
+  assert.match(html, /matrix\(/, 'uses matrix transform')
 })
 
 test('PairedCrops with align: side-by-side at p=0, single-panel overlay at p=0.5', () => {
@@ -240,7 +241,7 @@ test('AlignedCrops clips on untransformed parent (overflow:hidden div interactiv
 
   const videoHtml = renderToStaticMarkup(
     createElement(PairedCrops, {
-      id: 9697, progress: 0.9, pair: pairWithAlign, onError: () => {},
+      id: 9697, progress: 0.9, pair: pairWithAlign, onError: () => {}, svgOnly: true,
     })
   )
   assert.match(videoHtml, /<g clip-path="url\(#[^)]+-b\)"[^>]*><image[^>]*transform="matrix\(/)

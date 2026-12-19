@@ -68,7 +68,7 @@ test('without align the plain side-by-side keeps true proportions and equal head
 test('PairedCrops video frames walk the same narrative as the interactive stepper', () => {
   const pair = { ...base, align: align10111 }
   const plan = buildTransformPlan(align10111)
-  const frame = progress => renderToStaticMarkup(createElement(PairedCrops, { id: 99999, progress, pair, onError: () => {} }))
+  const frame = progress => renderToStaticMarkup(createElement(PairedCrops, { id: 99999, progress, pair, onError: () => {}, svgOnly: true }))
   const first = frame(0), mid = frame(0.4), last = frame(1)
   assert.match(first, /1\/4 · Both panels as published/)
   assert.equal((first.match(/stroke-dasharray="6 4"/g) || []).length, 2, 'beat 1: dashed overlap outlines')
@@ -90,7 +90,7 @@ test('PairedCrops final beat sweeps the wipe divider 50% → 15% → 85% → 50%
   const pair = { ...base, align: align10111 }
   const xs = []
   for (let i = 0; i <= 400; i++) {
-    const out = renderToStaticMarkup(createElement(PairedCrops, { id: 99999, progress: i / 400, pair, onError: () => {} }))
+    const out = renderToStaticMarkup(createElement(PairedCrops, { id: 99999, progress: i / 400, pair, onError: () => {}, svgOnly: true }))
     if (!out.includes('4/4 ·')) continue
     const line = out.match(/<line x1="([\d.]+)"/)
     if (line) xs.push(Number(line[1]))
@@ -105,21 +105,24 @@ test('PairedCrops with color_match applies an feColorMatrix to panel B only', ()
   const inv = [-1, 0, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 1, 0]
   const align = { ...align10111, color_match: { fe_color_matrix: inv } }
   const pair = { ...base, align }
-  const out = renderToStaticMarkup(createElement(PairedCrops, { id: 99999, progress: 1, pair, onError: () => {} }))
+  const out = renderToStaticMarkup(createElement(PairedCrops, { id: 99999, progress: 1, pair, onError: () => {}, svgOnly: true }))
   assert.match(out, /<feColorMatrix[^>]*values="-1 0 0 0 1 /)
   assert.match(out, /color-interpolation-filters="sRGB"/)
   assert.equal((out.match(/filter="url\(#/g) || []).length, 1)
-  const early = renderToStaticMarkup(createElement(PairedCrops, { id: 99999, progress: 0, pair, onError: () => {} }))
+  const early = renderToStaticMarkup(createElement(PairedCrops, { id: 99999, progress: 0, pair, onError: () => {}, svgOnly: true }))
   assert.doesNotMatch(early, /feColorMatrix/)
 })
 
 test('PairedCrops without align still takes the legacy path', () => {
   const out = renderToStaticMarkup(createElement(PairedCrops, { id: 99999, progress: 0.5, pair: base, onError: () => {} }))
   assert.doesNotMatch(out, /matrix\(/)
-  assert.match(out, /preserveAspectRatio="xMidYMid meet"/)
+  assert.match(out, /object-fit:contain/)
+  assert.doesNotMatch(out, /<image\b/, 'web legacy PairedCrops must not emit inline SVG <image>')
+  const video = renderToStaticMarkup(createElement(PairedCrops, { id: 99999, progress: 0.5, pair: base, onError: () => {}, svgOnly: true }))
+  assert.match(video, /preserveAspectRatio="xMidYMid meet"/)
 })
 
-test('interactive AlignedStage (ImageComparator & feed PairedCrops) uses HTML <img>, never SVG <image> (iOS Safari texture-swap guard)', () => {
+test('all web image views (ImageComparator, DetailExplainer & feed PairedCrops) use HTML <img>, never SVG <image> (iOS Safari texture-swap guard)', () => {
   const pair = { ...base, align: align10111 }
   const detail = html(pair)
   assert.match(detail, /<img[^>]+src="\/a\.png"/)
@@ -133,4 +136,12 @@ test('interactive AlignedStage (ImageComparator & feed PairedCrops) uses HTML <i
   assert.match(feed, /<img[^>]+src="\/b\.png"/)
   assert.doesNotMatch(feed, /<image\b/, 'interactive feed PairedCrops must not emit inline SVG <image>')
   assert.doesNotMatch(feed, /NaN|Infinity|undefined/)
+
+  // DetailExplainer calls PairedCrops without interactive=true — must STILL use HTML <img>!
+  const detailExplainer = renderToStaticMarkup(createElement(PairedCrops, {
+    id: 9796, progress: 0.85, pair, onError: () => {},
+  }))
+  assert.match(detailExplainer, /<img[^>]+src="\/a\.png"/)
+  assert.match(detailExplainer, /<img[^>]+src="\/b\.png"/)
+  assert.doesNotMatch(detailExplainer, /<image\b/, 'DetailExplainer PairedCrops must not emit inline SVG <image>')
 })
