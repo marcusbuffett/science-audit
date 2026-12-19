@@ -3292,7 +3292,7 @@ _ST_EXCLUDE_HDR = re.compile(
 )
 
 
-_ST_MIN_HIT_SHARE, _ST_SMOOTH_RATIO, _ST_AXIS_MIN_LEN = 0.25, 0.15, 40
+_ST_MIN_HIT_SHARE, _ST_SMOOTH_RATIO, _ST_AXIS_MIN_LEN = 0.03, 0.15, 40
 
 
 def _small_lattice_triplet(a, step):
@@ -3350,13 +3350,11 @@ def symmetric_triplicate_progression(sheet, emit):
     """Replicate triplicates that are exact arithmetic progressions [m-d, m, m+d] at >= 4 dp."""
     V = sheet.values
     cand = _column_candidates(sheet, _ST_EXCLUDE_HDR, min_n=9)
-    if len(cand) < 1:
+    if len(cand) < 1 or _has_long_x_axis(V):
         return
     for orient in ("rows", "columns"):
         tested, blocks = 0, []
         if orient == "rows":  # three consecutive rows of one column
-            if _has_long_x_axis(V):
-                continue
             for c in sorted(cand):
                 col = V[:, c]
                 if _is_smooth_curve(col):
@@ -3378,7 +3376,7 @@ def symmetric_triplicate_progression(sheet, emit):
                     tested += n
                     g_tested += n
                     g_blocks += [(r + 1, group[0] + i + 1, d, [r + 1, r + 1, group[0] + i + 1, group[0] + i + 3]) for i, d in sym]
-                if g_tested and len(g_blocks) / g_tested >= _ST_MIN_HIT_SHARE:
+                if g_tested and len(g_blocks) / g_tested >= 0.15:
                     blocks += g_blocks
                 else:
                     tested -= g_tested
