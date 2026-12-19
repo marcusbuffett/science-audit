@@ -37,6 +37,7 @@ from .detectors import (
     source_data_forensics_v8,
     source_data_forensics_v9,
     source_data_forensics_v10,
+    source_data_forensics_v15,
     spectroscopy_forensics,
     vector_plot_forensics,
     visual_forensics_v12,
@@ -97,6 +98,7 @@ V14_MODULES = {
     "raw_visual_v14",
     "reagent_bio_v14",
 }
+V15_RULES = source_data_forensics_v15.V15_RULES
 FILTERS = {
     "all": "TRUE",
     "pmc_oa": "corpus_source='pmc_oa'",
@@ -146,6 +148,7 @@ def rescan_mode():
         "v12_rescan",
         "v13_rescan",
         "v14_rescan",
+        "v15_rescan",
     )
 
 
@@ -189,7 +192,17 @@ def v14_rescan_mode():
     return os.getenv("BATCH_SCAN_MODE") == "v14_rescan"
 
 
+def v15_rescan_mode():
+    return os.getenv("BATCH_SCAN_MODE") == "v15_rescan"
+
+
 def scanner_name(hit):
+    if (
+        hit.get("module") == "source_data_v15"
+        or hit.get("scanner_name", "").startswith("batch_v15/")
+        or hit["rule"] in V15_RULES
+    ):
+        return "batch_v15/" + hit["rule"]
     if (
         hit.get("module") in V14_MODULES
         or hit.get("scanner_name", "").startswith("batch_v14/")
@@ -243,9 +256,12 @@ def claim_rescan(db, job, count):
         or v12_rescan_mode()
         or v13_rescan_mode()
         or v14_rescan_mode()
+        or v15_rescan_mode()
     ):
         kind = (
-            "v14"
+            "v15"
+            if v15_rescan_mode()
+            else "v14"
             if v14_rescan_mode()
             else "v13"
             if v13_rescan_mode()
@@ -387,7 +403,7 @@ def finish(db, paper, hits, error, *, assets=None):
         if rescan:
             if error:
                 return "failed", []
-            if paper.get("rescan_kind") in ("v6", "v7", "v8", "v9", "v10", "v10b", "v12", "v13", "v14"):
+            if paper.get("rescan_kind") in ("v6", "v7", "v8", "v9", "v10", "v10b", "v12", "v13", "v14", "v15"):
                 kind = paper["rescan_kind"]
                 patch = {f"{kind}_done": True, **asset_patch}
                 result = db.execute(
@@ -453,7 +469,7 @@ def finish(db, paper, hits, error, *, assets=None):
             # while still surfacing hits on untouched workbooks/figures of the same paper.
             confirmed_pairs: set = set()
             confirmed_scanners: set = set()
-            _dedup_prefixes = ("batch_v10/", "batch_v11/", "batch_v12/", "batch_v13/", "batch_v14/")
+            _dedup_prefixes = ("batch_v10/", "batch_v11/", "batch_v12/", "batch_v13/", "batch_v14/", "batch_v15/")
             if any(
                 scanner_name(h).startswith(_dedup_prefixes) for h in hits
             ):
@@ -567,9 +583,29 @@ HIGH_FP_RULES = {
     "raw_replicate_formula",
 }
 
+# Empirically 0.0% TP across >= 5 reviewed production hits (288+ wasted reviews, 13.9k backlog noise).
+# Skipped by default in worker.scan() unless BATCH_INCLUDE_ZERO_TP=1.
+ZERO_TP_RULES = {
+    "symmetric_triplicate_progression",
+    "pdf_whitebox_occluded_text",
+    "cross_modal_consort_table_closure",
+    "pdf_clipped_xobject_overhang",
+    "prism_duplicate_fit_stats",
+    "offset_modes",
+    "pdf_incremental_save_revision",
+    "keyed_offset_pool",
+    "formula_breakpoint_splice",
+    "keyboard_step_runs",
+    "omics_cloned_expression_samples",
+}
+
 
 def skip_high_fp():
     return os.getenv("BATCH_SKIP_HIGH_FP", "0") == "1"
+
+
+def include_zero_tp():
+    return os.getenv("BATCH_INCLUDE_ZERO_TP", "0") == "1"
 def fast_mode():
     # v12_rescan, v13_rescan, and v14_rescan need images/PDFs, so they must not activate fast mode.
     return (
@@ -608,7 +644,7 @@ def reserved_leads(hits, labels):
     # Group first so a prolific rule cannot exhaust the paper budget.
     grouped = list(leads(hits, labels))
     if len(grouped) > 256:
-        priority_rules = V14_RULES | V13_RULES | V11_RULES | V10_RULES | source_data_forensics_v9.V9_RULES
+        priority_rules = V15_RULES | V14_RULES | V13_RULES | V11_RULES | V10_RULES | source_data_forensics_v9.V9_RULES
         grouped.sort(key=lambda h: h["rule"] not in priority_rules)
         print(f"paper hit cap dropped {len(grouped)-256} rules", flush=True)
     return grouped[:256]
@@ -626,6 +662,7 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
     v12_only = v12_rescan_mode()
     v13_only = v13_rescan_mode()
     v14_only = v14_rescan_mode()
+    v15_only = v15_rescan_mode()
     fast = fast_mode()
     files = sorted(
         f
@@ -633,13 +670,13 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
         if not fast
         or f.suffix.lower() in XML
         or (
-            (v5_only or v6_only or v7_only or v8_only or v9_only or v10_only or v10b_only)
+            (v5_only or v6_only or v7_only or v8_only or v9_only or v10_only or v10b_only or v15_only)
             and f.suffix.lower() in BOOKS
         )
     )
     images = {}
     pixels = 0
-    if not fast and not v14_only:
+    if not fast and not v14_only and not v15_only:
         for f in files:
             if f.suffix.lower() in FIGURES:
                 with Image.open(f) as im:
@@ -652,7 +689,7 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
                 if min(image.shape[:2]) >= 12:
                     images[f.name] = image
     has_docs = any(f.suffix.lower() in XML | {".pdf"} for f in files)
-    if v6_only or v7_only or v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or v14_only or not has_docs:
+    if v6_only or v7_only or v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or v14_only or v15_only or not has_docs:
         hits = []
     elif v5_only:
         hits = [
@@ -667,13 +704,30 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
         disclosed = source_data_forensics_v8.disclosed_books(
             books, (f for f in files if f.suffix.lower() in XML)
         )
-        if v10_only or v10b_only or not rescan:
+        if v15_only:
+            hits.extend(
+                source_data_forensics_v15.scan_paper(
+                    books,
+                    disclosed=disclosed,
+                    xml=(f for f in files if f.suffix.lower() in XML),
+                )
+            )
+            book_hits = []
+        elif v10_only or v10b_only or not rescan:
             book_hits = source_data_forensics_v10.scan_paper(
                 books,
                 disclosed=disclosed,
                 xml=(f for f in files if f.suffix.lower() in XML),
                 only=v10_only or v10b_only,
             )
+            if not rescan:
+                hits.extend(
+                    source_data_forensics_v15.scan_paper(
+                        books,
+                        disclosed=disclosed,
+                        xml=(f for f in files if f.suffix.lower() in XML),
+                    )
+                )
         elif v9_only:
             book_hits = source_data_forensics_v9.scan_paper(
                 books,
@@ -694,7 +748,7 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
         else:
             hits.extend(book_hits)
     for f in files:
-        if v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or v14_only:
+        if v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or v14_only or v15_only:
             continue
         if not v5_only and not v6_only and not v7_only and f.suffix.lower() in XML | {".pdf"}:
             hits.extend(clinical_diag_forensics.scan(f, segmentation_only=rescan))
@@ -704,7 +758,7 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
             hits.extend(xml_forensics_v5.scan_xml(f))
         if f.suffix.lower() in XML and (v7_only or not rescan):
             hits.extend(xml_forensics_v7.scan_xml(f))
-    if not fast and not v12_only and not v13_only and not v14_only:
+    if not fast and not v12_only and not v13_only and not v14_only and not v15_only:
         if skip_high_fp():
             hits.extend(visual_sift_forensics.scan(images))
             polar_fn = getattr(facs_colony_forensics, "scan_polar", facs_colony_forensics.scan)
@@ -712,7 +766,7 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
         else:
             for engine in (blot_splice_forensics, visual_sift_forensics, facs_colony_forensics):
                 hits.extend(engine.scan(images))
-    if not fast and not v14_only:
+    if not fast and not v14_only and not v15_only:
         # Collect SIFT hits across the paper so scale_bar_conflict can reuse
         # homographies (both within-figure and cross-figure) without redundant matching.
         paper_sift_hits: list = []
@@ -836,11 +890,12 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
                 )
             except Exception:
                 pass
-        if xlsx_files or (pdf_files and not fast):
+        if xlsx_files or (pdf_files and not fast and include_zero_tp()):
             try:
                 hits.extend(
                     container_hidden_history.scan_paper(
-                        xlsx_files + (pdf_files if not fast else []), xml=primary_xml
+                        xlsx_files + (pdf_files if (not fast and include_zero_tp()) else []),
+                        xml=primary_xml,
                     )
                 )
             except Exception:
@@ -897,6 +952,8 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
         gc.collect()
     if skip_high_fp():
         hits = [h for h in hits if h.get("rule") not in HIGH_FP_RULES]
+    if not include_zero_tp():
+        hits = [h for h in hits if h.get("rule") not in ZERO_TP_RULES]
     labels = (
         captions(f.read_bytes() for f in files if f.suffix.lower() in XML)
         if hits and not fast

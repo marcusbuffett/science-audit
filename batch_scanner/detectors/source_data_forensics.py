@@ -931,11 +931,18 @@ def sheets(path):
             yield path.name, csv.reader(f, delimiter=delim), None
         return
     with zipfile.ZipFile(path) as z:
-        if sum(i.file_size for i in z.infolist()) > 256 << 20:
+        # Ignore embedded media/OLE blobs (xl/media/*, xl/embeddings/*) when checking XML size
+        # so image-bloated Nature/Cell Source Data workbooks (>256 MB total) still stream cleanly.
+        xml_bytes = sum(
+            i.file_size
+            for i in z.infolist()
+            if not i.filename.startswith(("xl/media/", "xl/embeddings/"))
+        )
+        if xml_bytes > 256 << 20:
             raise ValueError("oversize workbook")
         # openpyxl loads these non-streaming parts twice, even in read-only mode.
         if sum(i.file_size for i in z.infolist() if i.filename in
-               {"xl/sharedStrings.xml", "xl/styles.xml"}) > 16 << 20:
+               {"xl/sharedStrings.xml", "xl/styles.xml"}) > 24 << 20:
             raise ValueError("oversize workbook metadata")
     books = [
         load_workbook(path, read_only=True, data_only=b, keep_links=False)

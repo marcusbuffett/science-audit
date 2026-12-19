@@ -1,0 +1,824 @@
+#!/usr/bin/env python3
+"""Multi-provider headless warm worker pool supervisor for Audit Science.
+
+Maintains warm pools of single-hit Stage-1 auditors and single-finding Stage-2
+cross-model verifiers with:
+  - Zero T3 sidebar pollution & zero parent-thread wakeups
+  - Native support for Claude (`claude -p`), Codex (`codex exec`, e.g. gpt-6.3-astra),
+    and Antigravity (`agy -p`, e.g. gemini-4-neon)
+  - Live hot-scaling (`scale --s1 N --s2 M`) with no restart needed
+  - Per-provider circuit breaker / quota backoff (e.g., Codex usage-limit or 429s)
+  - Hardware RAM guardrail (`/proc/meminfo` MemAvailable) so scaling to 50–100+
+    workers never OOMs the host
+  - Strict cross-model separation & validated DB writes via `scripts/audit_queue_cli.py`
+  - Automatic `/tmp/pool_*` scratch directory cleanup and stale lease recovery
+
+Usage:
+  audit_worker_pool.py run --s1 2 --s2 2 [--max-tasks 0]
+  audit_worker_pool.py scale --s1 10 --s2 5
+  audit_worker_pool.py status
+  audit_worker_pool.py stop
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+VENV_PY = Path.home() / ".local" / "share" / "science-audit-scanner" / "venv" / "bin" / "python"
+PYTHON_BIN = str(VENV_PY if VENV_PY.exists() else Path(sys.executable))
+QUEUE_CLI = str(REPO_ROOT / "scripts" / "audit_queue_cli.py")
+
+STATE_DIR = REPO_ROOT / "data_tmp" / "worker_pool"
+CONFIG_PATH = STATE_DIR / "config.json"
+STATE_PATH = STATE_DIR / "state.json"
+PID_PATH = STATE_DIR / "daemon.pid"
+LOG_PATH = STATE_DIR / "events.jsonl"
+WORKER_LOG_DIR = STATE_DIR / "logs"
+
+# Default provider registry (ordered by preference per stage).
+DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
+    "claude": {
+        "bin": shutil.which("claude") or str(Path.home() / ".bun" / "bin" / "claude"),
+        "model": "claude-sonnet-5-5",
+        "effort": "medium",
+        "family": "anthropic",
+        "enabled": True,
+        "max_concurrency": 40,
+    },
+    "codex": {
+        "bin": shutil.which("codex") or str(Path.home() / ".bun" / "bin" / "codex"),
+        "model": "gpt-6.3-astra",
+        "effort": "medium",
+        "family": "openai",
+        "enabled": True,
+        "max_concurrency": 40,
+    },
+    "agy": {
+        "bin": shutil.which("agy") or "/usr/bin/agy",
+        "model": "gemini-4-neon",
+        "effort": "medium",
+        "family": "google",
+        "enabled": True,
+        "max_concurrency": 40,
+    },
+}
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "s1_target": 2,
+    "s2_target": 2,
+    "s1_providers": ["codex", "agy", "claude"],
+    "s2_providers": ["claude", "codex", "agy"],
+    "s1_timeout_sec": 1080,  # 18 min per single-hit audit
+    "s2_timeout_sec": 1200,  # 20 min per single-finding CMV
+    "min_free_ram_gb": 4.0,
+    "poll_interval_sec": 3.0,
+    "s1_prestigious_only": False,
+    "s1_min_cites": 0,
+    "providers": DEFAULT_PROVIDERS,
+}
+
+RATE_LIMIT_PATTERNS = (
+    "usage limit",
+    "rate limit",
+    "429",
+    "too many requests",
+    "quota exceeded",
+    "overloaded",
+    "capacity",
+)
+AUTH_ERROR_PATTERNS = (
+    "authentication failed",
+    "authentication interrupted",
+    "not logged in",
+    "unauthorized",
+    "invalid api key",
+)
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def available_ram_gb() -> float:
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                kb = int(line.split()[1])
+                return kb / (1024.0 * 1024.0)
+    except OSError:
+        pass
+    return 16.0
+
+
+def load_config() -> dict[str, Any]:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    WORKER_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    if not CONFIG_PATH.exists():
+        CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2) + "\n")
+        return json.loads(json.dumps(DEFAULT_CONFIG))
+    cfg = json.loads(CONFIG_PATH.read_text())
+    merged = json.loads(json.dumps(DEFAULT_CONFIG))
+    merged.update({k: v for k, v in cfg.items() if k != "providers"})
+    if isinstance(cfg.get("providers"), dict):
+        for pname, pcfg in cfg["providers"].items():
+            if pname in merged["providers"]:
+                merged["providers"][pname].update(pcfg)
+            else:
+                merged["providers"][pname] = pcfg
+    return merged
+
+
+def append_event(event: dict[str, Any]) -> None:
+    event = {"ts": utc_now(), **event}
+    with LOG_PATH.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(event, default=str) + "\n")
+
+
+def run_queue_cli(cli_args: list[str], timeout: int = 30) -> tuple[int, dict[str, Any]]:
+    proc = subprocess.run(
+        [PYTHON_BIN, QUEUE_CLI, *cli_args],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+        timeout=timeout,
+    )
+    out = (proc.stdout or "").strip()
+    try:
+        data = json.loads(out) if out else {}
+    except json.JSONDecodeError:
+        data = {"raw_stdout": out[-500:], "raw_stderr": (proc.stderr or "")[-500:]}
+    return proc.returncode, data
+
+
+# ---------------------------------------------------------------------------
+# Prompt builders (single-hit S1 & single-finding S2)
+# ---------------------------------------------------------------------------
+
+
+def build_s1_prompt(worker_id: str, model: str, hit: dict[str, Any], scratch_dir: Path) -> str:
+    hit_id = hit["id"]
+    payload_path = scratch_dir / "promote_payload.json"
+    hit_json = json.dumps(hit, indent=2, default=str)
+    return f"""You are **{worker_id}** (Stage-1 Forensic Auditor, model `{model}`) operating inside `{REPO_ROOT}`.
+Your job is to perform a complete, primary-source forensic audit of ONE single claimed `scanner_hit` (`id={hit_id}`) and resolve it via `{QUEUE_CLI}` (`promote-s1` OR `dismiss-s1`). Do NOT write raw SQL. Do NOT reply with a long essay — your DB write via `{QUEUE_CLI}` IS your output.
+
+### Scratch & Environment
+- Scratch directory (use ONLY this for downloads/temp files): `{scratch_dir}`
+- Python interpreter: `{PYTHON_BIN}`
+- Read `{REPO_ROOT}/AGENTS.md` first if needed. Never print or expose `.env.local` secrets. Never modify repository files or leave temp files in `web/`.
+
+### Claimed Hit (Already Atomically Claimed For You)
+```json
+{hit_json}
+```
+
+### Audit Protocol
+1. **Primary-Source Download & Dual-Mode Verification:**
+   - Download the live official primary source (publisher Source Data `.xlsx`/`.csv`, PMC JATS XML, official VoR PDF/figures) into `{scratch_dir}`.
+   - For `.xlsx` Source Data: inspect BOTH `openpyxl(..., data_only=False)` (live formulas!) AND `data_only=True`.
+   - Fast-dismiss genuine benign patterns (explicitly labeled Average/Mean/Median/CI/SE/Total columns even above blank rows; legitimate normalization/unit/baseline shifts `SD(X-c)=SD(X)`; `1/60` DMS/bin or `1/256` float32 quantization; `45°` `atan2` angles; shared controls replotted with identical means; minor single-sheet `STDEV`-includes-mean slips).
+   - For genuine anomalies: check whether sibling sheets/workbooks share the pattern, verify whether the published figure actually plots these exact numbers, recompute any affected p-values, and verify ZERO disclosure in Methods/legends.
+2. **Retention Bar:**
+   - **Prestigious venue** (`is_prestigious_venue: true` — Nature*, Cell*, Science*, eLife, PLOS Biology, EMBO*, NAR, Genome Biol, PLOS Genet/Pathog, JCI, PNAS): promote **`critical` AND `high`** at ANY citation count.
+   - **Standard venue (`< 50` live OpenAlex citations):** promote **`critical` ONLY**. (`>= 50c` retains `critical` + `high`.)
+3. **Live PubPeer & 4-Source Notice Gate (MANDATORY before promoting):**
+   - Query `POST https://pubpeer.com/v3/publications?devkey=PubPeerChrome` with JSON `{{"dois": [<paper_doi>, <any_preprint_doi>, "10.1038/s41419-019-1320-z"]}}`. Positive control `10.1038/s41419-019-1320-z` MUST return `>= 15` comments. Dismiss if the exact anomaly is already reported on PubPeer.
+   - Check Crossref (forward & reverse `updates:`), OpenAlex (live citation count!), Europe PMC, and live publisher HTML for retractions, corrections, or EoCs.
+4. **Resolve via `{QUEUE_CLI}` (EXACTLY ONE of these two commands):**
+   - **If false positive / benign / below retention bar / already on PubPeer:**
+     ```bash
+     {PYTHON_BIN} {QUEUE_CLI} dismiss-s1 --worker {worker_id} --hit-id {hit_id} --reason-code <short_code> --note "<concise verified reason>"
+     ```
+   - **If genuine & meets retention bar:**
+     Write a JSON payload to `{payload_path}` with keys:
+     `paper_id`, `paper` (`doi`, `pmid`, `title`, `authors`, `journal_canonical`, `year`, `citations`, `url`, `is_retracted`, `has_correction`, `has_expression_of_concern`, `notice_details`), `pubpeer` (`positive_control_count`, `comment_count`, `url`), `category_canonical`, `issue_type`, `initial_severity`, `conclusion_impact`, `title`, `summary`, `lay_title`, `lay_summary`, `lay_what_happened`, `lay_why_it_matters`, `verification_script` (standalone runnable Python reproducing the exact proof live!), `verification_output` (exact stdout from running it), `rationale`, `counter_checks_json`, `evidence_json` (must contain canonical `reader_brief` with `paper_overview`, `what_we_found_title`, `what_we_found`, `scope_tone`, `scope_verdict`, `scope_explanation`, `visual`; AND an `explainer_spec` built with `scripts/explainer_spec_builder.py`!).
+     Then commit atomically via:
+     ```bash
+     {PYTHON_BIN} {QUEUE_CLI} promote-s1 --worker {worker_id} --model {model} --hit-id {hit_id} --payload {payload_path}
+     ```
+     (Note: `promote-s1` validates copy neutrality, zero jargon, Python+Bun `explainer_spec`, and auto-hashes `verification_script`. If it prints validation errors, fix `{payload_path}` and re-run until `"ok": true`!)
+
+End your turn with a single-line JSON summary: `{{"hit_id": {hit_id}, "action": "promoted|dismissed", "finding_id": null_or_int, "note": "..."}}`.
+"""
+
+
+def build_s2_prompt(worker_id: str, model: str, finding: dict[str, Any], scratch_dir: Path) -> str:
+    fid = finding["id"]
+    payload_path = scratch_dir / "s2_payload.json"
+    # Truncate gigantic scripts/outputs only if >25k chars; keep full finding data in a file in scratch_dir
+    finding_file = scratch_dir / "claimed_finding.json"
+    finding_file.write_text(json.dumps(finding, indent=2, default=str), encoding="utf-8")
+    return f"""You are **{worker_id}** (Independent Adversarial Stage-2 Cross-Model Verifier, model `{model}`) operating inside `{REPO_ROOT}`.
+Your job is to adversarially verify ONE single Stage-1 finding (`finding_id={fid}`, staged by `{finding.get('stage1_model')}` / `{finding.get('stage1_family')}`) from fresh primary sources and commit your verdict via `{QUEUE_CLI} commit-s2`. Do NOT write raw SQL.
+
+### Scratch & Claimed Finding
+- Full claimed finding JSON (read this first!): `{finding_file}`
+- Scratch directory (use ONLY this for downloads/temp files): `{scratch_dir}`
+- Python interpreter: `{PYTHON_BIN}`
+- Summary header: `finding_id={fid}` | `paper_id={finding.get('paper_id')}` | `{finding.get('journal_canonical')} ({finding.get('year')}, {finding.get('citations')}c, prestigious={finding.get('is_prestigious_venue')})` | Stage-1 severity: `{finding.get('effective_severity')}` | Category: `{finding.get('category_canonical')}` | Title: {finding.get('title')}
+
+### Retention-Bar Rules
+- **Prestigious venues** (`is_prestigious_venue: true` — Nature*, Cell*, Science*, eLife, PLOS Biology, EMBO*, NAR, Genome Biol, PLOS Genet/Pathog, JCI, PNAS): retain **`critical` AND `high`** at ANY citation count.
+- **Standard venues (`< 50` live OpenAlex citations):** retain **`critical` ONLY** (`>= 50c` retains `critical` + `high`). If a `< 50c` standard-venue finding only merits `high` or `medium` after adversarial scrutiny, **dismiss** it cleanly!
+
+### Mandatory Adversarial Verification Protocol
+1. **Fresh Primary-Source Re-Verification (TRY TO BREAK THE FINDING!):**
+   - Re-download every referenced Source Data workbook / PMC XML / VoR PDF / figure fresh from official publisher/PMC URLs into `{scratch_dir}`.
+   - For workbooks: inspect BOTH `openpyxl(..., data_only=False)` AND `data_only=True`. Re-derive all mathematical identities, ratios, midpoints, offsets, p-values, and null probabilities independently. Verify published figures plot these exact data and rule out benign normalization/formula/imputation/rounding explanations.
+   - For primers/reagents: re-fetch verbatim Table sequences from JATS XML/PDF and verify against live RefSeq/Ensembl/GRCm39 & human transcripts; check whether orthogonal assays (WB/ELISA/IHC) carry the paper's conclusions.
+   - For cell lines: re-fetch full PMC article XML/PDF, verify ALL cell lines used across every figure & Methods, confirm zero disclosure, and verify live Cellosaurus accessions (`CVCL_*`).
+   - Run the stored `verification_script` (or replace it with a clean runnable one if broken/inaccurate).
+2. **Live PubPeer & 4-Source Notice Gate:**
+   - Query `POST https://pubpeer.com/v3/publications?devkey=PubPeerChrome` with paper DOI + any preprint DOI + positive control `10.1038/s41419-019-1320-z` (`>= 15` comments).
+   - Check Crossref (forward & reverse `updates:`), OpenAlex (live citations), Europe PMC, and live publisher HTML for retractions, corrections, or EoCs.
+3. **Copy & Explainer Spec Audit:**
+   - Check `AGENTS.md` neutrality (zero accusations of fraud/fabrication/intent; zero internal detector jargon). Fix any inaccurate numbers, unverified claims, or broken `explainer_spec` via `finding_updates` in your commit payload.
+4. **Commit Atomically via `{QUEUE_CLI} commit-s2`:**
+   Write JSON to `{payload_path}`:
+   ```json
+   {{
+     "verdict": "confirmed | dismissed",
+     "final_severity": "critical | high | medium | low | inconsequential",
+     "conclusion_impact": "changes_or_invalidates_outcome | undermines_key_figure | minor_or_unclear_impact | cosmetic_or_none",
+     "rationale": "Concise factual Stage-2 independent verification measurements, adversarial checks, and any corrections made.",
+     "counter_checks_json": {{"pubpeer_comments": 0, "pubpeer_pos_control": 17, "reproduced": true}},
+     "finding_updates": {{}},
+     "paper_updates": {{}}
+   }}
+   ```
+   (Only include keys in `finding_updates` / `paper_updates` that you actually need to fix or refresh.)
+   Then run:
+   ```bash
+   {PYTHON_BIN} {QUEUE_CLI} commit-s2 --worker {worker_id} --model {model} --finding-id {fid} --payload {payload_path}
+   ```
+   If `commit-s2` reports any validation error (copy lint, Python/Bun `explainer_spec`, etc.), fix `{payload_path}` and re-run until `"ok": true`!
+
+End your turn with a single-line JSON summary: `{{"finding_id": {fid}, "verdict": "confirmed|dismissed", "severity": "...", "review_id": int_or_null}}`.
+"""
+
+
+# ---------------------------------------------------------------------------
+# Provider command construction & slot management
+# ---------------------------------------------------------------------------
+
+
+def build_provider_cmd(provider: str, pcfg: dict[str, Any], prompt: str) -> list[str]:
+    binary = pcfg["bin"]
+    model = pcfg["model"]
+    effort = pcfg.get("effort", "medium")
+    if provider == "claude":
+        return [
+            binary,
+            "-p",
+            "--model",
+            model,
+            "--effort",
+            effort,
+            "--permission-mode",
+            "bypassPermissions",
+            "--output-format",
+            "json",
+            prompt,
+        ]
+    if provider == "codex":
+        return [
+            binary,
+            "exec",
+            "-m",
+            model,
+            "-c",
+            f"model_reasoning_effort={effort}",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--skip-git-repo-check",
+            prompt,
+        ]
+    if provider == "agy":
+        return [
+            binary,
+            "--model",
+            model,
+            "--effort",
+            effort,
+            "--mode",
+            "auto",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--output-format",
+            "json",
+            f"-p={prompt}",
+        ]
+    raise ValueError(f"unsupported provider: {provider}")
+
+
+@dataclass
+class ActiveSlot:
+    slot_id: str
+    stage: str  # "s1" or "s2"
+    provider: str
+    model: str
+    item_id: int  # hit_id for s1, finding_id for s2
+    proc: subprocess.Popen[str]
+    scratch_dir: Path
+    log_file: Path
+    log_fh: Any
+    started_at: float
+    timeout_sec: int
+
+
+@dataclass
+class ProviderHealth:
+    cooldown_until: float = 0.0
+    consecutive_errors: int = 0
+    last_error: str = ""
+    completed: int = 0
+    failed: int = 0
+
+
+class WorkerPoolSupervisor:
+    def __init__(self, max_tasks: int = 0) -> None:
+        self.max_tasks = max_tasks
+        self.running = True
+        self.slots: dict[str, ActiveSlot] = {}
+        self.health: dict[str, ProviderHealth] = {}
+        self.seq = 0
+        self.total_completed = 0
+        self.total_failed = 0
+        self.started_at = time.time()
+        self._rr_idx: dict[str, int] = {"s1": 0, "s2": 0}
+
+    def _get_health(self, provider: str) -> ProviderHealth:
+        if provider not in self.health:
+            self.health[provider] = ProviderHealth()
+        return self.health[provider]
+
+    def _active_by_provider(self, provider: str) -> int:
+        return sum(1 for s in self.slots.values() if s.provider == provider)
+
+    def _active_by_stage(self, stage: str) -> int:
+        return sum(1 for s in self.slots.values() if s.stage == stage)
+
+    def _pick_provider(self, stage: str, cfg: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+        plist: list[str] = cfg.get(f"{stage}_providers") or []
+        if not plist:
+            return None
+        now = time.time()
+        n = len(plist)
+        start = self._rr_idx[stage] % n
+        for offset in range(n):
+            pname = plist[(start + offset) % n]
+            pcfg = (cfg.get("providers") or {}).get(pname)
+            if not pcfg or not pcfg.get("enabled", True):
+                continue
+            if not Path(pcfg["bin"]).exists():
+                continue
+            h = self._get_health(pname)
+            if h.cooldown_until > now:
+                continue
+            if self._active_by_provider(pname) >= int(pcfg.get("max_concurrency", 20)):
+                continue
+            self._rr_idx[stage] = (start + offset + 1) % n
+            return pname, pcfg
+        return None
+
+    def _spawn_s1(self, cfg: dict[str, Any]) -> bool:
+        picked = self._pick_provider("s1", cfg)
+        if not picked:
+            return False
+        provider, pcfg = picked
+        self.seq += 1
+        worker_id = f"pool-s1-{provider}-{self.seq}"
+        cli_args = ["claim-s1", "--worker", worker_id, "--limit", "1"]
+        if cfg.get("s1_prestigious_only"):
+            cli_args.append("--prestigious-only")
+        if int(cfg.get("s1_min_cites") or 0) > 0:
+            cli_args.extend(["--min-cites", str(int(cfg["s1_min_cites"]))])
+        rc, data = run_queue_cli(cli_args)
+        claimed = (data.get("claimed") or []) if rc == 0 else []
+        if not claimed:
+            return False
+        hit = claimed[0]
+        scratch = Path(f"/tmp/{worker_id}")
+        scratch.mkdir(parents=True, exist_ok=True)
+        prompt = build_s1_prompt(worker_id, pcfg["model"], hit, scratch)
+        cmd = build_provider_cmd(provider, pcfg, prompt)
+        log_file = WORKER_LOG_DIR / f"{worker_id}.log"
+        log_fh = log_file.open("w", encoding="utf-8")
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            text=True,
+            cwd=str(REPO_ROOT),
+        )
+        self.slots[worker_id] = ActiveSlot(
+            slot_id=worker_id,
+            stage="s1",
+            provider=provider,
+            model=pcfg["model"],
+            item_id=int(hit["id"]),
+            proc=proc,
+            scratch_dir=scratch,
+            log_file=log_file,
+            log_fh=log_fh,
+            started_at=time.time(),
+            timeout_sec=int(cfg.get("s1_timeout_sec", 1080)),
+        )
+        append_event(
+            {
+                "event": "spawn",
+                "stage": "s1",
+                "worker_id": worker_id,
+                "provider": provider,
+                "model": pcfg["model"],
+                "hit_id": hit["id"],
+                "paper_id": hit["paper_id"],
+                "rule": hit["scanner_name"],
+            }
+        )
+        return True
+
+    def _spawn_s2(self, cfg: dict[str, Any]) -> bool:
+        picked = self._pick_provider("s2", cfg)
+        if not picked:
+            return False
+        provider, pcfg = picked
+        self.seq += 1
+        worker_id = f"pool-s2-{provider}-{self.seq}"
+        rc, data = run_queue_cli(["claim-s2", "--worker", worker_id, "--model", pcfg["model"]])
+        finding = data.get("claimed") if rc == 0 else None
+        if not finding:
+            return False
+        scratch = Path(f"/tmp/{worker_id}")
+        scratch.mkdir(parents=True, exist_ok=True)
+        prompt = build_s2_prompt(worker_id, pcfg["model"], finding, scratch)
+        cmd = build_provider_cmd(provider, pcfg, prompt)
+        log_file = WORKER_LOG_DIR / f"{worker_id}.log"
+        log_fh = log_file.open("w", encoding="utf-8")
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            text=True,
+            cwd=str(REPO_ROOT),
+        )
+        self.slots[worker_id] = ActiveSlot(
+            slot_id=worker_id,
+            stage="s2",
+            provider=provider,
+            model=pcfg["model"],
+            item_id=int(finding["id"]),
+            proc=proc,
+            scratch_dir=scratch,
+            log_file=log_file,
+            log_fh=log_fh,
+            started_at=time.time(),
+            timeout_sec=int(cfg.get("s2_timeout_sec", 1200)),
+        )
+        append_event(
+            {
+                "event": "spawn",
+                "stage": "s2",
+                "worker_id": worker_id,
+                "provider": provider,
+                "model": pcfg["model"],
+                "finding_id": finding["id"],
+                "paper_id": finding.get("paper_id"),
+                "stage1_model": finding.get("stage1_model"),
+            }
+        )
+        return True
+
+    def _reap_finished(self) -> None:
+        now = time.time()
+        done_ids: list[str] = []
+        for sid, slot in list(self.slots.items()):
+            rc = slot.proc.poll()
+            timed_out = False
+            if rc is None and (now - slot.started_at) > slot.timeout_sec:
+                timed_out = True
+                slot.proc.kill()
+                try:
+                    slot.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                rc = -9
+            if rc is None:
+                continue
+            done_ids.append(sid)
+            slot.log_fh.close()
+            dur = round(now - slot.started_at, 1)
+            tail = ""
+            parsed_json: dict[str, Any] | None = None
+            try:
+                raw = slot.log_file.read_text(errors="ignore")
+                tail = raw[-1600:]
+                for line in reversed(raw.splitlines()):
+                    line = line.strip()
+                    if line.startswith("{") and line.endswith("}"):
+                        try:
+                            parsed_json = json.loads(line)
+                            break
+                        except json.JSONDecodeError:
+                            pass
+            except OSError:
+                pass
+            h = self._get_health(slot.provider)
+
+            # Trust structured CLI JSON status when rc==0 so scientific text ("capacity", "429 nm") never false-triggers backoff.
+            json_ok = (
+                rc == 0
+                and isinstance(parsed_json, dict)
+                and parsed_json.get("is_error") is False
+                and parsed_json.get("api_error_status") is None
+            )
+            err_text = ""
+            if not json_ok:
+                if isinstance(parsed_json, dict) and (parsed_json.get("error") or parsed_json.get("is_error")):
+                    err_text = json.dumps(parsed_json).lower()
+                else:
+                    err_text = tail.lower()
+            is_auth_err = (not json_ok) and any(p in err_text for p in AUTH_ERROR_PATTERNS)
+            is_rate_err = (not json_ok) and (
+                (isinstance(parsed_json, dict) and parsed_json.get("api_error_status") in (429, 529))
+                or any(p in err_text for p in RATE_LIMIT_PATTERNS)
+            )
+
+            if (json_ok or rc == 0) and not is_auth_err and not is_rate_err:
+                h.consecutive_errors = 0
+                h.completed += 1
+                self.total_completed += 1
+                status = "ok"
+            else:
+                h.consecutive_errors += 1
+                h.failed += 1
+                self.total_failed += 1
+                if is_auth_err:
+                    h.cooldown_until = now + 3600.0  # 1h cooldown until user authenticates CLI
+                    h.last_error = "auth_required"
+                    status = "auth_error"
+                elif is_rate_err:
+                    backoff = min(1800.0, 120.0 * (2 ** min(h.consecutive_errors - 1, 4)))
+                    h.cooldown_until = now + backoff
+                    h.last_error = f"rate_limit_backoff_{int(backoff)}s"
+                    status = "rate_limited"
+                elif timed_out:
+                    h.last_error = "timeout"
+                    status = "timeout"
+                else:
+                    backoff = min(300.0, 15.0 * h.consecutive_errors)
+                    h.cooldown_until = now + backoff
+                    h.last_error = f"rc={rc}"
+                    status = f"error_rc_{rc}"
+
+            # Clean up worker scratch directory
+            shutil.rmtree(slot.scratch_dir, ignore_errors=True)
+            append_event(
+                {
+                    "event": "finish",
+                    "stage": slot.stage,
+                    "worker_id": slot.slot_id,
+                    "provider": slot.provider,
+                    "model": slot.model,
+                    "item_id": slot.item_id,
+                    "status": status,
+                    "rc": rc,
+                    "duration_sec": dur,
+                }
+            )
+
+        for sid in done_ids:
+            self.slots.pop(sid, None)
+
+    def _write_state(self, cfg: dict[str, Any]) -> None:
+        now = time.time()
+        state = {
+            "pid": os.getpid(),
+            "updated_at": utc_now(),
+            "uptime_sec": round(now - self.started_at, 1),
+            "free_ram_gb": round(available_ram_gb(), 2),
+            "targets": {"s1": cfg["s1_target"], "s2": cfg["s2_target"]},
+            "active_counts": {
+                "s1": self._active_by_stage("s1"),
+                "s2": self._active_by_stage("s2"),
+                "total": len(self.slots),
+            },
+            "totals": {"completed": self.total_completed, "failed": self.total_failed},
+            "providers": {
+                pname: {
+                    "completed": h.completed,
+                    "failed": h.failed,
+                    "consecutive_errors": h.consecutive_errors,
+                    "cooldown_remaining_sec": max(0, round(h.cooldown_until - now, 1)),
+                    "last_error": h.last_error,
+                    "active": self._active_by_provider(pname),
+                }
+                for pname, h in self.health.items()
+            },
+            "active_slots": [
+                {
+                    "slot_id": s.slot_id,
+                    "stage": s.stage,
+                    "provider": s.provider,
+                    "model": s.model,
+                    "item_id": s.item_id,
+                    "elapsed_sec": round(now - s.started_at, 1),
+                }
+                for s in self.slots.values()
+            ],
+        }
+        tmp = STATE_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=2) + "\n")
+        tmp.replace(STATE_PATH)
+
+    def run(self) -> int:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        WORKER_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        PID_PATH.write_text(str(os.getpid()))
+
+        def _handle_stop(_signum, _frame):
+            self.running = False
+
+        signal.signal(signal.SIGTERM, _handle_stop)
+        signal.signal(signal.SIGINT, _handle_stop)
+
+        append_event({"event": "daemon_start", "pid": os.getpid(), "max_tasks": self.max_tasks})
+        try:
+            while self.running:
+                cfg = load_config()
+                self._reap_finished()
+
+                if self.max_tasks > 0 and (self.total_completed + self.total_failed) >= self.max_tasks:
+                    if not self.slots:
+                        break
+                else:
+                    ram = available_ram_gb()
+                    min_ram = float(cfg.get("min_free_ram_gb", 4.0))
+                    if ram >= min_ram:
+                        # Prioritize Stage-2 CMV confirmations first so findings go live promptly.
+                        while (
+                            self._active_by_stage("s2") < int(cfg.get("s2_target", 0))
+                            and available_ram_gb() >= min_ram
+                            and (self.max_tasks == 0 or (self.total_completed + self.total_failed + len(self.slots)) < self.max_tasks)
+                        ):
+                            if not self._spawn_s2(cfg):
+                                break
+                        while (
+                            self._active_by_stage("s1") < int(cfg.get("s1_target", 0))
+                            and available_ram_gb() >= min_ram
+                            and (self.max_tasks == 0 or (self.total_completed + self.total_failed + len(self.slots)) < self.max_tasks)
+                        ):
+                            if not self._spawn_s1(cfg):
+                                break
+
+                self._write_state(cfg)
+                time.sleep(float(cfg.get("poll_interval_sec", 3.0)))
+        finally:
+            # Graceful drain/terminate on stop
+            for slot in list(self.slots.values()):
+                if slot.proc.poll() is None:
+                    slot.proc.terminate()
+            time.sleep(1.0)
+            for slot in list(self.slots.values()):
+                if slot.proc.poll() is None:
+                    slot.proc.kill()
+                try:
+                    slot.log_fh.close()
+                except Exception:
+                    pass
+                shutil.rmtree(slot.scratch_dir, ignore_errors=True)
+            self.slots.clear()
+            if PID_PATH.exists():
+                PID_PATH.unlink(missing_ok=True)
+            append_event(
+                {
+                    "event": "daemon_stop",
+                    "completed": self.total_completed,
+                    "failed": self.total_failed,
+                }
+            )
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI commands
+# ---------------------------------------------------------------------------
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if args.s1 is not None:
+        cfg["s1_target"] = args.s1
+    if args.s2 is not None:
+        cfg["s2_target"] = args.s2
+    if args.s1_providers:
+        cfg["s1_providers"] = [p.strip() for p in args.s1_providers.split(",") if p.strip()]
+    if args.s2_providers:
+        cfg["s2_providers"] = [p.strip() for p in args.s2_providers.split(",") if p.strip()]
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n")
+    sup = WorkerPoolSupervisor(max_tasks=args.max_tasks)
+    return sup.run()
+
+
+def cmd_scale(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if args.s1 is not None:
+        cfg["s1_target"] = args.s1
+    if args.s2 is not None:
+        cfg["s2_target"] = args.s2
+    if args.s1_providers:
+        cfg["s1_providers"] = [p.strip() for p in args.s1_providers.split(",") if p.strip()]
+    if args.s2_providers:
+        cfg["s2_providers"] = [p.strip() for p in args.s2_providers.split(",") if p.strip()]
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n")
+    print(json.dumps({"ok": True, "s1_target": cfg["s1_target"], "s2_target": cfg["s2_target"], "s1_providers": cfg["s1_providers"], "s2_providers": cfg["s2_providers"]}))
+    return 0
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    pid = int(PID_PATH.read_text().strip()) if PID_PATH.exists() else None
+    alive = False
+    if pid:
+        try:
+            os.kill(pid, 0)
+            alive = True
+        except OSError:
+            alive = False
+    state = json.loads(STATE_PATH.read_text()) if STATE_PATH.exists() else {}
+    rc, db_status = run_queue_cli(["status"])
+    print(
+        json.dumps(
+            {
+                "daemon_alive": alive,
+                "pid": pid,
+                "pool_state": state,
+                "db_status": db_status if rc == 0 else {},
+            },
+            indent=2,
+            default=str,
+        )
+    )
+    return 0
+
+
+def cmd_stop(_args: argparse.Namespace) -> int:
+    if not PID_PATH.exists():
+        print(json.dumps({"ok": True, "note": "no daemon pid file"}))
+        return 0
+    pid = int(PID_PATH.read_text().strip())
+    try:
+        os.kill(pid, signal.SIGTERM)
+        print(json.dumps({"ok": True, "sent_sigterm": pid}))
+    except OSError as exc:
+        PID_PATH.unlink(missing_ok=True)
+        print(json.dumps({"ok": True, "note": f"stale pid {pid} cleaned ({exc})"}))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Multi-provider headless worker pool for Audit Science")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("run")
+    r.add_argument("--s1", type=int, default=None)
+    r.add_argument("--s2", type=int, default=None)
+    r.add_argument("--s1-providers", default="")
+    r.add_argument("--s2-providers", default="")
+    r.add_argument("--max-tasks", type=int, default=0, help="0 = run continuously")
+    r.set_defaults(func=cmd_run)
+
+    sc = sub.add_parser("scale")
+    sc.add_argument("--s1", type=int, default=None)
+    sc.add_argument("--s2", type=int, default=None)
+    sc.add_argument("--s1-providers", default="")
+    sc.add_argument("--s2-providers", default="")
+    sc.set_defaults(func=cmd_scale)
+
+    st = sub.add_parser("status")
+    st.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("stop")
+    sp.set_defaults(func=cmd_stop)
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

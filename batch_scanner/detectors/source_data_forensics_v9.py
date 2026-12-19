@@ -266,10 +266,12 @@ def means(a, matrix, labels, usage, emit):
             continue
         target = block[-1]
         q = v8._precision(target[valid])
+        if q > 0.01:
+            continue  # coarse integer / 1-decimal grids (90%+ FP rate; WM-767)
         spread = np.ptp(block[:-1], axis=0)
         ok = (
             valid
-            & (spread > 1e-9)
+            & (spread >= max(1e-9, 10.0 * q))
             & (abs(target - block[:-1].mean(0)) <= 0.5 * q + 1e-10)
         )
         if not labeled:

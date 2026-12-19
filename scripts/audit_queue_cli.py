@@ -1,0 +1,1229 @@
+#!/usr/bin/env python3
+"""Industrial, gate-enforcing DB pull/write CLI for Audit Science workers.
+
+Used by autonomous Stage-1 (auditor) and Stage-2 (cross-model verifier) workers so
+they never hand-write SQL, never collide on claims, never violate AGENTS.md copy
+or explainer_spec gates, and never self-confirm within the same model family.
+
+Subcommands:
+  claim-s1        Atomically claim 1..N high-EV scanner_hits (SKIP LOCKED, lease reaper)
+  dismiss-s1      Mark a claimed scanner_hit dismissed with structured reason & note
+  promote-s1      Validate all gates (copy lint, Python+Bun explainer_spec, sha256,
+                  PubPeer/notice fields, dedup) and stage a Stage-1 finding atomically
+  claim-s2        Atomically claim 1 under_review finding from a DIFFERENT model family
+  commit-s2       Enforce cross-model separation, re-validate updated specs/copy/hash,
+                  and commit Stage-2 verdict (confirmed|dismissed) atomically
+  status          Print live queue, lease, throughput, and cross-model inventory
+  archive-zero-tp Dismiss backlog hits belonging to empirically 0.0% TP rules
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+from scripts.audit_db import connect
+from scripts.explainer_spec_builder import validate_explainer_spec
+
+# ---------------------------------------------------------------------------
+# Policy constants
+# ---------------------------------------------------------------------------
+
+ZERO_TP_RULES: tuple[str, ...] = (
+    "batch_v10/symmetric_triplicate_progression",
+    "batch_v14/pdf_whitebox_occluded_text",
+    "batch_v11/cross_modal_consort_table_closure",
+    "batch_v14/pdf_clipped_xobject_overhang",
+    "batch_v10/prism_duplicate_fit_stats",
+    "batch_v9/offset_modes",
+    "batch_v14/pdf_incremental_save_revision",
+    "batch_v9/keyed_offset_pool",
+    "batch_v10/formula_breakpoint_splice",
+    "batch_v9/keyboard_step_runs",
+    "batch_v14/omics_cloned_expression_samples",
+    "batch_v9/arithmetic_grid",
+)
+
+# High-EV rules prioritized first by claim-s1.
+GOLD_RULES: tuple[str, ...] = (
+    "batch_v15/piecewise_linear_spectral_patch",
+    "batch_v15/y_clone_x_rescaled_parametric_curve",
+    "batch_v15/blank_referencing_formula_replicate",
+    "batch_v15/row_stratified_keyboard_mashing",
+    "batch_v15/lag_shifted_scaled_cycle_clone",
+    "batch_v15/cross_sheet_affine_spectral_clone_graph",
+    "batch_v15/row_window_duplicate",
+    "batch_v15/digit_edit_replicate_clone",
+    "batch_v15/cross_column_tail_family",
+    "batch_v15/grim_lattice_fracture",
+    "batch_v15/small_block_cross_sheet_label_conflict",
+    "batch_v14/mouse_wrong_gene_primer_or_shrna",
+    "batch_v14/misidentified_cell_line_claim",
+    "batch_v10/partial_column_duplicate",
+    "batch_v10/replicate_block_embedded_mean",
+    "batch_v9/cross_sheet_x_joined_offset",
+    "batch_v9/fractional_carryover",
+    "batch_v10/fractional_tail_null_scored",
+    "batch_v10/cross_panel_sd_scaling",
+    "batch_v10/opposing_group_offset_formula",
+    "batch_v10/digit_alphabet_precision_anomaly",
+)
+
+MID_RULES: tuple[str, ...] = (
+    "batch_v10/any_position_midpoint_and_sd_mean",
+    "batch_v10/paired_curve_xshift_or_isotherm_grid",
+    "batch_v10/piecewise_scaled_curve",
+    "batch_v10/block_reorder_or_lag_shift",
+    "batch_v10/within_column_shifted_tails",
+    "batch_v9/cross_sheet_fractional_tail",
+    "batch_v9/zero_clipped_offset",
+    "batch_v9/shared_formula_offset",
+    "batch_v9/replicate_equals_mean",
+    "batch_v10/rank1_synthetic_replicates",
+    "batch_v10/keyboard_decimal_tail_run",
+    "batch_v11/cross_modal_km_closure",
+)
+
+PRESTIGIOUS_JOURNALS: tuple[str, ...] = (
+    "Nature",
+    "Nature Medicine",
+    "Nature Biotechnology",
+    "Nature Genetics",
+    "Nature Neuroscience",
+    "Nature Immunology",
+    "Nature Cell Biology",
+    "Nature Chemical Biology",
+    "Nature Methods",
+    "Nature Metabolism",
+    "Nature Cancer",
+    "Nature Aging",
+    "Nature Microbiology",
+    "Nature Biomedical Engineering",
+    "Nature Chemistry",
+    "Nature Materials",
+    "Nature Nanotechnology",
+    "Nature Synthesis",
+    "Nature Cardiovascular Research",
+    "Nature Structural & Molecular Biology",
+    "Nature Communications",
+    "Nature Plants",
+    "Nature Catalysis",
+    "Nature Water",
+    "Nature Energy",
+    "Nature Electronics",
+    "Cell",
+    "Cell Reports",
+    "Cell Metabolism",
+    "Cell Stem Cell",
+    "Cell Death & Disease",
+    "Science",
+    "Science Advances",
+    "eLife",
+    "PLOS Biology",
+    "PLoS Biol",
+    "EMBO J",
+    "EMBO Mol Med",
+    "EMBO Rep",
+    "Molecular Cell",
+    "Nucleic Acids Res",
+    "Genome Biol",
+    "PLoS Genet",
+    "PLoS Pathog",
+    "Journal of Clinical Investigation",
+    "PNAS",
+)
+
+EXCLUDED_TABULAR_JOURNAL_SUBSTRINGS: tuple[str, ...] = (
+    "Physics",
+    "Geoscience",
+    "Climate",
+    "Astronomy",
+    "Earth",
+    "Machine Intelligence",
+    "Sustainability",
+    "Human Behaviour",
+    "Cities",
+)
+
+VALID_SEVERITIES = {"critical", "high", "medium", "low", "inconsequential"}
+VALID_IMPACTS = {
+    "changes_or_invalidates_outcome",
+    "undermines_key_figure",
+    "methodological_concern",
+    "minor_reporting_error",
+    "unknown",
+}
+VALID_VENUE_TIERS = {"flagship", "leading_specialty", "standard", "preprint_or_other"}
+VALID_ISSUE_TYPES = {
+    "unexplained_image_duplication",
+    "cross_paper_image_reuse",
+    "vector_or_data_duplication",
+    "synthetic_or_prng_data",
+    "impossible_statistics",
+    "miscalculation_or_reporting",
+    "wrong_target_reagent",
+    "retracted_source_dependency",
+    "legacy_cell_line",
+    "other",
+}
+VALID_S2_VERDICTS = {"confirmed", "dismissed"}
+
+
+def normalize_authors(raw: Any) -> str:
+    if isinstance(raw, list):
+        return json.dumps([str(x).strip() for x in raw if str(x).strip()])
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return "[]"
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    return json.dumps([str(x).strip() for x in parsed if str(x).strip()])
+            except json.JSONDecodeError:
+                pass
+        return json.dumps([p.strip() for p in re.split(r"\s*[,;]\s*", s) if p.strip()])
+    return "[]"
+
+
+def normalize_venue_tier(raw: Any, journal: str = "") -> str:
+    s = (str(raw or "")).strip().lower()
+    if s in VALID_VENUE_TIERS:
+        return s
+    j = (journal or "").strip()
+    if j in ("Nature", "Science", "Cell", "New England Journal of Medicine", "The Lancet", "JAMA"):
+        return "flagship"
+    if j in PRESTIGIOUS_JOURNALS:
+        return "leading_specialty"
+    return "standard"
+
+# AGENTS.md copy lint: never accuse authors of fraud/fabrication/intent; never leak internal scanner jargon.
+ACCUSATORY_RE = re.compile(
+    r"\b(?:fraud\w*|fabricat\w*|falsif\w*|faked|forged|doctored|deliberately|"
+    r"intentionally|dishonest\w*|malicious\w*|misconduct|cheating|deceiv\w*|plagiari\w*)\b",
+    re.IGNORECASE,
+)
+JARGON_RE = re.compile(
+    r"\b(?:batch_v\d+|scanner_hits|fractional_tail_null_scored|cross_panel_sd_scaling|"
+    r"any_position_midpoint_and_sd_mean|replicate_equals_mean|within_column_shifted_tails|"
+    r"partial_column_duplicate|replicate_block_embedded_mean|mouse_wrong_gene_primer_or_shrna|"
+    r"misidentified_cell_line_claim|rank1_synthetic_replicates|rank1_affine_replicates|"
+    r"paired_curve_xshift_or_isotherm_grid|piecewise_scaled_curve|low_rank_replicate_matrix)\b",
+    re.IGNORECASE,
+)
+
+
+def model_family(model_name: str | None) -> str:
+    s = (model_name or "").strip().lower()
+    if any(k in s for k in ("claude", "anthropic", "sonnet", "opus", "haiku", "fable")):
+        return "anthropic"
+    if any(k in s for k in ("gemini", "google", "antigravity", "neon", "carbon", "helium")):
+        return "google"
+    if any(k in s for k in ("gpt", "codex", "openai", "astra", "sol", "terra", "luna", "o1", "o3", "o4")):
+        return "openai"
+    return s or "unknown"
+
+
+def _iter_strings(obj: Any, path: str = ""):
+    if isinstance(obj, str):
+        yield path, obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _iter_strings(v, f"{path}.{k}" if path else str(k))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from _iter_strings(v, f"{path}[{i}]")
+
+
+def lint_copy(payload: dict[str, Any]) -> list[str]:
+    """Enforce AGENTS.md neutral factual prose and zero internal scanner jargon."""
+    errors: list[str] = []
+    public_fields = {
+        k: payload.get(k)
+        for k in (
+            "title",
+            "summary",
+            "lay_title",
+            "lay_summary",
+            "lay_what_happened",
+            "lay_why_it_matters",
+        )
+        if payload.get(k) is not None
+    }
+    ev = payload.get("evidence_json") or {}
+    if isinstance(ev, dict):
+        if "reader_brief" in ev:
+            public_fields["reader_brief"] = ev["reader_brief"]
+        if "explainer_spec" in ev:
+            public_fields["explainer_spec"] = ev["explainer_spec"]
+
+    for path, text in _iter_strings(public_fields):
+        m = ACCUSATORY_RE.search(text)
+        if m:
+            errors.append(f"accusatory term {m.group(0)!r} in {path}")
+        j = JARGON_RE.search(text)
+        if j:
+            errors.append(f"internal scanner jargon {j.group(0)!r} in {path}")
+    return errors
+
+
+def validate_reader_brief(rb: Any) -> list[str]:
+    if not isinstance(rb, dict):
+        return ["evidence_json.reader_brief must be a dict"]
+    errs: list[str] = []
+    for req in ("paper_overview", "what_we_found", "scope_verdict", "scope_explanation"):
+        if not isinstance(rb.get(req), str) or not rb[req].strip():
+            errs.append(f"reader_brief.{req} is required and must be non-empty")
+    for legacy in ("what_happened", "why_it_matters"):
+        if legacy in rb:
+            errs.append(f"reader_brief contains forbidden legacy key {legacy!r}")
+    vis = rb.get("visual")
+    if vis is not None:
+        if not isinstance(vis, dict):
+            errs.append("reader_brief.visual must be a dict")
+        elif vis.get("type") == "table" and "table" not in vis:
+            errs.append("reader_brief.visual uses forbidden flat type='table'; wrap under visual.table")
+    return errs
+
+
+def validate_explainer_bun(spec: dict[str, Any]) -> list[str]:
+    """Validate explainer_spec against the real frontend TypeScript parser via Bun (no temp files)."""
+    bun_bin = shutil.which("bun") or str(Path.home() / ".bun" / "bin" / "bun")
+    if not Path(bun_bin).exists():
+        return ["bun binary not found to validate explainer_spec"]
+    code = (
+        "import { parseExplainerSpec } from './src/components/featured/DynamicExplainer.tsx';"
+        "const raw = await new Response(Bun.stdin.stream()).text();"
+        "const spec = JSON.parse(raw);"
+        "const parsed = parseExplainerSpec(spec);"
+        "if (!parsed) { console.error('parseExplainerSpec returned null'); process.exit(2); }"
+        "console.log(parsed.kind);"
+    )
+    proc = subprocess.run(
+        [bun_bin, "-e", code],
+        input=json.dumps(spec),
+        text=True,
+        capture_output=True,
+        cwd=str(REPO_ROOT / "web"),
+        timeout=20,
+    )
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout or "").strip()
+        return [f"Bun parseExplainerSpec failed (rc={proc.returncode}): {msg}"]
+    return []
+
+
+def compute_script_sha256(script: str) -> str:
+    return hashlib.sha256(script.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+
+def cmd_claim_s1(args: argparse.Namespace) -> int:
+    limit = max(1, min(int(args.limit), 10))
+    lease_min = max(5, int(args.lease_minutes))
+    rules_filter = [r.strip() for r in (args.rules or "").split(",") if r.strip()]
+
+    with connect() as conn:
+        with conn.cursor() as cur:
+            # 1) Reap expired worker leases back to 'new' so stalled workers never orphan hits.
+            cur.execute(
+                """
+                UPDATE scanner_hits
+                SET status = 'new', claimed_by = NULL, claimed_at = NULL
+                WHERE status = 'under_review'
+                  AND claimed_by LIKE 'pool-s1-%%'
+                  AND claimed_at < NOW() - (%s * INTERVAL '1 minute')
+                """,
+                (lease_min,),
+            )
+
+            # 2) Build prioritized, lock-free claim query (1 hit per distinct paper).
+            where_clauses = [
+                "sh.status = 'new'",
+                "NOT (sh.scanner_name = ANY(%s))",
+                "NOT EXISTS (SELECT 1 FROM findings f WHERE f.paper_id = sh.paper_id)",
+                # Avoid coarse integer-grid replicate_equals_mean hits
+                "NOT (sh.scanner_name = 'batch_v9/replicate_equals_mean' AND COALESCE((sh.evidence_json->>'q')::float, 1.0) > 0.01)",
+                # Cell-line & wrong-gene-primer hits on standard venues <50c almost never meet the critical-only bar
+                "(sh.scanner_name NOT IN ('batch_v14/misidentified_cell_line_claim', 'batch_v14/mouse_wrong_gene_primer_or_shrna') OR COALESCE(g.citations, p.citations, 0) >= 50 OR COALESCE(g.journal, p.journal_canonical, '') = ANY(%s))",
+            ]
+            params: list[Any] = [list(ZERO_TP_RULES), list(PRESTIGIOUS_JOURNALS)]
+
+            # Exclude tabular Physics/Geo/Climate/Astronomy/ML/Sustainability noise
+            excl_sql = " AND ".join(
+                "COALESCE(g.journal, p.journal_canonical, '') NOT ILIKE %s"
+                for _ in EXCLUDED_TABULAR_JOURNAL_SUBSTRINGS
+            )
+            where_clauses.append(
+                f"(NOT (sh.scanner_name LIKE 'batch_v9/%%' OR sh.scanner_name LIKE 'batch_v10/%%') OR ({excl_sql}))"
+            )
+            params.extend(f"%{sub}%" for sub in EXCLUDED_TABULAR_JOURNAL_SUBSTRINGS)
+
+            if rules_filter:
+                where_clauses.append("sh.scanner_name = ANY(%s)")
+                params.append(rules_filter)
+            else:
+                where_clauses.append("sh.scanner_name = ANY(%s)")
+                params.append(list(GOLD_RULES) + list(MID_RULES))
+
+            if args.min_cites > 0:
+                where_clauses.append("COALESCE(g.citations, p.citations, 0) >= %s")
+                params.append(args.min_cites)
+
+            if args.prestigious_only:
+                where_clauses.append("COALESCE(g.journal, p.journal_canonical, '') = ANY(%s)")
+                params.append(list(PRESTIGIOUS_JOURNALS))
+
+            sql = f"""
+                WITH ranked AS (
+                    SELECT sh.id,
+                           sh.paper_id,
+                           sh.scanner_name,
+                           sh.score,
+                           COALESCE(g.journal, p.journal_canonical, '') AS journal,
+                           COALESCE(g.citations, p.citations, 0) AS cites,
+                           CASE
+                               WHEN sh.scanner_name = ANY(%s) THEN 1
+                               WHEN sh.scanner_name = ANY(%s) THEN 2
+                               ELSE 3
+                           END AS rule_tier,
+                           CASE
+                               WHEN COALESCE(g.journal, p.journal_canonical, '') = ANY(%s) THEN 1
+                               ELSE 2
+                           END AS venue_tier
+                    FROM scanner_hits sh
+                    LEFT JOIN grade_s_candidates g ON g.pmcid = sh.paper_id
+                    LEFT JOIN papers p ON p.pmcid = sh.paper_id
+                    WHERE {' AND '.join(where_clauses)}
+                    ORDER BY rule_tier ASC, venue_tier ASC, cites DESC, sh.score DESC, sh.id DESC
+                    LIMIT %s
+                ),
+                picked AS (
+                    SELECT sh.id
+                    FROM scanner_hits sh
+                    JOIN ranked r ON r.id = sh.id
+                    WHERE sh.status = 'new'
+                    ORDER BY r.rule_tier ASC, r.venue_tier ASC, r.cites DESC, sh.score DESC, sh.id DESC
+                    FOR UPDATE OF sh SKIP LOCKED
+                    LIMIT %s
+                )
+                UPDATE scanner_hits sh
+                SET status = 'under_review',
+                    claimed_by = %s,
+                    claimed_at = NOW()
+                FROM picked
+                WHERE sh.id = picked.id
+                RETURNING sh.id, sh.paper_id, sh.scanner_name, sh.score, sh.summary, sh.evidence_json
+            """
+            full_params = (
+                [list(GOLD_RULES), list(MID_RULES), list(PRESTIGIOUS_JOURNALS)]
+                + params
+                + [max(limit * 20, 60), limit, args.worker]
+            )
+            cur.execute(sql, full_params)
+            claimed = [dict(r) for r in cur.fetchall()]
+
+            # Enrich with paper metadata from grade_s_candidates / papers.
+            for item in claimed:
+                cur.execute(
+                    """
+                    SELECT COALESCE(p.doi, g.doi) AS doi,
+                           COALESCE(p.pmid, g.pmid) AS pmid,
+                           COALESCE(p.title, g.title) AS title,
+                           COALESCE(p.journal_canonical, g.journal) AS journal,
+                           COALESCE(p.year, g.year) AS year,
+                           COALESCE(p.citations, g.citations, 0) AS citations,
+                           COALESCE(p.url, '') AS url
+                    FROM (SELECT %s::text AS pmcid) k
+                    LEFT JOIN papers p ON p.pmcid = k.pmcid
+                    LEFT JOIN grade_s_candidates g ON g.pmcid = k.pmcid
+                    """,
+                    (item["paper_id"],),
+                )
+                meta = cur.fetchone()
+                item["paper_meta"] = dict(meta) if meta else {}
+                item["is_prestigious_venue"] = (item["paper_meta"].get("journal") or "") in PRESTIGIOUS_JOURNALS
+        conn.commit()
+
+    print(json.dumps({"worker": args.worker, "claimed": claimed}, default=str))
+    return 0
+
+
+def cmd_dismiss_s1(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        with conn.cursor() as cur:
+            meta_patch = {
+                "dismissed_by": args.worker,
+                "dismiss_reason": args.reason_code,
+                "dismiss_note": args.note,
+                "dismissed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            cur.execute(
+                """
+                UPDATE scanner_hits
+                SET status = 'dismissed',
+                    source_metadata = COALESCE(source_metadata, '{}'::jsonb) || %s::jsonb
+                WHERE id = %s
+                  AND status = 'under_review'
+                RETURNING id, paper_id, scanner_name, status
+                """,
+                (json.dumps(meta_patch), args.hit_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                print(json.dumps({"ok": False, "error": f"hit {args.hit_id} not in under_review"}))
+                return 2
+        conn.commit()
+    print(json.dumps({"ok": True, "dismissed": dict(row)}, default=str))
+    return 0
+
+
+def cmd_promote_s1(args: argparse.Namespace) -> int:
+    payload = json.loads(Path(args.payload).read_text(encoding="utf-8"))
+    errors: list[str] = []
+
+    # Required top-level fields
+    for req in (
+        "paper_id",
+        "title",
+        "summary",
+        "lay_title",
+        "lay_summary",
+        "lay_what_happened",
+        "lay_why_it_matters",
+        "category_canonical",
+        "issue_type",
+        "initial_severity",
+        "conclusion_impact",
+        "verification_script",
+        "verification_output",
+        "rationale",
+    ):
+        val = payload.get(req)
+        if not isinstance(val, str) or not val.strip():
+            errors.append(f"missing or empty required field: {req}")
+
+    sev = (payload.get("initial_severity") or "").strip().lower()
+    if sev not in VALID_SEVERITIES:
+        errors.append(f"invalid initial_severity: {sev!r}")
+    impact = (payload.get("conclusion_impact") or "").strip()
+    if impact not in VALID_IMPACTS:
+        errors.append(f"invalid conclusion_impact: {impact!r}")
+
+    # PubPeer positive-control gate
+    pp = payload.get("pubpeer") or {}
+    if not isinstance(pp, dict) or int(pp.get("positive_control_count") or 0) < 15:
+        errors.append("pubpeer.positive_control_count must be >= 15 (verify 10.1038/s41419-019-1320-z live)")
+    if "comment_count" not in pp:
+        errors.append("pubpeer.comment_count is required")
+
+    # Copy lint
+    errors.extend(lint_copy(payload))
+
+    # Evidence / reader_brief / explainer_spec checks
+    ev = payload.get("evidence_json") or {}
+    if not isinstance(ev, dict):
+        errors.append("evidence_json must be a dict")
+    else:
+        rb = ev.get("reader_brief")
+        # Normalize top-level explainer_spec into canonical reader_brief.explainer_spec (crates/api/src/findings.rs:40)
+        if "explainer_spec" in ev and ev["explainer_spec"] is not None and isinstance(rb, dict):
+            rb.setdefault("explainer_spec", ev.pop("explainer_spec"))
+        errors.extend(validate_reader_brief(rb))
+        spec = rb.get("explainer_spec") if isinstance(rb, dict) else ev.get("explainer_spec")
+        if spec is not None:
+            py_errs = validate_explainer_spec(spec)
+            errors.extend(f"python explainer_spec: {e}" for e in py_errs)
+            if not py_errs:
+                errors.extend(validate_explainer_bun(spec))
+
+    if errors:
+        print(json.dumps({"ok": False, "errors": errors}, indent=2))
+        return 2
+
+    script_sha = compute_script_sha256(payload["verification_script"])
+    paper = payload.get("paper") or {}
+    paper_id = payload["paper_id"].strip()
+
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(99001)")
+
+            # Check for existing finding on same paper + same category/title
+            cur.execute(
+                "SELECT id, effective_verdict, title FROM findings WHERE paper_id = %s",
+                (paper_id,),
+            )
+            existing = cur.fetchall()
+            if existing and not payload.get("allow_second_finding_on_paper"):
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "errors": [
+                                f"paper {paper_id} already has finding(s): {[dict(r) for r in existing]}"
+                            ],
+                        },
+                        default=str,
+                    )
+                )
+                return 2
+
+            journal_canon = paper.get("journal_canonical") or paper.get("journal_raw") or ""
+            venue_tier = normalize_venue_tier(paper.get("venue_tier"), journal_canon)
+            authors_json = normalize_authors(paper.get("authors"))
+
+            # Upsert papers row cleanly (omit generated column is_novel_discovery)
+            cur.execute(
+                """
+                INSERT INTO papers (
+                    pmcid, doi, pmid, title, authors, journal_raw, journal_canonical,
+                    venue_tier, field_canonical, year, citations, url,
+                    pubpeer_checked_at, pubpeer_url, pubpeer_comment_count, is_on_pubpeer,
+                    is_retracted, has_correction, has_expression_of_concern,
+                    notice_details, status
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s::jsonb, %s, %s,
+                    %s, %s, %s, %s, %s,
+                    NOW(), %s, %s, %s,
+                    %s, %s, %s,
+                    %s::jsonb, 'audited'
+                )
+                ON CONFLICT (pmcid) DO UPDATE SET
+                    doi = COALESCE(EXCLUDED.doi, papers.doi),
+                    pmid = COALESCE(EXCLUDED.pmid, papers.pmid),
+                    title = COALESCE(NULLIF(EXCLUDED.title, ''), papers.title),
+                    journal_canonical = COALESCE(NULLIF(EXCLUDED.journal_canonical, ''), papers.journal_canonical),
+                    year = COALESCE(EXCLUDED.year, papers.year),
+                    citations = GREATEST(COALESCE(EXCLUDED.citations, 0), COALESCE(papers.citations, 0)),
+                    url = COALESCE(NULLIF(EXCLUDED.url, ''), papers.url),
+                    pubpeer_checked_at = NOW(),
+                    pubpeer_url = COALESCE(EXCLUDED.pubpeer_url, papers.pubpeer_url),
+                    pubpeer_comment_count = EXCLUDED.pubpeer_comment_count,
+                    is_on_pubpeer = EXCLUDED.is_on_pubpeer,
+                    is_retracted = EXCLUDED.is_retracted,
+                    has_correction = EXCLUDED.has_correction,
+                    has_expression_of_concern = EXCLUDED.has_expression_of_concern,
+                    notice_details = COALESCE(EXCLUDED.notice_details, papers.notice_details),
+                    updated_at = NOW()
+                """,
+                (
+                    paper_id,
+                    paper.get("doi"),
+                    paper.get("pmid"),
+                    paper.get("title") or "",
+                    authors_json,
+                    paper.get("journal_raw") or journal_canon,
+                    journal_canon,
+                    venue_tier,
+                    paper.get("field_canonical") or "Biomedical Sciences",
+                    paper.get("year"),
+                    int(paper.get("citations") or 0),
+                    paper.get("url") or (f"https://doi.org/{paper['doi']}" if paper.get("doi") else ""),
+                    pp.get("url"),
+                    int(pp.get("comment_count") or 0),
+                    int(pp.get("comment_count") or 0) > 0,
+                    bool(paper.get("is_retracted", False)),
+                    bool(paper.get("has_correction", False)),
+                    bool(paper.get("has_expression_of_concern", False)),
+                    json.dumps(paper.get("notice_details") or {}),
+                ),
+            )
+
+            # Allocate finding_id and review_id atomically
+            cur.execute("SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM findings")
+            finding_id = int(cur.fetchone()["next_id"])
+            cur.execute("SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM reviews")
+            review_id = int(cur.fetchone()["next_id"])
+
+            issue_type = payload["issue_type"].strip()
+            if issue_type not in VALID_ISSUE_TYPES:
+                cat_c = payload["category_canonical"].strip()
+                issue_type = cat_c if cat_c in VALID_ISSUE_TYPES else "other"
+
+            # Omit generated columns has_visual_proof and search_tsv
+            cur.execute(
+                """
+                INSERT INTO findings (
+                    id, paper_id, auditor_agent, category_raw, category_canonical,
+                    issue_type, conclusion_impact, initial_severity, effective_severity,
+                    effective_verdict, initial_confidence, title, summary,
+                    lay_title, lay_summary, lay_what_happened, lay_why_it_matters,
+                    visual_proofs, evidence_json,
+                    verification_script, verification_output, verification_sha256,
+                    cross_model_verified, vlm_visual_verified, source_hit_id, source_metadata
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s,
+                    'under_review', %s, %s, %s,
+                    %s, %s, %s, %s,
+                    %s::jsonb, %s::jsonb,
+                    %s, %s, %s,
+                    FALSE, %s, %s, %s::jsonb
+                )
+                """,
+                (
+                    finding_id,
+                    paper_id,
+                    args.worker,
+                    payload.get("category_raw") or payload["category_canonical"],
+                    payload["category_canonical"],
+                    issue_type,
+                    impact,
+                    sev,
+                    sev,
+                    float(payload.get("initial_confidence", 0.95)),
+                    payload["title"].strip(),
+                    payload["summary"].strip(),
+                    payload["lay_title"].strip(),
+                    payload["lay_summary"].strip(),
+                    payload["lay_what_happened"].strip(),
+                    payload["lay_why_it_matters"].strip(),
+                    json.dumps(payload.get("visual_proofs") or []),
+                    json.dumps(ev),
+                    payload["verification_script"],
+                    payload["verification_output"],
+                    script_sha,
+                    bool(payload.get("vlm_visual_verified", False)),
+                    args.hit_id,
+                    json.dumps({"stage1_model": args.model, "stage1_family": model_family(args.model)}),
+                ),
+            )
+
+            counter_checks = dict(payload.get("counter_checks_json") or {})
+            counter_checks["stage"] = 1
+            counter_checks["model"] = args.model
+            counter_checks["model_family"] = model_family(args.model)
+            counter_checks["pubpeer_comments"] = int(pp.get("comment_count") or 0)
+            counter_checks["pubpeer_pos_control"] = int(pp.get("positive_control_count") or 0)
+
+            cur.execute(
+                """
+                INSERT INTO reviews (
+                    id, finding_id, reviewer_agent, reviewer_model,
+                    verdict, final_severity, rationale, counter_checks_json
+                )
+                VALUES (%s, %s, %s, %s, 'confirmed', %s, %s, %s::jsonb)
+                """,
+                (
+                    review_id,
+                    finding_id,
+                    args.worker,
+                    args.model,
+                    sev,
+                    payload["rationale"].strip(),
+                    json.dumps(counter_checks),
+                ),
+            )
+
+            if args.hit_id:
+                cur.execute(
+                    """
+                    UPDATE scanner_hits
+                    SET status = 'promoted',
+                        source_metadata = COALESCE(source_metadata, '{}'::jsonb) || %s::jsonb
+                    WHERE id = %s
+                    """,
+                    (json.dumps({"finding_id": finding_id, "promoted_by": args.worker}), args.hit_id),
+                )
+        conn.commit()
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "finding_id": finding_id,
+                "review_id": review_id,
+                "paper_id": paper_id,
+                "verification_sha256": script_sha,
+                "effective_verdict": "under_review",
+            }
+        )
+    )
+    return 0
+
+
+def cmd_claim_s2(args: argparse.Namespace) -> int:
+    claimer_family = model_family(args.model)
+    lease_min = max(10, int(args.lease_minutes))
+
+    with connect() as conn:
+        with conn.cursor() as cur:
+            # Find 1 eligible under_review finding whose Stage-1 reviewer belongs to a DIFFERENT model family.
+            cur.execute(
+                """
+                WITH eligible AS (
+                    SELECT f.id,
+                           f.effective_severity,
+                           COALESCE(p.journal_canonical, '') AS journal,
+                           COALESCE(p.citations, 0) AS cites,
+                           (SELECT r.reviewer_model FROM reviews r WHERE r.finding_id = f.id ORDER BY r.id ASC LIMIT 1) AS s1_model,
+                           (SELECT COUNT(*) FROM reviews r WHERE r.finding_id = f.id) AS n_reviews
+                    FROM findings f
+                    LEFT JOIN papers p ON p.pmcid = f.paper_id
+                    WHERE f.effective_verdict = 'under_review'
+                      AND f.cross_model_verified = FALSE
+                      AND (
+                          (f.source_metadata->'s2_lease'->>'claimed_at') IS NULL
+                          OR (f.source_metadata->'s2_lease'->>'claimed_at')::timestamptz < NOW() - (%s * INTERVAL '1 minute')
+                      )
+                    ORDER BY
+                        CASE WHEN COALESCE(p.journal_canonical, '') = ANY(%s) THEN 1 ELSE 2 END,
+                        CASE f.effective_severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 ELSE 3 END,
+                        COALESCE(p.citations, 0) DESC,
+                        f.id DESC
+                    FOR UPDATE OF f SKIP LOCKED
+                    LIMIT 40
+                )
+                SELECT id, s1_model, n_reviews
+                FROM eligible
+                """,
+                (lease_min, list(PRESTIGIOUS_JOURNALS)),
+            )
+            picked_id = None
+            picked_s1_model = None
+            for row in cur.fetchall():
+                if int(row["n_reviews"]) != 1:
+                    continue
+                if model_family(row["s1_model"]) == claimer_family:
+                    continue
+                picked_id = int(row["id"])
+                picked_s1_model = row["s1_model"]
+                break
+
+            if picked_id is None:
+                print(json.dumps({"worker": args.worker, "claimed": None}))
+                return 0
+
+            lease = {
+                "worker": args.worker,
+                "model": args.model,
+                "family": claimer_family,
+                "claimed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            cur.execute(
+                """
+                UPDATE findings
+                SET source_metadata = COALESCE(source_metadata, '{}'::jsonb) || jsonb_build_object('s2_lease', %s::jsonb)
+                WHERE id = %s
+                """,
+                (json.dumps(lease), picked_id),
+            )
+
+            cur.execute(
+                """
+                SELECT f.id, f.paper_id, f.auditor_agent, f.category_canonical, f.issue_type,
+                       f.conclusion_impact, f.initial_severity, f.effective_severity,
+                       f.title, f.summary, f.lay_title, f.lay_summary,
+                       f.lay_what_happened, f.lay_why_it_matters,
+                       f.visual_proofs, f.evidence_json, f.verification_script,
+                       f.verification_output, f.verification_sha256,
+                       p.doi, p.pmid, p.title AS paper_title, p.journal_canonical,
+                       p.year, p.citations, p.url, p.pubpeer_comment_count,
+                       p.has_correction, p.is_retracted, p.notice_details
+                FROM findings f
+                LEFT JOIN papers p ON p.pmcid = f.paper_id
+                WHERE f.id = %s
+                """,
+                (picked_id,),
+            )
+            finding = dict(cur.fetchone())
+            cur.execute(
+                "SELECT id, reviewer_agent, reviewer_model, verdict, final_severity, rationale, counter_checks_json FROM reviews WHERE finding_id = %s ORDER BY id ASC",
+                (picked_id,),
+            )
+            finding["stage1_reviews"] = [dict(r) for r in cur.fetchall()]
+            finding["stage1_model"] = picked_s1_model
+            finding["stage1_family"] = model_family(picked_s1_model)
+            finding["is_prestigious_venue"] = (finding.get("journal_canonical") or "") in PRESTIGIOUS_JOURNALS
+        conn.commit()
+
+    print(json.dumps({"worker": args.worker, "claimed": finding}, default=str))
+    return 0
+
+
+def cmd_commit_s2(args: argparse.Namespace) -> int:
+    payload = json.loads(Path(args.payload).read_text(encoding="utf-8"))
+    verdict = (payload.get("verdict") or "").strip().lower()
+    final_sev = (payload.get("final_severity") or "").strip().lower()
+    impact = (payload.get("conclusion_impact") or "").strip()
+    rationale = (payload.get("rationale") or "").strip()
+
+    errors: list[str] = []
+    if verdict not in VALID_S2_VERDICTS:
+        errors.append(f"verdict must be one of {sorted(VALID_S2_VERDICTS)}, got {verdict!r}")
+    if final_sev not in VALID_SEVERITIES:
+        errors.append(f"final_severity must be one of {sorted(VALID_SEVERITIES)}, got {final_sev!r}")
+    if verdict == "confirmed" and impact not in VALID_IMPACTS:
+        errors.append(f"conclusion_impact must be one of {sorted(VALID_IMPACTS)}, got {impact!r}")
+    if len(rationale) < 40:
+        errors.append("rationale must be >= 40 characters documenting independent verification")
+
+    # Optional copy / evidence / script updates
+    updates = payload.get("finding_updates") or {}
+    if updates:
+        errors.extend(lint_copy(updates))
+        ev_upd = updates.get("evidence_json")
+        if isinstance(ev_upd, dict):
+            rb_upd = ev_upd.get("reader_brief")
+            if "explainer_spec" in ev_upd and ev_upd["explainer_spec"] is not None and isinstance(rb_upd, dict):
+                rb_upd.setdefault("explainer_spec", ev_upd.pop("explainer_spec"))
+            if "reader_brief" in ev_upd:
+                errors.extend(validate_reader_brief(rb_upd))
+            spec_upd = (rb_upd.get("explainer_spec") if isinstance(rb_upd, dict) else None) or ev_upd.get("explainer_spec")
+            if spec_upd is not None:
+                py_errs = validate_explainer_spec(spec_upd)
+                errors.extend(f"python explainer_spec: {e}" for e in py_errs)
+                if not py_errs:
+                    errors.extend(validate_explainer_bun(spec_upd))
+
+    if errors:
+        print(json.dumps({"ok": False, "errors": errors}, indent=2))
+        return 2
+
+    s2_family = model_family(args.model)
+
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(99001)")
+
+            cur.execute(
+                "SELECT id, paper_id, effective_verdict, cross_model_verified, verification_script, verification_sha256, evidence_json FROM findings WHERE id = %s FOR UPDATE",
+                (args.finding_id,),
+            )
+            f_row = cur.fetchone()
+            if not f_row:
+                print(json.dumps({"ok": False, "errors": [f"finding {args.finding_id} not found"]}))
+                return 2
+            if f_row["effective_verdict"] != "under_review":
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "errors": [f"finding {args.finding_id} already {f_row['effective_verdict']}"],
+                        }
+                    )
+                )
+                return 2
+
+            cur.execute(
+                "SELECT id, reviewer_model FROM reviews WHERE finding_id = %s ORDER BY id ASC",
+                (args.finding_id,),
+            )
+            revs = cur.fetchall()
+            if len(revs) != 1:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "errors": [f"finding {args.finding_id} has {len(revs)} review rows (expected 1)"],
+                        }
+                    )
+                )
+                return 2
+
+            s1_family = model_family(revs[0]["reviewer_model"])
+            if s1_family == s2_family:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "errors": [
+                                f"cross-model violation: stage1={revs[0]['reviewer_model']} ({s1_family}) "
+                                f"== stage2={args.model} ({s2_family})"
+                            ],
+                        }
+                    )
+                )
+                return 2
+
+            # Validate existing explainer_spec + script sha256 if confirming without replacement
+            final_script = updates.get("verification_script") or f_row["verification_script"] or ""
+            final_sha = compute_script_sha256(final_script) if final_script else f_row["verification_sha256"]
+
+            if verdict == "confirmed":
+                merged_ev = dict(f_row["evidence_json"] or {})
+                if isinstance(updates.get("evidence_json"), dict):
+                    merged_ev.update(updates["evidence_json"])
+                merged_rb = merged_ev.get("reader_brief") if isinstance(merged_ev.get("reader_brief"), dict) else {}
+                spec_chk = merged_rb.get("explainer_spec") or merged_ev.get("explainer_spec")
+                if spec_chk is not None:
+                    py_errs = validate_explainer_spec(spec_chk)
+                    if py_errs:
+                        print(json.dumps({"ok": False, "errors": [f"existing explainer_spec invalid: {e}" for e in py_errs]}))
+                        return 2
+                    bun_errs = validate_explainer_bun(spec_chk)
+                    if bun_errs:
+                        print(json.dumps({"ok": False, "errors": bun_errs}))
+                        return 2
+
+            cur.execute("SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM reviews")
+            review_id = int(cur.fetchone()["next_id"])
+
+            cc = dict(payload.get("counter_checks_json") or {})
+            cc["stage"] = 2
+            cc["model"] = args.model
+            cc["model_family"] = s2_family
+
+            cur.execute(
+                """
+                INSERT INTO reviews (
+                    id, finding_id, reviewer_agent, reviewer_model,
+                    verdict, final_severity, rationale, counter_checks_json
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                """,
+                (
+                    review_id,
+                    args.finding_id,
+                    args.worker,
+                    args.model,
+                    verdict,
+                    final_sev,
+                    rationale,
+                    json.dumps(cc),
+                ),
+            )
+
+            set_parts = [
+                "effective_verdict = %s",
+                "effective_severity = %s",
+                "cross_model_verified = TRUE",
+                "verification_sha256 = %s",
+                "source_metadata = COALESCE(source_metadata, '{}'::jsonb) - 's2_lease'",
+                "updated_at = NOW()",
+            ]
+            set_vals: list[Any] = [verdict, final_sev, final_sha]
+
+            if impact:
+                set_parts.append("conclusion_impact = %s")
+                set_vals.append(impact)
+
+            for col in (
+                "title",
+                "summary",
+                "lay_title",
+                "lay_summary",
+                "lay_what_happened",
+                "lay_why_it_matters",
+                "verification_script",
+                "verification_output",
+            ):
+                if col in updates and isinstance(updates[col], str) and updates[col].strip():
+                    set_parts.append(f"{col} = %s")
+                    set_vals.append(updates[col])
+
+            if isinstance(updates.get("evidence_json"), dict):
+                set_parts.append("evidence_json = COALESCE(evidence_json, '{}'::jsonb) || %s::jsonb")
+                set_vals.append(json.dumps(updates["evidence_json"]))
+
+            set_vals.append(args.finding_id)
+            cur.execute(f"UPDATE findings SET {', '.join(set_parts)} WHERE id = %s", set_vals)
+
+            # Optional papers updates (citations, pubpeer, notices)
+            p_upd = payload.get("paper_updates") or {}
+            if isinstance(p_upd, dict) and p_upd:
+                p_parts = ["updated_at = NOW()"]
+                p_vals: list[Any] = []
+                for col in ("citations", "pubpeer_comment_count", "is_on_pubpeer", "is_retracted", "has_correction", "has_expression_of_concern", "pubpeer_url"):
+                    if col in p_upd:
+                        p_parts.append(f"{col} = %s")
+                        p_vals.append(p_upd[col])
+                if "notice_details" in p_upd and isinstance(p_upd["notice_details"], dict):
+                    p_parts.append("notice_details = COALESCE(notice_details, '{}'::jsonb) || %s::jsonb")
+                    p_vals.append(json.dumps(p_upd["notice_details"]))
+                if "pubpeer_comment_count" in p_upd:
+                    p_parts.append("pubpeer_checked_at = NOW()")
+                p_vals.append(f_row["paper_id"])
+                cur.execute(f"UPDATE papers SET {', '.join(p_parts)} WHERE pmcid = %s", p_vals)
+
+        conn.commit()
+
+    # Fresh-connection readback check
+    with connect() as conn2:
+        with conn2.cursor() as cur2:
+            cur2.execute(
+                """
+                SELECT f.id, f.effective_verdict, f.effective_severity, f.cross_model_verified,
+                       (SELECT COUNT(*) FROM reviews r WHERE r.finding_id = f.id) AS n_reviews
+                FROM findings f WHERE f.id = %s
+                """,
+                (args.finding_id,),
+            )
+            rb = dict(cur2.fetchone())
+
+    print(json.dumps({"ok": True, "review_id": review_id, "readback": rb}, default=str))
+    return 0
+
+
+def cmd_archive_zero_tp(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        with conn.cursor() as cur:
+            if args.dry_run:
+                cur.execute(
+                    """
+                    SELECT scanner_name, COUNT(*) AS n
+                    FROM scanner_hits
+                    WHERE status = 'new' AND scanner_name = ANY(%s)
+                    GROUP BY 1 ORDER BY 2 DESC
+                    """,
+                    (list(ZERO_TP_RULES),),
+                )
+                rows = [dict(r) for r in cur.fetchall()]
+                print(json.dumps({"dry_run": True, "total": sum(r["n"] for r in rows), "by_rule": rows}))
+                return 0
+            cur.execute(
+                """
+                UPDATE scanner_hits
+                SET status = 'dismissed',
+                    source_metadata = COALESCE(source_metadata, '{}'::jsonb) || %s::jsonb
+                WHERE status = 'new' AND scanner_name = ANY(%s)
+                """,
+                (
+                    json.dumps(
+                        {
+                            "dismiss_reason": "zero_tp_rule_archived",
+                            "dismissed_by": "audit_queue_cli/archive-zero-tp",
+                            "dismissed_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    ),
+                    list(ZERO_TP_RULES),
+                ),
+            )
+            n = cur.rowcount
+        conn.commit()
+    print(json.dumps({"ok": True, "archived_zero_tp_hits": n}))
+    return 0
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*) FILTER (WHERE effective_verdict = 'confirmed' AND cross_model_verified = TRUE) AS cmv_confirmed,
+                       COUNT(*) FILTER (WHERE effective_verdict = 'under_review') AS under_review,
+                       COUNT(*) FILTER (WHERE effective_verdict = 'confirmed' AND cross_model_verified = TRUE AND updated_at >= NOW() - INTERVAL '1 hour') AS conf_1h,
+                       COUNT(*) FILTER (WHERE effective_verdict = 'confirmed' AND cross_model_verified = TRUE AND updated_at >= NOW() - INTERVAL '24 hours') AS conf_24h,
+                       COUNT(*) FILTER (WHERE effective_verdict = 'under_review' AND (source_metadata->'s2_lease'->>'claimed_at') IS NOT NULL) AS active_s2_leases
+                FROM findings
+                """
+            )
+            f_stats = dict(cur.fetchone())
+
+            cur.execute(
+                """
+                SELECT COUNT(*) FILTER (WHERE status = 'new' AND scanner_name = ANY(%s)) AS gold_new,
+                       COUNT(*) FILTER (WHERE status = 'new' AND scanner_name = ANY(%s)) AS mid_new,
+                       COUNT(*) FILTER (WHERE status = 'new' AND scanner_name = ANY(%s)) AS zero_tp_new,
+                       COUNT(*) FILTER (WHERE status = 'under_review' AND claimed_by LIKE 'pool-s1-%%') AS active_s1_leases
+                FROM scanner_hits
+                """,
+                (list(GOLD_RULES), list(MID_RULES), list(ZERO_TP_RULES)),
+            )
+            h_stats = dict(cur.fetchone())
+
+            cur.execute(
+                """
+                SELECT COALESCE((SELECT r.reviewer_model FROM reviews r WHERE r.finding_id = f.id ORDER BY r.id ASC LIMIT 1), 'unknown') AS s1_model,
+                       COUNT(*) AS n
+                FROM findings f
+                WHERE f.effective_verdict = 'under_review'
+                GROUP BY 1 ORDER BY 2 DESC
+                """
+            )
+            s2_by_s1 = [dict(r) for r in cur.fetchall()]
+
+    print(
+        json.dumps(
+            {
+                "findings": f_stats,
+                "scanner_hits": h_stats,
+                "under_review_by_stage1_model": s2_by_s1,
+            },
+            indent=2,
+            default=str,
+        )
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Validated Audit Science worker queue CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    c1 = sub.add_parser("claim-s1")
+    c1.add_argument("--worker", required=True)
+    c1.add_argument("--limit", type=int, default=1)
+    c1.add_argument("--lease-minutes", type=int, default=30)
+    c1.add_argument("--min-cites", type=int, default=0)
+    c1.add_argument("--prestigious-only", action="store_true")
+    c1.add_argument("--rules", default="")
+    c1.set_defaults(func=cmd_claim_s1)
+
+    d1 = sub.add_parser("dismiss-s1")
+    d1.add_argument("--worker", required=True)
+    d1.add_argument("--hit-id", type=int, required=True)
+    d1.add_argument("--reason-code", required=True)
+    d1.add_argument("--note", required=True)
+    d1.set_defaults(func=cmd_dismiss_s1)
+
+    p1 = sub.add_parser("promote-s1")
+    p1.add_argument("--worker", required=True)
+    p1.add_argument("--model", required=True)
+    p1.add_argument("--hit-id", type=int, default=None)
+    p1.add_argument("--payload", required=True)
+    p1.set_defaults(func=cmd_promote_s1)
+
+    c2 = sub.add_parser("claim-s2")
+    c2.add_argument("--worker", required=True)
+    c2.add_argument("--model", required=True)
+    c2.add_argument("--lease-minutes", type=int, default=35)
+    c2.set_defaults(func=cmd_claim_s2)
+
+    m2 = sub.add_parser("commit-s2")
+    m2.add_argument("--worker", required=True)
+    m2.add_argument("--model", required=True)
+    m2.add_argument("--finding-id", type=int, required=True)
+    m2.add_argument("--payload", required=True)
+    m2.set_defaults(func=cmd_commit_s2)
+
+    az = sub.add_parser("archive-zero-tp")
+    az.add_argument("--dry-run", action="store_true")
+    az.set_defaults(func=cmd_archive_zero_tp)
+
+    st = sub.add_parser("status")
+    st.set_defaults(func=cmd_status)
+
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

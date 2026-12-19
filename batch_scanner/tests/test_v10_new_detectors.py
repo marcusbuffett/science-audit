@@ -361,6 +361,8 @@ def test_worker_registers_new_v10_rules(tmp_path, monkeypatch):
         "within_column_shifted_tails",
         "keyboard_decimal_tail_run",
         "symmetric_triplicate_progression",
+        "partial_column_duplicate",
+        "replicate_block_embedded_mean",
     }
     assert expected <= worker.V10_RULES
     assert worker.V10_NEW_RULES == expected
@@ -725,3 +727,90 @@ def test_within_column_shifted_tails_ignores_imagej_sqrt2_half_lattice(tmp_path)
     ]
     rows = [["Band_Area"]] + [[v] for v in vals]
     assert not by_rule(scan_only(tmp_path, {"Gel": rows}, "gel.xlsx"), "within_column_shifted_tails")
+
+
+def test_within_column_shifted_tails_ignores_45deg_atan2_and_rational_728(tmp_path):
+    """WM-767: integer-pixel atan2(dy, dx) angles shifted by 45/90/270 deg and k/728 rationals."""
+    angles = [12.345678, 102.345678, 41.876543, 311.876543, 19.222345, 244.222345, 55.119876, 145.119876]
+    assert not by_rule(
+        scan_only(tmp_path, {"Angles": [["Orientation"]] + [[v] for v in angles]}, "ang.xlsx"),
+        "within_column_shifted_tails",
+    )
+    rat = [round(k / 728.0, 6) for k in (17, 745, 31, 759, 89, 141, 203, 255, 317, 401)]
+    assert not by_rule(
+        scan_only(tmp_path, {"Rat": [["Ratio"]] + [[v] for v in rat]}, "rat.xlsx"),
+        "within_column_shifted_tails",
+    )
+
+
+def test_partial_column_duplicate_detects_cross_panel_slice_and_ignores_same_header(tmp_path):
+    """Rule 15 catches 35/51 exact shared points across distinct spectra (#10433 lead)."""
+    rng = np.random.default_rng(10433)
+    s1 = np.round(rng.uniform(-25.0, 15.0, 51), 5)
+    s2 = s1.copy()
+    s2[35:] = np.round(rng.uniform(-25.0, 15.0, 16), 5)
+    hits = by_rule(
+        scan_only(
+            tmp_path,
+            {
+                "Fig7A": [["WT_1mM_0h"]] + [[float(v)] for v in s1],
+                "Fig7C": [["S129D_1mM_0h"]] + [[float(v)] for v in s2],
+            },
+            "cd.xlsx",
+        ),
+        "partial_column_duplicate",
+    )
+    assert len(hits) == 1
+    assert hits[0]["matched"] == 35
+    # Same header across sheets (shared control replot) is ignored.
+    same_hdr = by_rule(
+        scan_only(
+            tmp_path,
+            {
+                "Fig7A": [["WT_Control"]] + [[float(v)] for v in s1],
+                "Fig7C": [["WT_Control"]] + [[float(v)] for v in s2],
+            },
+            "cd_ctrl.xlsx",
+        ),
+        "partial_column_duplicate",
+    )
+    assert not same_hdr
+
+
+def test_replicate_block_embedded_mean_hardcoded_and_hidden_live_formula(tmp_path):
+    """Rule 16 catches hardcoded sibling mean (#10427/#10430) & hidden =AVERAGE inside R3 (#10439)."""
+    rng = np.random.default_rng(10427)
+    base = np.round(rng.uniform(10.0, 80.0, (14, 4)), 4)
+    mean_col = np.round(base.mean(axis=1), 6)
+    rows = [["Rep 1", "Rep 2", "Rep 3", "Rep 4", "Rep 5"]] + [
+        [*[float(v) for v in base[i]], float(mean_col[i])] for i in range(14)
+    ]
+    hits = by_rule(scan_only(tmp_path, {"Fig4B": rows}, "cybrid.xlsx"), "replicate_block_embedded_mean")
+    assert len(hits) == 1
+    assert hits[0]["target_column"] == 5
+    assert hits[0]["live_average_formulas"] == 0
+
+    # Explicit "Average" header must NOT trigger.
+    rows_avg = [["Rep 1", "Rep 2", "Rep 3", "Rep 4", "Average"]] + rows[1:]
+    assert not by_rule(scan_only(tmp_path, {"Fig4B": rows_avg}, "cybrid_ok.xlsx"), "replicate_block_embedded_mean")
+
+    # Hidden live =AVERAGE inside explicitly replicate-labeled R3 (#10439) MUST trigger.
+    b2 = np.round(rng.uniform(0.1, 3.5, (14, 2)), 4)
+    rows_live = [["R1", "R2", "R3"]] + [
+        [float(b2[i, 0]), float(b2[i, 1]), f"=AVERAGE(A{i+2}:B{i+2})"] for i in range(14)
+    ]
+    live_hits = by_rule(scan_only(tmp_path, {"Fig1a": rows_live}, "micro.xlsx"), "replicate_block_embedded_mean")
+    assert len(live_hits) == 1
+    assert live_hits[0]["live_average_formulas"] == 14
+
+
+def test_worker_filters_zero_tp_rules_by_default(tmp_path, monkeypatch):
+    """ZERO_TP_RULES (11 empirically 0% TP rules) are filtered out unless BATCH_INCLUDE_ZERO_TP=1."""
+    assert "symmetric_triplicate_progression" in worker.ZERO_TP_RULES
+    assert "pdf_whitebox_occluded_text" in worker.ZERO_TP_RULES
+    assert "offset_modes" in worker.ZERO_TP_RULES
+    assert "keyed_offset_pool" in worker.ZERO_TP_RULES
+    monkeypatch.delenv("BATCH_INCLUDE_ZERO_TP", raising=False)
+    assert not worker.include_zero_tp()
+    monkeypatch.setenv("BATCH_INCLUDE_ZERO_TP", "1")
+    assert worker.include_zero_tp()

@@ -37,6 +37,8 @@ V10_NEW_RULES = {
     "within_column_shifted_tails",
     "keyboard_decimal_tail_run",
     "symmetric_triplicate_progression",
+    "partial_column_duplicate",
+    "replicate_block_embedded_mean",
 }
 V10_RULES = {
     "cross_panel_sd_scaling",
@@ -434,14 +436,16 @@ class Sheet:
     formulas: dict
 
     def header_lines(self, row, col):
-        """Text in the 1-3 rows above a numeric block, nearest first."""
+        """Text in the 1-5 rows above a numeric block, nearest first (spanning blank separators)."""
         lines = []
-        for r in range(row - 1, max(0, row - 4), -1):
+        for r in range(row - 1, max(0, row - 6), -1):
             if np.isfinite(self.values[r - 1, col - 1]):
                 break
             t = self.text.get((r, col))
             if t:
                 lines.append(t)
+                if len(lines) >= 3:
+                    break
         return tuple(lines)
 
 
@@ -671,6 +675,11 @@ def cross_panel_sd_scaling(errors, emit):
     for a, b in combinations(errors, 2):
         if a.sd.sheet is b.sd.sheet and (a.mean_index == b.mean_index or a.sd.index == b.sd.index):
             continue
+        # WM-766: skip live-formula summary mirrors (=G21) and non-SD genetic heritability headers (SNPh2).
+        if a.sd.formula_rows.mean() > 0.5 or b.sd.formula_rows.mean() > 0.5:
+            continue
+        if re.search(r"\b(?:snph2|heritability|h2|zscore)\b", a.sd.label + " " + b.sd.label, re.IGNORECASE):
+            continue
         n = min(len(a.sd.x), len(b.sd.x))
         sa, sb, ma, mb = a.sd.x[:n], b.sd.x[:n], a.mean[:n], b.mean[:n]
         pos = (sa > 0) & (sb > 0)
@@ -688,8 +697,8 @@ def cross_panel_sd_scaling(errors, emit):
             idx = np.flatnonzero(pos)[ok]
             # Normalization or unit conversion scales means and SDs together.
             explained = both.sum() >= 3 and np.mean(abs(mb[both] / ma[both] - k) <= 1e-4 * k) >= 0.85
-            if abs(k - 1) < 1e-9 and np.ptp((mb - ma)[fm]) <= 1e-9:
-                explained = True  # a pure translation leaves SDs unchanged
+            if abs(k - 1) < 1e-6 and np.ptp((mb - ma)[fm]) <= 1e-6 * max(1.0, float(np.ptp(ma[fm]))):
+                explained = True  # a pure translation leaves SDs unchanged (SD(X - c) = SD(X))
             if not explained and not is_baseline_or_unit_shift(ma[fm], mb[fm]):
                 emit(
                     "cross_panel_sd_scaling",
@@ -1290,11 +1299,17 @@ def fractional_tail_null_scored(a, b, columns, background, emit):
             tx, ty = getattr(a, attr)[ia], getattr(b, attr)[ib]
             same = hp & (tx == ty)
             matched = same & (x != y)
-            if matched.sum() < 6:
-                continue
+            if matched.sum() < 6 or (matched.sum() / n) < 0.25:
+                continue  # require >=25% match share to reject sparse mod-1 spectroscopy noise (#255566)
             if has_stepping_tail(tx, same):
                 continue
             if _is_float32_quantized(x[matched]) and _is_float32_quantized(y[matched]):
+                continue
+            # WM-766: DMS lat/lon & 60-bin replicate-average 1/60 quantization (#252321, #254775).
+            if (
+                float(np.mean(np.abs(x[matched] * 60.0 - np.rint(x[matched] * 60.0)) <= 1e-4)) >= 0.8
+                and float(np.mean(np.abs(y[matched] * 60.0 - np.rint(y[matched] * 60.0)) <= 1e-4)) >= 0.8
+            ):
                 continue
             if _is_arithmetic_progression_shift(x[matched], y[matched]):
                 continue
@@ -1522,7 +1537,8 @@ MIDPOINT_HEADER = re.compile(
 # geometric/arithmetic midpoint of its CI by construction.
 _ESTIMATE_CI_HDR = re.compile(
     r"(?:^|[^a-z0-9])(?:or|hr|rr|odds[\s_-]?ratio|hazard[\s_-]?ratio|risk[\s_-]?ratio|mle|estimate|ci|cilow|cihigh|"
-    r"ci_low|ci_high|lcl|ucl|lci|uci|lower[\s_-]?95|upper[\s_-]?95|lb95|ub95|"
+    r"ci_low|ci_high|lcl|ucl|lci|uci|l95|u95|lower[\s_-]?95|upper[\s_-]?95|lb95|ub95|"
+    r"hrlowercl|hruppercl|orlower|orupper|lci95|uci95|beta[\s_-]?2\.5|97\.5%|mzmin|mzmax|mzmed|"
     r"syst[\s_-]?(?:low|high)|plus|minus|top|bottom|depth|ssp\d*)(?=$|[^a-z0-9])",
     re.IGNORECASE,
 )
@@ -2312,7 +2328,10 @@ def rank1_synthetic_replicates(sheet, emit):
                                 for p, q in combinations(range(w), 2)
                             )
                         )
-                        if not unit_like:
+                        if (
+                            not unit_like
+                            and int(np.sum((np.abs(a) > 0.05) & (np.abs(a) < 0.95 * w))) >= 3
+                        ):
                             chosen = (a, b, inliers, max_err)
                             mode = "rank1_affine_replicates"
 
@@ -2924,7 +2943,7 @@ def _on_quantized_grid(x, tol=1e-6, share=0.8):
     return bool(on.mean() >= share)
 
 
-def _common_denominator_share(x, dp, max_q=500, pair_q=100):
+def _common_denominator_share(x, dp, max_q=1000, pair_q=100):
     """Largest share of values sitting on k/q (to their printed precision) for one q <= max_q,
     or for the best two denominators q <= pair_q (>= 6 values). Shifted copies a/q, (a+m*q)/q share
     one repeating tail by construction, so such grids carry no evidence of reuse (WM-589)."""
@@ -3060,6 +3079,11 @@ def within_column_shifted_tails(sheet, emit):
             flagged = [v for i, j, _ in pairs for v in (x[i], x[j])]
             if _on_arithmetic_progression(x) or _on_arithmetic_progression(flagged):
                 continue
+            # WM-767: integer-pixel atan2(dy, dx) angles in [0, 360] shifted by multiples of 45 deg (#254713).
+            if float(np.min(x)) >= -360.0 and float(np.max(x)) <= 360.0:
+                pdiffs = np.array([abs(float(x[i] - x[j])) for i, j, _ in pairs])
+                if float(np.mean((pdiffs >= 44.9) & (np.abs(pdiffs - 45.0 * np.rint(pdiffs / 45.0)) <= 1e-6))) >= 0.8:
+                    continue
             tails = {round(math.fmod(abs(float(x[i])) * 10, 1.0), 6) for i, j, _ in pairs}
             if len(tails) < 2:
                 continue
@@ -3637,6 +3661,177 @@ def symmetric_triplicate_progression(sheet, emit):
         )
 
 
+# ---------------------------------------------------------------------------
+# Rule 15: partial_column_duplicate (CMV-B212 #10433 secondary lead)
+# ---------------------------------------------------------------------------
+
+
+def partial_column_duplicate(columns, emit):
+    """Detect exact partial-column value duplication across distinct sheets/panels
+    (e.g., 35/51 exact shared points between two distinct experimental spectra/curves)."""
+    eligible = [
+        c
+        for c in columns
+        if c.eligible
+        and len(c.x) >= 25
+        and not c.formula_rows.any()
+        and int(np.sum(c.dec >= 4)) >= 20
+        and np.unique(np.round(c.x, 9)).size >= 15
+    ]
+    if len(eligible) < 2:
+        return
+    # Inverted index on rounded 6-decimal high-precision values to avoid O(C^2) scans.
+    index = defaultdict(list)
+    for idx, c in enumerate(eligible):
+        hp = c.dec >= 4
+        vals = set(np.round(c.x[hp], 6).tolist())
+        for v in vals:
+            if v != 0.0:
+                index[v].append(idx)
+    pair_hits = Counter()
+    for owners in index.values():
+        if len(owners) > 12:
+            continue
+        for i in range(len(owners)):
+            for j in range(i + 1, len(owners)):
+                pair_hits[(owners[i], owners[j])] += 1
+    checked = 0
+    for (i, j), shared_vals in pair_hits.most_common(2000):
+        if shared_vals < 20:
+            break
+        a, b = eligible[i], eligible[j]
+        if a.sheet is b.sheet and a.index == b.index:
+            continue
+        # Skip identical headers across sheets (often replotted shared controls).
+        if a.label and b.label and a.label.strip().lower() == b.label.strip().lower():
+            continue
+        checked += 1
+        if checked > 500:
+            break
+        n = min(len(a.x), len(b.x))
+        ax, bx = a.x[:n], b.x[:n]
+        hp = (a.dec[:n] >= 4) & (b.dec[:n] >= 4) & (ax != 0) & (bx != 0)
+        eq = hp & (np.abs(ax - bx) <= 1e-9 * np.maximum(1.0, np.abs(ax)))
+        m = int(eq.sum())
+        frac = m / max(1, int(hp.sum()))
+        if m < 25 or not (0.40 <= frac < 0.98):
+            continue
+        uniq_eq = int(np.unique(np.round(ax[eq], 6)).size)
+        if uniq_eq < 15:
+            continue
+        if is_axis(ax[eq]) or is_low_denom_grid(ax[eq]):
+            continue
+        rows = np.flatnonzero(eq)
+        emit(
+            "partial_column_duplicate",
+            a,
+            b=b.ref,
+            b_asset=b.sheet.asset,
+            n_aligned=n,
+            n_hp=int(hp.sum()),
+            matched=m,
+            match_fraction=round(frac, 4),
+            unique_matched=uniq_eq,
+            rows_a=[int(a.start + rows[0]), int(a.start + rows[-1])],
+            rows_b=[int(b.start + rows[0]), int(b.start + rows[-1])],
+        )
+
+
+# ---------------------------------------------------------------------------
+# Rule 16: replicate_block_embedded_mean (#10427 eLife, #10430 Nat Commun, #10439 Nat Microbiol)
+# ---------------------------------------------------------------------------
+
+_REP_COL_HDR = re.compile(
+    r"(?:^|[^a-z0-9])(?:rep(?:licate)?\s*[-_#]?\d+|r\d+|test\s*[-_#]?\d+|sample\s*[-_#]?\d+|"
+    r"mouse\s*[-_#]?\d+|animal\s*[-_#]?\d+|parallel\s*[-_#]?\d+|trial\s*[-_#]?\d+|exp\s*[-_#]?\d+)(?=$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def replicate_block_embedded_mean(sheet, emit):
+    """Detect a contiguous replicate block (w=3..8) where one column equals the exact mean
+    of the remaining w-1 columns across >=8 high-precision rows — either hardcoded OR via a
+    hidden live =AVERAGE(...) formula inside an explicitly replicate-labeled column."""
+    V = sheet.values
+    H, W = V.shape
+    if H < 8 or W < 3:
+        return
+    used = set()
+    for c0 in range(W):
+        if c0 in used:
+            continue
+        for w in (6, 5, 4, 3):
+            if c0 + w > W or any(c in used for c in range(c0, c0 + w)):
+                continue
+            block = V[:, c0 : c0 + w]
+            full = np.isfinite(block).all(axis=1)
+            for l, r in runs(full):
+                if r - l < 8:
+                    continue
+                cols = list(range(c0 + 1, c0 + w + 1))
+                lo, hi = int(l) + 1, int(r)
+                hdrs = [" | ".join(sheet.header_lines(lo, cc)) for cc in cols]
+                if not _block_label_ok(sheet, cols, lo):
+                    continue
+                if any(SUMMARY_COLUMN.search(h) or SD_LABEL.search(h) for h in hdrs):
+                    continue
+                rep_labeled = all(bool(_REP_COL_HDR.search(h)) for h in hdrs)
+                B = block[l:r]
+                # Fast vectorized pre-screen before expensive decimals_array (keeps 60x2000 sheets <2s).
+                others_all = (B.sum(axis=1, keepdims=True) - B) / (w - 1)
+                if (np.abs(B - others_all) <= np.maximum(1e-3, 1e-4 * np.abs(others_all))).sum(axis=0).max() < 8:
+                    continue
+                if is_low_denom_grid(B.ravel()) or any(is_axis(B[:, j]) for j in range(w)):
+                    continue
+                dec = decimals_array(B)
+                hp = (dec >= 3).all(axis=1)
+                if hp.sum() < 8:
+                    continue
+                Bh = B[hp]
+                found = None
+                for j in range(w):
+                    others = np.delete(Bh, j, axis=1)
+                    mean_others = others.mean(axis=1)
+                    spread = np.ptp(others, axis=1)
+                    q = v8._precision(Bh[:, j])
+                    if q > 0.01:
+                        continue
+                    tol = np.maximum(1e-6 * np.maximum(1.0, np.abs(mean_others)), 0.5 * 10.0 ** (-np.minimum(dec[hp, j], 9)) + 1e-12)
+                    exact = (spread >= max(1e-6, 10.0 * q)) & (np.abs(Bh[:, j] - mean_others) <= tol)
+                    if exact.sum() >= 8 and exact.mean() >= 0.85:
+                        live_avg = [
+                            sheet.formulas[rr, cols[j]]
+                            for rr in range(lo, hi + 1)
+                            if (rr, cols[j]) in sheet.formulas
+                            and "AVERAGE" in normalize_formula(sheet.formulas[rr, cols[j]])
+                        ]
+                        any_formula = any((rr, cols[j]) in sheet.formulas for rr in range(lo, hi + 1))
+                        # Hardcoded derived column (any unlabeled/replicate block) OR hidden live =AVERAGE inside replicate-labeled column.
+                        if (not any_formula) or (rep_labeled and len(live_avg) >= 8):
+                            found = (j, int(exact.sum()), int(hp.sum()), q, len(live_avg), live_avg[0] if live_avg else None)
+                            break
+                if found is not None:
+                    j, matched, n_hp, q, n_live, f_ex = found
+                    emit(
+                        "replicate_block_embedded_mean",
+                        None,
+                        a=[sheet.name, "block", cols[0], lo, hi, " | ".join(hdrs)],
+                        target_column=cols[j],
+                        target_header=hdrs[j],
+                        width=w,
+                        n=n_hp,
+                        matched=matched,
+                        q=q,
+                        rep_labeled=rep_labeled,
+                        live_average_formulas=n_live,
+                        formula_example=f_ex,
+                    )
+                    used.update(range(c0, c0 + w))
+                    break
+            if c0 in used:
+                break
+
+
 class Paper:
     def __init__(self):
         self.sheets = []
@@ -3681,6 +3876,7 @@ class Paper:
                 stdev_includes_mean(sheet, emit)
                 opposing_group_offset_formula(sheet, emit)
             midpoint_blocks(sheet, emit)
+            replicate_block_embedded_mean(sheet, emit)
             non_adjacent_column_mean(sheet, [c for c in self.columns if c.sheet is sheet], emit)
             rank1_synthetic_replicates(sheet, emit)
             low_rank_replicate_matrix(sheet, emit)
@@ -3691,6 +3887,7 @@ class Paper:
             prism_duplicate_fit_stats(sheet, self.columns, emit)
         self.current = ""
         cross_panel_sd_scaling(error_columns(self.columns), emit)
+        partial_column_duplicate(self.columns, emit)
         eligible = [c for c in self.columns if c.eligible]
         background = Background()
         aligned, multiset = tail_candidates(eligible)
