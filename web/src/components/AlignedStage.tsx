@@ -43,6 +43,9 @@ export function AlignedStage({
   const teal = '#076e66'
   const split = merge > 0.02 && frame.b.clip.x > frame.a.clip.x + 0.01 && frame.b.opacity > 0.99
 
+  const wideCurtain = frame.curtain.w >= layout.full.w * 0.72
+  const mergedLeftX = wideCurtain ? frame.curtain.x : layout.full.x
+  const mergedRightX = wideCurtain ? frame.curtain.x + frame.curtain.w : layout.full.x + layout.full.w
   const labelNodes = labels && (
     <>
       <g opacity={Math.max(0, 1 - 2 * merge)}>
@@ -51,8 +54,8 @@ export function AlignedStage({
           fill={frame.activeIndex > 0 ? teal : undefined}>{labels.b}</text>
       </g>
       <g opacity={Math.max(0, 2 * merge - 1)} fontSize={fontSize - 0.5}>
-        <text x={frame.curtain.x} y={layout.a.y - 10}>{labels.a}</text>
-        <text x={frame.curtain.x + frame.curtain.w} y={layout.b.y - 10} textAnchor="end" fill={teal}>{labels.b}</text>
+        <text x={mergedLeftX} y={layout.a.y - 10}>{labels.a}</text>
+        <text x={mergedRightX} y={layout.b.y - 10} textAnchor="end" fill={teal}>{labels.b}</text>
       </g>
     </>
   )
