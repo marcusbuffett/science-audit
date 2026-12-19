@@ -1,0 +1,605 @@
+// Pure geometry for the "make panel B look like panel A" explainer.
+//
+// `align.matrix` is an SVG affine [a, b, c, d, e, f] mapping panel B native pixels onto panel A
+// native pixels:  x' = a·x + c·y + e,  y' = b·x + d·y + f.
+//
+// The linear part is split exactly into  L = U · R(θ) · F  — mirror first, then rotate, then scale
+// or stretch along panel A's axes — so each stage is a transform a reader can recognise. Everything
+// the explainer draws (web stepper, video frames, link previews) derives from this one module so all
+// of them show the same panels in the same framing.
+
+export type Pt = [number, number]
+export type Mat6 = [number, number, number, number, number, number]
+export interface Rect { x: number; y: number; w: number; h: number }
+
+export interface ColorMatch {
+  /** 4×5 SVG feColorMatrix (row-major, offsets in the 5th column on a 0–1 scale), mapping B's sRGB to A's. */
+  fe_color_matrix: number[]
+  note?: string
+}
+
+export interface ImageCompareAlign {
+  a_w: number
+  a_h: number
+  b_w: number
+  b_h: number
+  matrix: Mat6
+  /** Human-readable alignment disclosure, e.g. "Aligned for overlay · scale 0.91× · shift (−38, +4 px)" */
+  note?: string
+  color_match?: ColorMatch
+}
+
+export const IDENTITY: Mat6 = [1, 0, 0, 1, 0, 0]
+export const IDENTITY_COLOR = [1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]
+
+const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+
+/** Strict validator. Existing rows carry only {a_w,a_h,b_w,b_h,matrix,note}; `color_match` is optional. */
+export function parseImageCompareAlign(raw: unknown): ImageCompareAlign | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const o = raw as Record<string, unknown>
+  for (const k of ['a_w', 'a_h', 'b_w', 'b_h'] as const) if (!finite(o[k]) || (o[k] as number) <= 0) return null
+  const m = o.matrix
+  if (!Array.isArray(m) || m.length !== 6 || !m.every(finite)) return null
+  if (Math.abs(m[0] * m[3] - m[1] * m[2]) < 1e-6) return null
+  if (o.note !== undefined && typeof o.note !== 'string') return null
+  if (o.color_match !== undefined) {
+    const cm = o.color_match as Record<string, unknown> | null
+    if (!cm || typeof cm !== 'object' || Array.isArray(cm)) return null
+    const fe = cm.fe_color_matrix
+    if (!Array.isArray(fe) || fe.length !== 20 || !fe.every(v => finite(v) && Math.abs(v) <= 16)) return null
+    if (cm.note !== undefined && (typeof cm.note !== 'string' || cm.note.length > 160)) return null
+  }
+  return o as unknown as ImageCompareAlign
+}
+
+// ── affine helpers ───────────────────────────────────────────────────────────
+
+export function apply(m: Mat6, p: Pt): Pt {
+  return [m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5]]
+}
+
+/** m ∘ n: apply `n` first, then `m`. */
+export function compose(m: Mat6, n: Mat6): Mat6 {
+  return [
+    m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1],
+    m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+    m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5],
+  ]
+}
+
+export function invert(m: Mat6): Mat6 {
+  const det = m[0] * m[3] - m[1] * m[2]
+  const a = m[3] / det, b = -m[1] / det, c = -m[2] / det, d = m[0] / det
+  return [a, b, c, d, -(a * m[4] + c * m[5]), -(b * m[4] + d * m[5])]
+}
+
+export function lerp(a: number, b: number, t: number) { return a + (b - a) * t }
+function lerpMat(m: Mat6, n: Mat6, t: number): Mat6 {
+  return m.map((v, i) => lerp(v, n[i], t)) as Mat6
+}
+function lerpRect(r: Rect, s: Rect, t: number): Rect {
+  return { x: lerp(r.x, s.x, t), y: lerp(r.y, s.y, t), w: lerp(r.w, s.w, t), h: lerp(r.h, s.h, t) }
+}
+
+/** Smoothstep of `p` between `a` and `b`. */
+export function ease(p: number, a: number, b: number) {
+  const t = Math.max(0, Math.min(1, (p - a) / (b - a)))
+  return t * t * (3 - 2 * t)
+}
+
+export function fitRect(w: number, h: number, slot: Rect): Rect {
+  const r = Math.min(slot.w / Math.max(1e-9, w), slot.h / Math.max(1e-9, h))
+  return { x: slot.x + (slot.w - w * r) / 2, y: slot.y + (slot.h - h * r) / 2, w: w * r, h: h * r }
+}
+
+// ── polygon overlap ──────────────────────────────────────────────────────────
+
+/** Sutherland–Hodgman clip of a polygon (either winding) against an axis-aligned rectangle. */
+export function clipToRect(poly: Pt[], x0: number, y0: number, x1: number, y1: number): Pt[] {
+  const edges: [(p: Pt) => number][] = [
+    [p => p[0] - x0], [p => x1 - p[0]], [p => p[1] - y0], [p => y1 - p[1]],
+  ]
+  let out = poly
+  for (const [dist] of edges) {
+    const input = out
+    out = []
+    for (let i = 0; i < input.length; i++) {
+      const cur = input[i]
+      const prev = input[(i + input.length - 1) % input.length]
+      const dc = dist(cur), dp = dist(prev)
+      if ((dc >= 0) !== (dp >= 0)) {
+        const t = dp / (dp - dc)
+        out.push([prev[0] + (cur[0] - prev[0]) * t, prev[1] + (cur[1] - prev[1]) * t])
+      }
+      if (dc >= 0) out.push(cur)
+    }
+    if (!out.length) return []
+  }
+  return out
+}
+
+export function polygonArea(poly: Pt[]): number {
+  let s = 0
+  for (let i = 0; i < poly.length; i++) {
+    const [x0, y0] = poly[i]
+    const [x1, y1] = poly[(i + 1) % poly.length]
+    s += x0 * y1 - x1 * y0
+  }
+  return Math.abs(s) / 2
+}
+
+function yRangeAt(poly: Pt[], x: number): [number, number] | null {
+  let lo = Infinity, hi = -Infinity
+  for (let i = 0; i < poly.length; i++) {
+    const [x0, y0] = poly[i]
+    const [x1, y1] = poly[(i + 1) % poly.length]
+    if (x < Math.min(x0, x1) - 1e-9 || x > Math.max(x0, x1) + 1e-9) continue
+    if (Math.abs(x1 - x0) < 1e-12) {
+      lo = Math.min(lo, y0, y1)
+      hi = Math.max(hi, y0, y1)
+    } else {
+      const y = y0 + ((y1 - y0) * (x - x0)) / (x1 - x0)
+      lo = Math.min(lo, y)
+      hi = Math.max(hi, y)
+    }
+  }
+  return lo <= hi ? [lo, hi] : null
+}
+
+/**
+ * Largest axis-aligned rectangle inside a convex polygon. For a convex region the lower boundary is
+ * convex and the upper concave, so a rectangle spanning [x0, x1] is limited only by the boundary at
+ * its two ends; scanning candidate end pairs is exact up to the sampling of x.
+ */
+export function largestInscribedRect(poly: Pt[], samples = 96): Rect | null {
+  if (poly.length < 3) return null
+  const xs = poly.map(p => p[0])
+  const minX = Math.min(...xs), maxX = Math.max(...xs)
+  if (maxX - minX < 1e-9) return null
+  const cand = new Set<number>(xs)
+  for (let i = 0; i <= samples; i++) cand.add(minX + ((maxX - minX) * i) / samples)
+  const cx = [...cand].sort((a, b) => a - b)
+  const ranges = cx.map(x => yRangeAt(poly, x))
+  let best: Rect | null = null
+  let bestArea = 0
+  for (let i = 0; i < cx.length; i++) {
+    const ri = ranges[i]
+    if (!ri) continue
+    for (let j = i + 1; j < cx.length; j++) {
+      const rj = ranges[j]
+      if (!rj) continue
+      const lo = Math.max(ri[0], rj[0])
+      const hi = Math.min(ri[1], rj[1])
+      const w = cx[j] - cx[i]
+      const area = w * (hi - lo)
+      if (hi > lo && area > bestArea) {
+        bestArea = area
+        best = { x: cx[i], y: lo, w, h: hi - lo }
+      }
+    }
+  }
+  return best
+}
+
+// ── linear decomposition ─────────────────────────────────────────────────────
+
+export type FlipAxis = 'none' | 'horizontal' | 'vertical'
+export interface Decomposition {
+  flip: FlipAxis
+  /** Degrees, SVG convention (y down): positive turns panel B clockwise on screen. */
+  angleDeg: number
+  sx: number
+  sy: number
+  /** Shear of the scale stage, relative to its height (0 for similarity transforms). */
+  shear: number
+  /** Raw shear term of U = [[sx, h], [0, sy]]. */
+  h: number
+}
+
+function normalizeDeg(d: number) {
+  while (d <= -180) d += 360
+  while (d > 180) d -= 360
+  return d
+}
+
+function rq(a: number, b: number, c: number, d: number): Omit<Decomposition, 'flip'> {
+  // Rows of the (already un-mirrored) linear part: (a, c) and (b, d).  L = U · R(θ), U = [[sx, h], [0, sy]].
+  const sy = Math.hypot(b, d)
+  const cs = d / sy
+  const sn = b / sy
+  const sx = a * cs - c * sn
+  const h = a * sn + c * cs
+  return { angleDeg: normalizeDeg((Math.atan2(sn, cs) * 180) / Math.PI), sx, sy, h, shear: h / sy }
+}
+
+export function decompose(m: Mat6): Decomposition {
+  const [a, b, c, d] = m
+  if (a * d - b * c >= 0) return { flip: 'none', ...rq(a, b, c, d) }
+  const horizontal = rq(-a, -b, c, d)
+  const vertical = rq(a, b, -c, -d)
+  return Math.abs(vertical.angleDeg) < Math.abs(horizontal.angleDeg) - 1e-9
+    ? { flip: 'vertical', ...vertical }
+    : { flip: 'horizontal', ...horizontal }
+}
+
+// ── steps & plan ─────────────────────────────────────────────────────────────
+
+export type TransformStepKind = 'original' | 'flip' | 'rotate' | 'scale' | 'crop' | 'color' | 'compare'
+export interface TransformStep { kind: TransformStepKind; label: string; detail: string }
+
+export interface Overlap {
+  /** Exact shared region in panel A pixels (convex polygon). */
+  polyA: Pt[]
+  /** The same region in panel B pixels (M⁻¹ of polyA). */
+  polyB: Pt[]
+  bbox: Rect
+  /** Largest axis-aligned rectangle inside the region, in panel A pixels: both panels have pixels everywhere in it. */
+  viewport: Rect
+  fracA: number
+  fracB: number
+  /** True when the region itself is a rectangle (no rotation), so viewport === bbox. */
+  rectangular: boolean
+}
+
+export interface TransformPlan {
+  align: ImageCompareAlign
+  decomposition: Decomposition
+  /** The stages actually shown as steps (components under their thresholds are folded into the crop/registration step). */
+  used: { flip: FlipAxis; angleDeg: number; sx: number; sy: number; h: number }
+  overlap: Overlap | null
+  /** Framing shown in the crop/compare stages, in panel A pixels. */
+  viewport: Rect
+  colorMatch: ColorMatch | null
+  steps: TransformStep[]
+}
+
+const ANGLE_MIN = 1.0
+const SCALE_MIN = 0.03
+const CROP_MAX_FRACTION = 0.92
+
+function fmt(n: number, digits = 2) {
+  return n.toFixed(digits).replace(/\.?0+$/, '')
+}
+const fmtAngle = (deg: number) => fmt(Math.abs(deg), 1)
+
+export function describeRotation(deg: number): { label: string; detail: string } {
+  const abs = Math.abs(deg)
+  const turn = deg > 0 ? 'clockwise' : 'counter-clockwise'
+  if (Math.abs(abs - 180) <= 1.5) return { label: 'Rotate 180°', detail: 'Rotate panel B 180° (upside down)' }
+  if (Math.abs(abs - 90) <= 1.5) {
+    return { label: 'Rotate 90° ' + (deg > 0 ? 'CW' : 'CCW'), detail: `Rotate panel B a quarter turn ${turn}` }
+  }
+  return {
+    label: `Rotate ${fmtAngle(deg)}° ${deg > 0 ? 'CW' : 'CCW'}`,
+    detail: `Rotate panel B ${fmtAngle(deg)}° ${turn}`,
+  }
+}
+
+function describeScale(sx: number, sy: number, shear: number) {
+  if (Math.abs(sx - sy) > 0.04 || Math.abs(shear) >= SCALE_MIN) {
+    const dims = `${fmt(sx)}× wide, ${fmt(sy)}× tall`
+    return {
+      label: `Stretch ${fmt(sx)}× × ${fmt(sy)}×`,
+      detail: `Stretch panel B (${dims}${Math.abs(shear) >= SCALE_MIN ? ', slightly sheared' : ''}) to match panel A's proportions`,
+    }
+  }
+  const s = (sx + sy) / 2
+  return { label: `Scale ${fmt(s)}×`, detail: `Resize panel B ${fmt(s)}× to match panel A's scale` }
+}
+
+export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
+  const M = align.matrix
+  const decomposition = decompose(M)
+  const used = {
+    flip: decomposition.flip,
+    angleDeg: Math.abs(decomposition.angleDeg) >= ANGLE_MIN ? decomposition.angleDeg : 0,
+    sx: 1, sy: 1, h: 0,
+  }
+  const needScale = Math.max(Math.abs(decomposition.sx - 1), Math.abs(decomposition.sy - 1)) >= SCALE_MIN ||
+    Math.abs(decomposition.shear) >= SCALE_MIN
+  if (needScale) Object.assign(used, { sx: decomposition.sx, sy: decomposition.sy, h: decomposition.h })
+
+  const cornersB: Pt[] = [[0, 0], [align.b_w, 0], [align.b_w, align.b_h], [0, align.b_h]]
+  const polyA = clipToRect(cornersB.map(p => apply(M, p)), 0, 0, align.a_w, align.a_h)
+  const area = polygonArea(polyA)
+  let overlap: Overlap | null = null
+  if (polyA.length >= 3 && area > 1e-6) {
+    const inv = invert(M)
+    const xs = polyA.map(p => p[0]), ys = polyA.map(p => p[1])
+    const bbox = { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) }
+    const rectangular = area >= bbox.w * bbox.h * (1 - 1e-6)
+    let viewport = rectangular ? bbox : largestInscribedRect(polyA)
+    if (viewport) {
+      // Keep antialiased edge pixels of either panel out of the frame.
+      const inset = Math.min(0.75, viewport.w / 8, viewport.h / 8)
+      if (!rectangular) viewport = { x: viewport.x + inset, y: viewport.y + inset, w: viewport.w - 2 * inset, h: viewport.h - 2 * inset }
+      overlap = {
+        polyA, polyB: polyA.map(p => apply(inv, p)), bbox, viewport,
+        fracA: area / (align.a_w * align.a_h),
+        fracB: area / (Math.abs(M[0] * M[3] - M[1] * M[2]) * align.b_w * align.b_h),
+        rectangular,
+      }
+    }
+  }
+
+  const colorMatch = align.color_match ?? null
+  const steps: TransformStep[] = [{
+    kind: 'original', label: 'Original',
+    detail: 'Both panels as published, with the region they share outlined',
+  }]
+  if (!overlap) {
+    return { align, decomposition, used, overlap, viewport: { x: 0, y: 0, w: align.a_w, h: align.a_h }, colorMatch, steps }
+  }
+  if (used.flip !== 'none') {
+    steps.push({
+      kind: 'flip', label: 'Mirror',
+      detail: used.flip === 'horizontal' ? 'Mirror panel B left to right' : 'Flip panel B top to bottom',
+    })
+  }
+  if (used.angleDeg !== 0) {
+    const r = describeRotation(used.angleDeg)
+    steps.push({ kind: 'rotate', label: r.label, detail: r.detail })
+  }
+  if (needScale) {
+    const s = describeScale(decomposition.sx, decomposition.sy, decomposition.shear)
+    steps.push({ kind: 'scale', label: s.label, detail: s.detail })
+  }
+  const cropNeeded = overlap.fracA < CROP_MAX_FRACTION || overlap.fracB < CROP_MAX_FRACTION
+  steps.push({
+    kind: 'crop',
+    label: cropNeeded ? 'Crop overlap' : 'Align',
+    detail: cropNeeded
+      ? `Frame both panels on the region they share (${Math.round(overlap.fracA * 100)}% of panel A)`
+      : 'Lay panel B onto panel A so both share the same frame',
+  })
+  if (colorMatch) {
+    steps.push({
+      kind: 'color', label: 'Match tone',
+      detail: colorMatch.note ? `Adjust panel B: ${colorMatch.note}` : "Match panel B's brightness and colour to panel A",
+    })
+  }
+  steps.push({
+    kind: 'compare', label: 'Slide to compare',
+    detail: 'Drag the divider: every structure stays locked across the split line',
+  })
+  return { align, decomposition, used, overlap, viewport: overlap.viewport, colorMatch, steps }
+}
+
+export function buildTransformSteps(align: ImageCompareAlign): TransformStep[] {
+  return buildTransformPlan(align).steps
+}
+
+/** Plain-English list of what was done to panel B, e.g. "rotated 8.9° clockwise, cropped to overlap". */
+export function summarizeAlignment(plan: TransformPlan): string {
+  const parts: string[] = []
+  for (const s of plan.steps) {
+    if (s.kind === 'flip') parts.push(plan.used.flip === 'horizontal' ? 'mirrored' : 'flipped')
+    else if (s.kind === 'rotate') {
+      parts.push(Math.abs(Math.abs(plan.used.angleDeg) - 180) <= 1.5 ? 'rotated 180°' : `rotated ${fmtAngle(plan.used.angleDeg)}° ${plan.used.angleDeg > 0 ? 'clockwise' : 'counter-clockwise'}`)
+    } else if (s.kind === 'scale') parts.push(s.label.startsWith('Stretch') ? 'stretched' : 'scaled')
+    else if (s.kind === 'crop') parts.push(s.label === 'Crop overlap' ? 'cropped to overlap' : 'aligned')
+    else if (s.kind === 'color') parts.push('tone matched')
+  }
+  return parts.length ? parts.join(', ') : 'same framing'
+}
+
+// ── stage geometry ───────────────────────────────────────────────────────────
+
+export interface StageLayout {
+  width: number
+  height: number
+  a: Rect
+  b: Rect
+  full: Rect
+}
+
+export function stageLayout(width: number, height: number, opts: { top?: number; bottom?: number; side?: number; gap?: number } = {}): StageLayout {
+  const { top = 0, bottom = 0, side = 0, gap = 20 } = opts
+  const slotW = (width - 2 * side - gap) / 2
+  const slotH = height - top - bottom
+  return {
+    width, height,
+    a: { x: side, y: top, w: slotW, h: slotH },
+    b: { x: side + slotW + gap, y: top, w: slotW, h: slotH },
+    full: { x: side, y: top, w: width - 2 * side, h: slotH },
+  }
+}
+
+/** Stage height giving the overlap framing and panel A comfortable room in a slot of the given width. */
+export function suggestStageHeight(plan: TransformPlan, slotWidth: number) {
+  const { align, viewport } = plan
+  const need = Math.max(align.a_h / align.a_w, align.b_h / align.b_w, viewport.h / viewport.w)
+  return Math.round(Math.max(0.5, Math.min(1.1, need)) * slotWidth)
+}
+
+export type CompareMode = 'wipe' | 'fade' | 'blink'
+
+export interface PanelDraw {
+  /** Panel native pixels → stage coordinates. */
+  matrix: Mat6
+  clip: Rect
+  opacity: number
+}
+export interface Frame {
+  pos: number
+  activeIndex: number
+  a: PanelDraw
+  b: PanelDraw & { filterMatrix: number[] | null }
+  /** Dashed overlap outlines in stage coordinates. */
+  outlineA: Pt[]
+  outlineB: Pt[]
+  outlineOpacity: number
+  /** 0 while the panels sit in separate slots, 1 once merged into the single wipe frame. */
+  merge: number
+  /** Stage x of the wipe divider (only meaningful when merge > 0). */
+  splitX: number
+  /** The merged frame (stage coordinates) the wipe divider travels across. */
+  curtain: Rect
+}
+
+function stepIndex(plan: TransformPlan, kind: TransformStepKind) {
+  return plan.steps.findIndex(s => s.kind === kind)
+}
+function stepT(plan: TransformPlan, kind: TransformStepKind, pos: number) {
+  const i = stepIndex(plan, kind)
+  return i < 0 ? 0 : ease(pos, i - 1, i)
+}
+
+function linear(plan: TransformPlan, tf: number, tr: number, ts: number): Mat6 {
+  const { used } = plan
+  const fx = used.flip === 'horizontal' ? 1 - 2 * tf : 1
+  const fy = used.flip === 'vertical' ? 1 - 2 * tf : 1
+  const th = (used.angleDeg * tr * Math.PI) / 180
+  const cs = Math.cos(th), sn = Math.sin(th)
+  // L = U · R · F, columns = images of the x and y axes.
+  const sx = lerp(1, used.sx, ts), sy = lerp(1, used.sy, ts), h = used.h * ts
+  const ca = cs * fx, cb = sn * fx   // F then R: first column (x axis)
+  const cc = -sn * fy, cd = cs * fy  // second column
+  return [sx * ca + h * cb, sy * cb, sx * cc + h * cd, sy * cd, 0, 0]
+}
+
+function boundsOfCorners(m: Mat6, w: number, h: number) {
+  const cx = w / 2, cy = h / 2
+  const pts = ([[0, 0], [w, 0], [w, h], [0, h]] as Pt[]).map(([x, y]) => apply(m, [x - cx, y - cy]))
+  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1])
+  return { w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) }
+}
+
+function mapPoly(m: Mat6, poly: Pt[]): Pt[] { return poly.map(p => apply(m, p)) }
+
+/**
+ * Everything the stage draws at timeline position `pos` (0 = Original … steps.length − 1 = compare).
+ * While pos ≤ crop, panel A and the transformed panel B sit in their own slots at one shared pixel
+ * scale; the crop step glides both onto the same viewport; the last step merges them into one frame.
+ */
+export function computeFrame(
+  plan: TransformPlan, rawPos: number, layout: StageLayout,
+  opts: { wipe?: number; mode?: CompareMode; blinkB?: boolean } = {},
+): Frame {
+  const { align, viewport } = plan
+  const { wipe = 0.5, mode = 'wipe', blinkB = true } = opts
+  const last = plan.steps.length - 1
+  const pos = Math.max(0, Math.min(last, rawPos))
+  const M = align.matrix
+  const cB: Pt = [align.b_w / 2, align.b_h / 2]
+
+  // One pixel scale for both panels through all transform stages, small enough that B never leaves its slot.
+  let k = Math.min(layout.a.w / align.a_w, layout.a.h / align.a_h)
+  for (let i = 0; i <= 16; i++) {
+    const t = i / 16
+    for (const lin of [linear(plan, t, 0, 0), linear(plan, 1, t, 0), linear(plan, 1, 1, t)]) {
+      const bb = boundsOfCorners(lin, align.b_w, align.b_h)
+      k = Math.min(k, layout.b.w / bb.w, layout.b.h / bb.h)
+    }
+  }
+  const tf = stepT(plan, 'flip', pos), tr = stepT(plan, 'rotate', pos), ts = stepT(plan, 'scale', pos)
+  const lin = linear(plan, tf, tr, ts)
+  const cSB: Pt = [layout.b.x + layout.b.w / 2, layout.b.y + layout.b.h / 2]
+  const lc = apply(lin, cB)
+  const B4: Mat6 = [k * lin[0], k * lin[1], k * lin[2], k * lin[3], cSB[0] - k * lc[0], cSB[1] - k * lc[1]]
+  const aw = align.a_w * k, ah = align.a_h * k
+  const A4: Mat6 = [k, 0, 0, k, layout.a.x + (layout.a.w - aw) / 2, layout.a.y + (layout.a.h - ah) / 2]
+  const clipA4: Rect = { x: A4[4], y: A4[5], w: aw, h: ah }
+
+  // Crop: both panels framed on the shared viewport inside their own slots.
+  const frameA = fitRect(viewport.w, viewport.h, layout.a)
+  const frameB = fitRect(viewport.w, viewport.h, layout.b)
+  const toFrame = (f: Rect): Mat6 => {
+    const r = f.w / viewport.w
+    return [r, 0, 0, r, f.x - viewport.x * r, f.y - viewport.y * r]
+  }
+  const A5 = toFrame(frameA)
+  const B5 = compose(toFrame(frameB), M)
+  const tc = stepT(plan, 'crop', pos)
+  let aM = lerpMat(A4, A5, tc)
+  let bM = lerpMat(B4, B5, tc)
+  let aClip = lerpRect(clipA4, frameA, tc)
+  let bClip = lerpRect(layout.b, frameB, tc)
+
+  // Merge into a single wipe frame.
+  const m = last > 0 ? ease(pos, last - 1, last) : 0
+  const full = fitRect(viewport.w, viewport.h, layout.full)
+  const A6 = toFrame(full)
+  const B6 = compose(A6, M)
+  aM = lerpMat(aM, A6, m)
+  bM = lerpMat(bM, B6, m)
+  aClip = lerpRect(aClip, full, m)
+  bClip = lerpRect(bClip, full, m)
+  const w = Math.max(0, Math.min(1, wipe))
+  const splitFinal = full.x + w * full.w
+  const splitX = lerp(frameB.x, splitFinal, m)
+  let opacityB = 1
+  if (m > 0 && mode === 'wipe') {
+    const right = bClip.x + bClip.w
+    bClip = { x: Math.max(bClip.x, splitX), y: bClip.y, w: Math.max(0, right - Math.max(bClip.x, splitX)), h: bClip.h }
+  } else if (m > 0 && mode === 'fade') opacityB = lerp(1, w, m)
+  else if (m > 0 && mode === 'blink') opacityB = blinkB ? 1 : lerp(1, 0, m)
+
+  const colorIdx = stepIndex(plan, 'color')
+  const tcol = plan.colorMatch ? (colorIdx >= 0 ? ease(pos, colorIdx - 1, colorIdx) : 1) : 0
+  const filterMatrix = plan.colorMatch && tcol > 0
+    ? IDENTITY_COLOR.map((v, i) => lerp(v, plan.colorMatch!.fe_color_matrix[i], tcol))
+    : null
+
+  const overlap = plan.overlap
+  return {
+    pos,
+    activeIndex: Math.min(last, Math.max(0, Math.round(pos))),
+    a: { matrix: aM, clip: aClip, opacity: 1 },
+    b: { matrix: bM, clip: bClip, opacity: opacityB, filterMatrix },
+    outlineA: overlap ? mapPoly(aM, overlap.polyA) : [],
+    outlineB: overlap ? mapPoly(bM, overlap.polyB) : [],
+    outlineOpacity: (1 - tc) * (1 - m),
+    merge: m,
+    splitX,
+    curtain: full,
+  }
+}
+
+// ── shared timeline (interactive auto-play and video frames) ─────────────────
+
+const MOVE = 1
+const HOLD = 0.55
+const CROP_HOLD = 1.5
+const INTRO_HOLD = 0.9
+const SWEEP = 3.2
+
+export interface TimelineState { pos: number; wipe: number }
+
+/**
+ * Maps 0..1 onto the whole narrative: hold on the originals, glide through each step with a short rest
+ * (longer once both panels are framed identically), merge, then sweep the divider 50 → 15 → 85 → 50 %.
+ */
+export function timelineAt(plan: TransformPlan, progress: number): TimelineState {
+  const last = plan.steps.length - 1
+  if (last <= 0) return { pos: 0, wipe: 0.5 }
+  const cropIdx = stepIndex(plan, 'crop')
+  const segments: { dur: number; from: number; to: number }[] = [{ dur: INTRO_HOLD, from: 0, to: 0 }]
+  for (let i = 1; i <= last; i++) {
+    segments.push({ dur: MOVE, from: i - 1, to: i })
+    if (i < last) segments.push({ dur: i === cropIdx ? CROP_HOLD : HOLD, from: i, to: i })
+  }
+  const total = segments.reduce((s, g) => s + g.dur, 0) + SWEEP
+  let t = Math.max(0, Math.min(1, progress)) * total
+  for (const seg of segments) {
+    if (t <= seg.dur) {
+      const e = seg.from === seg.to ? 0 : t / seg.dur
+      return { pos: lerp(seg.from, seg.to, e), wipe: 0.5 }
+    }
+    t -= seg.dur
+  }
+  const u = Math.min(1, t / SWEEP)
+  const wipe = u < 0.3 ? lerp(0.5, 0.15, ease(u, 0, 0.3)) : u < 0.7 ? lerp(0.15, 0.85, ease(u, 0.3, 0.7)) : lerp(0.85, 0.5, ease(u, 0.7, 1))
+  return { pos: last, wipe }
+}
+
+/** Natural duration of the narrative at a comfortable reading pace. */
+export function timelineDurationMs(plan: TransformPlan, unitMs = 520) {
+  const last = plan.steps.length - 1
+  if (last <= 0) return 0
+  const cropIdx = stepIndex(plan, 'crop')
+  let total = INTRO_HOLD + SWEEP
+  for (let i = 1; i <= last; i++) total += MOVE + (i < last ? (i === cropIdx ? CROP_HOLD : HOLD) : 0)
+  return total * unitMs
+}
