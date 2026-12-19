@@ -1477,7 +1477,8 @@ MIDPOINT_HEADER = re.compile(
 # geometric/arithmetic midpoint of its CI by construction.
 _ESTIMATE_CI_HDR = re.compile(
     r"(?:^|[^a-z0-9])(?:or|hr|rr|odds[\s_-]?ratio|hazard[\s_-]?ratio|risk[\s_-]?ratio|mle|estimate|ci|cilow|cihigh|"
-    r"ci_low|ci_high|lcl|ucl|lower[\s_-]?95|upper[\s_-]?95|lb95|ub95)(?=$|[^a-z0-9])",
+    r"ci_low|ci_high|lcl|ucl|lci|uci|lower[\s_-]?95|upper[\s_-]?95|lb95|ub95|"
+    r"syst[\s_-]?(?:low|high)|plus|minus|top|bottom|depth|ssp\d*)(?=$|[^a-z0-9])",
     re.IGNORECASE,
 )
 
@@ -1561,6 +1562,13 @@ def midpoint_blocks(sheet, emit):
                     continue
                 if _is_underflow_or_wide_range(B):
                     continue
+                # 221867: tiny-dynamic-range (<0.1%) physics heatmaps / constant-step 2D meshgrids (w >= 4).
+                if float(np.ptp(B)) <= 1e-3 * max(1.0, abs(float(np.median(B)))):
+                    continue
+                if w >= 4:
+                    hdiff = np.diff(B, axis=1)
+                    if float(np.mean(np.ptp(hdiff, axis=1) <= 1e-6 * np.maximum(1.0, np.abs(hdiff[:, 0])))) >= 0.8:
+                        continue
                 smooth = all(_is_smooth_curve(B[:, j]) for j in range(w))
                 dec = decimals_array(B)
                 hp = (dec >= 3).all(axis=1) & (abs(B) > 0).all(axis=1)
@@ -2554,19 +2562,39 @@ def _near_small_rational(x, max_den=20, tol=1e-7):
 
 
 def _repeating_third_share(x, dp):
-    """Share of cells whose fraction is k/3 or k/6 to their printed precision (sum/3, counts/0.3 ...) or k/30."""
+    """Share of cells whose fraction is k/3, k/6, k/24, ... to their printed precision (sum/3, counts/0.3 ...) or k/30."""
     x = np.abs(np.asarray(x, float))
     frac = x - np.floor(x)
     tol = np.where(dp >= 2, 0.5 * 10.0 ** -np.minimum(dp, 12).astype(float) + 1e-9, 1e-5)
     hit = np.zeros(len(x), bool)
-    for d in (3, 6, 7, 9, 11, 12):  # WM-598: k/7, k/9, k/11, k/12 repeating decimals
+    for d in (3, 6, 7, 9, 11, 12, 24):  # WM-598/630: k/7, k/9, k/11, k/12, k/24 repeating decimals
         hit |= np.abs(frac - np.rint(frac * d) / d) <= tol
     hit |= np.abs(frac - np.rint(frac * 30) / 30) <= 1e-5
-    # WM-589: k/60, k/300, k/3000 ... leave 3x or 6x terminating at <= 3 dp while x itself does not.
-    long_tail = np.abs(np.round(x, 3) - x) > 1e-6
-    for m in (3, 6):
-        hit |= long_tail & (np.abs(np.round(m * x, 3) - m * x) <= 1e-6)
+    # WM-589/627/630: k/60, k/300, k/3000, k/300000 leave 3x/6x/24x terminating at <= 5 dp while x itself does not;
+    # k/320, k/1600 leave 16x/32x terminating at <= 2 dp.
+    long_tail = np.abs(np.round(x, 5) - x) > 1e-7
+    for m in (3, 6, 24):
+        hit |= long_tail & (np.abs(np.round(m * x, 5) - m * x) <= 1e-7)
+    long_tail_2 = np.abs(np.round(x, 2) - x) > 1e-6
+    for m in (16, 32):
+        hit |= long_tail_2 & (np.abs(np.round(m * x, 2) - m * x) <= 1e-6)
     return float(hit.mean())
+
+
+def _common_leading_prefix_len(tails, share=0.80):
+    """Length of any constant leading fractional-digit prefix shared by >= share of non-empty tails (212583/216814)."""
+    if len(tails) < 6:
+        return 0
+    k = 0
+    while True:
+        chars = [t[k] for t in tails if len(t) > k]
+        if len(chars) < share * len(tails):
+            break
+        top = Counter(chars).most_common(1)[0][1]
+        if top < share * len(tails):
+            break
+        k += 1
+    return k
 
 
 @dataclass(eq=False)
@@ -2580,11 +2608,20 @@ class _DigitColumn:
 
 
 def _digit_column(index, header, x):
-    counts = np.zeros(10, int)
-    cells, dp = 0, []
+    raw_tails, dp = [], []
     for v in x:
         t, d = _tail_digits(v)
         dp.append(d)
+        raw_tails.append(t)
+    non_empty = [t for t in raw_tails if t]
+    prefix_len = _common_leading_prefix_len(non_empty)
+    counts = np.zeros(10, int)
+    cells = 0
+    for t in raw_tails:
+        if prefix_len and len(t) > prefix_len:
+            t = t[prefix_len:]
+        elif prefix_len:
+            t = ""
         if t:
             cells += 1
             for ch in t:
@@ -3046,6 +3083,18 @@ def _has_81_cycle_skip(digits):
     return any(w in digits for w in _KB_81_SKIP_WINDOWS)
 
 
+_KB_SUMMARY_ROW_RX = re.compile(r"^(?:mean|average|avg|total|sum|sd|std|sem)\b", re.IGNORECASE)
+
+
+def _is_kb_summary_row(sheet, row_1based):
+    """238364: summary row ('mean' of N=81 targets) producing 1/81 = .012345679... tails."""
+    for c in range(1, 5):
+        t = sheet.text.get((row_1based, c))
+        if t and _KB_SUMMARY_ROW_RX.match(t.strip()):
+            return True
+    return False
+
+
 def keyboard_decimal_tail_run(sheet, emit):
     """>= 3 distinct-valued cells (or 2 with 7-digit runs) whose decimals contain a typed-in
     123456 / 987654 digit run (#9824 .12345678, #9845 98765432)."""
@@ -3063,7 +3112,7 @@ def keyboard_decimal_tail_run(sheet, emit):
             if np.ptp(d) <= 1e-9 * max(1.0, abs(float(np.median(d)))) or _uniform_step_ramp(x, share=0.9):
                 continue
         for r, v in zip(fin, x):
-            if abs(v) >= 1e9:
+            if abs(v) >= 1e9 or _is_kb_summary_row(sheet, int(r) + 1):
                 continue
             digits = _fraction_digits(v)
             if len(digits) < _KB_MIN_RUN:

@@ -1186,3 +1186,49 @@ def test_ft_piecewise_uniform_monotonic_xaxis_rejected(tmp_path):
         x.append(round(x[-1] + s, 5))
     y = x[1:] + [round(x[-1] + 1.0, 5)]
     assert by_rule(_dt_book(tmp_path, "delay.xlsx", [x, y], ["Series A", "Series B"]), FT) == []
+
+
+# ---------------------------------------------------------------------------
+# Track 4X: digit_alphabet prefix & rational guards, midpoint CI/tiny-range guards, keyboard summary-row guard
+# ---------------------------------------------------------------------------
+
+
+def test_da_constant_leading_prefix_and_rational_24_320_rejected(tmp_path):
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    rng = np.random.default_rng(212583)
+    # 212583: 30Si/28Si isotope ratios all starting with 0.03412... followed by uniform digits
+    iso_sus = [float(f"0.03412{rng.integers(1000, 9999)}") for _ in range(30)]
+    ctl = [round(float(v), 7) for v in rng.uniform(0.1, 0.9, 30)]
+    assert by_rule(_dt_book(tmp_path, "iso.xlsx", [iso_sus, ctl], ["30Si/28Si", "Ref"]), DA) == []
+
+    # 234338/212737: k/24 and k/320 rationals rejected by _repeating_third_share
+    r24 = np.array([k / 24.0 for k in range(1, 31) if k % 3 != 0])
+    dp24 = np.full(len(r24), 8)
+    assert v10._repeating_third_share(r24, dp24) >= 0.9
+    r320 = np.array([k / 320.0 for k in range(1, 31) if k % 16 != 0])
+    dp320 = np.full(len(r320), 6)
+    assert v10._repeating_third_share(r320, dp320) >= 0.9
+
+
+def test_midpoint_ci_headers_and_tiny_range_rejected(tmp_path):
+    rng = np.random.default_rng(221867)
+    # Tiny-dynamic-range (<0.1%) heatmap around 2.8380
+    a = [round(2.8380 + float(v), 6) for v in rng.uniform(-1e-4, 1e-4, 12)]
+    c = [round(2.8380 + float(v), 6) for v in rng.uniform(-1e-4, 1e-4, 12)]
+    b = [round((x + y) / 2.0, 6) for x, y in zip(a, c)]
+    assert by_rule(_dt_book(tmp_path, "tiny.xlsx", [a, b, c], ["Rep1", "Rep2", "Rep3"]), "any_position_midpoint_and_sd_mean") == []
+
+    # Symmetric CI header LCI/Estimate/UCI rejected
+    a2 = [round(float(v), 5) for v in rng.uniform(1.0, 10.0, 12)]
+    c2 = [round(float(v), 5) for v in rng.uniform(11.0, 20.0, 12)]
+    b2 = [round((x + y) / 2.0, 5) for x, y in zip(a2, c2)]
+    assert by_rule(_dt_book(tmp_path, "ci.xlsx", [a2, b2, c2], ["LCI", "Mid", "UCI"]), "any_position_midpoint_and_sd_mean") == []
+
+
+def test_keyboard_summary_mean_row_rejected(tmp_path):
+    rows = [["Target", "Model A", "Model B", "Model C"]]
+    for i in range(1, 10):
+        rows.append([f"T{i}", 0.1 + 0.01 * i, 0.2 + 0.01 * i, 0.3 + 0.01 * i])
+    rows.append(["mean", 0.2345678, 1.12345678, 2.3456789])
+    assert by_rule(scan_only(tmp_path, {"Res": rows}, "kbmean.xlsx"), KB) == []
