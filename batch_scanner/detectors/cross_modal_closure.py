@@ -53,6 +53,8 @@ import pymupdf
 from defusedxml import ElementTree as ET
 from scipy import stats as scipy_stats
 
+from ._pdf_safe import MAX_PDF_PAGES, disable_struct_tree, page_stream_safe, shrink_store
+
 V11_RULES = {
     "cross_modal_km_closure",
     "cross_modal_consort_table_closure",
@@ -3179,6 +3181,7 @@ def scan_paper(
     *,
     pdf_path: Path | str | None = None,
     xml_path: Path | str | None = None,
+    enable_consort: bool = True,
 ) -> list[dict[str, Any]]:
     """Run all Pillar 5 cross-modal closure checks on a paper's PDF and/or JATS XML.
 
@@ -3221,22 +3224,30 @@ def scan_paper(
     if pdf_path is not None:
         pp = Path(pdf_path)
         if pp.is_file():
-            with pymupdf.open(pp) as doc:
-                for idx, page in enumerate(doc):
-                    pnum = idx + 1
-                    km_panels = _extract_km_panels_from_page(
-                        page, pnum, stated["fig_captions"]
-                    )
-                    all_km_panels.extend(km_panels)
-
-                    cboxes = extract_consort_boxes_from_page(page, pnum)
-                    if cboxes:
-                        all_consort_boxes.extend(cboxes)
-                        hits.extend(
-                            audit_consort_flow_boxes(
-                                cboxes, _norm_text(page.get_text()), page=page
-                            )
+            try:
+                with pymupdf.open(pp) as doc:
+                    disable_struct_tree(doc)
+                    for idx in range(min(len(doc), MAX_PDF_PAGES)):
+                        page = doc[idx]
+                        if not page_stream_safe(page):
+                            continue
+                        pnum = idx + 1
+                        km_panels = _extract_km_panels_from_page(
+                            page, pnum, stated["fig_captions"]
                         )
+                        all_km_panels.extend(km_panels)
+
+                        if enable_consort:
+                            cboxes = extract_consort_boxes_from_page(page, pnum)
+                            if cboxes:
+                                all_consort_boxes.extend(cboxes)
+                                hits.extend(
+                                    audit_consort_flow_boxes(
+                                        cboxes, _norm_text(page.get_text()), page=page
+                                    )
+                                )
+            finally:
+                shrink_store()
 
     if all_km_panels:
         hits.extend(
@@ -3248,7 +3259,7 @@ def scan_paper(
             )
         )
 
-    if tables or all_consort_boxes:
+    if enable_consort and (tables or all_consort_boxes):
         hits.extend(
             audit_consort_vs_tables(
                 stated_total=stated["stated_total"],

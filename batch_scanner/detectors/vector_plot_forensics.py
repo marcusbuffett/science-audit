@@ -29,6 +29,8 @@ import numpy as np
 import pymupdf
 from scipy.stats import binom, mannwhitneyu, t as student_t, ttest_ind, ttest_rel
 
+from ._pdf_safe import disable_struct_tree, page_stream_safe, shrink_store
+
 pymupdf.TOOLS.mupdf_display_errors(False)
 pymupdf.TOOLS.mupdf_display_warnings(False)
 
@@ -2092,11 +2094,14 @@ def scan_pdf(
     }
     try:
         with pymupdf.open(path) as doc:
+            disable_struct_tree(doc)
             n_pages = min(len(doc), max_pages)
             stats["pages"] = n_pages
             for idx in range(n_pages):
                 try:
                     page = doc[idx]
+                    if not page_stream_safe(page):
+                        continue
                     prims = _extract_page_primitives(page)
                     if prims is None:
                         continue
@@ -2118,6 +2123,8 @@ def scan_pdf(
     except PDF_ERRORS as exc:
         stats["errors"] += 1
         LOG.debug("PDF open/scan error on %s: %s", path, exc)
+    finally:
+        shrink_store()
     return hits, stats
 
 

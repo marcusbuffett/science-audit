@@ -28,6 +28,8 @@ from defusedxml import ElementTree as ET
 from openpyxl.utils import get_column_letter
 from scipy import stats
 
+from ._pdf_safe import disable_struct_tree, page_stream_safe, shrink_store
+
 LOG = logging.getLogger(__name__)
 
 MODULE = "figure_vs_sourcedata_v11"
@@ -1151,9 +1153,12 @@ def extract_pdf_panels(pdf_path: Path) -> list[PDFPanel]:
         return panels
 
     try:
+        disable_struct_tree(doc)
         n_pages = min(len(doc), MAX_PDF_PAGES)
         for page_idx in range(n_pages):
             page = doc[page_idx]
+            if not page_stream_safe(page):
+                continue
             pw = float(page.rect.width)
             ph = float(page.rect.height)
             tokens = _extract_text_tokens(page)
@@ -1588,6 +1593,7 @@ def extract_pdf_panels(pdf_path: Path) -> list[PDFPanel]:
                 )
     finally:
         doc.close()
+        shrink_store()
 
     return panels
 
