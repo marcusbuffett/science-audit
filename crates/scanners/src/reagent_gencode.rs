@@ -627,8 +627,8 @@ static NOT_SIRNA_CTX: LazyLock<Regex> = LazyLock::new(|| {
 static SIDE_BY_SIDE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)#\s*1\b.*#\s*2\b|\b(?:si|sh)?[- ]?(?:rna)?[- ]?#?1\b.*\b(?:si|sh)?[- ]?(?:rna)?[- ]?#?2\b|\bsi-?1\b.*\bsi-?2\b").unwrap()
 });
-static FWD_HDR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)forward|\\bfwd\\b").unwrap());
-static REV_HDR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)reverse|\\brev\\b").unwrap());
+static FWD_HDR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)forward|\bfwd\b").unwrap());
+static REV_HDR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)reverse|\brev\b").unwrap());
 static SENSE_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bsense\b").unwrap());
 static ANTISENSE_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\banti-?sense\b").unwrap());
 
@@ -638,45 +638,65 @@ struct OligoRow {
     seqs: Vec<String>,
     table: Option<usize>,
     header: String,
+    merged_continuation: bool,
 }
 
 fn clean_row(s: &str) -> String {
-    let s = s.replace(['*', '\u{a0}'], " ");
+    let s = s
+        .replace(['*', '\u{a0}'], " ")
+        .replace(['\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2212}'], "-");
     // "dTdT" -> "TT" only where it directly trails a sequence letter run.
     static TAIL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)([ACGTU]{16,})\s*d[Tt]\s*d[Tt]").unwrap());
     TAIL.replace_all(&s, "${1}TT").into_owned()
 }
 
+fn push_oligo_row(out: &mut Vec<OligoRow>, text: &str, table: Option<usize>, header: &str, prose: bool) {
+    let text = clean_row(text);
+    let found: Vec<_> = WORD.find_iter(&text).collect();
+    let Some(first) = found.first() else { return };
+    let mut label = text[..first.start()].to_owned();
+    if prose {
+        label = label.rsplit_once(". ").map(|(_, t)| t.to_owned()).unwrap_or(label);
+    }
+    if label.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+        label = text[found.last().unwrap().end()..].to_owned();
+    }
+    out.push(OligoRow {
+        label: label.trim().to_owned(),
+        seqs: found.iter().map(|m| m.as_str().to_ascii_uppercase().replace('U', "T")).collect(),
+        raw: text,
+        table,
+        header: header.to_owned(),
+        merged_continuation: false,
+    });
+}
+
 fn oligo_rows(article: &Article) -> Vec<OligoRow> {
-    let mut out = vec![];
-    let mut push = |text: &str, table: Option<usize>, header: &str, prose: bool| {
-        let text = clean_row(text);
-        let found: Vec<_> = WORD.find_iter(&text).collect();
-        let Some(first) = found.first() else { return };
-        let mut label = text[..first.start()].to_owned();
-        if prose {
-            label = label.rsplit_once(". ").map(|(_, t)| t.to_owned()).unwrap_or(label);
-        }
-        if label.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
-            label = text[found.last().unwrap().end()..].to_owned();
-        }
-        out.push(OligoRow {
-            label: label.trim().to_owned(),
-            seqs: found.iter().map(|m| m.as_str().to_ascii_uppercase().replace('U', "T")).collect(),
-            raw: text,
-            table,
-            header: header.to_owned(),
-        });
-    };
+    let mut out: Vec<OligoRow> = vec![];
     for (ti, table) in article.tables.iter().enumerate() {
         let header = table.first().map(|r| r.join(" ")).unwrap_or_default();
         for row in table {
-            push(&row.join(" "), Some(ti), &header, false);
+            let first_empty = row.first().is_some_and(|c| c.trim().is_empty());
+            let joined = clean_row(&row.join(" "));
+            let found: Vec<_> = WORD.find_iter(&joined).collect();
+            if first_empty && found.len() == 1 {
+                if let Some(prev) = out.last_mut() {
+                    if prev.table == Some(ti) && prev.seqs.len() == 1 {
+                        let seq = found[0].as_str().to_ascii_uppercase().replace('U', "T");
+                        prev.seqs.push(seq);
+                        prev.raw.push_str(" / ");
+                        prev.raw.push_str(&joined);
+                        prev.merged_continuation = true;
+                        continue;
+                    }
+                }
+            }
+            push_oligo_row(&mut out, &row.join(" "), Some(ti), &header, false);
         }
     }
     for seg in article.paragraphs.iter().flat_map(|p| p.split(';')) {
-        push(seg, None, "", true);
+        push_oligo_row(&mut out, seg, None, "", true);
     }
     out
 }
@@ -709,8 +729,14 @@ fn table_ctx(r: &OligoRow) -> String {
 fn is_control_label(label: &str) -> bool {
     CONTROL.is_match(label) || CTRL_EXTRA.is_match(label)
 }
+static OLIGO_LABEL_CTX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:si|sh|sg|g)(?:rna)?\b|target(?:ing)?\s+seq|oligo").unwrap());
+
 fn experimental_gene(label: &str) -> Option<String> {
-    if is_control_label(label) || EXP_CONTROLISH.is_match(label) || !TAG.is_match(label) {
+    if is_control_label(label)
+        || EXP_CONTROLISH.is_match(label)
+        || !(TAG.is_match(label) || OLIGO_LABEL_CTX.is_match(label))
+    {
         return None;
     }
     SYMBOL
@@ -726,8 +752,8 @@ pub fn control_duplicate_findings(article: &Article) -> Vec<Finding> {
     let rows = oligo_rows(article);
     let mut out = vec![];
     let mut seen = HashSet::new();
-    for c in rows.iter().filter(|r| is_control_label(&r.label) && !UNIVERSAL.is_match(&r.raw)) {
-        for e in rows.iter().filter(|r| !UNIVERSAL.is_match(&r.raw)) {
+    for c in rows.iter().filter(|r| r.table.is_some() && is_control_label(&r.label) && !UNIVERSAL.is_match(&r.raw)) {
+        for e in rows.iter().filter(|r| r.table.is_some() && !UNIVERSAL.is_match(&r.raw)) {
             let Some(gene) = experimental_gene(&e.label) else { continue };
             for (cs, es) in c.seqs.iter().flat_map(|a| e.seqs.iter().map(move |b| (a, b))) {
                 for (ca, eb) in cores(cs, 18..=28).into_iter().flat_map(|a| cores(es, 18..=28).into_iter().map(move |b| (a.clone(), b))) {
@@ -795,7 +821,8 @@ pub fn non_complementary_duplex_findings(article: &Article) -> Vec<Finding> {
         let ctx = format!("{} {}", r.header, r.raw);
         let marked = SENSE_MARK.is_match(&r.raw) && ANTISENSE_MARK.is_match(&r.raw);
         let table_pair = r.table.is_some()
-            && ((SENSE_MARK.is_match(&ctx) && ANTISENSE_MARK.is_match(&ctx))
+            && (r.merged_continuation
+                || (SENSE_MARK.is_match(&ctx) && ANTISENSE_MARK.is_match(&ctx))
                 || (FWD_HDR.is_match(&r.header) && REV_HDR.is_match(&r.header)));
         if !SIRNA_CTX.is_match(&ctx)
             || !(marked || table_pair)
@@ -1084,6 +1111,20 @@ mod tests {
         assert!(n(&art(&[&[&["PBRM1 si-2", "GCAGAAGTGCTACATC"], &["Negative Control", "GCAGAAGTGCTACATC"]]], &[])).is_empty());
         let low = "ACACACACACACACACACA";
         assert!(n(&art(&[&[&["PBRM1 si-2", low], &["Negative Control", low]]], &[])).is_empty());
+        // #9916 real Key Resources Table inline single-cell format.
+        let krt = art(
+            &[&[
+                &["si targeting sequence: PBRM1 2# GGCATGGCCAAACCTAACA", "Tsingke", ""],
+                &["si targeting sequence: Negative Control GGCATGGCCAAACCTAACA", "Tsingke", ""],
+            ]],
+            &[],
+        );
+        let kf = n(&krt);
+        assert_eq!(kf.len(), 1);
+        assert_eq!(kf[0].evidence["gene"], "PBRM1");
+        // Prose listing control + gene siRNA in one sentence must not bleed labels.
+        let prose = format!("Negative control siRNA (UUCUCCGAACGUGUC-ACGU), PBRM1 siRNA-1 ({SI}).");
+        assert!(n(&art(&[&[&["PBRM1 si-1", SI]]], &[&prose])).is_empty());
         // Two genes sharing no control: no hit.
         assert!(n(&art(&[&[&["PBRM1 si-2", SI], &["ARID1A si-1", B]]], &[])).is_empty());
     }
@@ -1101,6 +1142,19 @@ mod tests {
         // Explicit sense:/antisense: markers in prose.
         let p = format!("siRNA NC sense: {SI} antisense: {bad}");
         assert_eq!(d(&art(&[], &[&p])).len(), 1);
+        // #9915 real two-row continuation siRNA table with Unicode hyphens (ALYREF valid, NC-siRNA non-complementary).
+        let two_row = art(
+            &[&[
+                &["ALYREF siRNA", "5′-GGAACUCUUUGCUGAAUUUTT-3′"],
+                &["", "5′- AAAUUCAGCAAAGAGUUCCTT-3′"],
+                &["NC\u{2010}siRNA", "5′\u{2010}UAUCACAACAGAUCCACUGTT\u{2010}3′"],
+                &["", "5′\u{2010}CUAAGGAACAACAGAGCAATT\u{2010}3′"],
+            ]],
+            &[],
+        );
+        let tf = d(&two_row);
+        assert_eq!(tf.len(), 1, "{tf:?}");
+        assert!(tf[0].evidence["label"].as_str().unwrap().contains("NC-siRNA"));
         // Proper duplexes: plain, with 2-nt overhangs, mismatch-engineered, shifted.
         let good = rc(SI);
         assert!(d(&art(&[&[hdr, &["si-X", SI, &good]]], &[])).is_empty());
