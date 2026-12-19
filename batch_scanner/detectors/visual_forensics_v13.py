@@ -219,6 +219,39 @@ def _cluster_translation_pairs(
     return subsets
 
 
+def _non_dark_flat_fill_fraction(
+    lum: np.ndarray,
+    region_mask: np.ndarray | None = None,
+    *,
+    dark_thresh: int = 18,
+    flat_range_thresh: int = 2,
+    min_non_dark: int = 150,
+) -> float:
+    """Fraction of non-dark pixels whose 3x3 local range is flat (vector/schematic/text fill)."""
+    kernel = np.ones((3, 3), np.uint8)
+    local_range = cv.dilate(lum, kernel) - cv.erode(lum, kernel)
+    non_dark = lum > dark_thresh
+    if region_mask is not None:
+        non_dark = non_dark & (region_mask > 0)
+    n_non_dark = int(non_dark.sum())
+    if n_non_dark < min_non_dark:
+        return 0.0
+    return float((local_range[non_dark] <= flat_range_thresh).mean())
+
+
+def _is_flat_vector_patch(lum: np.ndarray, patch_mask: np.ndarray) -> bool:
+    """Reject matched intra-panel regions dominated by flat vector fills or discrete glyph levels."""
+    if _non_dark_flat_fill_fraction(lum, patch_mask, min_non_dark=100) >= 0.45:
+        return True
+    non_dark_vals = lum[(patch_mask > 0) & (lum > 15)]
+    if non_dark_vals.size >= 150:
+        hist = np.bincount(non_dark_vals.ravel(), minlength=256)
+        top12_share = float(np.sort(hist)[-12:].sum()) / float(non_dark_vals.size)
+        if top12_share >= 0.85:
+            return True
+    return False
+
+
 def _scan_single_panel_clone_stamp(
     crop: np.ndarray,
     box: tuple[int, int, int, int],
@@ -228,7 +261,7 @@ def _scan_single_panel_clone_stamp(
     if (
         v12._is_text_or_flat_panel(crop)
         or v12._is_vector_or_low_entropy_panel(crop)
-        or v12._pure_white_fraction(crop) >= 0.65
+        or v12._pure_white_fraction(crop) >= 0.35
         or visual_sift.text_panel(crop)
     ):
         return None
@@ -249,6 +282,8 @@ def _scan_single_panel_clone_stamp(
     )
     h, w = work.shape[:2]
     lum = v12._lightness(work)
+    if _non_dark_flat_fill_fraction(lum, min_non_dark=200) >= 0.55:
+        return None
     mask = v12._annotation_mask(work, trim_frac=0.03)
     norm = cv.createCLAHE(clipLimit=2.5, tileGridSize=(6, 6)).apply(lum)
 
@@ -361,7 +396,7 @@ def _scan_single_panel_clone_stamp(
             if n_pixels < 400:
                 continue
 
-            if v12._is_bimodal_bw_hatching(lum, patch_mask):
+            if v12._is_bimodal_bw_hatching(lum, patch_mask) or _is_flat_vector_patch(lum, patch_mask):
                 continue
 
             warped_lum = cv.warpAffine(lum, mat, (w, h), flags=cv.INTER_CUBIC)

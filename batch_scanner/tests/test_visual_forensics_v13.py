@@ -642,3 +642,17 @@ def test_worker_v13_routing_dedup_and_json_serializable():
     }
     worker.finish(db, paper, hits, None)
     assert db.inserts == []
+
+
+def test_intra_panel_clone_stamp_rejects_flat_vector_schematic_icons():
+    """Repeated vector pathway icons / pie charts on pastel/white fills must be rejected."""
+    canvas = np.full((340, 520, 3), (235, 240, 245), dtype=np.uint8)
+    for ox in (45, 285):
+        cv.rectangle(canvas, (ox, 70), (ox + 170, 240), (200, 175, 130), -1)
+        cv.rectangle(canvas, (ox, 70), (ox + 170, 240), (40, 40, 40), 2)
+        cv.circle(canvas, (ox + 85, 145), 42, (95, 140, 210), -1)
+        cv.circle(canvas, (ox + 85, 145), 22, (235, 120, 85), -1)
+        cv.line(canvas, (ox + 20, 205), (ox + 150, 205), (30, 30, 30), 2)
+        cv.putText(canvas, "CAP1", (ox + 45, 232), cv.FONT_HERSHEY_SIMPLEX, 0.7, (25, 25, 25), 2)
+    hits = v13.detect_intra_panel_clone_stamp(canvas, panel_boxes=[(0, 0, 520, 340)], figure_name="fig_vec.png")
+    assert hits == []

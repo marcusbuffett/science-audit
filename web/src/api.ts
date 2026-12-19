@@ -166,8 +166,27 @@ interface CacheEntry {
   expires: number
 }
 
+interface InflightEntry {
+  promise: Promise<unknown>
+  controller: AbortController
+  waiters: number
+}
+
 const cache = new Map<string, CacheEntry>()
-const inflight = new Map<string, Promise<unknown>>()
+const inflight = new Map<string, InflightEntry>()
+
+function makeAbortError(): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException('The operation was aborted.', 'AbortError')
+  }
+  const err = new Error('The operation was aborted.')
+  err.name = 'AbortError'
+  return err
+}
+
+export function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError'
+}
 
 function isDefaultFilters(f: Filters): boolean {
   return (
@@ -282,39 +301,87 @@ function buildRpcUrl<K extends keyof Methods>(method: K, request: Methods[K][0])
 async function fetchRpc<K extends keyof Methods>(
   method: K,
   request: Methods[K][0],
+  options?: { signal?: AbortSignal },
 ): Promise<Methods[K][1]> {
+  const signal = options?.signal
+  if (signal?.aborted) {
+    throw makeAbortError()
+  }
+
   const key = cacheKey(method, request)
   const cached = readCache<Methods[K][1]>(key)
   if (cached !== undefined) return cached
 
-  const pending = inflight.get(key)
-  if (pending) return pending as Promise<Methods[K][1]>
+  let entry = inflight.get(key)
+  if (!entry) {
+    const controller = new AbortController()
+    const url = buildRpcUrl(method, request)
+    const promise = fetch(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new Error(
+            response.status === 404
+              ? 'We couldn’t find this record.'
+              : response.status === 429
+                ? 'Too many requests. Please wait a moment and try again.'
+                : 'Couldn’t load the audit data. Please try again.',
+          )
+        }
+        const data = (await response.json()) as Methods[K][1]
+        if (method !== 'stats.pipeline') writeCache(key, data)
+        return data
+      })
+      .finally(() => {
+        if (inflight.get(key) === entry) {
+          inflight.delete(key)
+        }
+      })
 
-  const url = buildRpcUrl(method, request)
-  const promise = fetch(url, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-  })
-    .then(async (response) => {
-      if (!response.ok) {
-        throw new Error(
-          response.status === 404
-            ? 'We couldn’t find this record.'
-            : response.status === 429
-              ? 'Too many requests. Please wait a moment and try again.'
-              : 'Couldn’t load the audit data. Please try again.',
-        )
+    entry = { promise, controller, waiters: 0 }
+    inflight.set(key, entry)
+  }
+
+  entry.waiters += 1
+  if (!signal) {
+    return (entry.promise as Promise<Methods[K][1]>).finally(() => {
+      entry!.waiters = Math.max(0, entry!.waiters - 1)
+    })
+  }
+
+  return new Promise<Methods[K][1]>((resolve, reject) => {
+    let settled = false
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      entry!.waiters = Math.max(0, entry!.waiters - 1)
+      if (entry!.waiters === 0) {
+        if (inflight.get(key) === entry) inflight.delete(key)
+        entry!.controller.abort()
       }
-      const data = (await response.json()) as Methods[K][1]
-      if (method !== 'stats.pipeline') writeCache(key, data)
-      return data
-    })
-    .finally(() => {
-      inflight.delete(key)
-    })
-
-  inflight.set(key, promise)
-  return promise
+      reject(makeAbortError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    ;(entry!.promise as Promise<Methods[K][1]>).then(
+      (data) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        entry!.waiters = Math.max(0, entry!.waiters - 1)
+        resolve(data)
+      },
+      (err) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        entry!.waiters = Math.max(0, entry!.waiters - 1)
+        reject(err)
+      },
+    )
+  })
 }
 
 export { fetchRpc }
@@ -369,12 +436,13 @@ export function useRpc<K extends keyof Methods>(
       return
     }
     let cancelled = false
-    fetchRpc(method, request)
+    const controller = new AbortController()
+    fetchRpc(method, request, { signal: controller.signal })
       .then((data) => {
         if (!cancelled) setState({ key, result: { data } })
       })
       .catch((e: unknown) => {
-        if (!cancelled) {
+        if (!cancelled && !isAbortError(e)) {
           setState({
             key,
             result: { error: e instanceof Error ? e.message : 'Couldn’t load data.' },
@@ -383,6 +451,7 @@ export function useRpc<K extends keyof Methods>(
       })
     return () => {
       cancelled = true
+      controller.abort()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key])

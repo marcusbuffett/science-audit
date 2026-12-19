@@ -7,6 +7,8 @@ import pymupdf
 from defusedxml import ElementTree as ET
 from scipy.special import betaincinv
 
+from ._pdf_safe import MAX_PDF_PAGES, disable_struct_tree, page_stream_safe, shrink_store
+
 METRICS = ("sensitivity", "specificity", "ppv", "npv")
 SEG_METRICS = ("dice", "iou", "f1", "precision", "recall")
 ALL_TRIGGER_METRICS = (*METRICS, *SEG_METRICS)
@@ -209,16 +211,23 @@ def header(s):
 
 def tables(path):
     if path.suffix.lower() == ".pdf":
-        with pymupdf.open(path) as doc:
-            for i, page in enumerate(doc):
-                if not re.search(
-                    "sensitivity|specificity|PPV|NPV|Dice|IoU|Jaccard|F1",
-                    page.get_text(),
-                    re.IGNORECASE,
-                ):
-                    continue
-                for table in page.find_tables().tables:
-                    yield i + 1, table.extract(), ""
+        try:
+            with pymupdf.open(path) as doc:
+                disable_struct_tree(doc)
+                for i in range(min(len(doc), MAX_PDF_PAGES)):
+                    page = doc[i]
+                    if not page_stream_safe(page):
+                        continue
+                    if not re.search(
+                        "sensitivity|specificity|PPV|NPV|Dice|IoU|Jaccard|F1",
+                        page.get_text(),
+                        re.IGNORECASE,
+                    ):
+                        continue
+                    for table in page.find_tables().tables:
+                        yield i + 1, table.extract(), ""
+        finally:
+            shrink_store()
     else:
         root = ET.parse(path).getroot()
         if root.find(".//{*}table") is None:

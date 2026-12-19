@@ -69,14 +69,15 @@ for (const [name, spec] of Object.entries(variants)) {
     assert.ok(parseExplainerSpec(spec), 'spec parses')
     const frames = [0, 0.5, 1].map(progress => {
       const svg = render(spec, progress)
-      assert.match(svg, /<svg[^>]+role="img"/)
+      assert.match(svg, /<(?:svg|div)[^>]+role="img"/)
       assert.match(svg, /aria-label="[^"]{12,}"/)
       assert.doesNotMatch(svg, /NaN|Infinity|undefined|\[object/)
       return svg
     })
     assert.notEqual(frames[0], frames[1])
     if (spec.kind === 'paired_crops') {
-      assert.match(frames[2], /<image/)
+      assert.match(frames[2], /<img\b/)
+      assert.doesNotMatch(frames[2], /<image\b/, 'web paired_crops explainer must use HTML <img>, never SVG <image>')
       assert.match(frames[2], /3c · Ctr/)
     } else {
       assert.notEqual(frames[1], frames[2])

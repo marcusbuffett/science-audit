@@ -17,9 +17,12 @@ for (const [key, [, Scene]] of Object.entries(catalog)) {
   test(Component.name + ' #' + id + ' renders accessible, finite frames and animates the evidence', () => {
     const frames = [0, 0.35, 0.65, 1].map(progress => {
       const svg = renderToStaticMarkup(createElement(Component, { id, progress, pair }))
-      assert.match(svg, /<svg[^>]+role="img"/)
+      assert.match(svg, /<(?:svg|div)[^>]+role="img"/)
       assert.match(svg, /aria-label="[^"]+"/)
       assert.doesNotMatch(svg, /NaN|Infinity|undefined/)
+      if (Scene === 'pair') {
+        assert.doesNotMatch(svg, /<image\b/, 'web PairedCrops must not emit inline SVG <image>')
+      }
       return svg
     })
     assert.notEqual(frames[0], frames[1])

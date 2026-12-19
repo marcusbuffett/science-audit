@@ -24,6 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from explainer_spec_builder import validate_explainer_spec  # noqa: E402
+from image_compare_align import validate_image_compare_align  # noqa: E402
 
 
 def load_database_url() -> str:
@@ -234,6 +235,26 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
             invalid.append({"id": row["id"], "errors": problems[:3]})
     if invalid:
         fail("invalid_explainer_spec", len(invalid), invalid)
+
+    # 10b. image_compare.align (optional color_match included) must match the schema the web
+    #      stepper, animated explainer and link previews parse.
+    rows = query_json(
+        db_url,
+        """
+        SELECT f.id, f.evidence_json #> '{reader_brief,image_compare,align}' AS align
+        FROM findings f
+        WHERE f.evidence_json #> '{reader_brief,image_compare,align}' IS NOT NULL
+          AND f.evidence_json #>> '{reader_brief,image_compare,align}' <> 'null'
+        ORDER BY f.id
+        """,
+    )
+    invalid = []
+    for row in rows:
+        problems = validate_image_compare_align(row["align"])
+        if problems:
+            invalid.append({"id": row["id"], "errors": problems[:3]})
+    if invalid:
+        fail("invalid_image_compare_align", len(invalid), invalid)
 
     # 11. Check sample of public proof PNGs return HTTP 200
     if check_proof_sample > 0:

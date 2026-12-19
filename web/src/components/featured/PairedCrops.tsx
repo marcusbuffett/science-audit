@@ -1,5 +1,10 @@
-import { useId } from 'react'
-import type { ImageCompareData, ImageCompareAlign } from '../ImageComparator'
+import { useMemo } from 'react'
+import { AlignedStage } from '../AlignedStage'
+import type { ImageCompareData } from '../ImageComparator'
+import {
+  buildTransformPlan, computeFrame, parseImageCompareAlign, stageLayout, timelineAt,
+} from '../imageTransform'
+import type { TransformPlan } from '../imageTransform'
 
 export const pairedCropsCatalog: Record<number, string> = {
   3945: 'PMC1892035',
@@ -802,338 +807,94 @@ function ease(p: number, a: number, b: number) {
   return t * t * (3 - 2 * t)
 }
 
-export type TransformStepKind = 'original' | 'flip' | 'rotate' | 'scale' | 'align' | 'compare'
-export interface TransformStep {
-  kind: TransformStepKind
-  label: string
-  detail: string
-}
-export interface AlignDecomposition {
-  flip: boolean
-  rotation: number
-  angleDeg: number
-  sx: number
-  sy: number
-  scale: number
-  tx: number
-  ty: number
-  overlapPct: number
-  overlapBox: { x: number; y: number; w: number; h: number }
-  focusBox: { x: number; y: number; w: number; h: number }
-  steps: TransformStep[]
-}
+// Panel titles are centred over one ~157-unit slot at 13.5px.
+const fitLabel = (label: string) => label.length > 20 ? label.slice(0, 19).trimEnd() + '…' : label
 
-function fmtSigned(n: number): string {
-  const r = Math.round(n)
-  return r > 0 ? '+' + r : r < 0 ? '−' + Math.abs(r) : '0'
-}
-
-function fmtAngleLabel(deg: number): string {
-  const abs = Math.abs(deg)
-  if (Math.abs(abs - 180) <= 1.5) return '180°'
-  if (Math.abs(abs - 90) <= 1.5) return (deg > 0 ? '+90°' : '−90°')
-  const r = Math.round(deg)
-  return (r > 0 ? '+' + r : r < 0 ? '−' + Math.abs(r) : '0') + '°'
-}
-
-function fmtScaleLabel(sx: number, sy: number): string {
-  if (Math.abs(sx - sy) > 0.04) return `${sx.toFixed(2)}×/${sy.toFixed(2)}×`
-  return `${((sx + sy) / 2).toFixed(2)}×`
-}
-
-/** Decompose an ImageCompareAlign into ordered human-readable transform steps and smart overlap framing. */
-export function decomposeAlign(align: ImageCompareAlign): AlignDecomposition {
-  const [a, b, c, d, tx, ty] = align.matrix
-  const det = a * d - b * c
-  const flip = det < 0
-  // Factor out local horizontal mirror (diag(-1, 1)) before extracting rotation & scale.
-  const a1 = flip ? -a : a
-  const b1 = flip ? -b : b
-  const rotation = Math.atan2(b1, a1)
-  let angleDeg = (rotation * 180) / Math.PI
-  if (angleDeg <= -180) angleDeg += 360
-  if (angleDeg > 180) angleDeg -= 360
-  const sx = Math.hypot(a1, b1)
-  const sy = Math.hypot(c, d)
-  const scale = (sx + sy) / 2
-
-  const corners: [number, number][] = [
-    [0, 0], [align.b_w, 0], [0, align.b_h], [align.b_w, align.b_h],
-  ]
-  const inA = corners.map(([x, y]) => [a * x + c * y + tx, b * x + d * y + ty] as [number, number])
-  const xs = inA.map(pt => pt[0])
-  const ys = inA.map(pt => pt[1])
-  const ox0 = Math.max(0, Math.min(...xs))
-  const ox1 = Math.min(align.a_w, Math.max(...xs))
-  const oy0 = Math.max(0, Math.min(...ys))
-  const oy1 = Math.min(align.a_h, Math.max(...ys))
-  const ow = Math.max(0, ox1 - ox0)
-  const oh = Math.max(0, oy1 - oy0)
-  const overlapBox = { x: ox0, y: oy0, w: ow, h: oh }
-  const overlapPct = (align.a_w > 0 && align.a_h > 0) ? (ow * oh) / (align.a_w * align.a_h) : 0
-
-  // Zoom into the shared overlap (with ~22% margin) when overlap is a smaller slice of Panel A.
-  let focusBox = { x: 0, y: 0, w: align.a_w, h: align.a_h }
-  if (overlapPct > 0.02 && overlapPct < 0.65 && ow >= 16 && oh >= 16) {
-    const padX = Math.max(ow * 0.22, align.a_w * 0.06)
-    const padY = Math.max(oh * 0.22, align.a_h * 0.06)
-    const fx0 = Math.max(0, ox0 - padX)
-    const fy0 = Math.max(0, oy0 - padY)
-    const fx1 = Math.min(align.a_w, ox1 + padX)
-    const fy1 = Math.min(align.a_h, oy1 + padY)
-    if (fx1 - fx0 >= 20 && fy1 - fy0 >= 20) {
-      focusBox = { x: fx0, y: fy0, w: fx1 - fx0, h: fy1 - fy0 }
-    }
+function wrapCaption(text: string, max: number, lines = 2): string[] {
+  const out: string[] = []
+  let cur = ''
+  for (const word of text.split(/\s+/)) {
+    if (cur && (cur + ' ' + word).length > max) {
+      out.push(cur)
+      cur = word
+    } else cur = cur ? cur + ' ' + word : word
   }
-
-  const steps: TransformStep[] = [
-    { kind: 'original', label: 'Original', detail: 'Original unaltered panels' },
-  ]
-  if (flip) {
-    steps.push({ kind: 'flip', label: 'Mirror', detail: 'Mirror panel B horizontally' })
+  if (cur) out.push(cur)
+  if (out.length > lines) {
+    out.length = lines
+    out[lines - 1] = out[lines - 1].replace(/\s*\S*$/, '') + '…'
   }
-  if (Math.abs(angleDeg) > 2) {
-    const ang = fmtAngleLabel(angleDeg)
-    steps.push({ kind: 'rotate', label: 'Rotate ' + ang, detail: 'Rotate panel B ' + ang })
-  }
-  if (Math.abs(sx - 1) > 0.03 || Math.abs(sy - 1) > 0.03) {
-    const sc = fmtScaleLabel(sx, sy)
-    steps.push({ kind: 'scale', label: 'Scale ' + sc, detail: 'Resize panel B (' + sc + ')' })
-  }
-  const hasShift = Math.abs(tx) > 3 || Math.abs(ty) > 3
-  steps.push({
-    kind: 'align',
-    label: 'Align',
-    detail: hasShift ? `Shift (${fmtSigned(tx)}, ${fmtSigned(ty)} px) to overlap` : 'Align panel B onto panel A',
-  })
-  steps.push({
-    kind: 'compare',
-    label: 'Compare',
-    detail: overlapPct < 0.65
-      ? `Compare shared overlap (${Math.round(overlapPct * 100)}%)`
-      : 'Compare aligned overlap',
-  })
-
-  return { flip, rotation, angleDeg, sx, sy, scale, tx, ty, overlapPct, overlapBox, focusBox, steps }
+  return out
 }
 
-function stepProgressFor(steps: TransformStep[], kind: TransformStepKind, pos: number): number {
-  const idx = steps.findIndex(s => s.kind === kind)
-  if (idx < 0) return 0
-  return ease(pos, idx - 1, idx)
-}
-
+// Same narrative as the interactive comparator: originals → flip/rotate/scale → crop (both panels framed
+// identically) → merged wipe frame. `imageTransform` owns every number; this only chooses the layout.
 function AlignedCrops({
-  pair, onError, labelA, labelB, uid, progress,
-  interactive, stepIndex = 0, compareSplit = 0.5, compareMode = 'split',
+  pair, plan, onError, labelA, labelB, progress,
+  interactive, stepIndex = 0, compareSplit = 0.5, compareMode = 'split', svgOnly,
 }: {
   pair: ImageCompareData
+  plan: TransformPlan
   onError: () => void
   labelA: string
   labelB: string
-  uid: string
   progress: number
   interactive?: boolean
   stepIndex?: number
   compareSplit?: number
   compareMode?: 'fade' | 'split'
+  svgOnly?: boolean
 }) {
-  const align = pair.align!
-  const dec = decomposeAlign(align)
-  const [ma, mb, mc, md, mx, my] = align.matrix
-  const { steps, focusBox, overlapBox } = dec
-  const lastStep = steps.length - 1
-
-  // Map either continuous interactive stepIndex (0..lastStep) or pure animation progress (0..1)
-  // onto step position pos in [0, lastStep] plus a curtain-sweep value during Compare.
+  const { steps } = plan
+  const layout = stageLayout(360, 240, { top: 34, bottom: 40, side: 14, gap: 18 })
   let pos: number
   let wipe = compareSplit
   if (interactive) {
-    pos = Math.max(0, Math.min(lastStep, stepIndex))
+    pos = Math.max(0, Math.min(steps.length - 1, stepIndex))
   } else {
-    // Video/auto-progress mode: spend first 72% stepping through each transform one by one,
-    // then 28% sweeping the split-curtain across the aligned overlap.
-    const compareStart = 0.72
-    if (progress <= compareStart) {
-      pos = (progress / compareStart) * lastStep
-      wipe = 0.5
-    } else {
-      pos = lastStep
-      const t = (progress - compareStart) / (1 - compareStart)
-      // Sweep 0.15 -> 0.85 -> 0.50 so both sides of every structure are clearly revealed.
-      wipe = t < 0.5 ? 0.15 + 0.70 * ease(t, 0, 0.5) : 0.85 - 0.35 * ease(t, 0.5, 1)
-    }
+    const t = timelineAt(plan, progress)
+    pos = t.pos
+    wipe = t.wipe
   }
+  const frame = computeFrame(plan, pos, layout, { wipe, mode: compareMode === 'fade' ? 'fade' : 'wipe' })
+  const active = steps[frame.activeIndex]
+  const caption = wrapCaption(`${frame.activeIndex + 1}/${steps.length} · ${active.detail}`, 52)
 
-  const flipT = stepProgressFor(steps, 'flip', pos)
-  const rotT = stepProgressFor(steps, 'rotate', pos)
-  const scaleT = stepProgressFor(steps, 'scale', pos)
-  const alignT = stepProgressFor(steps, 'align', pos)
-  const compareT = stepProgressFor(steps, 'compare', pos)
+  const footer = (
+    <>
+      <path d="M14 204H346" stroke="#dfd8cd" />
+      <text fontSize="11.5" fontWeight="600" fill={frame.activeIndex > 0 ? '#007267' : '#716878'}>
+        {caption.map((line, i) => (
+          <tspan key={i} x="14" y={219 + i * 14}>{line}</tspan>
+        ))}
+      </text>
+    </>
+  )
 
-  const activeIdx = Math.min(lastStep, Math.max(0, Math.round(pos)))
-  const activeStep = steps[activeIdx]
-
-  // Side-by-side slot geometry: Panel A steady on left, Panel B transforms step-by-step on right.
-  const slotW = 158
-  const slotH = 166
-  const slotY = 34
-  const aSlotX = 14
-  const bSlotX = 188
-
-  // Compute fitted image rect inside each slot so transforms pivot cleanly around B's visual center.
-  const fitRect = (w: number, h: number, sx0: number, sy0: number, sw: number, sh: number) => {
-    const r = Math.min(sw / Math.max(1, w), sh / Math.max(1, h))
-    const rw = w * r
-    const rh = h * r
-    return { x: sx0 + (sw - rw) / 2, y: sy0 + (sh - rh) / 2, w: rw, h: rh, r }
+  if (!svgOnly) {
+    return (
+      <AlignedStage
+        panelAUrl={pair.panel_a_url}
+        panelBUrl={pair.panel_b_url}
+        plan={plan}
+        frame={frame}
+        layout={layout}
+        labels={{ a: fitLabel(labelA), b: fitLabel(labelB) }}
+        ariaLabel={`${labelA} and ${labelB}. ${active.detail}.`}
+        onError={onError}
+        overlay={footer}
+      />
+    )
   }
-  const rectA = fitRect(align.a_w, align.a_h, aSlotX, slotY, slotW, slotH)
-  const rectB = fitRect(align.b_w, align.b_h, bSlotX, slotY, slotW, slotH)
-  const bCx = rectB.x + rectB.w / 2
-  const bCy = rectB.y + rectB.h / 2
-
-  // During Rotate/Scale in the right slot, keep B bounded inside the slot while clearly showing
-  // the relative magnification change vs Panel A.
-  const targetSx = Math.max(0.55, Math.min(1.45, dec.sx))
-  const targetSy = Math.max(0.55, Math.min(1.45, dec.sy))
-  const curAngle = dec.angleDeg * rotT
-  const rad = (curAngle * Math.PI) / 180
-  const curSx = 1 + (targetSx - 1) * scaleT
-  const curSy = 1 + (targetSy - 1) * scaleT
-  const rotBoundW = Math.abs(rectB.w * curSx * Math.cos(rad)) + Math.abs(rectB.h * curSy * Math.sin(rad))
-  const rotBoundH = Math.abs(rectB.w * curSx * Math.sin(rad)) + Math.abs(rectB.h * curSy * Math.cos(rad))
-  const fitGuard = Math.min(1, slotW / Math.max(1, rotBoundW), slotH / Math.max(1, rotBoundH))
-  const flipScaleX = 1 - 2 * flipT
-  const bTransform = `translate(${bCx.toFixed(2)} ${bCy.toFixed(2)}) rotate(${curAngle.toFixed(2)}) scale(${(curSx * fitGuard * flipScaleX).toFixed(4)} ${(curSy * fitGuard).toFixed(4)}) translate(${(-bCx).toFixed(2)} ${(-bCy).toFixed(2)})`
-
-  // Transition cleanly from Side-by-Side into Aligned Viewport during the Align step.
-  const sbsOpacity = 1 - alignT
-  const ovOpacity = alignT
-
-  // Inside the aligned viewport (in Panel A native coordinates):
-  // During Align (compareT == 0), gently slide B in over the last ~15% of its shift so registration is tangible.
-  const slideRem = (1 - alignT) * 0.25
-  const slideDx = -mx * slideRem
-  const slideDy = -my * slideRem
-  const bAlignedMatrix = `matrix(${ma} ${mb} ${mc} ${md} ${(mx + slideDx).toFixed(3)} ${(my + slideDy).toFixed(3)})`
-
-  // Map split curtain across the actual overlap span (clamped to focusBox) so every pixel of slider travel compares real shared features.
-  const spanX0 = overlapBox.w >= 10 ? Math.max(focusBox.x, overlapBox.x) : focusBox.x
-  const spanX1 = overlapBox.w >= 10 ? Math.min(focusBox.x + focusBox.w, overlapBox.x + overlapBox.w) : focusBox.x + focusBox.w
-  const splitX = spanX0 + Math.max(0, Math.min(1, wipe)) * Math.max(1, spanX1 - spanX0)
-
-  const isSplitCompare = compareT > 0.05 && compareMode === 'split'
-  const bOverlayOpacity = compareT > 0.05
-    ? (compareMode === 'fade' ? Math.max(0, Math.min(1, wipe)) : 1)
-    : 0.72 * alignT
-
-  // Compute outer SVG x-coordinate of the split curtain divider for a crisp uniform-width hairline.
-  const vpX = 18
-  const vpY = 34
-  const vpW = 324
-  const vpH = 166
-  const vpScale = Math.min(vpW / Math.max(1, focusBox.w), vpH / Math.max(1, focusBox.h))
-  const vpDrawW = focusBox.w * vpScale
-  const vpDrawH = focusBox.h * vpScale
-  const vpOffX = vpX + (vpW - vpDrawW) / 2
-  const vpOffY = vpY + (vpH - vpDrawH) / 2
-  const dividerOuterX = vpOffX + (splitX - focusBox.x) * vpScale
-
-  const safeId = uid.replace(/[^a-zA-Z0-9_-]/g, '')
-  const frameClipId = `${safeId}-frame`
-  const splitClipId = `${safeId}-split`
-  const slotBClipId = `${safeId}-slotb`
 
   return (
     <svg viewBox="0 0 360 240" width="100%" display="block" role="img"
-      aria-label={`${labelA} and ${labelB}. ${activeStep.detail}.`}
+      aria-label={`${labelA} and ${labelB}. ${active.detail}.`}
       fontFamily="DM Sans, sans-serif" fill="#21172a" fontSize="13.5" fontWeight="600">
-      <defs>
-        <clipPath id={slotBClipId}>
-          <rect x={bSlotX} y={slotY} width={slotW} height={slotH} rx="2" />
-        </clipPath>
-      </defs>
-
-      {/* Top panel labels */}
-      {sbsOpacity > 0.02 && (
-        <g opacity={sbsOpacity}>
-          <text x={aSlotX + slotW / 2} y="23" textAnchor="middle">{labelA}</text>
-          <text x={bSlotX + slotW / 2} y="23" textAnchor="middle"
-            fill={activeIdx > 0 && activeStep.kind !== 'original' ? '#007267' : '#21172a'}>
-            {labelB}
-          </text>
-        </g>
-      )}
-      {ovOpacity > 0.02 && (
-        <g opacity={ovOpacity} fontSize="13">
-          <text x={vpX} y="23" fill="#21172a">{labelA}</text>
-          <text x={vpX + vpW} y="23" textAnchor="end" fill="#007267">{labelB}</text>
-        </g>
-      )}
-
-      {/* Phase 1: Side-by-side with sequential individual transforms applied to Panel B */}
-      {sbsOpacity > 0.01 && (
-        <g opacity={sbsOpacity}>
-          <rect x={aSlotX} y={slotY} width={slotW} height={slotH} fill="#f4efe4" rx="2" />
-          <rect x={bSlotX} y={slotY} width={slotW} height={slotH} fill="#f4efe4" rx="2" />
-          <image href={pair.panel_a_url}
-            x={rectA.x} y={rectA.y} width={rectA.w} height={rectA.h}
-            preserveAspectRatio="none" onError={onError} />
-          <g clipPath={`url(#${slotBClipId})`}>
-            <image href={pair.panel_b_url}
-              x={rectB.x} y={rectB.y} width={rectB.w} height={rectB.h}
-              transform={bTransform}
-              preserveAspectRatio="none" onError={onError} />
-          </g>
-        </g>
-      )}
-
-      {/* Phase 2 & 3: Exact affine-aligned viewport (smart-cropped around shared overlap) */}
-      {ovOpacity > 0.01 && (
-        <g opacity={ovOpacity}>
-          <rect x={vpOffX} y={vpOffY} width={vpDrawW} height={vpDrawH} fill="#141316" rx="2" />
-          <svg x={vpOffX} y={vpOffY} width={vpDrawW} height={vpDrawH}
-            viewBox={`${focusBox.x} ${focusBox.y} ${focusBox.w} ${focusBox.h}`}
-            preserveAspectRatio="none">
-            <defs>
-              <clipPath id={frameClipId}>
-                <rect x={focusBox.x} y={focusBox.y} width={focusBox.w} height={focusBox.h} />
-              </clipPath>
-              <clipPath id={splitClipId}>
-                <rect x={splitX} y={focusBox.y}
-                  width={Math.max(0, focusBox.x + focusBox.w - splitX)}
-                  height={focusBox.h} />
-              </clipPath>
-            </defs>
-            <g clipPath={`url(#${frameClipId})`}>
-              <image href={pair.panel_a_url} x={0} y={0} width={align.a_w} height={align.a_h}
-                preserveAspectRatio="none" onError={onError} />
-              {bOverlayOpacity > 0.01 && (
-                <g clipPath={isSplitCompare ? `url(#${splitClipId})` : undefined} opacity={bOverlayOpacity}>
-                  <image href={pair.panel_b_url} x={0} y={0} width={align.b_w} height={align.b_h}
-                    transform={bAlignedMatrix} preserveAspectRatio="none" />
-                </g>
-              )}
-            </g>
-          </svg>
-          {isSplitCompare && (
-            <g pointerEvents="none">
-              <line x1={dividerOuterX} y1={vpOffY} x2={dividerOuterX} y2={vpOffY + vpDrawH}
-                stroke="#fffcf4" strokeWidth="2.4" opacity="0.92" />
-              <line x1={dividerOuterX} y1={vpOffY} x2={dividerOuterX} y2={vpOffY + vpDrawH}
-                stroke="#007267" strokeWidth="1" />
-            </g>
-          )}
-        </g>
-      )}
-
-      {/* Crisp bottom step caption */}
-      <path d="M14 210H346" stroke="#dfd8cd" />
-      <text x="14" y="228" fontSize="12" fontWeight="600"
-        fill={activeStep.kind === 'compare' || activeStep.kind === 'align' ? '#007267' : '#716878'}>
-        {`${activeIdx + 1}/${steps.length} · ${activeStep.detail}`}
-      </text>
+      <AlignedStage
+        panelAUrl={pair.panel_a_url} panelBUrl={pair.panel_b_url} plan={plan} frame={frame} layout={layout}
+        labels={{ a: fitLabel(labelA), b: fitLabel(labelB) }} ariaLabel={`${labelA} and ${labelB}`} onError={onError} nested />
+      {footer}
     </svg>
   )
 }
@@ -1141,7 +902,7 @@ function AlignedCrops({
 // Catalogued findings use the labels above. Findings loaded from the database
 // pass labelA, labelB and alignedFade instead, so no catalog entry is needed.
 export function PairedCrops({ id, progress, pair, onError, labelA, labelB, alignedFade,
-  interactive, stepIndex, compareSplit, compareMode }: {
+  interactive, stepIndex, compareSplit, compareMode, svgOnly }: {
   id: number
   progress: number
   pair: ImageCompareData
@@ -1153,28 +914,90 @@ export function PairedCrops({ id, progress, pair, onError, labelA, labelB, align
   stepIndex?: number
   compareSplit?: number
   compareMode?: 'fade' | 'split'
+  /** Render pure SVG <image> tags for offline Remotion video export only. Web renders HTML <img> to avoid iOS Safari SVG texture-swap bugs. */
+  svgOnly?: boolean
 }) {
-  const uid = useId()
+  const plan = useMemo(() => {
+    const align = parseImageCompareAlign(pair.align)
+    const built = align ? buildTransformPlan(align) : null
+    return built && built.steps.length > 1 ? built : null
+  }, [pair.align])
   const catalogued = pairs[id]
   const [a, b, aligned] = catalogued ?? [labelA ?? pair.panel_a_label, labelB ?? pair.panel_b_label, alignedFade ?? false]
 
-  if (pair.align !== undefined) {
+  if (plan) {
     return <AlignedCrops
-      pair={pair} onError={onError} labelA={a} labelB={b} uid={uid}
+      pair={pair} plan={plan} onError={onError} labelA={a} labelB={b}
       progress={progress} interactive={interactive}
       stepIndex={stepIndex} compareSplit={compareSplit} compareMode={compareMode}
+      svgOnly={svgOnly}
     />
   }
 
-  // Legacy path — keep exactly as-is for backward compatibility with tests
+  // Legacy path — HTML <img> on web (iOS Safari SVG texture-swap guard), pure SVG when svgOnly is set for video export
   const join = ease(progress, 0.1, 0.3) - ease(progress, 0.75, 0.94)
   const reveal = ease(progress, 0.38, 0.66)
   const emphasis = join * (1 - 2 * reveal)
   const split = aligned ? 0 : 52 * emphasis
+  const ariaLabel = (labelA ?? pair.panel_a_label) + ' and ' + (labelB ?? pair.panel_b_label)
+
+  if (!svgOnly) {
+    return (
+      <div
+        role="img"
+        aria-label={ariaLabel}
+        style={{
+          position: 'relative',
+          width: '100%',
+          aspectRatio: '360 / 240',
+          overflow: 'hidden',
+          display: 'block',
+        }}
+      >
+        <svg viewBox="0 0 360 240" width="100%" height="100%" aria-hidden="true"
+          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', display: 'block', pointerEvents: 'none' }}
+          fontFamily="DM Sans, sans-serif" fill="#21172a" fontSize="14" fontWeight="600">
+          {[a, b].map((label, i) => {
+            const focus = i ? -emphasis : emphasis
+            return (
+              <text key={label + i} x={i ? 266 : 94} y="25" textAnchor="middle"
+                fill={focus > 0.45 ? '#b13216' : '#21172a'}>{label}</text>
+            )
+          })}
+        </svg>
+        {[a, b].map((label, i) => {
+          const overlay = aligned ? join : 0
+          const width = 160 + 164 * overlay + (i ? -split : split)
+          const x = 14 + (i ? 172 * (1 - overlay) + split : 0) + 4 * overlay
+          const url = i ? pair.panel_b_url : pair.panel_a_url
+          return (
+            <img
+              key={label + i + ':' + url}
+              src={url}
+              alt=""
+              draggable={false}
+              decoding="async"
+              onError={onError}
+              style={{
+                position: 'absolute',
+                left: `${(x / 360) * 100}%`,
+                top: `${(40 / 240) * 100}%`,
+                width: `${(width / 360) * 100}%`,
+                height: `${(186 / 240) * 100}%`,
+                objectFit: 'contain',
+                opacity: aligned && i ? 1 - join * (1 - reveal) : 1,
+                pointerEvents: 'none',
+              }}
+            />
+          )
+        })}
+      </div>
+    )
+  }
 
   return (
     <svg viewBox="0 0 360 240" width="100%" display="block" role="img"
-      aria-label={(labelA ?? pair.panel_a_label) + ' and ' + (labelB ?? pair.panel_b_label)}
+      aria-label={ariaLabel}
       fontFamily="DM Sans, sans-serif" fill="#21172a" fontSize="14" fontWeight="600">
       {[a, b].map((label, i) => {
         const overlay = aligned ? join : 0

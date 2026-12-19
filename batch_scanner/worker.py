@@ -1,5 +1,6 @@
 """Cloud Run task. No network or scanner work is done inside a database transaction."""
 
+import gc
 import hashlib
 import json
 import os
@@ -22,11 +23,22 @@ from psycopg.types.json import Jsonb
 from .detectors import (
     blot_splice_forensics,
     clinical_diag_forensics,
+    clinical_omics_registry,
+    container_hidden_history,
+    cross_modal_closure,
     facs_colony_forensics,
+    figure_vs_sourcedata,
+    microdata_psychometrics_forensics,
+    microscopy_blot_raw_forensics,
+    omics_deg_forensics,
+    preprint_registry_text_forensics,
+    reagent_bio_forensics,
     source_data_forensics,
     source_data_forensics_v8,
     source_data_forensics_v9,
     source_data_forensics_v10,
+    spectroscopy_forensics,
+    vector_plot_forensics,
     visual_forensics_v12,
     visual_forensics_v13,
     visual_sift_forensics,
@@ -54,8 +66,37 @@ V8_RULES = source_data_forensics_v8.V8_RULES
 V7_RULES = xml_forensics_v7.V7_RULES | source_data_forensics.V7_RULES
 V10_RULES = source_data_forensics_v10.V10_RULES
 V10_NEW_RULES = source_data_forensics_v10.V10_NEW_RULES
+V11_RULES = (
+    vector_plot_forensics.V11_RULES
+    | {"rct_carlisle_stouffer_randomization", "cross_modal_km_closure"}
+    | figure_vs_sourcedata.V11_RULES
+)
+V11_MODULES = {
+    "vector_plot_v11",
+    "clinical_omics_v11",
+    "cross_modal_v11",
+    "figure_vs_sourcedata_v11",
+}
 V12_RULES = visual_forensics_v12.V12_RULES
 V13_RULES = visual_forensics_v13.V13_RULES
+V14_RULES = (
+    container_hidden_history.V14_RULES
+    | spectroscopy_forensics.V14_RULES
+    | microdata_psychometrics_forensics.V14_RULES
+    | preprint_registry_text_forensics.V14_OFFLINE_RULES
+    | omics_deg_forensics.V14_RULES
+    | microscopy_blot_raw_forensics.V14_RULES
+    | reagent_bio_forensics.V14_RULES
+)
+V14_MODULES = {
+    "container_v14",
+    "spectroscopy_v14",
+    "microdata_v14",
+    "text_preprint_v14",
+    "omics_v14",
+    "raw_visual_v14",
+    "reagent_bio_v14",
+}
 FILTERS = {
     "all": "TRUE",
     "pmc_oa": "corpus_source='pmc_oa'",
@@ -104,6 +145,7 @@ def rescan_mode():
         "v10b_rescan",
         "v12_rescan",
         "v13_rescan",
+        "v14_rescan",
     )
 
 
@@ -143,7 +185,17 @@ def v13_rescan_mode():
     return os.getenv("BATCH_SCAN_MODE") == "v13_rescan"
 
 
+def v14_rescan_mode():
+    return os.getenv("BATCH_SCAN_MODE") == "v14_rescan"
+
+
 def scanner_name(hit):
+    if (
+        hit.get("module") in V14_MODULES
+        or hit.get("scanner_name", "").startswith("batch_v14/")
+        or hit["rule"] in V14_RULES
+    ):
+        return "batch_v14/" + hit["rule"]
     if (
         hit.get("module") == "visual_v13"
         or hit.get("scanner_name", "").startswith("batch_v13/")
@@ -156,6 +208,12 @@ def scanner_name(hit):
         or hit["rule"] in V12_RULES
     ):
         return "batch_v12/" + hit["rule"]
+    if (
+        hit.get("module") in V11_MODULES
+        or hit.get("scanner_name", "").startswith("batch_v11/")
+        or hit["rule"] in V11_RULES
+    ):
+        return "batch_v11/" + hit["rule"]
     if hit.get("module") == "source_data_v10" or hit["rule"] in V10_RULES:
         return "batch_v10/" + hit["rule"]
     if hit["rule"] in source_data_forensics_v9.V9_RULES:
@@ -184,9 +242,12 @@ def claim_rescan(db, job, count):
         or v10b_rescan_mode()
         or v12_rescan_mode()
         or v13_rescan_mode()
+        or v14_rescan_mode()
     ):
         kind = (
-            "v13"
+            "v14"
+            if v14_rescan_mode()
+            else "v13"
             if v13_rescan_mode()
             else "v12"
             if v12_rescan_mode()
@@ -326,7 +387,7 @@ def finish(db, paper, hits, error, *, assets=None):
         if rescan:
             if error:
                 return "failed", []
-            if paper.get("rescan_kind") in ("v6", "v7", "v8", "v9", "v10", "v10b", "v12", "v13"):
+            if paper.get("rescan_kind") in ("v6", "v7", "v8", "v9", "v10", "v10b", "v12", "v13", "v14"):
                 kind = paper["rescan_kind"]
                 patch = {f"{kind}_done": True, **asset_patch}
                 result = db.execute(
@@ -387,13 +448,14 @@ def finish(db, paper, hits, error, *, assets=None):
             next_id = db.execute(
                 "SELECT COALESCE(MAX(id),0)+1 AS id FROM scanner_hits"
             ).fetchone()["id"]
-            # Batch-fetch confirmed (scanner_name, asset_name) pairs for batch_v10 / batch_v12
+            # Batch-fetch confirmed (scanner_name, asset_name) pairs for batch_v10/v11/v12/v14
             # hits so we never re-insert a hit on an asset a curator already confirmed,
             # while still surfacing hits on untouched workbooks/figures of the same paper.
             confirmed_pairs: set = set()
             confirmed_scanners: set = set()
+            _dedup_prefixes = ("batch_v10/", "batch_v11/", "batch_v12/", "batch_v13/", "batch_v14/")
             if any(
-                scanner_name(h).startswith(("batch_v10/", "batch_v12/", "batch_v13/")) for h in hits
+                scanner_name(h).startswith(_dedup_prefixes) for h in hits
             ):
                 for row in db.execute(
                     """SELECT DISTINCT sh.scanner_name,
@@ -418,7 +480,7 @@ def finish(db, paper, hits, error, *, assets=None):
                     json.dumps(hit, sort_keys=True).encode()
                 ).hexdigest()
                 name = scanner_name(hit)
-                if name.startswith(("batch_v10/", "batch_v12/", "batch_v13/")):
+                if name.startswith(_dedup_prefixes):
                     hit_asset = _hit_asset_name(hit)
                     if (
                         (name, hit_asset) in confirmed_pairs
@@ -509,17 +571,44 @@ HIGH_FP_RULES = {
 def skip_high_fp():
     return os.getenv("BATCH_SKIP_HIGH_FP", "0") == "1"
 def fast_mode():
-    # v12_rescan and v13_rescan need images, so they must not activate fast mode.
+    # v12_rescan, v13_rescan, and v14_rescan need images/PDFs, so they must not activate fast mode.
     return (
-        rescan_mode() and not v12_rescan_mode() and not v13_rescan_mode()
+        rescan_mode()
+        and not v12_rescan_mode()
+        and not v13_rescan_mode()
+        and not v14_rescan_mode()
     ) or os.getenv("BATCH_FAST_CLINICAL_ONLY", "0") == "1"
+
+
+def _dedup_by_sha256(paths, max_bytes=100 << 20):
+    """Deduplicate identical downloaded mirror files (e.g. S3 vs publisher MOESM)."""
+    seen = set()
+    out = []
+    for p in paths:
+        try:
+            st = p.stat()
+            if st.st_size > max_bytes:
+                out.append(p)
+                continue
+            h = hashlib.sha256()
+            with p.open("rb") as fh:
+                while chunk := fh.read(1 << 18):
+                    h.update(chunk)
+            digest = h.hexdigest()
+            if digest in seen:
+                continue
+            seen.add(digest)
+        except OSError:
+            pass
+        out.append(p)
+    return out
 
 
 def reserved_leads(hits, labels):
     # Group first so a prolific rule cannot exhaust the paper budget.
     grouped = list(leads(hits, labels))
     if len(grouped) > 256:
-        priority_rules = V10_RULES | source_data_forensics_v9.V9_RULES
+        priority_rules = V14_RULES | V13_RULES | V11_RULES | V10_RULES | source_data_forensics_v9.V9_RULES
         grouped.sort(key=lambda h: h["rule"] not in priority_rules)
         print(f"paper hit cap dropped {len(grouped)-256} rules", flush=True)
     return grouped[:256]
@@ -536,6 +625,7 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
     v10b_only = v10b_rescan_mode()
     v12_only = v12_rescan_mode()
     v13_only = v13_rescan_mode()
+    v14_only = v14_rescan_mode()
     fast = fast_mode()
     files = sorted(
         f
@@ -549,7 +639,7 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
     )
     images = {}
     pixels = 0
-    if not fast:
+    if not fast and not v14_only:
         for f in files:
             if f.suffix.lower() in FIGURES:
                 with Image.open(f) as im:
@@ -562,7 +652,7 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
                 if min(image.shape[:2]) >= 12:
                     images[f.name] = image
     has_docs = any(f.suffix.lower() in XML | {".pdf"} for f in files)
-    if v6_only or v7_only or v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or not has_docs:
+    if v6_only or v7_only or v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or v14_only or not has_docs:
         hits = []
     elif v5_only:
         hits = [
@@ -573,7 +663,7 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
     else:
         hits = [] if rescan else rust(root, fast=fast)
     books = [f for f in files if f.suffix.lower() in BOOKS]
-    if books and not v12_only and not v13_only:
+    if books and not v12_only and not v13_only and not v14_only:
         disclosed = source_data_forensics_v8.disclosed_books(
             books, (f for f in files if f.suffix.lower() in XML)
         )
@@ -604,7 +694,7 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
         else:
             hits.extend(book_hits)
     for f in files:
-        if v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only:
+        if v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or v14_only:
             continue
         if not v5_only and not v6_only and not v7_only and f.suffix.lower() in XML | {".pdf"}:
             hits.extend(clinical_diag_forensics.scan(f, segmentation_only=rescan))
@@ -614,7 +704,7 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
             hits.extend(xml_forensics_v5.scan_xml(f))
         if f.suffix.lower() in XML and (v7_only or not rescan):
             hits.extend(xml_forensics_v7.scan_xml(f))
-    if not fast and not v12_only and not v13_only:
+    if not fast and not v12_only and not v13_only and not v14_only:
         if skip_high_fp():
             hits.extend(visual_sift_forensics.scan(images))
             polar_fn = getattr(facs_colony_forensics, "scan_polar", facs_colony_forensics.scan)
@@ -622,7 +712,7 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
         else:
             for engine in (blot_splice_forensics, visual_sift_forensics, facs_colony_forensics):
                 hits.extend(engine.scan(images))
-    if not fast:
+    if not fast and not v14_only:
         # Collect SIFT hits across the paper so scale_bar_conflict can reuse
         # homographies (both within-figure and cross-figure) without redundant matching.
         paper_sift_hits: list = []
@@ -693,6 +783,118 @@ def scan(root, *, panel_emitter=None, paper_meta=None):
                         panel_emitter.add_paper(meta, eligible_images, eligible_captions)
                     except Exception:
                         pass
+    if v14_only or not rescan:
+        dedup_files = _dedup_by_sha256(files)
+        xml_files = [f for f in dedup_files if f.suffix.lower() in XML]
+        pdf_files = [f for f in dedup_files if f.suffix.lower() == ".pdf"]
+        xlsx_files = [f for f in dedup_files if f.suffix.lower() == ".xlsx"]
+        book_files = [f for f in dedup_files if f.suffix.lower() in BOOKS]
+        primary_xml = xml_files[0] if xml_files else None
+
+        # --- batch_v14: 7 empirically validated novel forensic tracks ---
+        if xml_files:
+            try:
+                hits.extend(preprint_registry_text_forensics.scan_paper(xml_files))
+            except Exception:
+                pass
+            try:
+                hits.extend(
+                    reagent_bio_forensics.scan_paper(
+                        xml_files,
+                        mouse_gencode=os.environ.get("GENCODE_MOUSE"),
+                        human_gencode=os.environ.get("GENCODE"),
+                    )
+                )
+            except Exception:
+                pass
+            for xf in xml_files:
+                try:
+                    hits.extend(
+                        clinical_omics_registry.scan_xml(
+                            xf,
+                            enable_ctgov=False,
+                            enable_carlisle=True,
+                            enable_geo=False,
+                        )
+                    )
+                except Exception:
+                    pass
+        if xml_files or book_files:
+            try:
+                hits.extend(
+                    microdata_psychometrics_forensics.scan_paper(
+                        xml_files + book_files, xml=primary_xml
+                    )
+                )
+            except Exception:
+                pass
+            try:
+                hits.extend(
+                    omics_deg_forensics.scan_paper(
+                        book_files + xml_files, xml=xml_files or None
+                    )
+                )
+            except Exception:
+                pass
+        if xlsx_files or (pdf_files and not fast):
+            try:
+                hits.extend(
+                    container_hidden_history.scan_paper(
+                        xlsx_files + (pdf_files if not fast else []), xml=primary_xml
+                    )
+                )
+            except Exception:
+                pass
+        if book_files or (pdf_files and not fast):
+            try:
+                hits.extend(
+                    spectroscopy_forensics.scan_paper(
+                        book_files + (pdf_files if not fast else []),
+                        xml=xml_files or None,
+                    )
+                )
+            except Exception:
+                pass
+        if not fast:
+            fig_and_pdf = [
+                f for f in dedup_files if f.suffix.lower() in FIGURES | {".pdf"}
+            ]
+            if fig_and_pdf:
+                try:
+                    hits.extend(
+                        microscopy_blot_raw_forensics.scan_paper(
+                            fig_and_pdf, xml=primary_xml
+                        )
+                    )
+                except Exception:
+                    pass
+            # --- batch_v11: audited high-precision PDF/cross-modal tracks ---
+            if pdf_files:
+                try:
+                    hits.extend(vector_plot_forensics.scan_paper(pdf_files))
+                except Exception:
+                    pass
+                for pf in pdf_files[:2]:
+                    try:
+                        hits.extend(
+                            cross_modal_closure.scan_paper(
+                                pdf_path=pf,
+                                xml_path=primary_xml,
+                                enable_consort=False,
+                            )
+                        )
+                    except Exception:
+                        pass
+                if xlsx_files:
+                    try:
+                        hits.extend(
+                            figure_vs_sourcedata.scan_paper(
+                                pdf_files, xlsx_files, xml_files
+                            )
+                        )
+                    except Exception:
+                        pass
+        gc.collect()
     if skip_high_fp():
         hits = [h for h in hits if h.get("rule") not in HIGH_FP_RULES]
     labels = (

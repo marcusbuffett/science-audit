@@ -759,6 +759,37 @@ def test_verify_pair_pixels_positive_transforms_and_negatives():
     unrelated_blot = make_western_blot(seed=98, h=64, w=256)
     assert cpi.verify_pair_pixels(blot_a, unrelated_blot, modality_hint="blot", track="blot") is None
 
+    # Single rotated text glyph ('p' vs 'd' on white background) must be rejected
+    glyph_p = np.full((140, 110, 3), 255, dtype=np.uint8)
+    cv.putText(glyph_p, "p", (18, 95), cv.FONT_HERSHEY_SIMPLEX, 3.6, (0, 0, 0), 10, cv.LINE_AA)
+    glyph_d = np.rot90(glyph_p, 2)
+    assert cpi.verify_pair_pixels(glyph_p, glyph_d) is None
+
+
+def test_build_index_routes_blots_exclusively_to_blot_index(tmp_path: Path):
+    """Wide blot strips must be routed exclusively to blot_i8.usearch, not sscd_i8.usearch."""
+    shard_dir = tmp_path / "shards"
+    idx_dir = tmp_path / "index"
+    micro = make_micrograph(seed=501)
+    blot = make_western_blot(seed=502, h=64, w=256)
+
+    with pi.PanelIndexEmitter(shard_dir, flush_every_papers=10) as emitter:
+        emitter.add_paper(
+            {
+                "paper_id": "PMC_ROUTE",
+                "doi": "10.1/route",
+                "year": 2022,
+                "journal": "Test",
+                "title": "Routing test",
+                "authors": ["A. One"],
+            },
+            {"fig1.png": micro, "fig2.png": blot},
+        )
+
+    manifest = cpi.build_index_from_shards(shard_dir, idx_dir, force_numpy=True)
+    assert manifest["blot_count"] >= 1
+    assert manifest["visual_count"] == manifest["total_rows"] - manifest["blot_count"]
+
 
 # ---------------------------------------------------------------------------
 # 7. CLI run-pipeline & export_sscd_onnx Smoke Tests
