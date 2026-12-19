@@ -108,10 +108,12 @@ def is_tf_color_print_duplicate(name_a: str, name_b: str) -> bool:
 
 # Published correction / erratum / retraction notices re-print figures of the original paper.
 CORRECTION_NOTICE_TITLE_SQL = (
-    "COALESCE(p.title, '') !~* "
+    "COALESCE(p.title, g.title, '') !~* "
     "'^(Author |Publisher |Editorial )?(Correction|Erratum|Corrigendum|Retraction|Expression of Concern)\\y'"
 )
-GRAPHICAL_ABSTRACT_RX = re.compile(r"(?:^|[^a-z0-9])(?:figa(?:_html)?|ga\d*)(?:[^a-z0-9]|$)", re.IGNORECASE)
+GRAPHICAL_ABSTRACT_RX = re.compile(
+    r"(?:^|[^a-z0-9])(?:figa(?:_html)?|(?:ga|fx|gra)\d*)(?:[^a-z0-9]|$)", re.IGNORECASE
+)
 
 
 def is_graphical_abstract(name: str) -> bool:
@@ -673,6 +675,7 @@ def query_candidates(
         raise ValueError(f"Unsupported --journal value: {journal!r}")
 
     journal_clause += f"\n              AND {CORRECTION_NOTICE_TITLE_SQL}"
+    journal_clause += "\n              AND NOT COALESCE(p.is_retracted, false)"
 
     if skip_corrected:
         journal_clause += "\n              AND NOT COALESCE(p.has_correction, false)"

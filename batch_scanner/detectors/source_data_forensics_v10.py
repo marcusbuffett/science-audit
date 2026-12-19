@@ -1250,7 +1250,20 @@ def fractional_tail_null_scored(a, b, columns, background, emit):
             if _is_arithmetic_progression_shift(x[matched], y[matched]):
                 continue
             offsets = np.rint((y - x)[matched] / unit) * unit
-            distinct = np.unique(np.round(offsets[offsets != 0], 9))
+            nz = offsets[offsets != 0]
+            if (
+                len(nz) > 0
+                and float(
+                    np.mean(
+                        (np.abs(nz) >= 45.0)
+                        & (np.abs(nz) <= 360.0)
+                        & (np.abs(nz - 45.0 * np.rint(nz / 45.0)) <= 1e-6)
+                    )
+                )
+                >= 0.9
+            ):
+                continue  # benign 45/90/180/270-deg angular / principal-axis shifts (225058, 225716)
+            distinct = np.unique(np.round(nz, 9))
             if len(distinct) < 3:
                 continue
             cx, cy = Counter(tx[hp].tolist()), Counter(ty[hp].tolist())
@@ -2995,15 +3008,16 @@ _KB_81_SKIP_WINDOWS = {
 def _is_81_family_rational(v, digits):
     """v is the rounding of n / (D * 10^k) for D in 81 / 999 / 9999 (1/81 = .012345679..., 80/81 = .98765432...).
 
-    The tolerance is the printed precision, so a typed truncation such as .2345678 (19/81 = .2345679)
-    is not absorbed; the grid must stay much coarser than the precision to avoid chance matches.
+    The tolerance is the printed precision (with a relative float64 floor so 1e-4..1e-5 values
+    such as 0.000745716820987654 = 24161225 / (81 * 4 * 10^8) are caught up to k=13), while a
+    typed truncation such as .2345678 (19/81 = .2345679) is not absorbed.
     """
     if len(digits) < _KB_MIN_RUN:
         return False
     av = abs(float(v))
-    tol = 0.5 * 10.0 ** -len(digits) + 1e-13
+    tol = max(0.5 * 10.0 ** -len(digits), av * 1e-13)
     for d in _KB_RATIONAL_DENOMS:
-        for k in range(9):
+        for k in range(14):
             grid = d * 10.0**k
             if grid * tol > 0.001:
                 break

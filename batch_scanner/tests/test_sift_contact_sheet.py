@@ -1517,7 +1517,8 @@ def test_query_excludes_correction_notice_titles():
 
     scs.query_candidates(_Conn(), journal="all")
     sql = captured[-1]
-    assert "COALESCE(p.title, '') !~*" in sql
+    assert "COALESCE(p.title, g.title, '') !~*" in sql
+    assert "NOT COALESCE(p.is_retracted, false)" in sql
     for word in ("Correction", "Erratum", "Corrigendum", "Retraction", "Expression of Concern"):
         assert word in sql
 
@@ -1525,9 +1526,18 @@ def test_query_excludes_correction_notice_titles():
 def test_graphical_abstract_paired_with_main_figure_rejected():
     assert scs.is_graphical_abstract("Figa_HTML.jpg")
     assert scs.is_graphical_abstract("ga1.jpg")
+    assert scs.is_graphical_abstract("fx1.jpg")
+    assert scs.is_graphical_abstract("1-fx1.jpg")
+    assert scs.is_graphical_abstract("gra1.jpg")
+    assert not scs.is_graphical_abstract("gr1.jpg")
+    assert not scs.is_graphical_abstract("2-gr10.jpg")
     assert not scs.is_graphical_abstract("5-nihms12345f2.jpg")
     assert not scs.is_graphical_abstract("sga2f1.jpg")
     ok, reason, _ = scs.prefilter_pair(_base_pair(a=["Figa_HTML.jpg", [40, 40, 160, 140]]))
     assert not ok and reason == "graphical_abstract"
+    ok, reason, _ = scs.prefilter_pair(_base_pair(a=["1-fx1.jpg", [40, 40, 160, 140]]))
+    assert not ok and reason == "graphical_abstract"
+    ok, reason, _ = scs.prefilter_pair(_base_pair(a=["2-gr1.jpg", [40, 40, 160, 140]]))
+    assert reason != "graphical_abstract"
     ok, reason, _ = scs.prefilter_pair(_base_pair())
     assert reason != "graphical_abstract"

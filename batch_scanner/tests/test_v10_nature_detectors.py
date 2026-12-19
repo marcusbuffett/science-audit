@@ -1110,3 +1110,47 @@ def test_symmetric_triplicates_model_sheet_rejected(tmp_path):
     cols = [_progression_column(seed=s) for s in (9908, 9909, 9910)]
     rows = _st_rows(cols, ["rep 1", "rep 2", "rep 3"])
     assert by_rule(scan_only(tmp_path, {"Model Data": rows}, "model.xlsx"), ST) == []
+
+
+# ---------------------------------------------------------------------------
+# Track 4V: small-scale 1/81 keyboard guard (224289/225363) + 45/90-deg angular guard (225058/225716)
+# ---------------------------------------------------------------------------
+
+
+def test_keyboard_small_scale_81_rational_rejected(tmp_path):
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    for fp in (
+        0.000745716820987654,
+        0.000725067901234568,
+        0.000785679012345679,
+        0.00040991512345679,
+        0.000159012345679012,
+        1.58179012345679e-05,
+    ):
+        assert v10._is_81_family_rational(fp, v10._fraction_digits(fp))
+    for tp in (0.2345678, 1.12345678, 0.0123456):
+        assert not v10._is_81_family_rational(tp, v10._fraction_digits(tp))
+
+    vals = [
+        0.000745716820987654,
+        0.000725067901234568,
+        0.000785679012345679,
+        0.00040991512345679,
+        0.000159012345679012,
+        1.58179012345679e-05,
+        0.000512319283746512,
+        0.000618273645192837,
+    ]
+    assert by_rule(scan_only(tmp_path, {"S1": _col_rows(vals, "val")}, "fp81.xlsx"), KB) == []
+
+
+def test_ft_orthogonal_45_90_angular_shifts_rejected_and_small_int_kept(tmp_path):
+    rng = np.random.default_rng(225058)
+    a = [round(float(v), 5) for v in rng.uniform(5.0, 170.0, 16)]
+    ang_offsets = [-45.0, -90.0, -135.0, -180.0, 90.0, 270.0, 45.0, 90.0, -90.0, 180.0, -45.0, 90.0, -135.0, 270.0, 90.0, -90.0]
+    b_ang = [round(v + o, 5) for v, o in zip(a, ang_offsets)]
+    assert by_rule(_dt_book(tmp_path, "ang.xlsx", [a, b_ang], ["theta1", "theta2"]), FT) == []
+    int_offsets = [-2.0, -3.0, -2.0, -4.0, -2.0, -3.0, -2.0, -4.0, 1.0, 2.0, -2.0, -3.0, 1.0, -4.0, -2.0, -3.0]
+    b_int = [round(v + o, 5) for v, o in zip(a, int_offsets)]
+    assert len(by_rule(_dt_book(tmp_path, "int.xlsx", [a, b_int], ["G184A", "G215A"]), FT)) >= 1
