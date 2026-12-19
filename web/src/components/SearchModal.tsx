@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ArrowRight, ArrowUpRight, Search, X } from 'lucide-react'
-import { fetchRpc, prefetchRoute, useRpc, type Item } from '../api'
+import { fetchRpc, isAbortError, prefetchRoute, useRpc, type Item } from '../api'
 import { label, number, title } from '../common'
 
 type FacetSuggestion = {
@@ -43,7 +43,7 @@ export function SearchModal({ open, onClose }: { open: boolean; onClose: () => v
 
   useEffect(() => {
     if (!open) return
-    if (!trimmed) {
+    if (trimmed.length < 2) {
       setResults([])
       setTotal(0)
       setError(null)
@@ -51,18 +51,23 @@ export function SearchModal({ open, onClose }: { open: boolean; onClose: () => v
       return
     }
     let cancelled = false
+    const controller = new AbortController()
     setSearching(true)
     setError(null)
     const timer = window.setTimeout(() => {
-      fetchRpc('findings.list', {
-        page: 1,
-        page_size: 6,
-        q: trimmed,
-        sort: 'relevance',
-        exclude_legacy_cell_lines: true,
-        only_with_visuals: false,
-        only_outcome_changing: false,
-      })
+      fetchRpc(
+        'findings.list',
+        {
+          page: 1,
+          page_size: 6,
+          q: trimmed,
+          sort: 'relevance',
+          exclude_legacy_cell_lines: true,
+          only_with_visuals: false,
+          only_outcome_changing: false,
+        },
+        { signal: controller.signal },
+      )
         .then((res) => {
           if (cancelled) return
           setResults(res.items)
@@ -71,14 +76,15 @@ export function SearchModal({ open, onClose }: { open: boolean; onClose: () => v
           setSearching(false)
         })
         .catch((e: unknown) => {
-          if (cancelled) return
+          if (cancelled || isAbortError(e)) return
           setError(e instanceof Error ? e.message : 'Search failed.')
           setSearching(false)
         })
-    }, 200)
+    }, 250)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
+      controller.abort()
     }
   }, [open, trimmed])
 
@@ -231,7 +237,11 @@ export function SearchModal({ open, onClose }: { open: boolean; onClose: () => v
               </div>
             )}
 
-            {trimmed && (
+            {trimmed.length === 1 && (
+              <p className="search-modal-status">Type at least 2 characters to search…</p>
+            )}
+
+            {trimmed.length >= 2 && (
               <>
                 {searching && results.length === 0 && (
                   <p className="search-modal-status">Searching…</p>

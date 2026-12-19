@@ -120,6 +120,7 @@ function Feed({ overview }: { overview?: Overview }) {
   useEffect(() => {
     const trimmed = searchInput.trim()
     if (trimmed === qParam) return
+    if (trimmed.length === 1 && !qParam) return
     const timer = window.setTimeout(() => {
       const next = new URLSearchParams(params)
       next.delete('page')
@@ -130,7 +131,7 @@ function Feed({ overview }: { overview?: Overview }) {
         if (next.get('sort') === 'relevance') next.delete('sort')
       }
       setParams(next, { replace: true })
-    }, 320)
+    }, 350)
     return () => window.clearTimeout(timer)
   }, [searchInput, qParam, params, setParams])
 

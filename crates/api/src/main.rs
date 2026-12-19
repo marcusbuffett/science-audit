@@ -44,6 +44,7 @@ pub struct AppState {
     pub trusted_proxy_hops: usize,
     pub origin_secret: Option<Arc<String>>,
     pub og_render_sem: Arc<Semaphore>,
+    pub search_query_sem: Arc<Semaphore>,
 }
 
 async fn canonical_host_redirect(
@@ -378,8 +379,8 @@ fn build_state(pool: PgPool, dir: &PathBuf) -> AppState {
         .unwrap_or(true);
     let general_burst: f64 = env_parse("RATE_LIMIT_GENERAL_BURST", 150.0);
     let general_rps: f64 = env_parse("RATE_LIMIT_GENERAL_RPS", 40.0);
-    let expensive_burst: f64 = env_parse("RATE_LIMIT_EXPENSIVE_BURST", 20.0);
-    let expensive_rps: f64 = env_parse("RATE_LIMIT_EXPENSIVE_RPS", 4.0);
+    let expensive_burst: f64 = env_parse("RATE_LIMIT_EXPENSIVE_BURST", 12.0);
+    let expensive_rps: f64 = env_parse("RATE_LIMIT_EXPENSIVE_RPS", 2.0);
     let trusted_proxy_hops: usize = env_parse("TRUSTED_PROXY_HOPS", 1);
     let origin_secret = env::var("ORIGIN_SHARED_SECRET")
         .ok()
@@ -387,6 +388,7 @@ fn build_state(pool: PgPool, dir: &PathBuf) -> AppState {
         .filter(|s| !s.is_empty())
         .map(Arc::new);
     let max_og_renders: usize = env_parse("MAX_CONCURRENT_OG_RENDERS", 4);
+    let max_search_queries: usize = env_parse("MAX_CONCURRENT_SEARCH_QUERIES", 4);
 
     AppState {
         pool,
@@ -408,6 +410,7 @@ fn build_state(pool: PgPool, dir: &PathBuf) -> AppState {
         trusted_proxy_hops,
         origin_secret,
         og_render_sem: Arc::new(Semaphore::new(max_og_renders.max(1))),
+        search_query_sem: Arc::new(Semaphore::new(max_search_queries.max(1))),
     }
 }
 
