@@ -143,6 +143,8 @@ enum Features {
     Xml {
         claims: Vec<reagent::Claim>,
         findings: Vec<Finding>,
+        #[serde(default)]
+        reagent_findings: Vec<Finding>,
     },
     Pdf(pdf::Features),
     Figure(Vec<image::Panel>),
@@ -170,7 +172,18 @@ fn extract(kind: Kind, bytes: &[u8], modules: &[Module]) -> Result<Features> {
             } else {
                 vec![]
             };
-            Features::Xml { claims, findings }
+            let reagent_findings = if enabled(modules, Module::Reagent) {
+                let mut v = reagent::control_duplicate_findings(&article);
+                v.extend(reagent::non_complementary_duplex_findings(&article));
+                v
+            } else {
+                vec![]
+            };
+            Features::Xml {
+                claims,
+                findings,
+                reagent_findings,
+            }
         }
         Kind::Pdf => Features::Pdf(pdf::extract(bytes)?),
         Kind::Figure => Features::Figure(image::extract(bytes)?),
@@ -343,6 +356,7 @@ fn scan(
                 Features::Xml {
                     claims: items,
                     findings,
+                    reagent_findings,
                 } => {
                     if enabled(modules, Module::Stats) {
                         for f in findings {
@@ -350,6 +364,9 @@ fn scan(
                         }
                     }
                     if enabled(modules, Module::Reagent) {
+                        for f in reagent_findings {
+                            emit(&mut out, a, "reagent", f)?
+                        }
                         for (_, f) in reagent::self_pair_findings(&items) {
                             emit(&mut out, a, "reagent", f)?
                         }

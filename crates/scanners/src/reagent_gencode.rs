@@ -604,6 +604,249 @@ pub fn audit(claims: &[Claim], input: impl Read) -> Result<Vec<(usize, Finding)>
     }
     Ok(result)
 }
+// ---------------------------------------------------------------------------
+// Track 4Q: article-level oligo table rules (no GENCODE needed).
+// ---------------------------------------------------------------------------
+static CTRL_EXTRA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:(?:si|sh)(?:rna)?[- ]?(?:scr|ctrl|control|nt|nc)|control\s+(?:si|sh)rna|(?:si|sh)rna\s+control|ctrl\s+(?:si|sh)rna|negative\s+control|non[- ]?targeting|scrambled?)\b").unwrap()
+});
+static EXP_CONTROLISH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)control|ctrl|mock|empty|vector|vehicle|scrambl|non-?targeting|negative|luciferase|gfp|lacz|shnt|sinc|shnc|\bnc\b").unwrap()
+});
+static UNIVERSAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bM13|\bT7\b|\bSP6\b|\bU6\b|\bCMV\b|pLKO|pGL3|adapter|adaptor|barcode|universal").unwrap()
+});
+static GENE_STOP: [&str; 14] = [
+    "RNA", "SIRNA", "SHRNA", "NC", "NT", "ID", "SEQ", "DNA", "PCR", "QPCR", "SENSE", "ANTISENSE", "KEY", "TARGET",
+];
+static SIRNA_CTX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)si[- ]?rna|\bsi[- ]?[A-Za-z0-9]|\brnai\b|duplex").unwrap());
+static NOT_SIRNA_CTX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)primer|q?rt-?pcr|qpcr|\bchip\b|sg[- ]?rna|\bguide|crispr|sh[- ]?rna\b|hairpin|probe").unwrap()
+});
+static SIDE_BY_SIDE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)#\s*1\b.*#\s*2\b|\b(?:si|sh)?[- ]?(?:rna)?[- ]?#?1\b.*\b(?:si|sh)?[- ]?(?:rna)?[- ]?#?2\b|\bsi-?1\b.*\bsi-?2\b").unwrap()
+});
+static FWD_HDR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)forward|\\bfwd\\b").unwrap());
+static REV_HDR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)reverse|\\brev\\b").unwrap());
+static SENSE_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bsense\b").unwrap());
+static ANTISENSE_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\banti-?sense\b").unwrap());
+
+struct OligoRow {
+    label: String,
+    raw: String,
+    seqs: Vec<String>,
+    table: Option<usize>,
+    header: String,
+}
+
+fn clean_row(s: &str) -> String {
+    let s = s.replace(['*', '\u{a0}'], " ");
+    // "dTdT" -> "TT" only where it directly trails a sequence letter run.
+    static TAIL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)([ACGTU]{16,})\s*d[Tt]\s*d[Tt]").unwrap());
+    TAIL.replace_all(&s, "${1}TT").into_owned()
+}
+
+fn oligo_rows(article: &Article) -> Vec<OligoRow> {
+    let mut out = vec![];
+    let mut push = |text: &str, table: Option<usize>, header: &str, prose: bool| {
+        let text = clean_row(text);
+        let found: Vec<_> = WORD.find_iter(&text).collect();
+        let Some(first) = found.first() else { return };
+        let mut label = text[..first.start()].to_owned();
+        if prose {
+            label = label.rsplit_once(". ").map(|(_, t)| t.to_owned()).unwrap_or(label);
+        }
+        if label.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+            label = text[found.last().unwrap().end()..].to_owned();
+        }
+        out.push(OligoRow {
+            label: label.trim().to_owned(),
+            seqs: found.iter().map(|m| m.as_str().to_ascii_uppercase().replace('U', "T")).collect(),
+            raw: text,
+            table,
+            header: header.to_owned(),
+        });
+    };
+    for (ti, table) in article.tables.iter().enumerate() {
+        let header = table.first().map(|r| r.join(" ")).unwrap_or_default();
+        for row in table {
+            push(&row.join(" "), Some(ti), &header, false);
+        }
+    }
+    for seg in article.paragraphs.iter().flat_map(|p| p.split(';')) {
+        push(seg, None, "", true);
+    }
+    out
+}
+
+/// Candidate cores of a printed oligo: as printed, and with a trailing 2-nt
+/// `TT` overhang removed. Each must lie in `range`.
+fn cores(seq: &str, range: std::ops::RangeInclusive<usize>) -> Vec<String> {
+    let mut v = vec![];
+    if range.contains(&seq.len()) {
+        v.push(seq.to_owned());
+    }
+    if let Some(t) = seq.strip_suffix("TT")
+        && range.contains(&t.len())
+    {
+        v.push(t.to_owned());
+    }
+    v
+}
+fn complex_enough(s: &str) -> bool {
+    let n = |b: u8| s.bytes().filter(|&x| x == b).count();
+    let max = [b'A', b'C', b'G', b'T'].into_iter().map(n).max().unwrap_or(0);
+    s.bytes().collect::<BTreeSet<_>>().len() >= 3 && max * 10 <= s.len() * 6 && s != rc(s)
+}
+fn table_ctx(r: &OligoRow) -> String {
+    match r.table {
+        Some(t) => format!("table {} | header: {}", t + 1, r.header.chars().take(160).collect::<String>()),
+        None => "paragraph".into(),
+    }
+}
+fn is_control_label(label: &str) -> bool {
+    CONTROL.is_match(label) || CTRL_EXTRA.is_match(label)
+}
+fn experimental_gene(label: &str) -> Option<String> {
+    if is_control_label(label) || EXP_CONTROLISH.is_match(label) || !TAG.is_match(label) {
+        return None;
+    }
+    SYMBOL
+        .find_iter(label)
+        .map(|m| canonical_symbol(m.as_str()))
+        .filter(|g| !GENE_STOP.contains(&g.as_str()) && g.len() >= 2)
+        .last()
+}
+
+/// `batch_v3/reagent_control_duplicate`: a negative-control oligo whose core
+/// equals (or reverse-complements) a gene-targeting oligo elsewhere in the paper.
+pub fn control_duplicate_findings(article: &Article) -> Vec<Finding> {
+    let rows = oligo_rows(article);
+    let mut out = vec![];
+    let mut seen = HashSet::new();
+    for c in rows.iter().filter(|r| is_control_label(&r.label) && !UNIVERSAL.is_match(&r.raw)) {
+        for e in rows.iter().filter(|r| !UNIVERSAL.is_match(&r.raw)) {
+            let Some(gene) = experimental_gene(&e.label) else { continue };
+            for (cs, es) in c.seqs.iter().flat_map(|a| e.seqs.iter().map(move |b| (a, b))) {
+                for (ca, eb) in cores(cs, 18..=28).into_iter().flat_map(|a| cores(es, 18..=28).into_iter().map(move |b| (a.clone(), b))) {
+                    if !complex_enough(&ca) || !complex_enough(&eb) {
+                        continue;
+                    }
+                    let kind = if ca == eb {
+                        "identical"
+                    } else if ca == rc(&eb) {
+                        "reverse_complement"
+                    } else {
+                        continue;
+                    };
+                    if seen.insert((ca.clone().min(rc(&ca)), gene.clone())) {
+                        out.push(Finding::new(
+                            "reagent_control_duplicate",
+                            Tier::High,
+                            json!({
+                                "control_label": c.label, "experimental_label": e.label,
+                                "gene": gene, "core": ca, "experimental_core": eb,
+                                "match_type": kind,
+                                "control_row": c.raw, "experimental_row": e.raw,
+                                "control_context": table_ctx(c), "experimental_context": table_ctx(e),
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn comp(s: &str) -> String {
+    s.bytes().map(|b| match b { b'A' => 'T', b'T' => 'A', b'G' => 'C', _ => 'G' }).collect()
+}
+/// Fewest mismatches between `a` and `t` over ungapped alignments shifted by 0..=2 nt.
+fn min_mismatch(a: &str, t: &str) -> usize {
+    let (a, t) = (a.as_bytes(), t.as_bytes());
+    let mut best = usize::MAX;
+    for s in 0..=2usize {
+        for (x, y) in [(a, t), (t, a)] {
+            let x = x.get(s..).unwrap_or_default();
+            let n = x.len().min(y.len());
+            if n >= 16 {
+                best = best.min(x.iter().zip(y).filter(|(p, q)| p != q).count());
+            }
+        }
+    }
+    best
+}
+fn hamming(a: &str, b: &str) -> usize {
+    let n = a.len().min(b.len());
+    a.bytes().zip(b.bytes()).filter(|(x, y)| x != y).count() + (a.len().max(b.len()) - n)
+}
+
+/// `batch_v3/non_complementary_sirna_duplex`: sense/antisense strands of one
+/// siRNA row that cannot anneal under any 0..=2 nt shift or 3'->5' notation.
+pub fn non_complementary_duplex_findings(article: &Article) -> Vec<Finding> {
+    let mut out = vec![];
+    for r in oligo_rows(article) {
+        if r.seqs.len() != 2 {
+            continue;
+        }
+        let ctx = format!("{} {}", r.header, r.raw);
+        let marked = SENSE_MARK.is_match(&r.raw) && ANTISENSE_MARK.is_match(&r.raw);
+        let table_pair = r.table.is_some()
+            && ((SENSE_MARK.is_match(&ctx) && ANTISENSE_MARK.is_match(&ctx))
+                || (FWD_HDR.is_match(&r.header) && REV_HDR.is_match(&r.header)));
+        if !SIRNA_CTX.is_match(&ctx)
+            || !(marked || table_pair)
+            || NOT_SIRNA_CTX.is_match(&ctx)
+            || UNIVERSAL.is_match(&ctx)
+            || SIDE_BY_SIDE.is_match(&ctx)
+        {
+            continue;
+        }
+        let (mut best, mut best_cores) = (usize::MAX, None);
+        let mut skip = false;
+        let ca = cores(&r.seqs[0], 18..=23);
+        let cb = cores(&r.seqs[1], 18..=23);
+        if ca.is_empty() || cb.is_empty() || [&r.seqs[0], &r.seqs[1]].iter().any(|s| s.len() > 25) {
+            continue;
+        }
+        let mut mm = [usize::MAX; 3];
+        for a in &ca {
+            for b in &cb {
+                if hamming(a, b) < 4 || !complex_enough(a) || !complex_enough(b) {
+                    skip = true;
+                }
+                let rb: String = b.chars().rev().collect();
+                let v = [min_mismatch(a, &rc(b)), min_mismatch(a, &rb), min_mismatch(a, &comp(b))];
+                for i in 0..3 {
+                    mm[i] = mm[i].min(v[i]);
+                }
+                let m = *v.iter().min().unwrap();
+                if m < best {
+                    best = m;
+                    best_cores = Some((a.clone(), b.clone()));
+                }
+            }
+        }
+        if skip || best < 6 {
+            continue;
+        }
+        let (a, b) = best_cores.unwrap();
+        out.push(Finding::new(
+            "non_complementary_sirna_duplex",
+            Tier::High,
+            json!({
+                "label": r.label, "sequence_a": r.seqs[0], "sequence_b": r.seqs[1],
+                "core_a": a, "core_b": b,
+                "revcomp_mm": mm[0], "rev_mm": mm[1], "comp_mm": mm[2],
+                "row": r.raw, "context": table_ctx(&r),
+            }),
+        ));
+    }
+    out
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,6 +1032,103 @@ mod tests {
         assert_eq!(audit(&cl, tnf.as_bytes()).unwrap().len(), 1);
         let xml = format!("<article><p>chromatin immunoprecipitation done.</p><table><tr><td>RAD21 {A} {B}</td></tr></table></article>");
         assert!(extract(&crate::stats_closure::parse(xml.as_bytes()).unwrap())[0].article_mentions_chip);
+    }
+
+
+    fn art(tables: &[&[&[&str]]], paras: &[&str]) -> Article {
+        Article {
+            tables: tables
+                .iter()
+                .map(|t| t.iter().map(|r| r.iter().map(|c| c.to_string()).collect()).collect())
+                .collect(),
+            paragraphs: paras.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+    /// Mutate `s` at the given positions to a different base.
+    fn mutate(s: &str, pos: &[usize]) -> String {
+        s.bytes()
+            .enumerate()
+            .map(|(i, b)| if pos.contains(&i) { match b { b'A' => 'C', b'C' => 'T', b'G' => 'A', _ => 'G' } } else { b as char })
+            .collect()
+    }
+    const SI: &str = "GCAGAAGTGCTACATCAAA";
+
+    #[test]
+    fn reagent_control_duplicate_rule() {
+        let n = |a: &Article| control_duplicate_findings(a);
+        // #9916: PBRM1 si-2 printed verbatim as the negative control.
+        let a = art(&[&[&["PBRM1 si-2", SI], &["Negative Control", SI]]], &[]);
+        let f = n(&a);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].evidence["match_type"], "identical");
+        assert_eq!(f[0].evidence["core"], SI);
+        assert_eq!(f[0].evidence["gene"], "PBRM1");
+        assert_eq!(f[0].evidence["control_label"], "Negative Control");
+        // U, dTdT overhang and reverse complement normalize.
+        let u = format!("{}UU", SI.replace('T', "U"));
+        let a = art(&[&[&["si-AKT1", &rc(SI)], &["siNC", &u]]], &[]);
+        let f = n(&a);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].evidence["match_type"], "reverse_complement");
+        let dt = format!("5'-{SI}dTdT-3'");
+        assert_eq!(n(&art(&[&[&["sh-MYC", SI], &["shNC", &dt]]], &[])).len(), 1);
+        for ctl in ["siCtrl", "siScr", "shNT", "control shRNA", "non-targeting", "NC-siRNA", "scrambled"] {
+            assert_eq!(n(&art(&[&[&["si-AKT1", SI], &[ctl, SI]]], &[])).len(), 1, "{ctl}");
+        }
+        // Guards: control-ish experimental row, NC-1 vs NC-2, GFP, universal primers, other seq, short, low complexity.
+        assert!(n(&art(&[&[&["Ctrl-GFP", SI], &["Negative Control", SI]]], &[])).is_empty());
+        assert!(n(&art(&[&[&["NC-1", SI], &["NC-2", SI]]], &[])).is_empty());
+        assert!(n(&art(&[&[&["si-GFP", SI], &["siNC", SI]]], &[])).is_empty());
+        assert!(n(&art(&[&[&["PBRM1 si-2 M13 universal", SI], &["Negative Control", SI]]], &[])).is_empty());
+        assert!(n(&art(&[&[&["PBRM1 si-2", SI], &["Negative Control", B]]], &[])).is_empty());
+        assert!(n(&art(&[&[&["PBRM1 si-2", "GCAGAAGTGCTACATC"], &["Negative Control", "GCAGAAGTGCTACATC"]]], &[])).is_empty());
+        let low = "ACACACACACACACACACA";
+        assert!(n(&art(&[&[&["PBRM1 si-2", low], &["Negative Control", low]]], &[])).is_empty());
+        // Two genes sharing no control: no hit.
+        assert!(n(&art(&[&[&["PBRM1 si-2", SI], &["ARID1A si-1", B]]], &[])).is_empty());
+    }
+
+    #[test]
+    fn non_complementary_duplex_rule() {
+        let d = |a: &Article| non_complementary_duplex_findings(a);
+        let hdr: &[&str] = &["siRNA", "Sense (5'-3')", "Antisense (5'-3')"];
+        // #9915: NC-siRNA with two METTL3-derived strands, 11/19 mismatches vs. reverse complement.
+        let bad = mutate(&rc(SI), &[0, 2, 3, 5, 7, 9, 11, 12, 14, 16, 18]);
+        let f = d(&art(&[&[hdr, &["NC-siRNA", SI, &bad]]], &[]));
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].evidence["core_a"], SI);
+        assert!(f[0].evidence["revcomp_mm"].as_u64().unwrap() >= 6);
+        // Explicit sense:/antisense: markers in prose.
+        let p = format!("siRNA NC sense: {SI} antisense: {bad}");
+        assert_eq!(d(&art(&[], &[&p])).len(), 1);
+        // Proper duplexes: plain, with 2-nt overhangs, mismatch-engineered, shifted.
+        let good = rc(SI);
+        assert!(d(&art(&[&[hdr, &["si-X", SI, &good]]], &[])).is_empty());
+        let (o1, o2) = (format!("{SI}TT"), format!("{good}TT"));
+        assert!(d(&art(&[&[hdr, &["si-X", &o1, &o2]]], &[])).is_empty());
+        let (u1, u2) = (format!("{SI}dTdT"), format!("{good}dTdT"));
+        assert!(d(&art(&[&[hdr, &["si-X", &u1, &u2]]], &[])).is_empty());
+        let wobble = mutate(&good, &[3, 9]);
+        assert!(d(&art(&[&[hdr, &["si-X", SI, &wobble]]], &[])).is_empty());
+        let shifted = format!("AG{}", &good[..17]);
+        assert!(d(&art(&[&[hdr, &["si-X", SI, &shifted]]], &[])).is_empty());
+        // 3'->5' notation of the antisense strand is a convention, not a defect.
+        let rev: String = good.chars().rev().collect();
+        assert!(d(&art(&[&[hdr, &["si-X", SI, &rev]]], &[])).is_empty());
+        assert!(d(&art(&[&[hdr, &["si-X", SI, &comp(&rev)]]], &[])).is_empty());
+        // Identical strand printed twice is left to identical_fwd_rev_primer.
+        assert!(d(&art(&[&[hdr, &["si-X", SI, SI]]], &[])).is_empty());
+        // PCR primer pairs, side-by-side distinct siRNAs, shRNA hairpins, no siRNA context.
+        let ph: &[&str] = &["Gene", "Forward primer", "Reverse primer"];
+        assert!(d(&art(&[&[ph, &["GAPDH", SI, B]]], &[])).is_empty());
+        let sh: &[&str] = &["siRNA", "siRNA-1", "siRNA-2"];
+        assert!(d(&art(&[&[sh, &["METTL3", SI, B]]], &[])).is_empty());
+        let nh: &[&str] = &["siRNA", "#1", "#2"];
+        assert!(d(&art(&[&[nh, &["METTL3", SI, B]]], &[])).is_empty());
+        let fr: &[&str] = &["Name", "Forward", "Reverse"];
+        assert!(d(&art(&[&[fr, &["Gene", SI, B]]], &[])).is_empty());
+        let long = format!("{SI}CTCGAGAAAAAGCTT");
+        assert!(d(&art(&[&[hdr, &["sh-X", &long, B]]], &[])).is_empty());
     }
 
     #[test]
