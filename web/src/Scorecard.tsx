@@ -244,7 +244,7 @@ function ScorecardView({ data }: { data: ScorecardData }) {
                         </span>
                         <span className="sc-chart-meta">
                           {number(row.audited_papers)} audited · {formatPct(row.open_share_pct)}{' '}
-                          open · {number(m.decided_hits)} leads across {row.rules_audited} rules
+                          open · {number(m.decided_hits)} leads
                           {m.low_sample && ' (small sample)'}
                           {row.any_notice_papers > 0 && (
                             <>
