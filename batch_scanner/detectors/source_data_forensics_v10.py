@@ -2983,6 +2983,32 @@ def _on_arithmetic_progression(v, share=0.6, tol=1e-6):
     return bool(med > 0 and np.mean(np.abs(d - med) <= tol * max(1.0, med)) >= share)
 
 
+_SQRT2_HALF = math.sqrt(2.0) / 2.0
+
+
+def _is_sqrt2_half_lattice(x: np.ndarray, share: float = 0.80, tol: float = 1e-4) -> bool:
+    """Detect ImageJ Gel Analyzer / polygon-perimeter m*sqrt(2)/2 (mod 1) lattices (#247205)."""
+    vals = [float(v) for v in x if math.isfinite(float(v))]
+    if len(vals) < 4:
+        return False
+    hits = 0
+    non_zero_m = 0
+    for v in vals:
+        best_res = 1.0
+        best_m = 0
+        for m in range(-12, 13):
+            shifted = v - m * _SQRT2_HALF
+            res = abs(shifted - round(shifted))
+            if res < best_res:
+                best_res = res
+                best_m = m
+        if best_res <= tol:
+            hits += 1
+            if best_m != 0:
+                non_zero_m += 1
+    return (hits / len(vals)) >= share and non_zero_m >= 2
+
+
 def within_column_shifted_tails(sheet, emit):
     """A 4-50 row column of high-precision decimals holding >= 2 disjoint pairs that differ by
     exact multiples of 0.1 and share >= 4 trailing digits, with >= 2 distinct tails (#9814 Fig 5f)."""
@@ -3006,7 +3032,7 @@ def within_column_shifted_tails(sheet, emit):
             dp = np.array([_tail_digits(v)[1] for v in x])
             if np.mean(dp >= _WCS_MIN_DP) < 0.8:
                 continue
-            if date_serials(x) or is_low_denom_grid(x) or _on_quantized_grid(x):
+            if date_serials(x) or is_low_denom_grid(x) or _on_quantized_grid(x) or _is_sqrt2_half_lattice(x):
                 continue
             # WM-587: a constant blank/background subtraction leaves one shared .xxx667-style suffix.
             nz = [v for v in x if v != 0]

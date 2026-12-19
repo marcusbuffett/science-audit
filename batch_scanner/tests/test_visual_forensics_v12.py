@@ -798,7 +798,8 @@ def test_worker_skips_v12_for_correction_xml_and_reprint_figures(tmp_path, monke
     monkeypatch.setattr(worker, "rust", lambda *a, **kw: [])
     for attr in ("blot_splice_forensics", "visual_sift_forensics", "facs_colony_forensics"):
         monkeypatch.setattr(worker, attr, type("_M", (), {"scan": staticmethod(lambda imgs: [])})())
-    monkeypatch.setattr(v12, "scan_figure_v12", lambda p, **kw: calls.append(p.name) or [])
+    monkeypatch.setattr(v12, "scan_paper_v12", lambda imgs, **kw: calls.extend(imgs.keys()) or [])
+    monkeypatch.setattr(worker.visual_forensics_v13, "scan_paper_v13", lambda imgs, **kw: [])
     img = (np.random.default_rng(1).random((300, 300, 3)) * 255).astype("uint8")
     cv2.imwrite(str(tmp_path / "f1.jpg"), img)
     cv2.imwrite(str(tmp_path / "x_Figa_HTML.jpg"), img)

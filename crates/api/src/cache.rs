@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 struct Entry {
     bytes: Bytes,
@@ -27,27 +27,27 @@ struct BucketInner {
 
 pub struct CacheBucket {
     inner: RwLock<BucketInner>,
-    inflight: Mutex<HashMap<String, Arc<Notify>>>,
+    inflight: Mutex<HashMap<String, Arc<watch::Sender<bool>>>>,
     max_entries: usize,
     max_bytes: usize,
 }
 
 struct InFlightGuard<'a> {
-    map: &'a Mutex<HashMap<String, Arc<Notify>>>,
+    map: &'a Mutex<HashMap<String, Arc<watch::Sender<bool>>>>,
     key: String,
-    notify: Arc<Notify>,
+    tx: Arc<watch::Sender<bool>>,
 }
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.map.lock() {
             if let Some(existing) = guard.get(&self.key) {
-                if Arc::ptr_eq(existing, &self.notify) {
+                if Arc::ptr_eq(existing, &self.tx) {
                     guard.remove(&self.key);
                 }
             }
         }
-        self.notify.notify_waiters();
+        let _ = self.tx.send(true);
     }
 }
 
@@ -167,8 +167,8 @@ impl CacheBucket {
         let mut loader_opt = Some(loader);
         loop {
             enum Role {
-                Leader(Arc<Notify>),
-                Waiter(Arc<Notify>),
+                Leader(Arc<watch::Sender<bool>>),
+                Waiter(watch::Receiver<bool>),
             }
 
             let role = {
@@ -177,17 +177,21 @@ impl CacheBucket {
                     return Ok(hit);
                 }
                 if let Some(existing) = map.get(key) {
-                    Role::Waiter(existing.clone())
+                    // Subscribe while holding the lock so we can never miss completion.
+                    Role::Waiter(existing.subscribe())
                 } else {
-                    let n = Arc::new(Notify::new());
-                    map.insert(key.to_owned(), n.clone());
-                    Role::Leader(n)
+                    let (tx, _rx) = watch::channel(false);
+                    let tx = Arc::new(tx);
+                    map.insert(key.to_owned(), Arc::clone(&tx));
+                    Role::Leader(tx)
                 }
             };
 
             match role {
-                Role::Waiter(notify) => {
-                    notify.notified().await;
+                Role::Waiter(mut rx) => {
+                    if !*rx.borrow() {
+                        let _ = rx.changed().await;
+                    }
                     if let Some(hit) = self.get(key) {
                         return Ok(hit);
                     }
@@ -196,11 +200,11 @@ impl CacheBucket {
                         unreachable!();
                     }
                 }
-                Role::Leader(notify) => {
+                Role::Leader(tx) => {
                     let _guard = InFlightGuard {
                         map: &self.inflight,
                         key: key.to_owned(),
-                        notify,
+                        tx,
                     };
                     let f = loader_opt.take().expect("loader invoked once");
                     let bytes = f().await?;
@@ -217,12 +221,13 @@ impl CacheBucket {
         if map.contains_key(key) {
             return None;
         }
-        let notify = Arc::new(Notify::new());
-        map.insert(key.to_owned(), notify.clone());
+        let (tx, _rx) = watch::channel(false);
+        let tx = Arc::new(tx);
+        map.insert(key.to_owned(), Arc::clone(&tx));
         Some(OwnedRefreshGuard {
             bucket: Arc::clone(self),
             key: key.to_owned(),
-            notify,
+            tx,
         })
     }
 
@@ -235,19 +240,19 @@ impl CacheBucket {
 pub struct OwnedRefreshGuard {
     bucket: Arc<CacheBucket>,
     key: String,
-    notify: Arc<Notify>,
+    tx: Arc<watch::Sender<bool>>,
 }
 
 impl Drop for OwnedRefreshGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.bucket.inflight.lock() {
             if let Some(existing) = guard.get(&self.key) {
-                if Arc::ptr_eq(existing, &self.notify) {
+                if Arc::ptr_eq(existing, &self.tx) {
                     guard.remove(&self.key);
                 }
             }
         }
-        self.notify.notify_waiters();
+        let _ = self.tx.send(true);
     }
 }
 
@@ -385,6 +390,39 @@ mod tests {
             assert_eq!(h.await.unwrap(), Bytes::from_static(b"payload"));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn singleflight_never_loses_wakeup_on_fast_leader_completion() {
+        let bucket = Arc::new(CacheBucket::new(64, 1024 * 1024));
+        for round in 0..100 {
+            let key = format!("fast:{round}");
+            let mut handles = Vec::new();
+            for _ in 0..16 {
+                let b = Arc::clone(&bucket);
+                let k = key.clone();
+                handles.push(tokio::spawn(async move {
+                    b.get_or_try_load(
+                        &k,
+                        Duration::from_secs(60),
+                        Duration::from_secs(120),
+                        || async move {
+                            tokio::task::yield_now().await;
+                            Ok::<Bytes, ()>(Bytes::from_static(b"ok"))
+                        },
+                    )
+                    .await
+                    .unwrap()
+                }));
+            }
+            for h in handles {
+                let res = tokio::time::timeout(Duration::from_secs(2), h)
+                    .await
+                    .expect("waiter must never hang on lost wakeup")
+                    .unwrap();
+                assert_eq!(res, Bytes::from_static(b"ok"));
+            }
+        }
     }
 
     #[test]

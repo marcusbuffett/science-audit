@@ -11,10 +11,22 @@ from tools.scanners import (
 
 def views(image):
     yield "lightness", image
-    if image.mean() < 95 and np.ptp(image, axis=2).mean() > 5:
+    chroma = float(np.ptp(image, axis=2).mean())
+    if image.mean() < 110 and chroma > 3.5:
+        clahe = None
         for name, plane in zip("BGR", cv.split(image)):
-            if plane.std() > 12 and plane.mean() < np.max(image, axis=2).mean() * 0.97:
-                yield name, cv.cvtColor(plane, cv.COLOR_GRAY2BGR)
+            std = float(plane.std())
+            if std > 6.0:
+                if std < 18.0:
+                    if clahe is None:
+                        clahe = cv.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+                    out = clahe.apply(plane)
+                else:
+                    out = plane
+                yield name, cv.cvtColor(out, cv.COLOR_GRAY2BGR)
+    if chroma <= 18.0:
+        inv = 255 - sift.plane(image)
+        yield "inverted", cv.cvtColor(inv, cv.COLOR_GRAY2BGR)
 
 
 def overlay_mask(image):
@@ -130,8 +142,18 @@ def channel_merge(a, b, left, right, hit):
 
     ca, planes_a = projections(left)
     cb, planes_b = projections(right)
-    if ca == cb:
-        return False  # A repeated view in the same stain is still a lead.
+    sa, sb = set(ca), set(cb)
+    is_gray_vs_merge = (
+        (ca == ("gray",) and len(sb) >= 2)
+        or (cb == ("gray",) and len(sa) >= 2)
+    )
+    is_proper_subset = (
+        "gray" not in sa
+        and "gray" not in sb
+        and (sa < sb or sb < sa)
+    )
+    if not (is_proper_subset or is_gray_vs_merge):
+        return False  # Never suppress same-channel copies or disjoint single-channel recoloring.
     for p in planes_a:
         for q in planes_b:
             if min(p.std(), q.std()) < 10:
@@ -223,6 +245,8 @@ def scan(images):
             continue
         for ca, ua, fa in left:
             for cb, ub, fb in right:
+                if ca == "inverted" and cb == "inverted":
+                    continue
                 hit = compare(fa, fb, ua, ub, va, vb)
                 if hit:
                     if channel_merge(a, b, left[0][1], right[0][1], hit):

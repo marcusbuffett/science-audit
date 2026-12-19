@@ -5,6 +5,11 @@ Enables pixel-locked SVG Fade Overlay in ImageComparator.tsx without ever alteri
 the stored primary-source PNG crops. When a pair cannot be geometrically aligned
 with high confidence (or already fails identity ZNCC), marks overlay_aligned=false
 so readers never see an unaligned blur.
+
+When panel B also differs in tone from panel A inside the aligned overlap (brightness/contrast,
+tint, channel swap or inverted polarity), ``align.color_match`` carries the 4×5 feColorMatrix that
+the explainer applies to B (see ``image_compare_color.py``). Nothing is written without ``--apply``;
+``--dry-run`` (the default) only reports.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.audit_db import connect
+from scripts.image_compare_color import estimate_color_match
 
 
 CACHE_DIR = Path("/tmp/image_align_cache")
@@ -257,6 +263,17 @@ def estimate_alignment(img_a: np.ndarray, img_b: np.ndarray) -> dict[str, Any]:
     }
 
 
+def attach_color_match(res: dict[str, Any], img_a: np.ndarray, img_b: np.ndarray) -> None:
+    """Add ``align.color_match`` to an ok alignment result when panel B's tone genuinely differs."""
+    if not res.get("ok"):
+        return
+    m = res["align"]["matrix"]
+    M = np.array([[m[0], m[2], m[4]], [m[1], m[3], m[5]]], dtype=np.float64)
+    color = estimate_color_match(img_a, img_b, M)
+    if color:
+        res["align"]["color_match"] = color
+
+
 def process_row(row: dict[str, Any], save_preview_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
     fid = row["id"]
     ic = row["ic"]
@@ -270,6 +287,7 @@ def process_row(row: dict[str, Any], save_preview_dir: Path | None = None) -> tu
         if img_a is None or img_b is None:
             return fid, {"ok": False, "skip": "decode_failed"}
         res = estimate_alignment(img_a, img_b)
+        attach_color_match(res, img_a, img_b)
         if save_preview_dir and res.get("ok"):
             save_preview_dir.mkdir(parents=True, exist_ok=True)
             m = res["align"]["matrix"]
@@ -286,7 +304,10 @@ def process_row(row: dict[str, Any], save_preview_dir: Path | None = None) -> tu
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--ids", type=int, nargs="*", help="Optional specific finding IDs")
-    parser.add_argument("--apply", action="store_true", help="Write results to Postgres")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="Write results to Postgres")
+    mode.add_argument("--dry-run", action="store_true", help="Report only (default when --apply is absent)")
+    parser.add_argument("--limit", type=int, default=None, help="Process at most N findings (evenly spread by id)")
     parser.add_argument("--preview-dir", type=Path, default=None, help="Save 50/50 blended previews")
     args = parser.parse_args()
 
@@ -314,6 +335,9 @@ def main() -> None:
             )
         rows = cur.fetchall()
 
+    if args.limit and len(rows) > args.limit:
+        step = len(rows) / args.limit
+        rows = [rows[int(i * step)] for i in range(args.limit)]
     print(f"Loaded {len(rows)} image_compare findings", flush=True)
     results: dict[int, dict[str, Any]] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
@@ -325,6 +349,15 @@ def main() -> None:
     aligned_cnt = sum(1 for r in results.values() if r.get("ok"))
     hidden_cnt = sum(1 for r in results.values() if not r.get("ok") and not r.get("skip"))
     print(f"Aligned OK: {aligned_cnt} / {len(results)} | Unaligned (hide fade tab): {hidden_cnt}")
+
+    colored = {fid: r["align"]["color_match"] for fid, r in results.items() if r.get("ok") and "color_match" in r["align"]}
+    notes: dict[str, int] = {}
+    for cm in colored.values():
+        notes[cm["note"]] = notes.get(cm["note"], 0) + 1
+    print(f"Color match: {len(colored)} / {aligned_cnt} aligned findings {notes}")
+    if not args.apply:
+        for fid, cm in sorted(colored.items())[:25]:
+            print(f"  #{fid}: {cm['note']} {cm['fe_color_matrix']}")
 
     if args.ids:
         for fid in args.ids:

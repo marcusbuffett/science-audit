@@ -116,6 +116,13 @@ struct Item {
     explainer_spec: Option<Value>,
 }
 
+#[derive(FromRow)]
+struct PagedItem {
+    #[sqlx(flatten)]
+    item: Item,
+    _total_count: i64,
+}
+
 #[derive(Serialize, FromRow)]
 struct Counts {
     total_papers: i64,
@@ -238,6 +245,8 @@ pub struct Filters {
     journals: Vec<String>,
     issue_types: Vec<String>,
     min_citations: Option<i32>,
+    year_min: Option<i32>,
+    year_max: Option<i32>,
     sort: Sort,
 }
 
@@ -330,6 +339,179 @@ fn normalize_search_query(raw: &str) -> String {
     trimmed.chars().take(MAX_QUERY_CHARS).collect()
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedSearchQuery {
+    text: String,
+    year_min: Option<i32>,
+    year_max: Option<i32>,
+}
+
+fn parse_year_value(raw: &str) -> Option<(i32, Option<(u32, u32)>)> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let y = trimmed.parse::<i32>().ok()?;
+        if (1800..=2200).contains(&y) {
+            return Some((y, None));
+        }
+        return None;
+    }
+    // Support YYYY-MM or YYYY-MM-DD (or YYYY/MM/DD)
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 7
+        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        && (bytes[4] == b'-' || bytes[4] == b'/')
+    {
+        let y = trimmed[0..4].parse::<i32>().ok()?;
+        if !(1800..=2200).contains(&y) {
+            return None;
+        }
+        let rest = &trimmed[5..];
+        let mut parts = rest.split(['-', '/']);
+        let m = parts.next()?.parse::<u32>().ok()?;
+        if !(1..=12).contains(&m) {
+            return None;
+        }
+        let d = match parts.next() {
+            Some(ds) if !ds.is_empty() => {
+                let d = ds.parse::<u32>().ok()?;
+                if !(1..=31).contains(&d) {
+                    return None;
+                }
+                d
+            }
+            None => 1,
+            _ => return None,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some((y, Some((m, d))));
+    }
+    None
+}
+
+fn parse_date_operator_token(token: &str) -> Option<(Option<i32>, Option<i32>)> {
+    // Strip trailing punctuation users might type after a filter token.
+    let tok = token.trim_end_matches([',', ';']);
+    let lower = tok.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "publicationdate",
+        "publication_date",
+        "pubdate",
+        "pub_date",
+        "published",
+        "year",
+        "date",
+    ];
+    let rest = PREFIXES
+        .iter()
+        .find_map(|p| lower.strip_prefix(p).map(|r| &tok[tok.len() - r.len()..]))?;
+    if rest.is_empty() {
+        return None;
+    }
+    // Allow optional ':' before a comparator, e.g. publicationDate:<2016 or publicationDate<2016
+    let expr = rest.strip_prefix(':').unwrap_or(rest);
+    if expr.is_empty() {
+        return None;
+    }
+    if let Some(val) = expr.strip_prefix("<=") {
+        let (y, _) = parse_year_value(val)?;
+        return Some((None, Some(y)));
+    }
+    if let Some(val) = expr.strip_prefix('<') {
+        let (y, md) = parse_year_value(val)?;
+        // Strictly before Jan 1 (or bare year) -> year <= y - 1; mid-year date -> year <= y
+        let upper = match md {
+            None | Some((1, 1)) => y - 1,
+            Some(_) => y,
+        };
+        return Some((None, Some(upper)));
+    }
+    if let Some(val) = expr.strip_prefix(">=") {
+        let (y, _) = parse_year_value(val)?;
+        return Some((Some(y), None));
+    }
+    if let Some(val) = expr.strip_prefix('>') {
+        let (y, md) = parse_year_value(val)?;
+        // Strictly after Dec 31 (or bare year) -> year >= y + 1; mid-year date -> year >= y
+        let lower_bound = match md {
+            None | Some((12, 31)) => y + 1,
+            Some(_) => y,
+        };
+        return Some((Some(lower_bound), None));
+    }
+    let eq_val = if let Some(v) = expr.strip_prefix('=') {
+        v
+    } else if rest.starts_with(':') {
+        expr
+    } else {
+        return None;
+    };
+    // Range syntax: 2005..2015, ..2015, 2005..
+    if let Some((a, b)) = eq_val.split_once("..") {
+        let lo = if a.is_empty() {
+            None
+        } else {
+            Some(parse_year_value(a)?.0)
+        };
+        let hi = if b.is_empty() {
+            None
+        } else {
+            Some(parse_year_value(b)?.0)
+        };
+        if lo.is_none() && hi.is_none() {
+            return None;
+        }
+        return Some((lo, hi));
+    }
+    // Exact year: publicationDate:2015 or publicationDate=2015
+    let (y, _) = parse_year_value(eq_val)?;
+    Some((Some(y), Some(y)))
+}
+
+fn parse_search_query(raw: &str) -> ParsedSearchQuery {
+    let mut out = ParsedSearchQuery::default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    // Split on whitespace while preserving quoted phrases untouched.
+    let mut kept: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let flush = |buf: &mut String, kept: &mut Vec<String>, out: &mut ParsedSearchQuery| {
+        if buf.is_empty() {
+            return;
+        }
+        let tok = std::mem::take(buf);
+        if !tok.contains('"') {
+            if let Some((lo, hi)) = parse_date_operator_token(&tok) {
+                if let Some(v) = lo {
+                    out.year_min = Some(out.year_min.map_or(v, |prev| prev.max(v)));
+                }
+                if let Some(v) = hi {
+                    out.year_max = Some(out.year_max.map_or(v, |prev| prev.min(v)));
+                }
+                return;
+            }
+        }
+        kept.push(tok);
+    };
+    for ch in trimmed.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            cur.push(ch);
+        } else if ch.is_whitespace() && !in_quotes {
+            flush(&mut cur, &mut kept, &mut out);
+        } else {
+            cur.push(ch);
+        }
+    }
+    flush(&mut cur, &mut kept, &mut out);
+    out.text = kept.join(" ");
+    out
+}
+
 fn build_prefix_tsquery(q: &str) -> Option<String> {
     // Respect explicit websearch operators (quotes, negation, OR) without fighting them.
     if q.contains('"') || q.contains(" OR ") || q.contains(" -") || q.starts_with('-') {
@@ -354,6 +536,64 @@ fn build_prefix_tsquery(q: &str) -> Option<String> {
     } else {
         Some(tokens.join(" & "))
     }
+}
+
+fn append_search_hits_cte<'a>(query: &mut QueryBuilder<'a, Postgres>, q: &str) {
+    let literal = q.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+    let pattern = format!("%{literal}%");
+    let char_len = q.chars().count();
+    query
+        .push("search_hits AS (SELECT f.id FROM findings f WHERE ")
+        .push(PUBLIC_FINDING_FILTER)
+        .push(" AND (f.search_tsv @@ websearch_to_tsquery('english', ")
+        .push_bind(q.to_owned())
+        .push(")");
+    if let Some(prefix_q) = build_prefix_tsquery(q) {
+        query
+            .push(" OR f.search_tsv @@ to_tsquery('english', ")
+            .push_bind(prefix_q)
+            .push(")");
+    }
+    if char_len >= 3 {
+        query
+            .push(" OR finding_search_text(f.lay_title, f.title, f.lay_summary, f.summary, f.issue_type, f.evidence_json) ILIKE ")
+            .push_bind(pattern.clone())
+            .push(" ESCAPE '!'");
+    } else {
+        query
+            .push(" OR COALESCE(f.lay_title, f.title) ILIKE ")
+            .push_bind(pattern.clone())
+            .push(" ESCAPE '!' OR COALESCE(f.lay_summary, f.summary) ILIKE ")
+            .push_bind(pattern.clone())
+            .push(" ESCAPE '!' OR replace(f.issue_type, '_', ' ') ILIKE ")
+            .push_bind(pattern.clone())
+            .push(" ESCAPE '!'");
+    }
+    query.push(
+        ") UNION SELECT fp.finding_id AS id FROM papers lp \
+        JOIN finding_papers fp ON fp.paper_id = lp.pmcid WHERE (",
+    );
+    if char_len >= 3 {
+        query
+            .push("papers_search_text(lp.pmcid, lp.title, lp.doi, lp.pmid, lp.journal_canonical, lp.field_canonical, lp.authors) ILIKE ")
+            .push_bind(pattern)
+            .push(" ESCAPE '!'");
+        if (4..=40).contains(&char_len) {
+            query.push(" OR ").push_bind(q.to_owned()).push(" <% lp.title");
+        }
+    } else {
+        query
+            .push("lp.pmcid ILIKE ")
+            .push_bind(pattern.clone())
+            .push(" ESCAPE '!' OR lp.title ILIKE ")
+            .push_bind(pattern.clone())
+            .push(" ESCAPE '!' OR lp.journal_canonical ILIKE ")
+            .push_bind(pattern.clone())
+            .push(" ESCAPE '!' OR lp.field_canonical ILIKE ")
+            .push_bind(pattern)
+            .push(" ESCAPE '!'");
+    }
+    query.push("))");
 }
 
 impl Filters {
@@ -396,6 +636,8 @@ impl Filters {
             && self.journals.is_empty()
             && self.issue_types.is_empty()
             && self.min_citations.is_none()
+            && self.year_min.is_none()
+            && self.year_max.is_none()
             && self.sort == Sort::Impact
     }
 
@@ -451,6 +693,20 @@ impl Filters {
                             .map_err(|_| ApiError::BadRequest("Invalid min_citations"))?,
                     );
                 }
+                "year_min" => {
+                    f.year_min = Some(
+                        v_str
+                            .parse::<i32>()
+                            .map_err(|_| ApiError::BadRequest("Invalid year_min"))?,
+                    );
+                }
+                "year_max" => {
+                    f.year_max = Some(
+                        v_str
+                            .parse::<i32>()
+                            .map_err(|_| ApiError::BadRequest("Invalid year_max"))?,
+                    );
+                }
                 "severities" => severities_acc.push(v_str),
                 "impact_grades" => grades_acc.push(v_str),
                 "venue_tiers" => f.venue_tiers.push(v_str),
@@ -475,13 +731,31 @@ impl Filters {
         (page, size, (page - 1).saturating_mul(size))
     }
 
-    fn query<'a>(&'a self, select: &str, levels: &'a [String]) -> QueryBuilder<'a, Postgres> {
-        let mut query = QueryBuilder::new(select.to_owned());
-        self.append_where(&mut query, levels);
+    fn count_query<'a>(&'a self, levels: &'a [String]) -> QueryBuilder<'a, Postgres> {
+        let parsed = parse_search_query(self.q.as_deref().unwrap_or_default());
+        let q = parsed.text;
+        let mut query = QueryBuilder::new(String::new());
+        if !q.is_empty() {
+            query.push("WITH ");
+            append_search_hits_cte(&mut query, &q);
+            query.push(
+                " SELECT count(DISTINCT f.paper_id) FROM search_hits sh \
+                JOIN findings f ON f.id = sh.id JOIN papers p ON f.paper_id = p.pmcid",
+            );
+        } else {
+            query
+                .push("SELECT count(DISTINCT f.paper_id)")
+                .push(JOIN);
+        }
+        self.append_base_where(&mut query, levels);
         query
     }
 
-    fn append_where<'a>(&'a self, query: &mut QueryBuilder<'a, Postgres>, levels: &'a [String]) {
+    fn append_base_where<'a>(
+        &'a self,
+        query: &mut QueryBuilder<'a, Postgres>,
+        levels: &'a [String],
+    ) {
         query
             .push(" WHERE f.effective_verdict = 'confirmed' AND f.effective_severity = ANY(")
             .push_bind(levels)
@@ -518,60 +792,20 @@ impl Filters {
                     .push(")");
             }
         }
-        let q = self.q.as_deref().unwrap_or_default().trim();
-        if !q.is_empty() {
-            let literal = q.replace('!', "!!").replace('%', "!%").replace('_', "!_");
-            let pattern = format!("%{literal}%");
-            query
-                .push(" AND (f.search_tsv @@ websearch_to_tsquery('english', ")
-                .push_bind(q)
-                .push(")");
-            if let Some(prefix_q) = build_prefix_tsquery(q) {
-                query
-                    .push(" OR f.search_tsv @@ to_tsquery('english', ")
-                    .push_bind(prefix_q)
-                    .push(")");
-            }
-            query
-                .push(" OR p.journal_canonical ILIKE ")
-                .push_bind(pattern.clone())
-                .push(" ESCAPE '!' OR p.field_canonical ILIKE ")
-                .push_bind(pattern.clone())
-                .push(" ESCAPE '!' OR replace(f.issue_type, '_', ' ') ILIKE ")
-                .push_bind(pattern.clone())
-                .push(" ESCAPE '!' OR COALESCE(f.lay_title, f.title) ILIKE ")
-                .push_bind(pattern.clone())
-                .push(" ESCAPE '!' OR COALESCE(f.lay_summary, f.summary) ILIKE ")
-                .push_bind(pattern.clone())
-                .push(" ESCAPE '!' OR COALESCE(f.evidence_json #>> '{reader_brief,paper_overview}', '') ILIKE ")
-                .push_bind(pattern.clone())
-                .push(
-                    " ESCAPE '!' OR EXISTS (SELECT 1 FROM finding_papers fp
-                    JOIN papers lp ON lp.pmcid = fp.paper_id
-                    WHERE fp.finding_id = f.id AND (",
-                );
-            let mut matches = query.separated(" OR ");
-            for col in [
-                "fp.paper_id",
-                "lp.title",
-                "lp.doi",
-                "COALESCE(lp.pmid, '')",
-                "lp.authors::text",
-            ] {
-                matches
-                    .push(col)
-                    .push_unseparated(" ILIKE ")
-                    .push_bind_unseparated(pattern.clone())
-                    .push_unseparated(" ESCAPE '!'");
-            }
-            let char_len = q.chars().count();
-            if (4..=40).contains(&char_len) {
-                matches
-                    .push("word_similarity(")
-                    .push_bind_unseparated(q)
-                    .push_unseparated(", lp.title) >= 0.55");
-            }
-            query.push(")))");
+        let parsed = parse_search_query(self.q.as_deref().unwrap_or_default());
+        let eff_year_min = match (self.year_min, parsed.year_min) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let eff_year_max = match (self.year_max, parsed.year_max) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(y) = eff_year_min {
+            query.push(" AND p.year >= ").push_bind(y);
+        }
+        if let Some(y) = eff_year_max {
+            query.push(" AND p.year <= ").push_bind(y);
         }
     }
 
@@ -581,22 +815,30 @@ impl Filters {
         page_size: i64,
         offset: i64,
     ) -> QueryBuilder<'a, Postgres> {
-        let q = self.q.as_deref().unwrap_or_default().trim();
-        let use_relevance = self.sort == Sort::Relevance && !q.is_empty();
-        let mut query = QueryBuilder::new(format!(
-            "SELECT * FROM (SELECT DISTINCT ON (f.paper_id) \
-            {ITEM_COLUMNS}, linked.effective_impact, {IMPACT_SCORE} AS _rank_score"
+        let parsed = parse_search_query(self.q.as_deref().unwrap_or_default());
+        let q = parsed.text;
+        let has_q = !q.is_empty();
+        let use_relevance = self.sort == Sort::Relevance && has_q;
+        let mut query = QueryBuilder::new("WITH ");
+        if has_q {
+            append_search_hits_cte(&mut query, &q);
+            query.push(", ");
+        }
+        query.push(format!(
+            "deduped AS (SELECT DISTINCT ON (f.paper_id) \
+            f.id, f.paper_id, p.citations, f.created_at, \
+            linked.effective_impact, {IMPACT_SCORE} AS _rank_score"
         ));
         if use_relevance {
             let literal = q.replace('!', "!!").replace('%', "!%").replace('_', "!_");
             let pattern = format!("%{literal}%");
             query
                 .push(", (CASE WHEN lower(f.paper_id) = lower(")
-                .push_bind(q)
+                .push_bind(q.clone())
                 .push(") OR lower(COALESCE(p.doi, '')) = lower(")
-                .push_bind(q)
+                .push_bind(q.clone())
                 .push(") OR lower(COALESCE(p.pmid, '')) = lower(")
-                .push_bind(q)
+                .push_bind(q.clone())
                 .push(") THEN 120.0 WHEN f.paper_id ILIKE ")
                 .push_bind(pattern.clone())
                 .push(" ESCAPE '!' OR COALESCE(p.doi, '') ILIKE ")
@@ -614,16 +856,29 @@ impl Filters {
                 .push_bind(pattern.clone())
                 .push(" ESCAPE '!' THEN 22.0 ELSE 0.0 END")
                 .push(" + CASE WHEN p.authors::text ILIKE ")
-                .push_bind(pattern.clone())
+                .push_bind(pattern)
                 .push(" ESCAPE '!' THEN 18.0 ELSE 0.0 END")
                 .push(" + ts_rank_cd(f.search_tsv, websearch_to_tsquery('english', ")
-                .push_bind(q)
-                .push(")) * 25.0 + word_similarity(")
-                .push_bind(q)
-                .push(", p.title) * 12.0) AS _search_rank");
+                .push_bind(q.clone())
+                .push(")) * 25.0");
+            if q.chars().count() >= 3 {
+                query
+                    .push(" + word_similarity(")
+                    .push_bind(q)
+                    .push(", p.title) * 12.0");
+            }
+            query.push(") AS _search_rank");
         }
-        query.push(JOIN).push(IMPACT_JOIN);
-        self.append_where(&mut query, levels);
+        if has_q {
+            query.push(
+                " FROM search_hits sh JOIN findings f ON f.id = sh.id \
+                JOIN papers p ON f.paper_id = p.pmcid",
+            );
+        } else {
+            query.push(JOIN);
+        }
+        query.push(IMPACT_JOIN);
+        self.append_base_where(&mut query, levels);
         match self.sort {
             Sort::Newest => {
                 query.push(" ORDER BY f.paper_id, f.created_at DESC, f.id DESC");
@@ -648,12 +903,19 @@ impl Filters {
             Sort::Newest => " ORDER BY created_at DESC, id DESC",
         };
         query
-            .push(") AS deduped")
+            .push("), paged AS (SELECT id, count(*) OVER () AS _total_count, row_number() OVER (")
+            .push(outer_order)
+            .push(") AS _row_order FROM deduped")
             .push(outer_order)
             .push(" LIMIT ")
             .push_bind(page_size)
             .push(" OFFSET ")
-            .push_bind(offset);
+            .push_bind(offset)
+            .push(format!(
+                ") SELECT {ITEM_COLUMNS}, paged._total_count FROM paged \
+                JOIN findings f ON f.id = paged.id JOIN papers p ON f.paper_id = p.pmcid \
+                ORDER BY paged._row_order"
+            ));
         query
     }
 }
@@ -666,12 +928,17 @@ async fn execute_list_query(
     page_size: i64,
     offset: i64,
 ) -> Result<Bytes, ApiError> {
-    let mut count_q = filters.query(&format!("SELECT count(DISTINCT f.paper_id){JOIN}"), levels);
     let mut items_q = filters.list_query(levels, page_size, offset);
-    let (total, items): (i64, Vec<Item>) = tokio::try_join!(
-        count_q.build_query_scalar().fetch_one(pool),
-        items_q.build_query_as().fetch_all(pool),
-    )?;
+    let paged: Vec<PagedItem> = items_q.build_query_as().fetch_all(pool).await?;
+    let total = if let Some(first) = paged.first() {
+        first._total_count
+    } else if offset == 0 {
+        0
+    } else {
+        let mut count_q = filters.count_query(levels);
+        count_q.build_query_scalar().fetch_one(pool).await?
+    };
+    let items: Vec<Item> = paged.into_iter().map(|row| row.item).collect();
     Ok(Bytes::from(
         serde_json::to_vec(&Page {
             items,
@@ -725,7 +992,7 @@ pub async fn list_bytes(
         ..filters
     };
     let cache_key = format!(
-        "rpc:findings.list:v3:{}:{}:{}:{}:{}",
+        "rpc:findings.list:v4:{}:{}:{}:{}:{}",
         page,
         page_size,
         levels.join(","),
@@ -747,6 +1014,11 @@ pub async fn list_bytes(
     }
 
     let pool = state.pool.clone();
+    let search_sem = if key_filters.has_search() {
+        Some(state.search_query_sem.clone())
+    } else {
+        None
+    };
     let ttl = if key_filters.has_search() {
         Duration::from_secs(120)
     } else {
@@ -758,6 +1030,15 @@ pub async fn list_bytes(
         .cache
         .queries
         .get_or_try_load(&cache_key, ttl, ttl, move || async move {
+            let _permit = match search_sem {
+                Some(sem) => Some(
+                    tokio::time::timeout(Duration::from_secs(3), sem.acquire_owned())
+                        .await
+                        .map_err(|_| ApiError::Busy)?
+                        .map_err(|_| ApiError::Busy)?,
+                ),
+                None => None,
+            };
             execute_list_query(&pool, &key_filters, &levels, page, page_size, offset).await
         })
         .await
@@ -1382,21 +1663,23 @@ mod tests {
                 .unwrap();
         assert!(matches!(filters.sort, Sort::RealWorldImpact));
         let levels = severities(None, false).unwrap();
-        for select in ["SELECT count(*)", "SELECT f.id"] {
-            let select = format!("{select}{JOIN}");
-            assert!(
-                filters
-                    .query(&select, &levels)
-                    .sql()
-                    .contains("p.impact_grade = ANY($2)")
-            );
-            assert!(
-                !Filters::default()
-                    .query(&select, &levels)
-                    .sql()
-                    .contains("p.impact_grade = ANY")
-            );
+        let count_sql = filters.count_query(&levels);
+        let list_sql = filters.list_query(&levels, 20, 0);
+        for sql in [count_sql.sql(), list_sql.sql()] {
+            assert!(sql.contains("p.impact_grade = ANY($2)"));
         }
+        assert!(
+            !Filters::default()
+                .count_query(&levels)
+                .sql()
+                .contains("p.impact_grade = ANY")
+        );
+        assert!(
+            !Filters::default()
+                .list_query(&levels, 20, 0)
+                .sql()
+                .contains("p.impact_grade = ANY")
+        );
     }
 
     #[test]
@@ -1406,15 +1689,17 @@ mod tests {
         )
         .unwrap();
         let levels = severities(None, false).unwrap();
-        let query = filters.query(&format!("SELECT f.id{JOIN}"), &levels);
+        let query = filters.list_query(&levels, 20, 0);
         let sql = query.sql();
         assert!(
-            sql.contains("search_tsv")
+            sql.contains("search_hits AS")
+                && sql.contains("search_tsv")
+                && sql.contains("finding_search_text(")
+                && sql.contains("papers_search_text(")
                 && sql.contains("legacy_cell_line")
                 && sql.contains("AND p.is_novel_discovery")
         );
-        assert!(sql.contains("EXISTS (SELECT 1 FROM finding_papers"));
-        assert!(sql.contains("lp.doi ILIKE"));
+        assert!(sql.contains("JOIN finding_papers fp"));
         assert!(!sql.contains("DROP") && !sql.contains("unsafe"));
     }
 
@@ -1422,16 +1707,21 @@ mod tests {
     fn list_deduplicates_one_finding_per_paper_and_ranks_by_composite_score() {
         let filters = Filters::default();
         let levels = severities(None, false).unwrap();
-        let count_sql = filters.query(&format!("SELECT count(DISTINCT f.paper_id){JOIN}"), &levels);
+        let count_sql = filters.count_query(&levels);
         assert!(count_sql.sql().contains("count(DISTINCT f.paper_id)"));
         let list_sql = filters.list_query(&levels, 20, 0);
         let sql = list_sql.sql();
         assert!(sql.contains("SELECT DISTINCT ON (f.paper_id)"));
+        assert!(sql.contains("count(*) OVER () AS _total_count"));
         assert!(sql.contains("MAX(lp.impact_score)"));
         assert!(sql.contains("linked.effective_impact * 0.45"));
         assert!(sql.contains("changes_or_invalidates_outcome"));
         assert!(sql.contains("synthetic_or_prng_data"));
         assert!(sql.contains("ORDER BY _rank_score DESC, citations DESC, id DESC"));
+        // evidence_json is only projected after LIMIT/OFFSET in the outer SELECT.
+        let limit_pos = sql.find("LIMIT ").unwrap();
+        let evidence_pos = sql.find("f.evidence_json").unwrap();
+        assert!(evidence_pos > limit_pos);
     }
 
     #[test]
@@ -1471,9 +1761,90 @@ mod tests {
         let sql = query.sql();
         assert!(sql.contains("_search_rank"));
         assert!(sql.contains("ts_rank_cd"));
-        assert!(sql.contains("lp.authors::text"));
-        assert!(sql.contains("COALESCE(lp.pmid, '')"));
+        assert!(sql.contains("papers_search_text("));
+        assert!(sql.contains("<% lp.title"));
         assert!(sql.contains("word_similarity("));
         assert!(sql.contains("ORDER BY _search_rank DESC, _rank_score DESC"));
+
+        // Short 1-2 char queries avoid TOAST trigram scans and word_similarity overhead.
+        let mut short = Filters::from_raw_query(Some("q=To&sort=relevance")).unwrap();
+        short.normalize();
+        let short_sql = short.list_query(&levels, 10, 0);
+        assert!(!short_sql.sql().contains("finding_search_text("));
+        assert!(!short_sql.sql().contains("<% lp.title"));
+        assert!(!short_sql.sql().contains("word_similarity("));
+    }
+
+    #[test]
+    fn parses_publication_date_and_year_search_operators() {
+        assert_eq!(
+            parse_search_query("publicationDate<2016 parkinson"),
+            ParsedSearchQuery {
+                text: "parkinson".to_string(),
+                year_min: None,
+                year_max: Some(2015),
+            }
+        );
+        assert_eq!(
+            parse_search_query("parkinson publicationDate<=2015 year>=2008"),
+            ParsedSearchQuery {
+                text: "parkinson".to_string(),
+                year_min: Some(2008),
+                year_max: Some(2015),
+            }
+        );
+        assert_eq!(
+            parse_search_query("publicationDate:2010..2015 \"alpha-synuclein\""),
+            ParsedSearchQuery {
+                text: "\"alpha-synuclein\"".to_string(),
+                year_min: Some(2010),
+                year_max: Some(2015),
+            }
+        );
+        assert_eq!(
+            parse_search_query("publicationDate:<2016-01-01"),
+            ParsedSearchQuery {
+                text: String::new(),
+                year_min: None,
+                year_max: Some(2015),
+            }
+        );
+        assert_eq!(
+            parse_search_query("pub_date=2014 synuclein"),
+            ParsedSearchQuery {
+                text: "synuclein".to_string(),
+                year_min: Some(2014),
+                year_max: Some(2014),
+            }
+        );
+        // Quoted operators stay literal text
+        assert_eq!(
+            parse_search_query("\"publicationDate<2016\" parkinson"),
+            ParsedSearchQuery {
+                text: "\"publicationDate<2016\" parkinson".to_string(),
+                year_min: None,
+                year_max: None,
+            }
+        );
+
+        let mut filters =
+            Filters::from_raw_query(Some("q=publicationDate%3C2016+parkinson&sort=relevance"))
+                .unwrap();
+        filters.normalize();
+        let levels = severities(None, false).unwrap();
+        let list_sql = filters.list_query(&levels, 20, 0);
+        let sql = list_sql.sql();
+        assert!(sql.contains("AND p.year <= "));
+        assert!(sql.contains("websearch_to_tsquery('english', "));
+        assert!(sql.contains("_search_rank"));
+
+        // Date-only query applies year filter without empty text search or relevance rank
+        let mut date_only =
+            Filters::from_raw_query(Some("q=publicationDate%3C2016&sort=relevance")).unwrap();
+        date_only.normalize();
+        let date_sql = date_only.list_query(&levels, 20, 0);
+        assert!(date_sql.sql().contains("AND p.year <= "));
+        assert!(!date_sql.sql().contains("websearch_to_tsquery"));
+        assert!(!date_sql.sql().contains("_search_rank"));
     }
 }

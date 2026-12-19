@@ -40,6 +40,7 @@ from .detectors import (
     spectroscopy_forensics,
     vector_plot_forensics,
     visual_forensics_v12,
+    visual_forensics_v13,
     visual_sift_forensics,
     xml_forensics_v4,
     xml_forensics_v5,
@@ -77,6 +78,7 @@ V11_MODULES = {
     "figure_vs_sourcedata_v11",
 }
 V12_RULES = visual_forensics_v12.V12_RULES
+V13_RULES = visual_forensics_v13.V13_RULES
 V14_RULES = (
     container_hidden_history.V14_RULES
     | spectroscopy_forensics.V14_RULES
@@ -142,6 +144,7 @@ def rescan_mode():
         "v10_rescan",
         "v10b_rescan",
         "v12_rescan",
+        "v13_rescan",
         "v14_rescan",
     )
 
@@ -178,6 +181,10 @@ def v12_rescan_mode():
     return os.getenv("BATCH_SCAN_MODE") == "v12_rescan"
 
 
+def v13_rescan_mode():
+    return os.getenv("BATCH_SCAN_MODE") == "v13_rescan"
+
+
 def v14_rescan_mode():
     return os.getenv("BATCH_SCAN_MODE") == "v14_rescan"
 
@@ -189,6 +196,12 @@ def scanner_name(hit):
         or hit["rule"] in V14_RULES
     ):
         return "batch_v14/" + hit["rule"]
+    if (
+        hit.get("module") == "visual_v13"
+        or hit.get("scanner_name", "").startswith("batch_v13/")
+        or hit["rule"] in V13_RULES
+    ):
+        return "batch_v13/" + hit["rule"]
     if (
         hit.get("module") == "visual_v12"
         or hit.get("scanner_name", "").startswith("batch_v12/")
@@ -228,11 +241,14 @@ def claim_rescan(db, job, count):
         or v10_rescan_mode()
         or v10b_rescan_mode()
         or v12_rescan_mode()
+        or v13_rescan_mode()
         or v14_rescan_mode()
     ):
         kind = (
             "v14"
             if v14_rescan_mode()
+            else "v13"
+            if v13_rescan_mode()
             else "v12"
             if v12_rescan_mode()
             else "v10b"
@@ -340,7 +356,7 @@ def finish(db, paper, hits, error):
         if rescan:
             if error:
                 return "failed", []
-            if paper.get("rescan_kind") in ("v6", "v7", "v8", "v9", "v10", "v10b", "v12", "v14"):
+            if paper.get("rescan_kind") in ("v6", "v7", "v8", "v9", "v10", "v10b", "v12", "v13", "v14"):
                 kind = paper["rescan_kind"]
                 result = db.execute(
                     f"""UPDATE grade_s_candidates SET impact_signals =
@@ -395,7 +411,7 @@ def finish(db, paper, hits, error):
             # while still surfacing hits on untouched workbooks/figures of the same paper.
             confirmed_pairs: set = set()
             confirmed_scanners: set = set()
-            _dedup_prefixes = ("batch_v10/", "batch_v11/", "batch_v12/", "batch_v14/")
+            _dedup_prefixes = ("batch_v10/", "batch_v11/", "batch_v12/", "batch_v13/", "batch_v14/")
             if any(
                 scanner_name(h).startswith(_dedup_prefixes) for h in hits
             ):
@@ -475,7 +491,7 @@ def rust(root, *, fast=False):
             os.environ["GENCODE"],
             "scan",
             "--modules",
-            "stats,reagent" if fast else "all",
+            "stats,reagent" if fast else "stats,reagent,pdf",
             "--input",
             str(root),
             "--out",
@@ -513,9 +529,12 @@ HIGH_FP_RULES = {
 def skip_high_fp():
     return os.getenv("BATCH_SKIP_HIGH_FP", "0") == "1"
 def fast_mode():
-    # v12_rescan and v14_rescan need images/PDFs, so they must not activate fast mode.
+    # v12_rescan, v13_rescan, and v14_rescan need images/PDFs, so they must not activate fast mode.
     return (
-        rescan_mode() and not v12_rescan_mode() and not v14_rescan_mode()
+        rescan_mode()
+        and not v12_rescan_mode()
+        and not v13_rescan_mode()
+        and not v14_rescan_mode()
     ) or os.getenv("BATCH_FAST_CLINICAL_ONLY", "0") == "1"
 
 
@@ -547,13 +566,13 @@ def reserved_leads(hits, labels):
     # Group first so a prolific rule cannot exhaust the paper budget.
     grouped = list(leads(hits, labels))
     if len(grouped) > 256:
-        priority_rules = V14_RULES | V11_RULES | V10_RULES | source_data_forensics_v9.V9_RULES
+        priority_rules = V14_RULES | V13_RULES | V11_RULES | V10_RULES | source_data_forensics_v9.V9_RULES
         grouped.sort(key=lambda h: h["rule"] not in priority_rules)
         print(f"paper hit cap dropped {len(grouped)-256} rules", flush=True)
     return grouped[:256]
 
 
-def scan(root):
+def scan(root, *, panel_emitter=None, paper_meta=None):
     rescan = rescan_mode()
     v5_only = v5_rescan_mode()
     v6_only = v6_rescan_mode()
@@ -563,6 +582,7 @@ def scan(root):
     v10_only = v10_rescan_mode()
     v10b_only = v10b_rescan_mode()
     v12_only = v12_rescan_mode()
+    v13_only = v13_rescan_mode()
     v14_only = v14_rescan_mode()
     fast = fast_mode()
     files = sorted(
@@ -590,7 +610,7 @@ def scan(root):
                 if min(image.shape[:2]) >= 12:
                     images[f.name] = image
     has_docs = any(f.suffix.lower() in XML | {".pdf"} for f in files)
-    if v6_only or v7_only or v8_only or v9_only or v10_only or v10b_only or v12_only or v14_only or not has_docs:
+    if v6_only or v7_only or v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or v14_only or not has_docs:
         hits = []
     elif v5_only:
         hits = [
@@ -601,7 +621,7 @@ def scan(root):
     else:
         hits = [] if rescan else rust(root, fast=fast)
     books = [f for f in files if f.suffix.lower() in BOOKS]
-    if books and not v12_only and not v14_only:
+    if books and not v12_only and not v13_only and not v14_only:
         disclosed = source_data_forensics_v8.disclosed_books(
             books, (f for f in files if f.suffix.lower() in XML)
         )
@@ -632,7 +652,7 @@ def scan(root):
         else:
             hits.extend(book_hits)
     for f in files:
-        if v8_only or v9_only or v10_only or v10b_only or v12_only or v14_only:
+        if v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or v14_only:
             continue
         if not v5_only and not v6_only and not v7_only and f.suffix.lower() in XML | {".pdf"}:
             hits.extend(clinical_diag_forensics.scan(f, segmentation_only=rescan))
@@ -642,30 +662,26 @@ def scan(root):
             hits.extend(xml_forensics_v5.scan_xml(f))
         if f.suffix.lower() in XML and (v7_only or not rescan):
             hits.extend(xml_forensics_v7.scan_xml(f))
-    if not fast and not v12_only and not v14_only:
-        engines = (
-            (visual_sift_forensics,)
-            if skip_high_fp()
-            else (blot_splice_forensics, visual_sift_forensics, facs_colony_forensics)
-        )
-        for engine in engines:
-            hits.extend(engine.scan(images))
+    if not fast and not v12_only and not v13_only and not v14_only:
+        if skip_high_fp():
+            hits.extend(visual_sift_forensics.scan(images))
+            polar_fn = getattr(facs_colony_forensics, "scan_polar", facs_colony_forensics.scan)
+            hits.extend(polar_fn(images))
+        else:
+            for engine in (blot_splice_forensics, visual_sift_forensics, facs_colony_forensics):
+                hits.extend(engine.scan(images))
     if not fast and not v14_only:
-        # Collect any within-figure SIFT hits keyed by figure name so detect_scale_bar_conflict
-        # can reuse the homography matrix without redundant SIFT matching.
-        sift_hits_by_fig: dict = {}
-        if not v12_only:
-            _seen_per_fig: dict = {}
-            for h in hits:
-                for key in ("a", "b"):
-                    val = h.get(key)
-                    if isinstance(val, (list, tuple)) and val:
-                        fig = val[0]
-                        h_id = id(h)
-                        if h_id not in _seen_per_fig.get(fig, set()):
-                            sift_hits_by_fig.setdefault(fig, []).append(h)
-                            _seen_per_fig.setdefault(fig, set()).add(h_id)
-        # Build figure caption lookup for the DAPI/mirror caption guards.
+        # Collect SIFT hits across the paper so scale_bar_conflict can reuse
+        # homographies (both within-figure and cross-figure) without redundant matching.
+        paper_sift_hits: list = []
+        if not v12_only and not v13_only:
+            paper_sift_hits = [
+                h
+                for h in hits
+                if isinstance(h.get("a"), (list, tuple))
+                and isinstance(h.get("b"), (list, tuple))
+            ]
+        # Build figure caption lookup for the DAPI/mirror/v13 caption guards.
         xml_fig_captions: dict = {}
         try:
             xml_fig_captions = captions(f.read_bytes() for f in files if f.suffix.lower() in XML)
@@ -681,25 +697,50 @@ def scan(root):
             )
         except Exception:
             pass
-        for f in files:
-            if correction_paper:
-                break
-            if f.suffix.lower() not in FIGURES or f.name not in images:
-                continue
-            fig_caption = xml_fig_captions.get(f.name, "") or xml_fig_captions.get(f.stem, "")
-            if visual_forensics_v12.is_reprint_or_abstract_figure(f.name, fig_caption):
-                continue
-            existing_sift = sift_hits_by_fig.get(f.name) or sift_hits_by_fig.get(f.stem)
-            try:
-                hits.extend(
-                    visual_forensics_v12.scan_figure_v12(
-                        f,
-                        caption=fig_caption,
-                        existing_sift_hits=existing_sift or None,
-                    )
-                )
-            except Exception:
-                pass
+        if not correction_paper:
+            eligible_images: dict = {}
+            eligible_captions: dict = {}
+            for f in files:
+                if f.suffix.lower() not in FIGURES or f.name not in images:
+                    continue
+                fig_caption = xml_fig_captions.get(f.name, "") or xml_fig_captions.get(f.stem, "")
+                if visual_forensics_v12.is_reprint_or_abstract_figure(f.name, fig_caption):
+                    continue
+                eligible_images[f.name] = images[f.name]
+                if fig_caption:
+                    eligible_captions[f.name] = fig_caption
+            if eligible_images:
+                if not v13_only:
+                    try:
+                        hits.extend(
+                            visual_forensics_v12.scan_paper_v12(
+                                eligible_images,
+                                captions_by_name=eligible_captions,
+                                existing_sift_hits=paper_sift_hits or None,
+                                max_panels=60,
+                            )
+                        )
+                    except Exception:
+                        pass
+                if not v12_only:
+                    try:
+                        hits.extend(
+                            visual_forensics_v13.scan_paper_v13(
+                                eligible_images,
+                                captions_by_name=eligible_captions,
+                                max_panels=60,
+                                max_strips=60,
+                            )
+                        )
+                    except Exception:
+                        pass
+                if panel_emitter is not None:
+                    try:
+                        meta = dict(paper_meta or {"paper_id": Path(root).name})
+                        meta.setdefault("paper_id", Path(root).name)
+                        panel_emitter.add_paper(meta, eligible_images, eligible_captions)
+                    except Exception:
+                        pass
     if v14_only or not rescan:
         dedup_files = _dedup_by_sha256(files)
         xml_files = [f for f in dedup_files if f.suffix.lower() in XML]
@@ -833,7 +874,7 @@ def valid_identifier(pmc):
     )
 
 
-def process(paper):
+def process(paper, *, panel_emitter=None):
     pmc = paper["pmcid"]
     if not valid_identifier(pmc):
         raise ValueError("invalid identifier")
@@ -859,7 +900,18 @@ def process(paper):
             "figures": sum(x in FIGURES for x in extensions),
             "workbooks": sum(x in BOOKS for x in extensions),
         }
-        return scan(root), provider, assets
+        paper_meta = (
+            {
+                "paper_id": pmc,
+                "doi": paper.get("doi") or "",
+                "year": paper.get("year") or 0,
+                "journal": paper.get("journal") or "",
+                "title": paper.get("title") or "",
+            }
+            if panel_emitter is not None
+            else None
+        )
+        return scan(root, panel_emitter=panel_emitter, paper_meta=paper_meta), provider, assets
     finally:
         shutil.rmtree(root)
 
@@ -880,6 +932,17 @@ def main():
     def log(**fields):
         print(json.dumps(dict(job=job, task=index, tasks=tasks, **fields)), flush=True)
 
+    panel_emitter = None
+    panel_index_target = env.get("BATCH_EMIT_PANEL_INDEX_GCS") or env.get("BATCH_EMIT_PANEL_INDEX_DIR")
+    if panel_index_target:
+        from .panel_index import PanelIndexEmitter
+
+        panel_emitter = PanelIndexEmitter(
+            panel_index_target,
+            flush_every_papers=int(env.get("BATCH_PANEL_INDEX_FLUSH_PAPERS", 200)),
+            worker_id=f"{job}_{index}",
+        )
+
     # Requeue leases beyond the job's one-hour task deadline. The timestamp
     # fence in finish() prevents late results overwriting a new claim.
     if index == 0 and not rescan_mode():
@@ -887,59 +950,63 @@ def main():
             db.execute("""UPDATE grade_s_candidates SET scan_status='pending',
                 batch_job_id=NULL,claimed_at=NULL,updated_at=now()
                 WHERE scan_status='claimed' AND claimed_at < now()-interval '65 minutes'""")
-    while count < limit:
-        if soft_deadline > 0 and (time.monotonic() - start) >= soft_deadline:
-            log(soft_deadline_reached=True, elapsed=round(time.monotonic() - start, 1))
-            break
-        with connect() as db:
-            batch = claim(db, job, min(claim_size, limit - count), corpus)
-        if not batch:
-            break
-        for paper in batch:
+    try:
+        while count < limit:
             if soft_deadline > 0 and (time.monotonic() - start) >= soft_deadline:
+                log(soft_deadline_reached=True, elapsed=round(time.monotonic() - start, 1))
                 break
-            t = time.monotonic()
-            error = provider = assets = None
-            hits = []
-            try:
-                hits, provider, assets = process(paper)
-            except RateLimited as exc:
-                with connect() as db:
-                    if "lease" not in paper:
-                        db.execute("""UPDATE grade_s_candidates SET scan_status='pending',
-                            batch_job_id=NULL,claimed_at=NULL,error_message=NULL,updated_at=now()
-                            WHERE pmcid=%s AND scan_status='claimed' AND batch_job_id=%s AND claimed_at=%s""",
-                            (paper["pmcid"], paper["batch_job_id"], paper["claimed_at"]))
-                log(pmcid=paper["pmcid"], deferred=str(exc))
-                count += 1
-                continue
-            except Exception as exc:  # noqa: BLE001 -- isolate malformed public inputs
-                failed += 1
-                import traceback
-
-                frame = traceback.extract_tb(exc.__traceback__)[-1]
-                error = (
-                    f"{type(exc).__name__} {Path(frame.filename).name}:{frame.lineno}"
-                )
-                if (
-                    isinstance(exc, subprocess.CalledProcessError)
-                    and b"page operation limit" in exc.stderr
-                ):
-                    error = "Rust PDF page operation limit"
-                if isinstance(exc, FetchError):
-                    error += " " + str(exc)
             with connect() as db:
-                state, ids = finish(db, paper, hits, error)
-            count += 1
-            log(
-                pmcid=paper["pmcid"],
-                state=state,
-                ids=ids,
-                error=error,
-                source=provider,
-                assets=assets,
-                seconds=round(time.monotonic() - t, 3),
-            )
+                batch = claim(db, job, min(claim_size, limit - count), corpus)
+            if not batch:
+                break
+            for paper in batch:
+                if soft_deadline > 0 and (time.monotonic() - start) >= soft_deadline:
+                    break
+                t = time.monotonic()
+                error = provider = assets = None
+                hits = []
+                try:
+                    hits, provider, assets = process(paper, panel_emitter=panel_emitter)
+                except RateLimited as exc:
+                    with connect() as db:
+                        if "lease" not in paper:
+                            db.execute("""UPDATE grade_s_candidates SET scan_status='pending',
+                                batch_job_id=NULL,claimed_at=NULL,error_message=NULL,updated_at=now()
+                                WHERE pmcid=%s AND scan_status='claimed' AND batch_job_id=%s AND claimed_at=%s""",
+                                (paper["pmcid"], paper["batch_job_id"], paper["claimed_at"]))
+                    log(pmcid=paper["pmcid"], deferred=str(exc))
+                    count += 1
+                    continue
+                except Exception as exc:  # noqa: BLE001 -- isolate malformed public inputs
+                    failed += 1
+                    import traceback
+
+                    frame = traceback.extract_tb(exc.__traceback__)[-1]
+                    error = (
+                        f"{type(exc).__name__} {Path(frame.filename).name}:{frame.lineno}"
+                    )
+                    if (
+                        isinstance(exc, subprocess.CalledProcessError)
+                        and b"page operation limit" in exc.stderr
+                    ):
+                        error = "Rust PDF page operation limit"
+                    if isinstance(exc, FetchError):
+                        error += " " + str(exc)
+                with connect() as db:
+                    state, ids = finish(db, paper, hits, error)
+                count += 1
+                log(
+                    pmcid=paper["pmcid"],
+                    state=state,
+                    ids=ids,
+                    error=error,
+                    source=provider,
+                    assets=assets,
+                    seconds=round(time.monotonic() - t, 3),
+                )
+    finally:
+        if panel_emitter is not None:
+            panel_emitter.close()
     log(done=count, failed=failed, seconds=round(time.monotonic() - start, 3))
     if count and failed == count:
         raise SystemExit(1)

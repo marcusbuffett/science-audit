@@ -671,19 +671,30 @@ export function Methodology() {
       <h1>How we check a paper</h1>
       <p className="lead">
         Every audit starts with a question someone else can test. Do these two images show different
-        samples? Can the reported average come from the numbers in the table?
+        samples? Can the reported average come from the numbers in the table? Were the values in a
+        Source Data spreadsheet measured, copied, or generated?
       </p>
       <h2>From a signal to a finding</h2>
       <p>
-        Deterministic scanners compare image regions and plotted vectors, check reagent sequences against
-        their stated targets and recalculate statistics. Repeating a check on the same inputs should give
-        the same result. A match alone can have an ordinary explanation, such as a shared control.
+        Deterministic scanners screen open-access papers across four areas: image regions within and
+        across studies, published Source Data spreadsheets and plotted vectors (checking for
+        duplicated, shifted, scaled, formula-driven, or synthetic series), reagent sequences against
+        their stated targets, and reported statistics or dependencies on retracted sources. Repeating
+        a check on the same inputs gives the same result. A signal alone can still have an ordinary
+        explanation, such as a shared control or disclosed simulation.
       </p>
       <p>
-        A separate review agent challenges the proposed finding and checks for alternative explanations.
-        Only confirmed critical findings are published on this site. Open a finding’s technical appendix
-        to inspect the rationale, available code, output and evidence. The SHA-256 digest identifies the
-        script version.
+        Flagged leads go through two-stage verification. First, an auditor agent downloads the primary
+        files from PubMed Central or the publisher, verifies whether the discrepancy reaches the
+        published figures or text, reproduces the result with a standalone script, and checks PubMed
+        and Crossref for published corrections, expressions of concern, or retractions. Next, an
+        independent adversarial reviewer from a different model family re-checks the primary sources
+        and tries to disprove the finding by testing alternative explanations.
+      </p>
+      <p>
+        Only confirmed critical findings are published on this site. Open any finding’s technical
+        appendix to inspect the review rationale, counter-checks, available verification script,
+        output, and raw evidence. The SHA-256 digest identifies the exact script version.
       </p>
       <h2>What counts as a critical finding</h2>
       <p>
@@ -708,23 +719,32 @@ export function Methodology() {
       </dl>
       <h2>How to read paper influence grades</h2>
       <p>
-        Grades run from S (highest) through A, B, C and D. They describe how influential and widely
-        used the audited paper is across clinical care, trials and industry R&amp;D, academic citations,
-        and public visibility. Each area is scored out of 10 based on verifiable references.
+        Grades run from S (highest) through A, B, C and D. They measure how influential and widely
+        used the audited paper is—not the severity of the discrepancy—across clinical care, trials
+        and industry R&amp;D, academic citations, and public visibility. Each area is scored out of 10
+        based on verifiable references. Newly published findings may appear before their source paper
+        has been graded.
       </p>
       <h2>What the numbers mean</h2>
       <p>
-        Each critical finding describes one confirmed discrepancy; a single paper can have more than one.
-        The homepage total counts all published critical findings across audited papers, while the feed
-        lists the highest-ranked matching critical finding per paper. The audited collection is selective
-        (favoring open-access papers with published Source Data), so these counts cannot estimate error
-        rates across science.
+        <strong>Papers audited</strong> counts papers screened by our automated scanners across
+        open-access corpora and publisher Source Data, not papers reviewed manually end to end. Each{' '}
+        <strong>critical finding</strong> describes one confirmed discrepancy; a single paper can
+        have more than one, and cross-paper findings link the counterpart or retracted studies
+        involved.
+      </p>
+      <p>
+        The homepage total counts all published critical findings across audited papers, while the
+        feed lists the highest-ranked matching critical finding per paper. Because the audited
+        collection is selective—favoring open-access papers, higher-citation studies, and journals
+        that publish Source Data—these counts cannot estimate error rates across science.
       </p>
       <h2>Evidence and intent</h2>
       <p>
         We describe observable contradictions and their possible effect on results. We make no
-        allegations about authors’ intent or conduct. Read the original paper, corrections and public
-        discussion alongside each finding.
+        allegations about authors’ intent or conduct. Where available, we surface editorial notices
+        (corrections, expressions of concern, and retractions) and link existing PubPeer discussions
+        so readers can review the original paper and public record alongside each finding.
       </p>
       <Back />
     </article>

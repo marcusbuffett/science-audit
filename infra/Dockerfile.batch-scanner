@@ -7,6 +7,9 @@ RUN cargo build --release -p science-audit-scanners \
 
 FROM python:3.12-slim-bookworm AS runtime
 WORKDIR /app
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng \
+ && rm -rf /var/lib/apt/lists/*
 ENV PYTHONPATH=/app/python PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 GENCODE=/app/gencode.v47.transcripts.fa.gz GENCODE_MOUSE=/app/gencode.vM36.transcripts.fa.gz
 COPY batch_scanner/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

@@ -24,7 +24,8 @@ import { Fixations } from './Fixations'
 import { Midpoint } from './Midpoint'
 import { Averages, averagesCatalog } from './Averages'
 import { Survival } from './Survival'
-import { PairedCrops, decomposeAlign, pairedCropsCatalog } from './PairedCrops'
+import { PairedCrops, pairedCropsCatalog } from './PairedCrops'
+import { buildTransformPlan, parseImageCompareAlign } from '../imageTransform'
 import { DynamicExplainer, parseExplainerSpec } from './DynamicExplainer'
 import type { DynamicExplainerSpec } from './DynamicExplainer'
 
@@ -151,8 +152,11 @@ function ImageStepPlayer({
 }) {
   const reduced = useReducedMotion()
   const align = pair.align
-  const dec = useMemo(() => (align ? decomposeAlign(align) : null), [align])
-  const steps = dec?.steps ?? null
+  const steps = useMemo(() => {
+    const parsed = parseImageCompareAlign(align)
+    const plan = parsed ? buildTransformPlan(parsed) : null
+    return plan && plan.steps.length > 1 ? plan.steps : null
+  }, [align])
   const lastStep = steps ? steps.length - 1 : 0
 
   const [targetStep, setTargetStep] = useState(0)
