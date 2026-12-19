@@ -3360,14 +3360,18 @@ def _has_long_x_axis(V):
 
 
 def _is_adc_lattice(steps):
-    """>= 80 % of step sizes are integer multiples 1..6 of the smallest step (ADC quantum), not free replicate spreads."""
+    """>= 80 % of step sizes are integer multiples 1..8 of the smallest step (ADC quantum), or steps collapse onto few discrete quanta."""
     a = np.abs(np.asarray(steps, dtype=float))
     if len(a) == 0:
         return False
     u = float(a.min())
     q = a / u
-    ok = (np.abs(q - np.round(q)) < 1e-2) & (np.round(q) >= 1) & (np.round(q) <= _ST_ADC_MAX_MULT)
-    return float(ok.mean()) >= _ST_ADC_SHARE
+    ok = (np.abs(q - np.round(q)) < 0.05) & (np.round(q) >= 1) & (np.round(q) <= 8)
+    if float(ok.mean()) >= _ST_ADC_SHARE:
+        return True
+    # Discrete quantization collapse: e.g. 51 blocks sharing only 3 step sizes (0.00061 V ADC)
+    n_distinct = len({round(float(x), 6) for x in a})
+    return len(a) >= 8 and n_distinct / len(a) < 0.40
 
 
 def _symmetric_blocks(line, dp):
