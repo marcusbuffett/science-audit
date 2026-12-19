@@ -57,12 +57,12 @@ export function AlignedStage({
 
       {labels && (
         <>
-          <g opacity={1 - merge}>
+          <g opacity={Math.max(0, 1 - 2 * merge)}>
             <text x={layout.a.x + layout.a.w / 2} y={layout.a.y - 10} textAnchor="middle">{labels.a}</text>
             <text x={layout.b.x + layout.b.w / 2} y={layout.b.y - 10} textAnchor="middle"
               fill={frame.activeIndex > 0 ? teal : undefined}>{labels.b}</text>
           </g>
-          <g opacity={merge} fontSize={fontSize - 0.5}>
+          <g opacity={Math.max(0, 2 * merge - 1)} fontSize={fontSize - 0.5}>
             <text x={frame.curtain.x} y={layout.a.y - 10}>{labels.a}</text>
             <text x={frame.curtain.x + frame.curtain.w} y={layout.b.y - 10} textAnchor="end" fill={teal}>{labels.b}</text>
           </g>

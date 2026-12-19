@@ -807,6 +807,9 @@ function ease(p: number, a: number, b: number) {
   return t * t * (3 - 2 * t)
 }
 
+// Panel titles are centred over one ~157-unit slot at 13.5px.
+const fitLabel = (label: string) => label.length > 20 ? label.slice(0, 19).trimEnd() + '…' : label
+
 function wrapCaption(text: string, max: number, lines = 2): string[] {
   const out: string[] = []
   let cur = ''
@@ -854,7 +857,7 @@ function AlignedCrops({
   }
   const frame = computeFrame(plan, pos, layout, { wipe, mode: compareMode === 'fade' ? 'fade' : 'wipe' })
   const active = steps[frame.activeIndex]
-  const caption = wrapCaption(active.detail, 60)
+  const caption = wrapCaption(`${frame.activeIndex + 1}/${steps.length} · ${active.detail}`, 52)
 
   return (
     <svg viewBox="0 0 360 240" width="100%" display="block" role="img"
@@ -862,11 +865,11 @@ function AlignedCrops({
       fontFamily="DM Sans, sans-serif" fill="#21172a" fontSize="13.5" fontWeight="600">
       <AlignedStage
         panelAUrl={pair.panel_a_url} panelBUrl={pair.panel_b_url} plan={plan} frame={frame} layout={layout}
-        labels={{ a: labelA, b: labelB }} ariaLabel={`${labelA} and ${labelB}`} onError={onError} nested />
+        labels={{ a: fitLabel(labelA), b: fitLabel(labelB) }} ariaLabel={`${labelA} and ${labelB}`} onError={onError} nested />
       <path d="M14 204H346" stroke="#dfd8cd" />
       <text fontSize="11.5" fontWeight="600" fill={frame.activeIndex > 0 ? '#007267' : '#716878'}>
         {caption.map((line, i) => (
-          <tspan key={i} x="14" y={219 + i * 14}>{(i ? '' : `${frame.activeIndex + 1}/${steps.length} · `) + line}</tspan>
+          <tspan key={i} x="14" y={219 + i * 14}>{line}</tspan>
         ))}
       </text>
     </svg>
