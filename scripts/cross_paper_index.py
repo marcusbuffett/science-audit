@@ -39,6 +39,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from batch_scanner.detectors import visual_forensics_v12 as v12
+from batch_scanner.detectors import visual_forensics_v13 as v13
 from batch_scanner.panel_index import (
     BLOT_DCT_DIM,
     EMBED_DIM,
@@ -1310,6 +1311,15 @@ def verify_pair_pixels(
     """
     if crop_a is None or crop_b is None or crop_a.size == 0 or crop_b.size == 0:
         return None
+
+    # Reject single text glyphs / flat bimodal B&W vector icons (e.g. rotated 'p' vs 'd')
+    for crop in (crop_a, crop_b):
+        gray = _prep_verification_luminance(crop)
+        full_mask = np.full(gray.shape, 255, dtype=np.uint8)
+        if v12._is_bimodal_bw_hatching(gray, full_mask):
+            return None
+        if v13._non_dark_flat_fill_fraction(gray, min_non_dark=100) >= 0.75:
+            return None
 
     ha, wa = crop_a.shape[:2]
     hb, wb = crop_b.shape[:2]
