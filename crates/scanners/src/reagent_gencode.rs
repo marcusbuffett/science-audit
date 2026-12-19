@@ -33,7 +33,7 @@ static LOOP: LazyLock<Regex> = LazyLock::new(|| {
 });
 static GENOMIC_CTX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:promoter|chip|chromatin\s+immunoprecipitation|binding\s+site|enhancer|mutagenesis|site[- ]directed|quik?k?change|exon\s*\d+|ex\.\s*\d+)\b",
+        r"(?i)\b(?:promoter|chip(?:[-_ ]?q?pcr)?|chromatin\s+immunoprecipitation|binding\s+site|enhancer|mutagenesis|site[- ]directed|quik?k?change|exon\s*\d+|ex\.\s*\d+)\b",
     )
     .unwrap()
 });
@@ -92,6 +92,18 @@ fn is_misparsed_symbol(text: &str, start: usize, end: usize) -> bool {
         {
             return true;
         }
+    }
+    // 231838: "(TF)" after "transcription factor" is an abbreviation, not transferrin (TF).
+    if raw == "TF"
+        && before.trim_end().ends_with('(')
+        && after.starts_with(')')
+        && before.to_ascii_lowercase().contains("transcription factor")
+    {
+        return true;
+    }
+    // 233458: "SRY (sex determining region Y)-box 9" is the full name of SOX9, not SRY.
+    if raw == "SRY" && after.to_ascii_lowercase().contains("sex determining region") {
+        return true;
     }
     false
 }
@@ -161,8 +173,11 @@ static MUTAGENESIS: LazyLock<Regex> = LazyLock::new(|| {
 static ANNEALING_OLIGO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bsg[-_ ]?[a-z0-9]|\bgRNA\b|\bcrRNA\b|\bCRISPR\b|\bCas9\b|\bshRNA\b|\btop\b.*\bbottom\b|\boligo\s*(?:top|bottom|sense|antisense)").unwrap()
 });
-static CHIP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bChIP\b|chromatin immunoprecipitation").unwrap());
+static CHIP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bChIP(?:[-_ ]?q?pcr)?\b|chromatin immunoprecipitation").unwrap()
+});
+static RNA_OLIGO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b[ACGU]{15,}\b").unwrap());
 static PRIMER_CTX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)primer|forward|reverse|\bfwd\b|\brev\b|q?rt-?pcr|qpcr").unwrap()
 });
@@ -189,6 +204,7 @@ fn self_pair(row: &str, fwd: &str, rev: &str) -> Option<String> {
         && PRIMER_CTX.is_match(row)
         && !MUTAGENESIS.is_match(row)
         && !ANNEALING_OLIGO.is_match(row)
+        && !RNA_OLIGO.find_iter(row).any(|m| m.as_str().contains('U'))
     {
         Some("reverse_complement".into())
     } else {
@@ -654,7 +670,7 @@ static GENE_STOP: [&str; 14] = [
 static SIRNA_CTX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)si[- ]?rna|\bsi[- ]?[A-Za-z0-9]|\brnai\b|duplex").unwrap());
 static NOT_SIRNA_CTX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)primer|q?rt-?pcr|qpcr|\bchip\b|sg[- ]?rna|\bguide|crispr|sh[- ]?rna\b|hairpin|probe").unwrap()
+    Regex::new(r"(?i)primer|q?rt-?pcr|qpcr|product\s*size|amplicon|\bchip(?:[-_ ]?q?pcr)?\b|sg[- ]?rna|\bguide|crispr|sh[- ]?rna\b|hairpin|probe").unwrap()
 });
 static SIDE_BY_SIDE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)#\s*1\b.*#\s*2\b|\b(?:si|sh)?[- ]?(?:rna)?[- ]?#?1\b.*\b(?:si|sh)?[- ]?(?:rna)?[- ]?#?2\b|\bsi-?1\b.*\bsi-?2\b").unwrap()
@@ -1245,6 +1261,36 @@ mod tests {
         assert!(d(&art(&[&[fr, &["Gene", SI, B]]], &[])).is_empty());
         let long = format!("{SI}CTCGAGAAAAAGCTT");
         assert!(d(&art(&[&[hdr, &["sh-X", &long, B]]], &[])).is_empty());
+    }
+
+    #[test]
+    fn track4w_chip_underscore_rna_duplex_product_size_and_acronym_guards() {
+        // 231271: ChIP_qPCR suppressed as genomic context
+        let chip_u = format!("<article><table><tr><td>ChIP_qPCR GAPDH</td><td>{A}</td><td>{B}</td></tr></table></article>");
+        assert!(extract(&crate::stats_closure::parse(chip_u.as_bytes()).unwrap()).is_empty());
+
+        // 232234: RNA (U) reverse-complement duplex labeled Forward/Reverse suppressed
+        let rna_a = "ACUGGACUUAACGUACGAU";
+        let rna_rc = "AUCGUACGUUAAGUCCAGU";
+        let xml_rna = format!(
+            "<article><table><tr><th>Name</th><th>Forward</th><th>Reverse</th></tr><tr><td>NC</td><td>{rna_a}</td><td>{rna_rc}</td></tr></table></article>"
+        );
+        let c = extract(&crate::stats_closure::parse(xml_rna.as_bytes()).unwrap());
+        assert!(self_pair_findings(&c).is_empty());
+
+        // 232939: Table with Product size (bp) suppressed for non_complementary_sirna_duplex
+        let xml_ps = format!(
+            "<article><table><tr><th>siRNA/Gene</th><th>Sense</th><th>Antisense</th><th>Product size (bp)</th></tr><tr><td>si-X</td><td>{A}</td><td>{B}</td><td>142</td></tr></table></article>"
+        );
+        assert!(non_complementary_duplex_findings(&crate::stats_closure::parse(xml_ps.as_bytes()).unwrap()).is_empty());
+
+        // 231838 & 233458: "(TF)" after transcription factor and "SRY (sex determining region Y)-box 9" skipped
+        let s1 = "Primers for transcription factor (TF) SOX9:";
+        let tf_pos = s1.find("TF").unwrap();
+        assert!(is_misparsed_symbol(s1, tf_pos, tf_pos + 2));
+        let s2 = "Sox9 | SRY (sex determining region Y)-box 9";
+        let sry_pos = s2.find("SRY").unwrap();
+        assert!(is_misparsed_symbol(s2, sry_pos, sry_pos + 3));
     }
 
     #[test]

@@ -1235,6 +1235,16 @@ def fractional_tail_null_scored(a, b, columns, background, emit):
             continue
         if _is_exact_scaling(x, y) or _is_power_of_ten_conversion(x, y):
             continue
+        # 234124: piecewise-uniform monotonic time/delay/wavelength X-axis grids shifted by 1 index.
+        if len(x) >= 10:
+            dx, dy = np.diff(x), np.diff(y)
+            if (
+                (bool(np.all(dx >= -1e-12)) or bool(np.all(dx <= 1e-12)))
+                and (bool(np.all(dy >= -1e-12)) or bool(np.all(dy <= 1e-12)))
+                and len(np.unique(np.round(dx, 6))) <= 6
+                and len(np.unique(np.round(dy, 6))) <= 6
+            ):
+                continue
         for attr, unit in (("t1", 1.0), ("t01", 0.1)):
             if attr == "t01" and (_coarse_or_noise_column(a) or _coarse_or_noise_column(b)):
                 continue
@@ -3006,10 +3016,11 @@ _KB_81_SKIP_WINDOWS = {
 
 
 def _is_81_family_rational(v, digits):
-    """v is the rounding of n / (D * 10^k) for D in 81 / 999 / 9999 (1/81 = .012345679..., 80/81 = .98765432...).
+    """v is the rounding of n / (D * 2^p * 10^k) for D in 81 / 999 / 9999 (1/81 = .012345679...,
+    80/81 = .98765432..., and electrochemistry / area grids such as 36^2 = 1296 = 81*16, 72^2 = 5184 = 81*64).
 
     The tolerance is the printed precision (with a relative float64 floor so 1e-4..1e-5 values
-    such as 0.000745716820987654 = 24161225 / (81 * 4 * 10^8) are caught up to k=13), while a
+    such as 0.000745716820987654 and 231456/230223 x/(81*2^p*10^k) are caught), while a
     typed truncation such as .2345678 (19/81 = .2345679) is not absorbed.
     """
     if len(digits) < _KB_MIN_RUN:
@@ -3017,13 +3028,16 @@ def _is_81_family_rational(v, digits):
     av = abs(float(v))
     tol = max(0.5 * 10.0 ** -len(digits), av * 1e-13)
     for d in _KB_RATIONAL_DENOMS:
-        for k in range(14):
-            grid = d * 10.0**k
-            if grid * tol > 0.001:
-                break
-            t = av * grid
-            if abs(t - round(t)) <= grid * tol:
-                return True
+        p_range = range(9) if d == 81 else (0,)
+        for p in p_range:
+            base = d * (1 << p)
+            for k in range(14):
+                grid = base * 10.0**k
+                if grid * tol > 0.001:
+                    break
+                t = av * grid
+                if abs(t - round(t)) <= grid * tol:
+                    return True
     return False
 
 

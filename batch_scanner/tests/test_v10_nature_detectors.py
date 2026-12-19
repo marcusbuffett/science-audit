@@ -1154,3 +1154,35 @@ def test_ft_orthogonal_45_90_angular_shifts_rejected_and_small_int_kept(tmp_path
     int_offsets = [-2.0, -3.0, -2.0, -4.0, -2.0, -3.0, -2.0, -4.0, 1.0, 2.0, -2.0, -3.0, 1.0, -4.0, -2.0, -3.0]
     b_int = [round(v + o, 5) for v, o in zip(a, int_offsets)]
     assert len(by_rule(_dt_book(tmp_path, "int.xlsx", [a, b_int], ["G184A", "G215A"]), FT)) >= 1
+
+
+# ---------------------------------------------------------------------------
+# Track 4W: 81 * 2^p * 10^k keyboard guard (231456/230223) + piecewise-uniform X-axis guard (234124)
+# ---------------------------------------------------------------------------
+
+
+def test_keyboard_81_times_power_of_two_rejected(tmp_path):
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    fps = [
+        round(1234.567891 / 648.0, 15),
+        round(987.654321 / 1296.0, 15),
+        round(4567.891234 / 2592.0, 15),
+        round(11111.222222 / 5184.0, 15),
+        round(17.0 / 12960.0, 15),
+        round(53.0 / 64800.0, 15),
+    ]
+    for fp in fps:
+        assert v10._is_81_family_rational(fp, v10._fraction_digits(fp))
+    for tp in (0.8123456, 0.4234567, 0.7234567, 1.0023456):
+        assert not v10._is_81_family_rational(tp, v10._fraction_digits(tp))
+
+
+def test_ft_piecewise_uniform_monotonic_xaxis_rejected(tmp_path):
+    # 234124: piecewise-uniform delay (ps) X-axis shifted by 1 index
+    steps = [0.1] * 10 + [0.4] * 10 + [0.8] * 10 + [1.0] * 10
+    x = [0.12345]
+    for s in steps:
+        x.append(round(x[-1] + s, 5))
+    y = x[1:] + [round(x[-1] + 1.0, 5)]
+    assert by_rule(_dt_book(tmp_path, "delay.xlsx", [x, y], ["Series A", "Series B"]), FT) == []
