@@ -145,6 +145,7 @@ test('summarizeAlignment names what was done to panel B', () => {
   assert.equal(summarizeAlignment(buildTransformPlan(REAL[10111])), 'rotated 8.9° clockwise, cropped to overlap')
   assert.match(summarizeAlignment(buildTransformPlan(REAL[10245])), /^mirrored, scaled, /)
   assert.equal(summarizeAlignment(buildTransformPlan({ ...REAL[10240], matrix: [1, 0, 0, 1, 0, 0] })), 'aligned')
+  assert.equal(summarizeAlignment(buildTransformPlan(REAL[10246])), 'rotated 90° counter-clockwise, scaled, cropped to overlap', 'near-quarter turns read as 90°')
 })
 
 // ── overlap geometry ─────────────────────────────────────────────────────────

@@ -1,3 +1,4 @@
+mod align;
 mod analytics;
 mod cache;
 mod findings;

@@ -376,7 +376,11 @@ export function summarizeAlignment(plan: TransformPlan): string {
   for (const s of plan.steps) {
     if (s.kind === 'flip') parts.push(plan.used.flip === 'horizontal' ? 'mirrored' : 'flipped')
     else if (s.kind === 'rotate') {
-      parts.push(Math.abs(Math.abs(plan.used.angleDeg) - 180) <= 1.5 ? 'rotated 180°' : `rotated ${fmtAngle(plan.used.angleDeg)}° ${plan.used.angleDeg > 0 ? 'clockwise' : 'counter-clockwise'}`)
+      const deg = plan.used.angleDeg
+      const turn = deg > 0 ? 'clockwise' : 'counter-clockwise'
+      if (Math.abs(Math.abs(deg) - 180) <= 1.5) parts.push('rotated 180°')
+      else if (Math.abs(Math.abs(deg) - 90) <= 1.5) parts.push(`rotated 90° ${turn}`)
+      else parts.push(`rotated ${fmtAngle(deg)}° ${turn}`)
     } else if (s.kind === 'scale') parts.push(s.label.startsWith('Stretch') ? 'stretched' : 'scaled')
     else if (s.kind === 'crop') parts.push(s.label === 'Crop overlap' ? 'cropped to overlap' : 'aligned')
     else if (s.kind === 'color') parts.push('tone matched')
