@@ -582,7 +582,7 @@ export function FindingDetail() {
       {/* 8. Other findings on this paper — ONLY shown when sibling findings exist */}
       {siblings.length > 0 && (
         <section className="fd-related-section">
-          <h2 className="mt-8">Other critical findings on this paper</h2>
+          <h2 className="mt-8">Other findings on this paper</h2>
           <Related headline={siblings} diagnostics={[]} other={[]} />
         </section>
       )}
@@ -654,7 +654,7 @@ export function PaperDetail() {
       </div>
       <PaperContext paper={data.paper} dossier />
       <ImpactCard paper={data.paper} />
-      <h2 className="mt-12">Critical findings</h2>
+      <h2 className="mt-12">Findings</h2>
       <Related
         headline={data.headline_findings}
         diagnostics={[]}
@@ -692,16 +692,16 @@ export function Methodology() {
         and tries to disprove the finding by testing alternative explanations.
       </p>
       <p>
-        Only confirmed critical findings are published on this site. Open any finding’s technical
+        Only confirmed, high-severity findings are published on this site. Open any finding’s technical
         appendix to inspect the review rationale, counter-checks, available verification script,
         output, and raw evidence. The SHA-256 digest identifies the exact script version.
       </p>
-      <h2>What counts as a critical finding</h2>
+      <h2>What counts as a finding</h2>
       <p>
-        <strong>Critical findings</strong> is our official category for every discrepancy published on
-        Audit Science: confirmed, reproducible errors that either change a reported outcome or undermine
-        a key figure or table. Lower-severity, minor, legacy cell-line, and unconfirmed diagnostic notes
-        tracked internally in our database are excluded from the public site and counts.
+        <strong>Findings</strong> published on Audit Science are confirmed, reproducible errors that
+        either change a reported outcome or undermine a key figure or table. Lower-severity, minor,
+        legacy cell-line, and unconfirmed diagnostic notes tracked internally in our database are
+        excluded from the public site and counts.
       </p>
       <dl>
         <dt className="critical">Changes outcome</dt>
@@ -729,13 +729,13 @@ export function Methodology() {
       <p>
         <strong>Papers audited</strong> counts papers screened by our automated scanners across
         open-access corpora and publisher Source Data, not papers reviewed manually end to end. Each{' '}
-        <strong>critical finding</strong> describes one confirmed discrepancy; a single paper can
+        <strong>finding</strong> describes one confirmed discrepancy; a single paper can
         have more than one, and cross-paper findings link the counterpart or retracted studies
         involved.
       </p>
       <p>
-        The homepage total counts all published critical findings across audited papers, while the
-        feed lists the highest-ranked matching critical finding per paper. Because the audited
+        The homepage total counts all published findings across audited papers, while the
+        feed lists the highest-ranked matching finding per paper. Because the audited
         collection is selective—favoring open-access papers, higher-citation studies, and journals
         that publish Source Data—these counts cannot estimate error rates across science.
       </p>

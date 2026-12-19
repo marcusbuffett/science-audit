@@ -246,7 +246,7 @@ fn home_meta(base_url: &str, counts: Option<&AuditCounts>) -> Meta<'static> {
     if let Some(counts) = counts {
         meta.image.push_str(&format!("?v={}", counts.version()));
         meta.image_alt = format!(
-            "{SITE_NAME} — {} papers audited, {} critical findings",
+            "{SITE_NAME} — {} papers audited, {} findings",
             format_number(counts.total_papers),
             format_number(counts.confirmed_findings),
         );
@@ -391,7 +391,7 @@ pub async fn scorecard_page(State(state): State<AppState>) -> Response {
             }
             let meta = Meta {
                 title: "Journal Scorecard — Audit Science".to_owned(),
-                description: "Compare audited journals by papers screened, open-access share, confirmed critical finding rates, access-adjusted baseline expectations, and published corrections or retractions.".to_owned(),
+                description: "Compare audited journals by papers screened, open-access share, confirmed finding rates, access-adjusted baseline expectations, and published corrections or retractions.".to_owned(),
                 url: format!("{}/scorecard", st.base_url),
                 image: format!("{}/og/default.png", st.base_url),
                 image_alt: "Audit Science journal scorecard".to_owned(),
@@ -635,9 +635,9 @@ pub async fn paper_page(State(state): State<AppState>, Path(pmcid): Path<String>
                         .map(|a| a.len())
                         .unwrap_or(0);
                     let noun = if headline_n == 1 {
-                        "critical finding"
+                        "finding"
                     } else {
-                        "critical findings"
+                        "findings"
                     };
                     meta.title = format!("{} — {SITE_NAME}", truncate(title, 76));
                     meta.description = truncate(
@@ -839,7 +839,7 @@ fn home_card_svg(counts: Option<&AuditCounts>) -> String {
   </g>
   <g font-size="51" font-weight="400" letter-spacing="-1">
     <text x="475" y="310">Papers audited</text>
-    <text x="475" y="459">Critical findings</text>
+    <text x="475" y="459">Findings</text>
   </g>
  </g>
 </svg>"##
@@ -1466,10 +1466,10 @@ mod tests {
         assert_eq!(html.matches(r#"content="What peer review missed""#).count(), 2);
         assert_eq!(html.matches("name=\"description\"").count(), 1);
         assert_eq!(html.matches("default.png?v=252595-4035").count(), 2);
-        assert_eq!(html.matches("252,595 papers audited, 4,035 critical findings").count(), 2);
+        assert_eq!(html.matches("252,595 papers audited, 4,035 findings").count(), 2);
         let svg = home_card_svg(Some(&counts));
         assert!(svg.contains(">252,595</text>") && svg.contains(">4,035</text>"));
-        assert!(svg.contains(">Critical findings</text>"));
+        assert!(svg.contains(">Findings</text>"));
         let next = AuditCounts { confirmed_findings: 4036, ..counts };
         assert_ne!(meta.image, home_meta("https://example.org", Some(&next)).image);
         let png = render_svg_to_png(&svg, &load_fonts()).unwrap();
@@ -1483,7 +1483,7 @@ mod tests {
         assert!(AuditCounts::parse(br#"{"total_papers":0,"confirmed_findings":0}"#).is_none());
         let svg = home_card_svg(None);
         assert!(svg.contains(SITE_NAME));
-        assert!(!svg.contains("Critical findings"));
+        assert!(!svg.contains("Findings"));
     }
 
     #[test]
