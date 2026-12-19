@@ -483,7 +483,7 @@ def reserved_leads(hits, labels):
     return grouped[:256]
 
 
-def scan(root):
+def scan(root, *, panel_emitter=None, paper_meta=None):
     rescan = rescan_mode()
     v5_only = v5_rescan_mode()
     v6_only = v6_rescan_mode()
@@ -644,6 +644,13 @@ def scan(root):
                         )
                     except Exception:
                         pass
+                if panel_emitter is not None:
+                    try:
+                        meta = dict(paper_meta or {"paper_id": Path(root).name})
+                        meta.setdefault("paper_id", Path(root).name)
+                        panel_emitter.add_paper(meta, eligible_images, eligible_captions)
+                    except Exception:
+                        pass
     if skip_high_fp():
         hits = [h for h in hits if h.get("rule") not in HIGH_FP_RULES]
     labels = (
@@ -665,7 +672,7 @@ def valid_identifier(pmc):
     )
 
 
-def process(paper):
+def process(paper, *, panel_emitter=None):
     pmc = paper["pmcid"]
     if not valid_identifier(pmc):
         raise ValueError("invalid identifier")
@@ -691,7 +698,18 @@ def process(paper):
             "figures": sum(x in FIGURES for x in extensions),
             "workbooks": sum(x in BOOKS for x in extensions),
         }
-        return scan(root), provider, assets
+        paper_meta = (
+            {
+                "paper_id": pmc,
+                "doi": paper.get("doi") or "",
+                "year": paper.get("year") or 0,
+                "journal": paper.get("journal") or "",
+                "title": paper.get("title") or "",
+            }
+            if panel_emitter is not None
+            else None
+        )
+        return scan(root, panel_emitter=panel_emitter, paper_meta=paper_meta), provider, assets
     finally:
         shutil.rmtree(root)
 
@@ -712,6 +730,17 @@ def main():
     def log(**fields):
         print(json.dumps(dict(job=job, task=index, tasks=tasks, **fields)), flush=True)
 
+    panel_emitter = None
+    panel_index_target = env.get("BATCH_EMIT_PANEL_INDEX_GCS") or env.get("BATCH_EMIT_PANEL_INDEX_DIR")
+    if panel_index_target:
+        from .panel_index import PanelIndexEmitter
+
+        panel_emitter = PanelIndexEmitter(
+            panel_index_target,
+            flush_every_papers=int(env.get("BATCH_PANEL_INDEX_FLUSH_PAPERS", 200)),
+            worker_id=f"{job}_{index}",
+        )
+
     # Requeue leases beyond the job's one-hour task deadline. The timestamp
     # fence in finish() prevents late results overwriting a new claim.
     if index == 0 and not rescan_mode():
@@ -719,59 +748,63 @@ def main():
             db.execute("""UPDATE grade_s_candidates SET scan_status='pending',
                 batch_job_id=NULL,claimed_at=NULL,updated_at=now()
                 WHERE scan_status='claimed' AND claimed_at < now()-interval '65 minutes'""")
-    while count < limit:
-        if soft_deadline > 0 and (time.monotonic() - start) >= soft_deadline:
-            log(soft_deadline_reached=True, elapsed=round(time.monotonic() - start, 1))
-            break
-        with connect() as db:
-            batch = claim(db, job, min(claim_size, limit - count), corpus)
-        if not batch:
-            break
-        for paper in batch:
+    try:
+        while count < limit:
             if soft_deadline > 0 and (time.monotonic() - start) >= soft_deadline:
+                log(soft_deadline_reached=True, elapsed=round(time.monotonic() - start, 1))
                 break
-            t = time.monotonic()
-            error = provider = assets = None
-            hits = []
-            try:
-                hits, provider, assets = process(paper)
-            except RateLimited as exc:
-                with connect() as db:
-                    if "lease" not in paper:
-                        db.execute("""UPDATE grade_s_candidates SET scan_status='pending',
-                            batch_job_id=NULL,claimed_at=NULL,error_message=NULL,updated_at=now()
-                            WHERE pmcid=%s AND scan_status='claimed' AND batch_job_id=%s AND claimed_at=%s""",
-                            (paper["pmcid"], paper["batch_job_id"], paper["claimed_at"]))
-                log(pmcid=paper["pmcid"], deferred=str(exc))
-                count += 1
-                continue
-            except Exception as exc:  # noqa: BLE001 -- isolate malformed public inputs
-                failed += 1
-                import traceback
-
-                frame = traceback.extract_tb(exc.__traceback__)[-1]
-                error = (
-                    f"{type(exc).__name__} {Path(frame.filename).name}:{frame.lineno}"
-                )
-                if (
-                    isinstance(exc, subprocess.CalledProcessError)
-                    and b"page operation limit" in exc.stderr
-                ):
-                    error = "Rust PDF page operation limit"
-                if isinstance(exc, FetchError):
-                    error += " " + str(exc)
             with connect() as db:
-                state, ids = finish(db, paper, hits, error)
-            count += 1
-            log(
-                pmcid=paper["pmcid"],
-                state=state,
-                ids=ids,
-                error=error,
-                source=provider,
-                assets=assets,
-                seconds=round(time.monotonic() - t, 3),
-            )
+                batch = claim(db, job, min(claim_size, limit - count), corpus)
+            if not batch:
+                break
+            for paper in batch:
+                if soft_deadline > 0 and (time.monotonic() - start) >= soft_deadline:
+                    break
+                t = time.monotonic()
+                error = provider = assets = None
+                hits = []
+                try:
+                    hits, provider, assets = process(paper, panel_emitter=panel_emitter)
+                except RateLimited as exc:
+                    with connect() as db:
+                        if "lease" not in paper:
+                            db.execute("""UPDATE grade_s_candidates SET scan_status='pending',
+                                batch_job_id=NULL,claimed_at=NULL,error_message=NULL,updated_at=now()
+                                WHERE pmcid=%s AND scan_status='claimed' AND batch_job_id=%s AND claimed_at=%s""",
+                                (paper["pmcid"], paper["batch_job_id"], paper["claimed_at"]))
+                    log(pmcid=paper["pmcid"], deferred=str(exc))
+                    count += 1
+                    continue
+                except Exception as exc:  # noqa: BLE001 -- isolate malformed public inputs
+                    failed += 1
+                    import traceback
+
+                    frame = traceback.extract_tb(exc.__traceback__)[-1]
+                    error = (
+                        f"{type(exc).__name__} {Path(frame.filename).name}:{frame.lineno}"
+                    )
+                    if (
+                        isinstance(exc, subprocess.CalledProcessError)
+                        and b"page operation limit" in exc.stderr
+                    ):
+                        error = "Rust PDF page operation limit"
+                    if isinstance(exc, FetchError):
+                        error += " " + str(exc)
+                with connect() as db:
+                    state, ids = finish(db, paper, hits, error)
+                count += 1
+                log(
+                    pmcid=paper["pmcid"],
+                    state=state,
+                    ids=ids,
+                    error=error,
+                    source=provider,
+                    assets=assets,
+                    seconds=round(time.monotonic() - t, 3),
+                )
+    finally:
+        if panel_emitter is not None:
+            panel_emitter.close()
     log(done=count, failed=failed, seconds=round(time.monotonic() - start, 3))
     if count and failed == count:
         raise SystemExit(1)
