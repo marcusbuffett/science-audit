@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Audit Science editorial notice sync daily
+
+[Timer]
+OnCalendar=*-*-* 04:15:00
+RandomizedDelaySec=15min
+Persistent=true
+Unit=science-audit-editorial-notices.service
+
+[Install]
+WantedBy=timers.target

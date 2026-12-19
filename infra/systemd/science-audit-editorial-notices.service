@@ -1,0 +1,13 @@
+[Unit]
+Description=Audit Science Daily Editorial Notice Sync (Corrections, EoCs, Retractions)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/science-audit
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=%h/projects/science-audit:%h/projects/science-audit/python
+Environment=PATH=%h/.local/share/science-audit-scanner/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/share/science-audit-scanner/venv/bin/python %h/projects/science-audit/scripts/refresh_editorial_notices.py --apply --include-crossref
+Nice=10

@@ -1,5 +1,6 @@
 use crate::{
     ApiError, AppState, analytics, cache::get_or_load_swr, findings, ratelimit::extract_client_ip,
+    scorecard,
 };
 use axum::{
     extract::{Path, State},
@@ -356,6 +357,58 @@ pub async fn explore_page(State(state): State<AppState>) -> Response {
     {
         Ok(html) => html_bytes_response(StatusCode::OK, html, HTML_CACHE_CONTROL),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+pub async fn scorecard_page(State(state): State<AppState>) -> Response {
+    const KEY: &str = "html:scorecard";
+    let st = state.clone();
+    match get_or_load_swr(
+        &state.cache.core,
+        KEY,
+        Duration::from_secs(120),
+        Duration::from_secs(1800),
+        move || async move {
+            let (ov, sc) = tokio::join!(
+                findings::overview_bytes(&st),
+                scorecard::scorecard_bytes(&st),
+            );
+            let mut initial: Vec<(&str, &Bytes)> = Vec::new();
+            if let Ok(ref b) = ov {
+                initial.push(("stats.overview", b));
+            }
+            if let Ok(ref b) = sc {
+                initial.push(("analytics.scorecard", b));
+            }
+            let meta = Meta {
+                title: "Journal Scorecard — Audit Science".to_owned(),
+                description: "Compare audited journals by papers screened, open-access share, confirmed critical finding rates, access-adjusted baseline expectations, and published corrections or retractions.".to_owned(),
+                url: format!("{}/scorecard", st.base_url),
+                image: format!("{}/og/default.png", st.base_url),
+                image_alt: "Audit Science journal scorecard".to_owned(),
+                og_type: "website",
+            };
+            Ok::<Bytes, ApiError>(inject_html(&st.index_html, &meta, &initial))
+        },
+    )
+    .await
+    {
+        Ok(html) => html_bytes_response(StatusCode::OK, html, HTML_CACHE_CONTROL),
+        Err(_) => {
+            let meta = Meta {
+                title: "Journal Scorecard — Audit Science".to_owned(),
+                description: DEFAULT_DESC.to_owned(),
+                url: format!("{}/scorecard", state.base_url),
+                image: format!("{}/og/default.png", state.base_url),
+                image_alt: "Audit Science journal scorecard".to_owned(),
+                og_type: "website",
+            };
+            html_bytes_response(
+                StatusCode::OK,
+                inject_html(&state.index_html, &meta, &[]),
+                "no-store",
+            )
+        }
     }
 }
 

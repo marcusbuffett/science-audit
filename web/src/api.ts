@@ -122,6 +122,7 @@ export type Facet = { value: string; count: number }
 export interface Methods {
   'stats.overview': [Record<string, never>, Overview]
   'stats.pipeline': [Record<string, never>, PipelineStats]
+  'analytics.scorecard': [Record<string, never>, ScorecardData]
   'filters.options': [
     Record<string, never>,
     Record<'journals' | 'fields' | 'venue_tiers' | 'issue_types', Facet[]>,
@@ -189,6 +190,7 @@ function isDefaultFilters(f: Filters): boolean {
 
 function cacheKey<K extends keyof Methods>(method: K, request: Methods[K][0]): string {
   if (method === 'stats.overview') return 'stats.overview'
+  if (method === 'analytics.scorecard') return 'analytics.scorecard'
   if (method === 'filters.options') return 'filters.options'
   if (method === 'findings.pool') return 'findings.pool'
   if (method === 'findings.get') return `findings.get:${(request as { id: number }).id}`
@@ -236,7 +238,12 @@ hydrateInitialData()
 
 function buildRpcUrl<K extends keyof Methods>(method: K, request: Methods[K][0]): string {
   const base = '/rpc/' + method
-  if (method === 'stats.overview' || method === 'filters.options' || method === 'findings.pool') {
+  if (
+    method === 'stats.overview' ||
+    method === 'analytics.scorecard' ||
+    method === 'filters.options' ||
+    method === 'findings.pool'
+  ) {
     return base
   }
   const params = new URLSearchParams()
@@ -330,6 +337,10 @@ export function prefetchRoute(to: string) {
   const paperMatch = /^\/paper\/([^/]+)$/.exec(path)
   if (paperMatch) {
     prefetchRpc('papers.get', { pmcid: decodeURIComponent(paperMatch[1]) })
+    return
+  }
+  if (path === '/scorecard') {
+    prefetchRpc('analytics.scorecard', {})
     return
   }
   if (path === '/') {
@@ -444,6 +455,81 @@ export interface PipelineStats {
     v9_papers_per_hour_est: number
     benchmarks: [string, string][]
   }
+}
+
+export interface RuleStandardizedMetrics {
+  total_hits: number
+  decided_hits: number
+  queue_audited_pct: number
+  confirmed_hits: number
+  expected_hits: number
+  precision_pct: number | null
+  expected_precision_pct: number | null
+  observed_expected_ratio: number | null
+  oe_ci_low: number | null
+  oe_ci_high: number | null
+  low_sample: boolean
+}
+
+export interface JournalScorecardRow {
+  journal: string
+  venue_tier: 'flagship' | 'leading_specialty' | 'standard' | string
+  filter_journal: string | null
+  audited_papers: number
+  open_full_papers: number
+  manuscript_pdf_papers: number
+  tables_only_papers: number
+  with_workbooks_papers: number
+  open_share_pct: number
+  rules_audited: number
+  random_decided_hits: number
+  random_confirmed_hits: number
+  unbiased_confirmed_papers: number
+  targeted_confirmed_papers: number
+  total_confirmed_papers: number
+  total_confirmed_findings: number
+  outcome_changing_findings: number
+  retracted_papers: number
+  corrected_papers: number
+  eoc_papers: number
+  any_notice_papers: number
+  notice_checked_papers: number
+  overall: RuleStandardizedMetrics
+  image: RuleStandardizedMetrics
+  source_data: RuleStandardizedMetrics
+  text_stats: RuleStandardizedMetrics
+}
+
+export interface ScorecardData {
+  generated_at: string
+  summary: {
+    total_audited_papers: number
+    total_open_full_papers: number
+    total_manuscript_pdf_papers: number
+    total_tables_only_papers: number
+    total_with_workbooks_papers: number
+    open_share_pct: number
+    active_rules_count: number
+    total_active_hits: number
+    total_decided_hits: number
+    total_confirmed_hits: number
+    overall_rule_precision_pct: number
+    queue_audited_pct: number
+    random_sample_decided_hits: number
+    random_sample_confirmed_hits: number
+    unbiased_confirmed_papers: number
+    targeted_confirmed_papers: number
+    total_confirmed_papers: number
+    total_confirmed_findings: number
+    total_retracted_papers: number
+    total_corrected_papers: number
+    total_eoc_papers: number
+    total_any_notice_papers: number
+    total_notice_checked_papers: number
+    total_journals: number
+    journals_shown: number
+  }
+  journals: JournalScorecardRow[]
 }
 
 export function fetchPipeline() {

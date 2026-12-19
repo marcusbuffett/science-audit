@@ -287,52 +287,94 @@ def _hit_asset_name(hit):
     return ""
 
 
-def finish(db, paper, hits, error):
+def _asset_update_payload(assets, *, xml_only=False):
+    """Build (has_workbooks_bool, impact_signals_patch_dict) from process() asset counts."""
+    if not isinstance(assets, dict):
+        return False, {}
+    xml_n = int(assets.get("xml") or 0)
+    pdf_n = int(assets.get("pdf") or 0)
+    fig_n = int(assets.get("figures") or 0)
+    wb_n = int(assets.get("workbooks") or 0)
+    if xml_only:
+        return False, {}
+    return wb_n > 0, {
+        "assets": {
+            "xml": xml_n,
+            "pdf": pdf_n,
+            "figures": fig_n,
+            "workbooks": wb_n,
+        }
+    }
+
+
+def finish(db, paper, hits, error, *, assets=None):
     state = "failed" if error else "flagged" if hits else "scanned_clean"
     rescan = "lease" in paper
     ids = []
+    has_wb, asset_patch = _asset_update_payload(
+        assets,
+        xml_only=fast_mode()
+        and not v5_rescan_mode()
+        and not v6_rescan_mode()
+        and not v7_rescan_mode()
+        and not v8_rescan_mode()
+        and not v9_rescan_mode()
+        and not v10_rescan_mode()
+        and not v10b_rescan_mode(),
+    )
     with db.transaction():
         if rescan:
             if error:
                 return "failed", []
             if paper.get("rescan_kind") in ("v6", "v7", "v8", "v9", "v10", "v10b", "v12", "v13"):
                 kind = paper["rescan_kind"]
+                patch = {f"{kind}_done": True, **asset_patch}
                 result = db.execute(
-                    f"""UPDATE grade_s_candidates SET impact_signals =
-                        (impact_signals - '{kind}_claimed') || '{{"{kind}_done":true}}'::jsonb,
+                    f"""UPDATE grade_s_candidates SET
+                        has_source_data = has_source_data OR %s,
+                        impact_signals = (impact_signals - '{kind}_claimed') || %s,
                         updated_at=now()
                     WHERE pmcid=%s AND impact_signals->>'{kind}_claimed'=%s
                     AND NOT (impact_signals ? '{kind}_done')""",
-                    (paper["pmcid"], paper["lease"]),
+                    (has_wb, Jsonb(patch), paper["pmcid"], paper["lease"]),
                 )
             elif paper.get("rescan_kind") == "v5":
+                patch = {"v5_done": True, **asset_patch}
                 result = db.execute(
-                    """UPDATE grade_s_candidates SET impact_signals =
-                        (impact_signals - 'v5_claimed') || '{"v5_done":true}'::jsonb,
+                    """UPDATE grade_s_candidates SET
+                        has_source_data = has_source_data OR %s,
+                        impact_signals = (impact_signals - 'v5_claimed') || %s,
                         updated_at=now()
                     WHERE pmcid=%s AND impact_signals->>'v5_claimed'=%s
                     AND NOT (impact_signals ? 'v5_done')""",
-                    (paper["pmcid"], paper["lease"]),
+                    (has_wb, Jsonb(patch), paper["pmcid"], paper["lease"]),
                 )
             else:
+                patch = {"v4_xml_done": True, **asset_patch}
                 result = db.execute(
-                    """UPDATE grade_s_candidates SET impact_signals =
-                        (impact_signals - 'v4_xml_claimed') || '{"v4_xml_done":true}'::jsonb,
+                    """UPDATE grade_s_candidates SET
+                        has_source_data = has_source_data OR %s,
+                        impact_signals = (impact_signals - 'v4_xml_claimed') || %s,
                         updated_at=now()
                     WHERE pmcid=%s AND impact_signals->>'v4_xml_claimed'=%s
                     AND NOT (impact_signals ? 'v4_xml_done')""",
-                    (paper["pmcid"], paper["lease"]),
+                    (has_wb, Jsonb(patch), paper["pmcid"], paper["lease"]),
                 )
             state = "rescanned"
         else:
             result = db.execute(
                 """UPDATE grade_s_candidates SET scan_status=%s,findings_proposed=%s,
-                error_message=%s,scanned_at=now(),updated_at=now()
+                error_message=%s,
+                has_source_data = has_source_data OR %s,
+                impact_signals = COALESCE(impact_signals, '{}'::jsonb) || %s,
+                scanned_at=now(),updated_at=now()
                 WHERE pmcid=%s AND scan_status='claimed' AND batch_job_id=%s AND claimed_at=%s""",
                 (
                     state,
                     len(hits),
                     error,
+                    has_wb,
+                    Jsonb(asset_patch),
                     paper["pmcid"],
                     paper["batch_job_id"],
                     paper["claimed_at"],
@@ -791,7 +833,7 @@ def main():
                     if isinstance(exc, FetchError):
                         error += " " + str(exc)
                 with connect() as db:
-                    state, ids = finish(db, paper, hits, error)
+                    state, ids = finish(db, paper, hits, error, assets=assets)
                 count += 1
                 log(
                     pmcid=paper["pmcid"],

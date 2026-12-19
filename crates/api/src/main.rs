@@ -3,6 +3,7 @@ mod cache;
 mod findings;
 mod og;
 mod ratelimit;
+mod scorecard;
 
 use axum::{
     Json, Router,
@@ -236,6 +237,10 @@ fn app(state: AppState, dir: PathBuf) -> Router {
             "/analytics.concentration",
             get(analytics::concentration_get).post(analytics::concentration),
         )
+        .route(
+            "/analytics.scorecard",
+            get(scorecard::scorecard).post(scorecard::scorecard),
+        )
         .route("/filters.options", get(analytics::options).post(analytics::options))
         .fallback((
             StatusCode::NOT_FOUND,
@@ -264,6 +269,7 @@ fn app(state: AppState, dir: PathBuf) -> Router {
             get(findings::pipeline).post(findings::pipeline),
         )
         .route("/explore", get(og::explore_page))
+        .route("/scorecard", get(og::scorecard_page))
         .route("/methodology", get(og::methodology_page))
         .route("/finding/{id}", get(og::finding_page))
         .route("/paper/{pmcid}", get(og::paper_page))
@@ -445,6 +451,8 @@ async fn main() -> anyhow::Result<()> {
                 Duration::from_secs(900),
             );
         }
+        // Warm scorecard after overview so both don't scan grade_s_candidates concurrently.
+        let _ = scorecard::scorecard_bytes(&warm_state).await;
         tracing::info!("initial cache warmup finished");
     });
 
@@ -534,6 +542,51 @@ mod tests {
                     "{}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn scorecard_page_and_cached_rpc() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/test")
+            .unwrap();
+        pool.close().await;
+        let dir = PathBuf::from(".");
+        let mut state = build_state(pool, &dir);
+        state.index_html = Arc::new("<head><title>Audit Science</title></head>".into());
+        state.cache.core.insert_swr(
+            "rpc:analytics.scorecard".into(),
+            Bytes::from_static(br#"{"journals":[]}"#),
+            Duration::from_secs(300),
+            Duration::from_secs(1800),
+        );
+        let router = app(state, dir);
+        let response = router
+            .clone()
+            .oneshot(Request::get("/scorecard").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(response.into_body(), 16384)
+            .await
+            .unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        assert!(html.contains("<title>Journal Scorecard — Audit Science</title>"));
+        assert!(html.contains(r#""analytics.scorecard":{"journals":[]}"#));
+        for method in ["GET", "POST"] {
+            let request = Request::builder()
+                .method(method)
+                .uri("/rpc/analytics.scorecard")
+                .body(Body::empty())
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 64)
+                    .await
+                    .unwrap(),
+                r#"{"journals":[]}"#
+            );
         }
     }
 

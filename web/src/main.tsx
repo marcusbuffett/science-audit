@@ -5,6 +5,7 @@ import { Search } from 'lucide-react'
 import { useRpc } from './api'
 import { Home } from './Home'
 import { Pipeline } from './Pipeline'
+import { Scorecard } from './Scorecard'
 import { FindingDetail, PaperDetail, Methodology } from './Details'
 import { ExternalLink } from './components/ExternalLink'
 import { ForesightLink, ForesightNavLink, initForesight } from './components/ForesightLink'
@@ -30,6 +31,7 @@ function App() {
   const [searchOpen, setSearchOpen] = useState(false)
   useEffect(() => {
     if (pathname === '/') document.title = 'Audit Science — What peer review missed'
+    else if (pathname === '/scorecard') document.title = 'Journal Scorecard — Audit Science'
     else if (pathname === '/methodology') document.title = 'Methodology — Audit Science'
   }, [pathname])
   useEffect(() => {
@@ -67,6 +69,7 @@ function App() {
           <Brand />
           <nav aria-label="Primary">
             <ForesightNavLink to="/#findings">Findings</ForesightNavLink>
+            <ForesightNavLink to="/scorecard">Scorecard</ForesightNavLink>
             <ForesightNavLink to="/methodology">Methodology</ForesightNavLink>
             <button
               type="button"
@@ -85,6 +88,7 @@ function App() {
         <Routes>
           <Route path="/" element={<Home overview={overview} />} />
           <Route path="/pipeline" element={<Pipeline />} />
+          <Route path="/scorecard" element={<Scorecard />} />
           <Route path="/explore" element={<Navigate to="/#findings" replace />} />
           <Route path="/methodology" element={<Methodology />} />
           <Route path="/finding/:id" element={<FindingDetail />} />
@@ -102,6 +106,7 @@ function App() {
       <footer className="wrap flex flex-col items-start gap-5 md:flex-row md:items-center md:justify-between">
         <Brand />
         <div className="flex flex-col gap-3 sm:flex-row sm:gap-6">
+          <ForesightLink to="/scorecard">Journal scorecard</ForesightLink>
           <ForesightLink to="/methodology">How we verify findings ↗</ForesightLink>
           <ExternalLink href="https://github.com/marcusbuffett/science-audit">
             Open-source audit code on GitHub

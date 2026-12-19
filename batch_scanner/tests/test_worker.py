@@ -66,6 +66,24 @@ def test_workbook_only_dir_skips_rust(tmp_path, monkeypatch):
     assert called == []
 
 
+def test_asset_update_payload_records_workbooks_and_respects_xml_only():
+    has_wb, patch = worker._asset_update_payload(
+        {"xml": 1, "pdf": 1, "figures": 6, "workbooks": 2}, xml_only=False
+    )
+    assert has_wb is True
+    assert patch == {"assets": {"xml": 1, "pdf": 1, "figures": 6, "workbooks": 2}}
+
+    has_wb_no, patch_no = worker._asset_update_payload(
+        {"xml": 1, "pdf": 1, "figures": 4, "workbooks": 0}, xml_only=False
+    )
+    assert has_wb_no is False
+    assert patch_no["assets"]["figures"] == 4
+
+    # xml_only rescan must not overwrite existing figures/workbooks with zeros
+    assert worker._asset_update_payload({"xml": 1, "pdf": 0, "figures": 0, "workbooks": 0}, xml_only=True) == (False, {})
+    assert worker._asset_update_payload(None) == (False, {})
+
+
 @pytest.mark.skipif(
     not os.getenv("BATCH_TEST_SQL"),
     reason="set BATCH_TEST_SQL=1 to exercise Postgres temp tables",
