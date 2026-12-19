@@ -645,3 +645,168 @@ def test_ft_shared_blank_subtraction_rejected(tmp_path):
     blank = [round(float(v), 5) for v in rng.uniform(0, 1, n)]
     cols = [[round(float(rng.integers(1, 40)) + bl, 5) for bl in blank] for _ in range(4)]
     assert not by_rule(_dt_book(tmp_path, "blank.xlsx", cols, ["A", "B", "C", "D"]), FT)
+
+
+# ---------------------------------------------------------------------------
+# Track 4P: symmetric_triplicate_progression (#9908-style), DA / FT hardening
+# ---------------------------------------------------------------------------
+
+ST = "symmetric_triplicate_progression"
+
+
+def _progression_column(seed=9908, blocks=12, dp=5, noisy_every=3):
+    """Replicate triplicates; every `noisy_every`th block is ordinary noise, the rest are [m-d, m, m+d]."""
+    rng = np.random.default_rng(seed)
+    col = []
+    for k in range(blocks):
+        m = round(float(rng.uniform(0.5, 9.0)), dp)
+        if k % noisy_every == noisy_every - 1:
+            col += [round(float(m + rng.normal(0, 0.2)), dp) for _ in range(3)]
+        else:
+            d = round(float(rng.uniform(0.01, 0.4)), dp)
+            col += [round(m - d, dp), m, round(m + d, dp)]
+    return col
+
+
+def _st_rows(cols, headers):
+    return [headers] + [list(r) for r in zip(*cols)]
+
+
+def test_symmetric_triplicates_9908_style(tmp_path):
+    cols = [_progression_column(seed=s) for s in (9908, 9909, 9910)]
+    rows = _st_rows(cols, ["DGAT1A rep 1", "DGAT1A rep 2", "DGAT1A rep 3"])
+    hits = by_rule(scan_only(tmp_path, {"Sheet1": rows}, "st.xlsx"), ST)
+    assert len(hits) == 1
+    h = hits[0]
+    assert h["orientation"] == "rows" and h["n_symmetric"] >= 18
+    assert h["n_tested"] >= h["n_symmetric"] and h["distinct_steps"] >= 3
+    assert h["p_value"] < 1e-6 and h["examples"] and h["blocks"] and h["sheet"] == "Sheet1"
+
+
+def test_symmetric_triplicates_horizontal_groups(tmp_path):
+    rng = np.random.default_rng(91)
+    rows = [[f"S{i}" for i in range(9)]]
+    for _ in range(14):
+        row = []
+        for _ in range(3):
+            m, d = round(float(rng.uniform(1, 9)), 5), round(float(rng.uniform(0.01, 0.4)), 5)
+            row += [round(m - d, 5), m, round(m + d, 5)]
+        rows.append(row)
+    hits = by_rule(scan_only(tmp_path, {"Sheet1": rows}, "sth.xlsx"), ST)
+    assert hits and hits[0]["orientation"] == "columns"
+
+
+def test_symmetric_triplicates_is_a_worker_rule():
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    assert ST in v10.V10_NEW_RULES and ST in v10.V10_RULES
+
+
+@pytest.mark.parametrize(
+    "case", ["time_axis", "step_grid", "summary_cols", "low_precision", "integers", "few_blocks", "same_step", "random"]
+)
+def test_symmetric_triplicates_negative_controls(tmp_path, case):
+    rng = np.random.default_rng(5)
+    headers = ["Rep 1"]
+    if case == "time_axis":
+        cols = [[round(0.12345 * i, 5) for i in range(36)]]
+        headers = ["Signal"]
+    elif case == "step_grid":
+        cols = [[round(1.00001 + 0.25001 * (i % 3), 5) + (i // 3) * 3.7 * (1 + 0.0 * i) for i in range(36)]]
+        cols = [[round(v, 5) for v in cols[0]]]
+        headers = ["Signal"]
+    elif case == "summary_cols":
+        m = [round(float(rng.uniform(1, 9)), 5) for _ in range(14)]
+        sd = [round(float(rng.uniform(0.01, 0.4)), 5) for _ in range(14)]
+        cols = [[round(a - b, 5) for a, b in zip(m, sd)], m, [round(a + b, 5) for a, b in zip(m, sd)]]
+        headers = ["Mean-SD", "Mean", "Mean+SD"]
+    elif case == "low_precision":
+        cols = [[round(v, 2) for v in _progression_column(dp=2)]]
+        cols = [[round(v, 2) for v in cols[0]]]
+    elif case == "integers":
+        cols = [[float(v) for v in (_progression_column(dp=0))]]
+    elif case == "few_blocks":
+        cols = [_progression_column(blocks=12, noisy_every=1)]
+        cols[0][0:3] = [1.12345, 1.22345, 1.32345]
+        cols[0][3:6] = [2.12345, 2.32345, 2.52345]
+    elif case == "same_step":
+        base = [round(float(rng.uniform(1, 9)), 5) for _ in range(12)]
+        cols = [[v for m in base for v in (round(m - 0.1, 5), m, round(m + 0.1, 5))]]
+    else:
+        cols = [[round(float(rng.uniform(1, 9)), 5) for _ in range(60)]]
+    assert not by_rule(scan_only(tmp_path, {"Sheet1": _st_rows(cols, headers)}, f"{case}.xlsx"), ST), case
+
+
+def test_symmetric_triplicates_formula_columns_rejected(tmp_path):
+    col = _progression_column()
+    rows = [["Rep 1"]] + [[f"=0+{v}"] for v in col]
+    assert not by_rule(scan_only(tmp_path, {"Sheet1": rows}, "stf.xlsx"), ST)
+
+
+def test_symmetric_triplicates_null_workbook_silent(tmp_path):
+    rng = np.random.default_rng(3)
+    cols = [[round(float(rng.normal(5, 2)), 6) for _ in range(300)] for _ in range(8)]
+    assert not by_rule(scan_only(tmp_path, {"Sheet1": _st_rows(cols, [f"S{i}" for i in range(8)])}, "stn.xlsx"), ST)
+
+
+@pytest.mark.parametrize("kind", ["sevenths", "ninths", "elevenths", "twelfths"])
+def test_digit_alphabet_rejects_rationals_and_ordinary_decimals(tmp_path, kind):
+    rng = np.random.default_rng(598)
+    den = {"sevenths": 7, "ninths": 9, "elevenths": 11, "twelfths": 12}.get(kind)
+    if den:
+        sus = [[round(int(rng.integers(1, 400)) / den, 4) for _ in range(30)] for _ in range(3)]
+    else:
+        raise AssertionError(kind)
+    cols = uniform_cols(rng, 30, 3) + sus
+    assert not by_rule(scan_only(tmp_path, {"Fig": table(cols)}, f"{kind}.xlsx"), DA), kind
+
+
+def test_digit_alphabet_precision_gate():
+    """>= 5 dp tails keep the base bound; 2-4 dp suspects need a far stricter binomial p-value."""
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    hi, lo = np.full(40, 7), np.full(40, 3)
+    assert v10._genuine_precision_anomaly(hi, 1e-9)
+    assert not v10._genuine_precision_anomaly(lo, 1e-9)
+    assert v10._genuine_precision_anomaly(lo, 1e-22)  # the #9786 3-dp positive still passes
+
+
+def _isotope_cols(seed=600, n=24):
+    rng = np.random.default_rng(seed)
+    d18 = [round(float(rng.uniform(-14, -4)), 2) for _ in range(n)]
+    dD = [round(float(rng.uniform(-100, -30)), 2) for _ in range(n)]
+    dex = [round(a - 8 * b, 2) for a, b in zip(dD, d18)]
+    return d18, dD, dex
+
+
+def test_ft_isotope_d_excess_rejected(tmp_path):
+    d18, dD, dex = _isotope_cols()
+    cols = [dD, d18, dex]
+    assert not by_rule(_dt_book(tmp_path, "iso.xlsx", cols, ["δ2H", "δ18O", "d-excess"]), FT)
+
+
+@pytest.mark.parametrize("ratio", [10.0, 100.0, 1000.0, 0.1, 0.001])
+def test_ft_power_of_ten_unit_conversion_rejected(tmp_path, ratio):
+    a, _ = _shifted_pair_cols(seed=41)
+    assert not _ft_two(tmp_path, a, [round(v * ratio, 7) for v in a], ["mg/g", "µg/g"])
+
+
+def test_ft_unit_conversion_with_minority_ratio_rows_still_detected(tmp_path):
+    a, b = _shifted_pair_cols(seed=42)
+    b2 = [round(v * 10, 7) if i < 6 else v for i, v in enumerate(b)]  # only 25% exact x10 rows
+    assert _ft_two(tmp_path, a, b2, ["Control", "Treated"])
+
+
+@pytest.mark.parametrize("hdrs", [["Shannon entropy", "Signal"], ["Haralick contrast", "Signal"], ["Entropy_A", "Entropy_B"]])
+def test_ft_entropy_haralick_headers_rejected(tmp_path, hdrs):
+    a, b = _shifted_pair_cols(seed=43)
+    assert not _ft_two(tmp_path, a, b, hdrs)
+
+
+@pytest.mark.parametrize("offset", [0.1, 1.0])
+def test_ft_raw_ct_additive_offset_still_detected(tmp_path, offset):
+    """#9921/#9870: fabricating a Ct curve by adding +0.1/+1.0 must not be suppressed."""
+    rng = np.random.default_rng(9921)
+    a = [round(float(v), 5) for v in rng.uniform(15, 35, 24)]
+    b = [round(v + offset * int(rng.integers(1, 6)), 5) for v in a]
+    assert _ft_two(tmp_path, a, b, ["Ct control", "Ct treated"])

@@ -36,6 +36,7 @@ V10_NEW_RULES = {
     "digit_alphabet_precision_anomaly",
     "within_column_shifted_tails",
     "keyboard_decimal_tail_run",
+    "symmetric_triplicate_progression",
 }
 V10_RULES = {
     "cross_panel_sd_scaling",
@@ -1048,6 +1049,55 @@ def _is_exact_scaling(x, y, share=_FT_SCALE_SHARE):
     return any(float(np.mean(t)) >= share for t in tests)
 
 
+_FT_POW10_SHARE = 0.7
+_FT_ENTROPY_HDR = re.compile(
+    r"entropy|haralick|shannon|information[\s_-]*(?:content|measure)|(?<![a-z])imc[12]?(?![a-z])",
+    re.IGNORECASE,
+)
+_FT_ISOTOPE_HDR = re.compile(
+    r"d[\s_-]*excess|dexcess|deuterium[\s_-]*excess|δ\s*(?:2\s*h|d|18\s*o)|"
+    r"(?<![a-z0-9])d\s*(?:2\s*h|18\s*o)(?![a-z0-9])|(?<![a-z0-9])dd(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _is_power_of_ten_conversion(x, y, share=_FT_POW10_SHARE, tol=1e-6):
+    """mg/g vs ug/g, mM vs uM: y/x is 10^k (k = +-1..3) within `tol` on most matched rows.
+
+    Raw additive offsets (Ct + 0.1, +1.0) are not ratios and never match.
+    """
+    ok = np.isfinite(x) & np.isfinite(y) & (x != 0) & (y != 0)
+    if ok.sum() < 6:
+        return False
+    r = y[ok] / x[ok]
+    for k in (10.0, 100.0, 1000.0, 0.1, 0.01, 0.001):
+        if float(np.mean(abs(r - k) <= tol * k)) >= share:
+            return True
+    return False
+
+
+def _is_isotope_d_excess(a, b, tol=0.06, share=0.8):
+    """d-excess = dD - 8*d18O: isotope-labelled pair whose sheet holds the linear relation."""
+    if not any(_FT_ISOTOPE_HDR.search(c.label) for c in (a, b)):
+        return False
+    if a.sheet is not b.sheet:
+        return False
+    V = a.sheet.values
+    ia, ib = a.index - 1, b.index - 1
+    for k in range(V.shape[1]):
+        if k in (ia, ib):
+            continue
+        for p, q, r in ((ia, ib, k), (ib, ia, k), (ia, k, ib), (k, ia, ib), (ib, k, ia), (k, ib, ia)):
+            # column r  ~  column p - 8 * column q
+            ok = np.isfinite(V[:, p]) & np.isfinite(V[:, q]) & np.isfinite(V[:, r])
+            if ok.sum() < 6:
+                continue
+            if float(np.mean(abs(V[ok, p] - 8.0 * V[ok, q] - V[ok, r]) <= tol)) >= share:
+                return True
+    # d-excess column absent from the sheet: the pair itself is dD vs 8*d18O + 10 (GMWL)
+    return False
+
+
 def _is_shared_blank_subtraction(a, b, ia, matched):
     """188051: >= 4 columns in the same rows share one fractional tail (single blank vector subtracted)."""
     if a.sheet is not b.sheet:
@@ -1078,6 +1128,8 @@ def fractional_tail_null_scored(a, b, columns, background, emit):
         return False
     if any(_FT_XAXIS_HDR.search(c.label) or _FT_DELTA_HDR.search(c.label) for c in (a, b)):
         return False
+    if any(_FT_ENTROPY_HDR.search(c.label) for c in (a, b)) or _is_isotope_d_excess(a, b):
+        return False
     for kind, ia, ib in alignments(a, b):
         x, y = a.x[ia], b.x[ib]
         if is_linear_in_index(y - x):
@@ -1087,7 +1139,7 @@ def fractional_tail_null_scored(a, b, columns, background, emit):
         n = int(hp.sum())
         if n < 6:
             continue
-        if _is_exact_scaling(x, y):
+        if _is_exact_scaling(x, y) or _is_power_of_ten_conversion(x, y):
             continue
         for attr, unit in (("t1", 1.0), ("t01", 0.1)):
             if attr == "t01" and (_coarse_or_noise_column(a) or _coarse_or_noise_column(b)):
@@ -2382,7 +2434,7 @@ def _repeating_third_share(x, dp):
     frac = x - np.floor(x)
     tol = np.where(dp >= 2, 0.5 * 10.0 ** -np.minimum(dp, 12).astype(float) + 1e-9, 1e-5)
     hit = np.zeros(len(x), bool)
-    for d in (3, 6):
+    for d in (3, 6, 7, 9, 11, 12):  # WM-598: k/7, k/9, k/11, k/12 repeating decimals
         hit |= np.abs(frac - np.rint(frac * d) / d) <= tol
     hit |= np.abs(frac - np.rint(frac * 30) / 30) <= 1e-5
     # WM-589: k/60, k/300, k/3000 ... leave 3x or 6x terminating at <= 3 dp while x itself does not.
@@ -2431,6 +2483,22 @@ def _uniform_like(counts):
     return float(chi2.sf(float(((counts - exp) ** 2 / exp).sum()), 9)) > 0.01
 
 
+_DA_HI_DP = 5
+_DA_LOW_DP_P = 1e-15
+
+
+def _genuine_precision_anomaly(sdp, p_null):
+    """WM-598: ordinary 2-4 dp measurements share small digit subsets by chance or by rational structure.
+
+    Genuinely high-precision tails (>= 5 fractional digits in most cells) keep the base bound; shorter
+    suspects must clear a far stricter binomial bound than benign leading-digit clustering reaches.
+    The old 'precision_shift' mode (suspects mostly <= 2 dp) flagged exactly those ordinary cells and is gone.
+    """
+    if float(np.median(sdp)) >= _DA_HI_DP and float(np.mean(sdp >= _DA_HI_DP)) >= 0.6:
+        return True
+    return p_null < _DA_LOW_DP_P
+
+
 def _digit_contrast(sus, ctl):
     """Mode 1 / mode 2 statistics for suspect vs control column sets, or None."""
     sc = sum(c.counts for c in sus)
@@ -2467,12 +2535,9 @@ def _digit_contrast(sus, ctl):
         and p_null < 1e-8
         and p_fisher < 1e-7
         and float(np.mean(sdp >= 3)) >= 0.5  # coarse 2-dp values cluster biologically in their leading digit
+        and _genuine_precision_anomaly(sdp, p_null)
     ):
         mode = "restricted_alphabet_vs_uniform_sibling"
-    elif c_hi >= 0.85 and s_low >= 0.60 and p_null < 1e-5 and k / ns >= 0.85:
-        p_prec = float(fisher_exact([[s_rows[0][0], s_rows[0][1]], [s_rows[1][0], s_rows[1][1]]])[1])
-        if p_prec < 1e-6:
-            mode = "precision_shift_and_digit_skew"
     if mode is None:
         return None
     return dict(
@@ -3102,6 +3167,88 @@ def paired_curve_xshift_or_isotherm_grid(columns, emit):
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Rule 14: symmetric_triplicate_progression
+# ---------------------------------------------------------------------------
+
+_ST_MIN_DP, _ST_MIN_BLOCKS, _ST_MIN_STEPS, _ST_P_BOUND = 4, 4, 3, 1e-6
+_ST_P_NULL = 1e-4  # P(third value lands on 2b - a within 1e-7) for >= 4 dp values
+_ST_EXCLUDE_HDR = re.compile(
+    r"±|(?:^|[^a-z0-9])(?:mean|avg|average|median|sd|sem|se|std|stdev|ci|cl|lcl|ucl|upper|lower|"
+    r"min|max|low|high|lo|hi|range|bound|interval|error|err)(?=$|[^a-z0-9])|95\s*%|mean\s*[-+]",
+    re.IGNORECASE,
+)
+
+
+def _symmetric_blocks(line, dp):
+    """Best of three stride-3 alignments on a 1-D line: (tested, [(offset_index, step)])."""
+    best = (0, [])
+    n = len(line)
+    for off in range(3):
+        tested, sym = 0, []
+        for i in range(off, n - 2, 3):
+            tri, d = line[i : i + 3], dp[i : i + 3]
+            if not np.all(np.isfinite(tri)) or int((d >= _ST_MIN_DP).sum()) < 2:
+                continue
+            a, b, c = np.sort(tri)
+            tested += 1
+            d1, d2 = b - a, c - b
+            if abs(d1) > 1e-6 and abs(d1 - d2) <= 1e-7 * max(1.0, abs(b)):
+                sym.append((i, float(d1)))
+        if len(sym) > len(best[1]) or (len(sym) == len(best[1]) and tested > best[0]):
+            best = tested, sym
+    return best
+
+
+def symmetric_triplicate_progression(sheet, emit):
+    """Replicate triplicates that are exact arithmetic progressions [m-d, m, m+d] at >= 4 dp."""
+    V = sheet.values
+    cand = _column_candidates(sheet, _ST_EXCLUDE_HDR, min_n=9)
+    if len(cand) < 1:
+        return
+    for orient in ("rows", "columns"):
+        tested, blocks = 0, []
+        if orient == "rows":  # three consecutive rows of one column
+            for c in sorted(cand):
+                col = V[:, c]
+                n, sym = _symmetric_blocks(col, decimals_array(np.nan_to_num(col)))
+                tested += n
+                blocks += [(i + 1, c + 1, d, [i + 1, i + 3, c + 1, c + 1]) for i, d in sym]
+        else:  # three adjacent columns of one row
+            for group in _consecutive_groups(sorted(cand)):
+                if len(group) < 3:
+                    continue
+                sub = V[:, group[0] : group[-1] + 1]
+                for r in range(sub.shape[0]):
+                    line = sub[r]
+                    n, sym = _symmetric_blocks(line, decimals_array(np.nan_to_num(line)))
+                    tested += n
+                    blocks += [(r + 1, group[0] + i + 1, d, [r + 1, r + 1, group[0] + i + 1, group[0] + i + 3]) for i, d in sym]
+        steps = {round(abs(d), 6) for _, _, d, _ in blocks}
+        if len(blocks) < _ST_MIN_BLOCKS or len(steps) < _ST_MIN_STEPS:
+            continue
+        p = min(1.0, 3.0 * float(binom.sf(len(blocks) - 1, tested, _ST_P_NULL)))
+        if p >= _ST_P_BOUND:
+            continue
+        blocks.sort()
+        emit(
+            "symmetric_triplicate_progression",
+            None,
+            a=[sheet.name, "triplicates", orient, blocks[0][3][0], blocks[-1][3][1], blocks[0][3][2]],
+            score=0.97,
+            sheet=sheet.name,
+            orientation=orient,
+            blocks=[b[3] for b in blocks[:12]],
+            n_symmetric=len(blocks),
+            n_tested=tested,
+            distinct_steps=len(steps),
+            p_value=p,
+            examples=[
+                [float(x) for x in np.sort(V[b[3][0] - 1 : b[3][1], b[3][2] - 1 : b[3][3]].ravel())] for b in blocks[:4]
+            ],
+        )
+
+
 class Paper:
     def __init__(self):
         self.sheets = []
@@ -3152,6 +3299,7 @@ class Paper:
             digit_alphabet_precision_anomaly(sheet, emit)
             within_column_shifted_tails(sheet, emit)
             keyboard_decimal_tail_run(sheet, emit)
+            symmetric_triplicate_progression(sheet, emit)
             prism_duplicate_fit_stats(sheet, self.columns, emit)
         self.current = ""
         cross_panel_sd_scaling(error_columns(self.columns), emit)

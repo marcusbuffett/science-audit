@@ -360,6 +360,7 @@ def test_worker_registers_new_v10_rules(tmp_path, monkeypatch):
         "digit_alphabet_precision_anomaly",
         "within_column_shifted_tails",
         "keyboard_decimal_tail_run",
+        "symmetric_triplicate_progression",
     }
     assert expected <= worker.V10_RULES
     assert worker.V10_NEW_RULES == expected
