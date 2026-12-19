@@ -708,3 +708,20 @@ def test_opposing_offset_day_schedule_integer_offsets_rejected(tmp_path):
         r = i + 2
         rows.append(["x", round(float(rng.uniform(30000, 31000)), 0) + i * 700, f"=B{r}+30" if i < 10 else f"=B{r}+90"])
     assert not by_rule(scan_only(tmp_path, {"S": rows}, "d.xlsx"), "opposing_group_offset_formula")
+
+
+def test_within_column_shifted_tails_ignores_imagej_sqrt2_half_lattice(tmp_path):
+    """ImageJ Gel Analyzer polygon areas lie on k + m*sqrt(2)/2 (mod 1) (#247205)."""
+    s2h = np.sqrt(2.0) / 2.0
+    vals = [
+        round(100.0 + 1 * s2h, 6),
+        round(112.0 + 1 * s2h, 6),
+        round(125.0 + 3 * s2h, 6),
+        round(140.0 + 3 * s2h, 6),
+        round(155.0 + 2 * s2h, 6),
+        round(168.0 + 5 * s2h, 6),
+        round(181.0 + 4 * s2h, 6),
+        round(192.0 + 6 * s2h, 6),
+    ]
+    rows = [["Band_Area"]] + [[v] for v in vals]
+    assert not by_rule(scan_only(tmp_path, {"Gel": rows}, "gel.xlsx"), "within_column_shifted_tails")

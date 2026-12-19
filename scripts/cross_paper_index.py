@@ -299,12 +299,41 @@ class AnnIndex:
 # ---------------------------------------------------------------------------
 
 
-def _table_vec_matrix(table, col_name: str, dim: int) -> tuple[np.ndarray, np.ndarray]:
+def _is_blot_routed_meta(meta: dict[str, Any]) -> bool:
+    """Return True for wide blot/gel strips routed exclusively to ``blot_i8.usearch``."""
+    if str(meta.get("modality") or "") == "blot":
+        return True
+    w = int(meta.get("w") or 0)
+    h = int(meta.get("h") or 0)
+    if w > 0 and h > 0 and (max(w, h) / max(1, min(w, h))) >= 2.2:
+        return True
+    return False
+
+
+def _table_vec_matrix(
+    table,
+    col_name: str,
+    dim: int,
+    *,
+    exclude_blot_rows: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
     """Extract non-null fixed-size int8 vector column as ``(row_indices, matrix)``."""
     col = table.column(col_name)
+    skip_mask: list[bool] | None = None
+    if exclude_blot_rows and all(c in table.column_names for c in ("modality", "w", "h")):
+        mods = table.column("modality").to_pylist()
+        ws = table.column("w").to_pylist()
+        hs = table.column("h").to_pylist()
+        skip_mask = [
+            (str(m or "") == "blot")
+            or (int(w or 0) > 0 and int(h or 0) > 0 and (max(int(w), int(h)) / max(1, min(int(w), int(h)))) >= 2.2)
+            for m, w, h in zip(mods, ws, hs)
+        ]
     rows: list[int] = []
     vecs: list[list[int]] = []
     for idx, val in enumerate(col.to_pylist()):
+        if skip_mask is not None and skip_mask[idx]:
+            continue
         if val is not None and len(val) == dim:
             rows.append(idx)
             vecs.append(val)
@@ -347,7 +376,7 @@ def build_index_from_shards(
         )
     )
 
-    vis_keys, vis_vecs = _table_vec_matrix(table, "vec_i8", EMBED_DIM)
+    vis_keys, vis_vecs = _table_vec_matrix(table, "vec_i8", EMBED_DIM, exclude_blot_rows=True)
     blot_keys, blot_vecs = _table_vec_matrix(table, "blot_dct_i8", BLOT_DCT_DIM)
 
     vis_index = AnnIndex(
@@ -617,7 +646,9 @@ def query_index_with_shards(
                     f"embedder {index.embedder_version!r}"
                 )
             root_path = Path(image_root) if image_root is not None else None
-            stored_rows, stored_vecs = _table_vec_matrix(q_table, "vec_i8", EMBED_DIM)
+            stored_rows, stored_vecs = _table_vec_matrix(
+                q_table, "vec_i8", EMBED_DIM, exclude_blot_rows=True
+            )
             stored_map = {int(r): v for r, v in zip(stored_rows, stored_vecs)}
 
             batch_vecs: list[np.ndarray] = []
@@ -626,6 +657,8 @@ def query_index_with_shards(
             crop_origins: list[tuple[int, str]] = []
 
             for qi, q_meta in enumerate(q_rows):
+                if _is_blot_routed_meta(q_meta):
+                    continue
                 crop = _load_crop_for_row(
                     q_meta, image_root=root_path, images_by_paper=images_by_paper
                 )
@@ -658,7 +691,9 @@ def query_index_with_shards(
                         if 0 <= idx_row < len(index.rows):
                             _record(q_meta, index.rows[idx_row], sim, "visual", d4_name)
         else:
-            q_row_ids, q_vecs = _table_vec_matrix(q_table, "vec_i8", EMBED_DIM)
+            q_row_ids, q_vecs = _table_vec_matrix(
+                q_table, "vec_i8", EMBED_DIM, exclude_blot_rows=True
+            )
             if len(q_row_ids):
                 keys, sims, counts = index.visual_index.search(q_vecs, top_k)
                 for bi, qi in enumerate(q_row_ids):
