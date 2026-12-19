@@ -464,7 +464,7 @@ def test_keyboard_tail_9824_style(tmp_path):
 
 def test_keyboard_tail_9845_style_across_columns(tmp_path):
     rows = [["S2C", "S2F", "S4"]] + [[None, None, None] for _ in range(8)]
-    plant = {(1, 0): 2.78901234, (3, 1): 4.98765432, (5, 2): 1.12345678}
+    plant = {(1, 0): 2.78901234, (3, 1): 4.98765432, (5, 2): 1.12345678, (6, 0): 3.45678901}
     noise = _noise(24, 3)
     for r in range(8):
         for c in range(3):
@@ -473,8 +473,9 @@ def test_keyboard_tail_9845_style_across_columns(tmp_path):
 
 
 def test_keyboard_tail_two_cells_with_seven_digit_runs(tmp_path):
+    # Track 4U: fewer than 3 distinct typed values is no longer enough.
     rows = _kb_sheet([3.1234567, 8.4321098])
-    assert by_rule(scan_only(tmp_path, {"Fig": rows}), KB)
+    assert by_rule(scan_only(tmp_path, {"Fig": rows}), KB) == []
 
 
 @pytest.mark.parametrize(
@@ -1063,3 +1064,49 @@ def test_ft_che_linear_ramp_rejected_and_irregular_kept(tmp_path, monkeypatch):
     monkeypatch.undo()
     irregular = [round(v + s, 5) for v, s in zip(a, [0.5, 0.3, 0.2, 0.1, 0.2, 0.4, 0.7, 0.9, 0.2, 0.6, 0.1, 0.3, 0.8, 0.4])]
     assert by_rule(_dt_book(tmp_path, "irr.xlsx", [a, irregular], ["Control", "Treated"]), FT)
+
+
+# ---------------------------------------------------------------------------
+# Track 4U: distinct-value keyboard scoring, ADC / model guards on symmetric triplicates
+# ---------------------------------------------------------------------------
+
+
+def _wide_noise(n, seed):
+    rng = np.random.default_rng(seed)
+    return [float(v) for v in rng.uniform(1.0, 90.0, n)]  # full float64 precision
+
+
+def test_keyboard_tail_repeated_constant_rejected(tmp_path):
+    vals = _wide_noise(17500, 222409)
+    consts = [0.7235797947345678, 0.8123456789012345]
+    for i in range(45):
+        vals[i * 300] = consts[i % 2]
+    hits = by_rule(scan_only(tmp_path, {"Sim": _col_rows(vals, "Group 1")}, "kbrep.xlsx"), KB)
+    assert hits == []
+
+
+def test_keyboard_tail_five_distinct_values_caught_in_large_sheet(tmp_path):
+    vals = _wide_noise(2000, 5)
+    for i, v in enumerate([10.12345678, 3.5432109, 0.12345678, 7.6543210987, 5.12345678]):
+        vals[i * 300] = v
+    hits = by_rule(scan_only(tmp_path, {"Fig": _col_rows(vals, "Group 1")}, "kb5.xlsx"), KB)
+    assert len(hits) == 1 and hits[0]["n_distinct"] >= 5
+
+
+def test_symmetric_triplicates_adc_lattice_rejected(tmp_path):
+    u = 0.00061
+    rng = np.random.default_rng(222815)
+    col = []
+    for k in range(15):
+        m = round(float(rng.uniform(0.5, 9.0)), 5)
+        d = round(u * (k % 4 + 1), 5)
+        col += [round(m - d, 5), m, round(m + d, 5)]
+    cols = [col, list(col), list(col)]
+    rows = _st_rows(cols, ["Trace A", "Trace B", "Trace C"])
+    assert by_rule(scan_only(tmp_path, {"Sheet1": rows}, "adc.xlsx"), ST) == []
+
+
+def test_symmetric_triplicates_model_sheet_rejected(tmp_path):
+    cols = [_progression_column(seed=s) for s in (9908, 9909, 9910)]
+    rows = _st_rows(cols, ["rep 1", "rep 2", "rep 3"])
+    assert by_rule(scan_only(tmp_path, {"Model Data": rows}, "model.xlsx"), ST) == []

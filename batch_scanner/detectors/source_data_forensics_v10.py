@@ -3025,7 +3025,7 @@ def keyboard_decimal_tail_run(sheet, emit):
         return
     V = sheet.values
     cells, seen = [], set()
-    n_long_cells, expected = 0, 0.0
+    tested_nulls = {}  # distinct printed value -> per-cell null; a repeated constant counts once
     candidates = _column_candidates(sheet, extra_exclude=_DA_EXCLUDE_HDR, min_n=1)
     for c in candidates:
         fin = np.flatnonzero(np.isfinite(V[:, c]))
@@ -3040,8 +3040,7 @@ def keyboard_decimal_tail_run(sheet, emit):
             digits = _fraction_digits(v)
             if len(digits) < _KB_MIN_RUN:
                 continue
-            n_long_cells += 1
-            expected += _kb_cell_null(len(digits))
+            tested_nulls[float(v)] = _kb_cell_null(len(digits))
             found = [
                 run
                 for end, run in _keyboard_run_spans(digits)
@@ -3056,14 +3055,13 @@ def keyboard_decimal_tail_run(sheet, emit):
                 continue
             cells.append((int(r) + 1, c + 1, float(v), max(found, key=len)))
             seen.add(float(v))
-    if len(seen) < 2:
+    if len(seen) < _KB_MIN_CELLS:
         return
-    long_cells = [t for t in cells if len(t[3]) >= _KB_LONG_RUN]
-    if len(cells) < _KB_MIN_CELLS and len(long_cells) < 2:
-        return
-    # Exact sheet-size enrichment: random 15-digit floats hold qualifying runs by chance.
-    p_mean = min(0.5, expected / max(1, n_long_cells))
-    p_value = float(binom.sf(len(cells) - 1, n_long_cells, max(p_mean, 1e-6)))
+    # Exact sheet-size enrichment on distinct values: random 15-digit floats hold qualifying runs by chance,
+    # and one repeated simulation constant must not count once per copy.
+    n_long_cells = len(tested_nulls)
+    p_mean = min(0.5, sum(tested_nulls.values()) / max(1, n_long_cells))
+    p_value = float(binom.sf(len(seen) - 1, n_long_cells, max(p_mean, 1e-6)))
     if p_value >= _KB_MAX_P_VALUE:
         return
     first = min(cells, key=lambda t: (t[1], t[0]))
@@ -3075,6 +3073,7 @@ def keyboard_decimal_tail_run(sheet, emit):
         sheet=sheet.name,
         n_cells=len(cells),
         n_distinct=len(seen),
+        n_distinct_tested=n_long_cells,
         n_long_cells=n_long_cells,
         p_value=p_value,
         examples=[[r, c, v] for r, c, v, _ in cells[:12]],
@@ -3318,11 +3317,14 @@ _ST_MIN_DP, _ST_MIN_BLOCKS, _ST_MIN_STEPS, _ST_P_BOUND = 4, 4, 3, 1e-6
 _ST_P_NULL = 1e-4  # P(third value lands on 2b - a within 1e-7) for >= 4 dp values
 _ST_EXCLUDE_HDR = re.compile(
     r"±|(?:^|[^a-z0-9])(?:mean|avg|average|median|sd|sem|se|std|stdev|ci|cl|lcl|ucl|upper|lower|"
-    r"min|max|low|high|lo|hi|range|bound|interval|error|err)(?=$|[^a-z0-9])|95\s*%|mean\s*[-+]",
+    r"min|max|low|high|lo|hi|range|bound|interval|error|err|model|simulat|ode|tpm|fpkm|rpkm|cpm|wavelength|"
+    r"absorbance|transmittance|potential|voltage|current|spectrum|spectra)(?=$|[^a-z0-9])|95\s*%|mean\s*[-+]",
     re.IGNORECASE,
 )
 
 
+_ST_EXCLUDE_SHEET = re.compile(r"model|simulat|spectra|spectrum|uv[- ]?vis|ftir|raman|xrd|cv\b", re.IGNORECASE)
+_ST_ADC_MAX_MULT, _ST_ADC_SHARE = 6, 0.8
 _ST_MIN_HIT_SHARE, _ST_SMOOTH_RATIO, _ST_AXIS_MIN_LEN = 0.03, 0.15, 40
 
 
@@ -3357,6 +3359,17 @@ def _has_long_x_axis(V):
     return False
 
 
+def _is_adc_lattice(steps):
+    """>= 80 % of step sizes are integer multiples 1..6 of the smallest step (ADC quantum), not free replicate spreads."""
+    a = np.abs(np.asarray(steps, dtype=float))
+    if len(a) == 0:
+        return False
+    u = float(a.min())
+    q = a / u
+    ok = (np.abs(q - np.round(q)) < 1e-2) & (np.round(q) >= 1) & (np.round(q) <= _ST_ADC_MAX_MULT)
+    return float(ok.mean()) >= _ST_ADC_SHARE
+
+
 def _symmetric_blocks(line, dp):
     """Best of three stride-3 alignments on a 1-D line: (tested, [(offset_index, step)])."""
     best = (0, [])
@@ -3379,6 +3392,8 @@ def _symmetric_blocks(line, dp):
 
 def symmetric_triplicate_progression(sheet, emit):
     """Replicate triplicates that are exact arithmetic progressions [m-d, m, m+d] at >= 4 dp."""
+    if _ST_EXCLUDE_SHEET.search(sheet.name or ""):
+        return
     V = sheet.values
     cand = _column_candidates(sheet, _ST_EXCLUDE_HDR, min_n=9)
     if len(cand) < 1 or _has_long_x_axis(V):
@@ -3413,6 +3428,8 @@ def symmetric_triplicate_progression(sheet, emit):
                     tested -= g_tested
         steps = {round(abs(d), 6) for _, _, d, _ in blocks}
         if len(blocks) < _ST_MIN_BLOCKS or len(steps) < _ST_MIN_STEPS:
+            continue
+        if _is_adc_lattice([d for _, _, d, _ in blocks]):
             continue
         p = min(1.0, 3.0 * float(binom.sf(len(blocks) - 1, tested, _ST_P_NULL)))
         if p >= _ST_P_BOUND:

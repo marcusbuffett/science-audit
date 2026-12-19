@@ -238,7 +238,7 @@ def publish(root, live):
         def upload(key):
             data, ext = tasks[key]
             obj = bucket.blob(key)
-            obj.cache_control = "public, max-age=86400"
+            obj.cache_control = "public, max-age=31536000, immutable"
             obj.upload_from_string(data, content_type="image/" + ext, timeout=45)
 
         with ThreadPoolExecutor(max_workers=8) as pool:
