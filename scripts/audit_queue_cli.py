@@ -61,17 +61,17 @@ ZERO_TP_RULES: tuple[str, ...] = (
 
 # High-EV rules prioritized first by claim-s1.
 GOLD_RULES: tuple[str, ...] = (
-    "batch_v15/piecewise_linear_spectral_patch",
-    "batch_v15/y_clone_x_rescaled_parametric_curve",
-    "batch_v15/blank_referencing_formula_replicate",
-    "batch_v15/row_stratified_keyboard_mashing",
+    "batch_v15/sibling_escalation",
     "batch_v15/lag_shifted_scaled_cycle_clone",
-    "batch_v15/cross_sheet_affine_spectral_clone_graph",
-    "batch_v15/row_window_duplicate",
     "batch_v15/digit_edit_replicate_clone",
-    "batch_v15/cross_column_tail_family",
-    "batch_v15/grim_lattice_fracture",
+    "batch_v15/blank_referencing_formula_replicate",
     "batch_v15/small_block_cross_sheet_label_conflict",
+    "batch_v15/y_clone_x_rescaled_parametric_curve",
+    "batch_v15/piecewise_linear_spectral_patch",
+    "batch_v15/row_window_duplicate",
+    "batch_v15/cross_column_tail_family",
+    "batch_v15/cross_sheet_affine_spectral_clone_graph",
+    "batch_v15/grim_lattice_fracture",
     "batch_v14/mouse_wrong_gene_primer_or_shrna",
     "batch_v14/misidentified_cell_line_claim",
     "batch_v10/partial_column_duplicate",
@@ -220,7 +220,7 @@ ACCUSATORY_RE = re.compile(
     re.IGNORECASE,
 )
 JARGON_RE = re.compile(
-    r"\b(?:batch_v\d+|scanner_hits|fractional_tail_null_scored|cross_panel_sd_scaling|"
+    r"\b(?:batch_v\d+|scanner_hits|sibling_escalation|fractional_tail_null_scored|cross_panel_sd_scaling|"
     r"any_position_midpoint_and_sd_mean|replicate_equals_mean|within_column_shifted_tails|"
     r"partial_column_duplicate|replicate_block_embedded_mean|mouse_wrong_gene_primer_or_shrna|"
     r"misidentified_cell_line_claim|rank1_synthetic_replicates|rank1_affine_replicates|"
@@ -361,7 +361,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
             where_clauses = [
                 "sh.status = 'new'",
                 "NOT (sh.scanner_name = ANY(%s))",
-                "NOT EXISTS (SELECT 1 FROM findings f WHERE f.paper_id = sh.paper_id)",
+                "(sh.scanner_name = 'batch_v15/sibling_escalation' OR NOT EXISTS (SELECT 1 FROM findings f WHERE f.paper_id = sh.paper_id))",
                 # Avoid coarse integer-grid replicate_equals_mean hits
                 "NOT (sh.scanner_name = 'batch_v9/replicate_equals_mean' AND COALESCE((sh.evidence_json->>'q')::float, 1.0) > 0.01)",
                 # Cell-line & wrong-gene-primer hits on standard venues <50c almost never meet the critical-only bar

@@ -171,6 +171,15 @@ def build_s1_prompt(worker_id: str, model: str, hit: dict[str, Any], scratch_dir
     hit_id = hit["id"]
     payload_path = scratch_dir / "promote_payload.json"
     hit_json = json.dumps(hit, indent=2, default=str)
+    sibling_note = ""
+    if hit.get("scanner_name") == "batch_v15/sibling_escalation":
+        sibling_note = (
+            "\n### Positive-Hit Sibling Escalation Notice\n"
+            "- This paper ALREADY has confirmed finding(s) listed in `evidence_json.existing_findings`.\n"
+            "- Verify that THIS anomaly occurs on a **distinct figure, workbook, or sheet** NOT already covered by the existing finding(s).\n"
+            "- If it merely duplicates an already-reported sheet/figure, dismiss with `--reason-code already_covered_by_existing_finding`.\n"
+            "- If it is a genuinely distinct, high-impact secondary anomaly on an untouched figure/workbook, set `\"allow_second_finding_on_paper\": true` at the top level of your promote-s1 payload JSON!\n"
+        )
     return f"""You are **{worker_id}** (Stage-1 Forensic Auditor, model `{model}`) operating inside `{REPO_ROOT}`.
 Your job is to perform a complete, primary-source forensic audit of ONE single claimed `scanner_hit` (`id={hit_id}`) and resolve it via `{QUEUE_CLI}` (`promote-s1` OR `dismiss-s1`). Do NOT write raw SQL. Do NOT reply with a long essay — your DB write via `{QUEUE_CLI}` IS your output.
 
@@ -178,7 +187,7 @@ Your job is to perform a complete, primary-source forensic audit of ONE single c
 - Scratch directory (use ONLY this for downloads/temp files): `{scratch_dir}`
 - Python interpreter: `{PYTHON_BIN}`
 - Read `{REPO_ROOT}/AGENTS.md` first if needed. Never print or expose `.env.local` secrets. Never modify repository files or leave temp files in `web/`.
-
+{sibling_note}
 ### Claimed Hit (Already Atomically Claimed For You)
 ```json
 {hit_json}
