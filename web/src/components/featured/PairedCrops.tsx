@@ -859,6 +859,33 @@ function AlignedCrops({
   const active = steps[frame.activeIndex]
   const caption = wrapCaption(`${frame.activeIndex + 1}/${steps.length} · ${active.detail}`, 52)
 
+  const footer = (
+    <>
+      <path d="M14 204H346" stroke="#dfd8cd" />
+      <text fontSize="11.5" fontWeight="600" fill={frame.activeIndex > 0 ? '#007267' : '#716878'}>
+        {caption.map((line, i) => (
+          <tspan key={i} x="14" y={219 + i * 14}>{line}</tspan>
+        ))}
+      </text>
+    </>
+  )
+
+  if (interactive) {
+    return (
+      <AlignedStage
+        panelAUrl={pair.panel_a_url}
+        panelBUrl={pair.panel_b_url}
+        plan={plan}
+        frame={frame}
+        layout={layout}
+        labels={{ a: fitLabel(labelA), b: fitLabel(labelB) }}
+        ariaLabel={`${labelA} and ${labelB}. ${active.detail}.`}
+        onError={onError}
+        overlay={footer}
+      />
+    )
+  }
+
   return (
     <svg viewBox="0 0 360 240" width="100%" display="block" role="img"
       aria-label={`${labelA} and ${labelB}. ${active.detail}.`}
@@ -866,12 +893,7 @@ function AlignedCrops({
       <AlignedStage
         panelAUrl={pair.panel_a_url} panelBUrl={pair.panel_b_url} plan={plan} frame={frame} layout={layout}
         labels={{ a: fitLabel(labelA), b: fitLabel(labelB) }} ariaLabel={`${labelA} and ${labelB}`} onError={onError} nested />
-      <path d="M14 204H346" stroke="#dfd8cd" />
-      <text fontSize="11.5" fontWeight="600" fill={frame.activeIndex > 0 ? '#007267' : '#716878'}>
-        {caption.map((line, i) => (
-          <tspan key={i} x="14" y={219 + i * 14}>{line}</tspan>
-        ))}
-      </text>
+      {footer}
     </svg>
   )
 }

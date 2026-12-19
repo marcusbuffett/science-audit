@@ -227,15 +227,24 @@ test('buildTransformPlan builds ordered steps and frames partial overlaps like #
   assert.deepEqual(fullKinds.filter(k => k !== 'rotate'), ['original', 'flip', 'scale', 'crop', 'compare'])
 })
 
-test('AlignedCrops applies split clipPath on parent <g>, never on transformed <image>', () => {
-  const html = renderToStaticMarkup(
+test('AlignedCrops clips on untransformed parent (overflow:hidden div interactively; <g clipPath> in video SVG)', () => {
+  const interactiveHtml = renderToStaticMarkup(
     createElement(PairedCrops, {
       id: 9697, progress: 0, pair: pairWithAlign, onError: () => {},
       interactive: true, stepIndex: 2, compareSplit: 0.5, compareMode: 'split',
     })
   )
-  assert.match(html, /<g clip-path="url\(#[^)]+-b\)"[^>]*><image[^>]*transform="matrix\(/)
-  assert.match(html, /<line /, 'renders crisp split-curtain divider line')
+  assert.match(interactiveHtml, /overflow:hidden[^>]*><img[^>]+src="\/b\.png"[^>]*transform:matrix\(/)
+  assert.doesNotMatch(interactiveHtml, /<image\b/, 'interactive feed must not use SVG <image>')
+  assert.match(interactiveHtml, /<line /, 'renders crisp split-curtain divider line')
+
+  const videoHtml = renderToStaticMarkup(
+    createElement(PairedCrops, {
+      id: 9697, progress: 0.9, pair: pairWithAlign, onError: () => {},
+    })
+  )
+  assert.match(videoHtml, /<g clip-path="url\(#[^)]+-b\)"[^>]*><image[^>]*transform="matrix\(/)
+  assert.match(videoHtml, /<line /, 'video path renders crisp split-curtain divider line')
 })
 
 test('ListScene renders interactive steps for image plans and top-right Replay button for animated plans', () => {

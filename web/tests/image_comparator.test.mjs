@@ -118,3 +118,19 @@ test('PairedCrops without align still takes the legacy path', () => {
   assert.doesNotMatch(out, /matrix\(/)
   assert.match(out, /preserveAspectRatio="xMidYMid meet"/)
 })
+
+test('interactive AlignedStage (ImageComparator & feed PairedCrops) uses HTML <img>, never SVG <image> (iOS Safari texture-swap guard)', () => {
+  const pair = { ...base, align: align10111 }
+  const detail = html(pair)
+  assert.match(detail, /<img[^>]+src="\/a\.png"/)
+  assert.match(detail, /<img[^>]+src="\/b\.png"/)
+  assert.doesNotMatch(detail, /<image\b/, 'ImageComparator must not emit inline SVG <image>')
+
+  const feed = renderToStaticMarkup(createElement(PairedCrops, {
+    id: 9796, progress: 0, pair, onError: () => {}, interactive: true, stepIndex: 3, compareSplit: 0.5, compareMode: 'split',
+  }))
+  assert.match(feed, /<img[^>]+src="\/a\.png"/)
+  assert.match(feed, /<img[^>]+src="\/b\.png"/)
+  assert.doesNotMatch(feed, /<image\b/, 'interactive feed PairedCrops must not emit inline SVG <image>')
+  assert.doesNotMatch(feed, /NaN|Infinity|undefined/)
+})
