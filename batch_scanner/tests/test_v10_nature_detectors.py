@@ -1007,3 +1007,59 @@ def test_ft_residual_axis_helper(tmp_path):
     shifted = [round(p + float(v), 5) for p, v in zip(a, rng.uniform(0, 3, n))]
     v10, cols = _sheet_cols(tmp_path, [a, shifted], ["Control", "Treated"], "h2.xlsx")
     assert not v10._is_residual_axis(cols[0], cols[1], ia, ib)
+
+
+# ---------------------------------------------------------------------------
+# Track 4T: float32 ULP quantization (220704) and arithmetic-progression shift (220761)
+# ---------------------------------------------------------------------------
+
+
+def _f32_pair(seed, quantized, n=24):
+    rng = np.random.default_rng(seed)
+    if quantized:  # float32 casts inside one binade [16384, 32768): ULP 2**-9, integer shifts stay exact
+        a = [float(np.float32(v)) for v in rng.uniform(17000, 30000, n)]
+    else:
+        a = [round(float(v), 5) for v in rng.uniform(17000, 30000, n)]
+    b = [v + int(rng.integers(1, 40)) for v in a]
+    return a, b
+
+
+def test_ft_float32_quantized_large_values_rejected(tmp_path, monkeypatch):
+    a, b = _f32_pair(220704, True)
+    assert not by_rule(_dt_book(tmp_path, "f32.xlsx", [a, b], ["Control", "Treated"]), FT)
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    monkeypatch.setattr(v10, "_is_float32_quantized", lambda v: False)  # falsifiable: fires without the guard
+    assert by_rule(_dt_book(tmp_path, "f32b.xlsx", [a, b], ["Control", "Treated"]), FT)
+
+
+def test_ft_float64_large_values_still_caught(tmp_path):
+    a, b = _f32_pair(220705, False)
+    assert by_rule(_dt_book(tmp_path, "f64.xlsx", [a, b], ["Control", "Treated"]), FT)
+
+
+def test_ft_arithmetic_progression_helper():
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    x = np.array([-1.234, -2.345, -3.456, -4.567, -5.678, -6.789])
+    assert v10._is_arithmetic_progression_shift(x, x + np.array([-0.2, -0.4, -0.6, -0.8, -1.0, -1.2]))
+    # #9928 / #9931-style irregular shifts are not ramps
+    assert not v10._is_arithmetic_progression_shift(x, x + np.array([60, 71, 63, 84, 66, 79.0]))
+    assert not v10._is_arithmetic_progression_shift(x, x + np.array([0.5, 0.3, 0.2, 0.1, 0.2, 0.4]))
+    # constant offset has zero second difference: not a ramp (handled elsewhere)
+    assert not v10._is_arithmetic_progression_shift(x, x + 0.5)
+
+
+def test_ft_che_linear_ramp_rejected_and_irregular_kept(tmp_path, monkeypatch):
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    rng = np.random.default_rng(220761)
+    a = [round(float(v), 5) for v in rng.uniform(1, 40, 14)]
+    # -0.2 n eV ramp on 8 rows, remaining rows unshifted (so the whole column is not index-linear)
+    ramp = [round(v + o, 5) for v, o in zip(a, [-0.2 * (i + 1) for i in range(8)] + [0.0] * 6)]
+    assert not by_rule(_dt_book(tmp_path, "che.xlsx", [a, ramp], ["dG0", "dG_eta"]), FT)
+    monkeypatch.setattr(v10, "_is_arithmetic_progression_shift", lambda x, y, **k: False)
+    assert by_rule(_dt_book(tmp_path, "che2.xlsx", [a, ramp], ["dG0", "dG_eta"]), FT)
+    monkeypatch.undo()
+    irregular = [round(v + s, 5) for v, s in zip(a, [0.5, 0.3, 0.2, 0.1, 0.2, 0.4, 0.7, 0.9, 0.2, 0.6, 0.1, 0.3, 0.8, 0.4])]
+    assert by_rule(_dt_book(tmp_path, "irr.xlsx", [a, irregular], ["Control", "Treated"]), FT)

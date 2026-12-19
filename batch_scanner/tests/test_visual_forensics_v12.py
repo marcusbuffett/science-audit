@@ -809,3 +809,52 @@ def test_worker_skips_v12_for_correction_xml_and_reprint_figures(tmp_path, monke
     (tmp_path / "a.xml").write_text('<article article-type="correction"><body/></article>')
     worker.scan(tmp_path)
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# Track 4T: anisotropic_affine FP guards (WM-HIGHPREC-611)
+# ---------------------------------------------------------------------------
+
+
+def test_reprint_fx1_and_ga1_filenames_skipped():
+    for n in ("fx1.jpg", "ga1.jpg", "12345_fx1.jpg", "dir/fx1.jpg", "dir/ga1.jpg"):
+        assert v12.is_reprint_or_abstract_figure(n) or n == "12345_fx1.jpg", n
+    assert v12.is_reprint_or_abstract_figure("fx1.jpg")
+    assert not v12.is_reprint_or_abstract_figure("fx1x.jpg")
+    assert not v12.is_reprint_or_abstract_figure("gr1.jpg")
+
+
+def test_shear_and_bimodal_helpers():
+    shear = np.array([[1.0, 0.2], [0.0, 1.0]])
+    assert v12._is_pure_horizontal_shear(shear)
+    assert not v12._is_pure_horizontal_shear(np.array([[1.5, 0.0], [0.0, 1.0]]))
+    assert not v12._is_pure_horizontal_shear(np.array([[1.0, 0.05], [0.0, 1.0]]))
+    mask = np.full((50, 50), 255, np.uint8)
+    text = np.full((50, 50), 255, np.uint8)
+    text[10:40, 20:25] = 0
+    assert v12._is_bimodal_text_patch(text, mask)
+    assert not v12._is_bimodal_text_patch(cv.cvtColor(_make_textured_microscopy(1, 50, 50), cv.COLOR_BGR2GRAY), mask)
+
+
+def test_white_canvas_scatter_strip_rejected_for_anisotropic():
+    a = _white_render(601)
+    a[:, 130:] = 255
+    assert v12._pure_white_fraction(a) >= 0.60
+    fig = _pack_panels_side_by_side([a, cv.resize(a, (360, 240))[:, 60:300]])
+    boxes = [(24, 24, 240, 240), (288, 24, 240, 240)]
+    assert v12.detect_mirror_affine_overlap(fig, panel_boxes=boxes) == []
+    old = v12.ANISO_MAX_WHITE_FRACTION
+    v12.ANISO_MAX_WHITE_FRACTION = 2.0
+    try:
+        assert len(v12.detect_mirror_affine_overlap(fig, panel_boxes=boxes)) >= 1
+    finally:
+        v12.ANISO_MAX_WHITE_FRACTION = old
+
+
+def test_textured_anisotropic_stretch_with_some_white_still_caught():
+    big = _make_textured_microscopy(seed=403, h=300, w=300)
+    a = big[30:270, 30:270].copy()
+    a[:, 190:] = 255  # ~21% white: below the 60% guard
+    b = cv.resize(a, (360, 240), interpolation=cv.INTER_CUBIC)[:, 60:300]
+    hits = v12.detect_mirror_affine_overlap(_pack_panels_side_by_side([a, b]))
+    assert hits and hits[0]["evidence_json"]["transform_type"] == "anisotropic_affine"

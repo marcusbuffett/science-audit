@@ -1186,6 +1186,33 @@ def _is_nonintegral_shared_tail_clique(a, b, ia):
     return len(unclean) + 1 >= _FT_BLANK_MIN_COLS and float(np.mean(unclean)) >= 0.5
 
 
+_F32_MIN_MAG = 1e4
+_F32_SHARE = 0.75
+
+
+def _is_float32_quantized(v):
+    """220704: large non-integers that are exactly float32 values (1/32..1/128 ULP steps from .mzXML / float32 exports)."""
+    v = np.asarray(v, float)
+    v = v[np.isfinite(v)]
+    if len(v) == 0:
+        return False
+    f32 = v.astype(np.float32).astype(float)
+    ok = (np.abs(v) >= _F32_MIN_MAG) & (np.abs(v - f32) < 1e-6) & (np.abs(v - np.round(v)) > 1e-3)
+    return float(ok.mean()) >= _F32_SHARE
+
+
+def _is_arithmetic_progression_shift(x, y, min_len=5, share=0.8, tol=1e-6):
+    """220761: b - a is a uniform linear ramp (e.g. dG(eta) = dG(0) - n*e*eta): constant non-zero second difference."""
+    d = np.asarray(y, float) - np.asarray(x, float)
+    if len(d) < min_len or not np.all(np.isfinite(d)):
+        return False
+    dd = np.diff(d)
+    step = float(np.median(dd))
+    if abs(step) <= tol:
+        return False
+    return float(np.mean(np.abs(dd - step) < tol)) >= share
+
+
 def fractional_tail_null_scored(a, b, columns, background, emit):
     if _rational_column(a) or _rational_column(b):
         return False
@@ -1217,6 +1244,10 @@ def fractional_tail_null_scored(a, b, columns, background, emit):
             if matched.sum() < 6:
                 continue
             if has_stepping_tail(tx, same):
+                continue
+            if _is_float32_quantized(x[matched]) and _is_float32_quantized(y[matched]):
+                continue
+            if _is_arithmetic_progression_shift(x[matched], y[matched]):
                 continue
             offsets = np.rint((y - x)[matched] / unit) * unit
             distinct = np.unique(np.round(offsets[offsets != 0], 9))

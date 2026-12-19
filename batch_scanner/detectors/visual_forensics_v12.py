@@ -909,7 +909,7 @@ MIRROR_SKIP_CAPTION_RX = re.compile(
     re.IGNORECASE,
 )
 # Correction/erratum reprints re-show figures that were already published.
-REPRINT_NAME_RX = re.compile(r"Figa_HTML|graphical[_-]?abstract|(?:^|[/\\])ga\d+\b", re.IGNORECASE)
+REPRINT_NAME_RX = re.compile(r"Figa_HTML|graphical[_-]?abstract|(?:^|[/\\])(?:ga|fx)\d+\b", re.IGNORECASE)
 REPRINT_CAPTION_RX = re.compile(
     r"original\s+figure|corrected\s+figure|graphical\s+abstract", re.IGNORECASE
 )
@@ -977,6 +977,28 @@ def _is_vector_or_low_entropy_panel(crop: np.ndarray) -> bool:
 
 MIRROR_WHITE_LEVEL = 252
 MIRROR_MAX_WHITE_FRACTION = 0.45
+# anisotropic_affine needs a stricter bar so white-lumen H&E/IHC and light-background
+# photos survive, while white-canvas tSNE/UMAP and axis-tick strips are rejected.
+ANISO_MAX_WHITE_FRACTION = 0.60
+SHEAR_BIMODAL_FRACTION = 0.70
+
+
+def _is_pure_horizontal_shear(a_eff: np.ndarray) -> bool:
+    """Unit diagonal, no vertical shear, material horizontal shear (italic-font look)."""
+    return bool(
+        abs(a_eff[0, 0] - 1.0) < 0.04
+        and abs(a_eff[1, 1] - 1.0) < 0.04
+        and abs(a_eff[1, 0]) < 0.04
+        and abs(a_eff[0, 1]) > 0.10
+    )
+
+
+def _is_bimodal_text_patch(lum: np.ndarray, valid_u8: np.ndarray) -> bool:
+    """>=70% of matched pixels are near pure white (>=245) or near pure black (<=30)."""
+    vals = lum[valid_u8 > 0]
+    if vals.size == 0:
+        return False
+    return float(((vals >= 245) | (vals <= 30)).mean()) >= SHEAR_BIMODAL_FRACTION
 NEURO_HEMISPHERE_CAPTION_RX = re.compile(
     r"\b(?:left|right)\s+hemispheres?\b|\bfNIRS\b|\bFreeSurfer\b|\btractography\b|"
     r"\bMNI\b|\bcortical\s+surface\b",
@@ -1173,6 +1195,12 @@ def detect_mirror_affine_overlap(
                 # clipped #ffffff canvas (or captioned as such) mirror by construction.
                 # anisotropic_affine is deliberately exempt.
                 continue
+
+            if is_anisotropic:
+                if min(white_a, white_b) >= ANISO_MAX_WHITE_FRACTION:
+                    continue  # white-canvas tSNE/UMAP scatter or axis-tick text strip
+                if _is_pure_horizontal_shear(a_eff) and _is_bimodal_text_patch(lum_a, valid_u8):
+                    continue  # italic black-on-white text sheared against itself
 
             if is_mirror:
                 # Self-symmetric glyphs, icons and tiles trivially match their own flip.
