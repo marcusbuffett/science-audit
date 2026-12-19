@@ -232,7 +232,12 @@ def _split_by_gutters(
     """Split a composite box along uniform white or black horizontal/vertical gutters."""
     x0, y0, w, h = box
     crop = image[y0 : y0 + h, x0 : x0 + w]
-    gray = cv.cvtColor(crop, cv.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    if crop.ndim == 3:
+        min_ch = crop.min(axis=2)
+        max_ch = crop.max(axis=2)
+    else:
+        min_ch = crop
+        max_ch = crop
 
     def _find_cuts(line_white: np.ndarray, line_black: np.ndarray, length: int) -> list[tuple[int, int]]:
         is_gutter = (line_white >= 0.94) | (line_black >= 0.98)
@@ -250,10 +255,10 @@ def _split_by_gutters(
             segs.append((start, length))
         return segs
 
-    row_white = (gray >= 242).mean(axis=1)
-    row_black = (gray <= 3).mean(axis=1)
-    col_white = (gray >= 242).mean(axis=0)
-    col_black = (gray <= 3).mean(axis=0)
+    row_white = (min_ch >= 242).mean(axis=1)
+    row_black = (max_ch <= 4).mean(axis=1)
+    col_white = (min_ch >= 242).mean(axis=0)
+    col_black = (max_ch <= 4).mean(axis=0)
 
     y_segs = _find_cuts(row_white, row_black, h)
     x_segs = _find_cuts(col_white, col_black, w)
@@ -266,6 +271,30 @@ def _split_by_gutters(
         for xs, xe in (x_segs or [(0, w)]):
             boxes.append((x0 + xs, y0 + ys, xe - xs, ye - ys))
     return boxes
+
+
+def _split_by_gutters_recursive(
+    image: np.ndarray,
+    box: tuple[int, int, int, int],
+    *,
+    min_panel: int = 52,
+    max_depth: int = 2,
+) -> list[tuple[int, int, int, int]]:
+    """Recursively split a composite box along uniform white/black gutters up to max_depth."""
+    children = _split_by_gutters(image, box, min_panel=min_panel)
+    if len(children) <= 1 or max_depth <= 1:
+        return children
+    out: list[tuple[int, int, int, int]] = []
+    for child in children:
+        if child == box:
+            out.append(child)
+        else:
+            out.extend(
+                _split_by_gutters_recursive(
+                    image, child, min_panel=min_panel, max_depth=max_depth - 1
+                )
+            )
+    return out
 
 
 def extract_panels(
@@ -312,13 +341,14 @@ def extract_panels(
         bh = min(h - by, ch * factor)
         raw_boxes.append((bx, by, bw, bh))
 
-    # If white-gutter contour finding returned a single merged grid, try internal gutter split.
-    if len(raw_boxes) == 1:
-        refined = _split_by_gutters(image, raw_boxes[0], min_panel=min_side)
-    elif len(raw_boxes) > 1:
-        refined = raw_boxes
-    else:
-        refined = _split_by_gutters(image, (0, 0, w, h), min_panel=min_side)
+    # Run recursive internal gutter splitting on EVERY raw_box (up to depth 2) so
+    # dark-gutter fluorescence grids sitting next to charts/blots are cleanly split.
+    seeds = raw_boxes if raw_boxes else [(0, 0, w, h)]
+    refined: list[tuple[int, int, int, int]] = []
+    for rb in seeds:
+        refined.extend(
+            _split_by_gutters_recursive(image, rb, min_panel=min_side, max_depth=2)
+        )
 
     panels: list[tuple[tuple[int, int, int, int], np.ndarray]] = []
     for bx, by, bw, bh in sorted(refined, key=lambda b: (b[1], b[0])):
@@ -340,8 +370,7 @@ def _is_dark_fluorescence(crop: np.ndarray) -> bool:
     chroma = float(np.ptp(crop, axis=2).mean())
     if chroma <= 3.5:
         return False
-    b = crop[:, :, 0]
-    return float(b.std()) >= 6.0
+    return max(float(crop[:, :, c].std()) for c in range(3)) >= 6.0
 
 
 def _is_text_or_flat_panel(crop: np.ndarray) -> bool:
@@ -507,63 +536,122 @@ def _systematic_grid_pairs(
     return suppressed
 
 
-def detect_dapi_channel_mismatch(
-    image: str | Path | np.ndarray,
-    *,
-    caption: str = "",
-    panel_boxes: list[tuple[int, int, int, int]] | None = None,
-    figure_name: str = "",
+_CH_NAME_TO_IDX = {"blue": 0, "green": 1, "red": 2}
+
+
+def _active_fluorescence_channels(
+    crop: np.ndarray,
+    mask: np.ndarray,
+    energy: tuple[float, float],
+) -> frozenset[str]:
+    """Return active fluorescence channels among {'blue', 'green', 'red'}."""
+    valid = mask > 0
+    if not valid.any():
+        return frozenset()
+    active: set[str] = set()
+    b_vals = crop[:, :, 0][valid]
+    if float(b_vals.std()) >= 6.0:
+        k = max(1, int(round(0.05 * b_vals.size)))
+        b_top = float(np.partition(b_vals, b_vals.size - k)[b_vals.size - k :].mean())
+        if b_top >= 24.0:
+            active.add("blue")
+    ra, ga = energy
+    if ga >= MIN_NON_DAPI_ENERGY and float(crop[:, :, 1][valid].std()) >= 6.0:
+        active.add("green")
+    if ra >= MIN_NON_DAPI_ENERGY and float(crop[:, :, 2][valid].std()) >= 6.0:
+        active.add("red")
+    return frozenset(active)
+
+
+def _prepare_fluorescence_panels(
+    panel_records: list[tuple[str, tuple[int, int, int, int], np.ndarray]],
 ) -> list[dict[str, Any]]:
-    """Detect DAPI-channel reuse with identical or divergent non-DAPI channels.
-
-    Isolates dark-background fluorescence panels, applies CLAHE
-    (``clipLimit=3.0, tileGridSize=(8, 8)``) to the Blue/DAPI channel, masks
-    corner text/scale bars, and runs SIFT + RANSAC matching across distinct
-    subpanels. Verifies aligned DAPI match via border-trimmed high-pass ZNCC
-    against a shifted-offset null, then measures Red & Green correlation at the
-    exact DAPI-aligned transform.
-    """
-    if caption and COSTAIN_CAPTION_RX.search(caption):
-        return []
-
-    img, loaded_name = _load_image(image)
-    fig_name = figure_name or loaded_name
-    if is_reprint_or_abstract_figure(fig_name, caption):
-        return []
-    panels = extract_panels(img, panel_boxes=panel_boxes)
-
+    """Precompute CLAHE SIFT features on active R/G/B channels (original + H-flip)."""
     clahe = cv.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
     sift = cv.SIFT_create(nfeatures=600)
 
-    prepared = []
-    for box, crop in panels:
+    prepared: list[dict[str, Any]] = []
+    for fig_name, box, crop in panel_records:
         if not _is_dark_fluorescence(crop):
             continue
         mask = _annotation_mask(crop)
-        blue = crop[:, :, 0]
-        blue_eq = clahe.apply(blue)
-        kps, desc = sift.detectAndCompute(blue_eq, mask)
-        if desc is None or len(kps) < 12:
+        energy = _non_dapi_energy(crop, mask)
+        active = _active_fluorescence_channels(crop, mask, energy)
+        if not active:
             continue
-        xy = np.asarray([k.pt for k in kps], dtype=np.float32)
-        prepared.append((box, crop, blue, mask, xy, desc, _non_dapi_energy(crop, mask)))
 
-    if len(prepared) < 2:
-        return []
+        ch_features: dict[str, dict[str, tuple[np.ndarray, np.ndarray]]] = {}
+        mask_hflip = cv.flip(mask, 1)
+        for ch_name in ("blue", "green", "red"):
+            if ch_name not in active:
+                continue
+            plane = crop[:, :, _CH_NAME_TO_IDX[ch_name]]
+            plane_eq = clahe.apply(plane)
+            feats: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+            for mode, img_o, mask_o in (
+                ("none", plane_eq, mask),
+                ("hflip", cv.flip(plane_eq, 1), mask_hflip),
+            ):
+                kps, desc = sift.detectAndCompute(img_o, mask_o)
+                if desc is not None and len(kps) >= 12:
+                    xy = np.asarray([k.pt for k in kps], dtype=np.float32)
+                    feats[mode] = (xy, desc)
+            if "none" in feats:
+                ch_features[ch_name] = feats
 
-    matcher = cv.BFMatcher(cv.NORM_L2)
-    candidates: list[tuple[int, int, dict[str, Any]]] = []
-    blue_matches: list[tuple[int, int]] = []
-
-    for (ia, (box_a, crop_a, blue_a, mask_a, xy_a, desc_a, energy_a)), (
-        ib,
-        (box_b, crop_b, blue_b, mask_b, xy_b, desc_b, energy_b),
-    ) in combinations(enumerate(prepared), 2):
-        if _intersection_area(box_a, box_b) > 0:
+        if not ch_features:
             continue
+
+        prepared.append(
+            {
+                "figure": fig_name,
+                "box": box,
+                "crop": crop,
+                "mask": mask,
+                "energy": energy,
+                "active": active,
+                "ch_features": ch_features,
+            }
+        )
+    return prepared
+
+
+def _match_fluorescence_channel_pair(
+    matcher: cv.BFMatcher,
+    pa: dict[str, Any],
+    pb: dict[str, Any],
+    ch_a: str,
+    ch_b: str,
+    *,
+    cross_figure: bool,
+    cross_channel: bool,
+) -> dict[str, Any] | None:
+    """Try original and H-flipped CLAHE SIFT alignment between ch_a of pa and ch_b of pb."""
+    fa = pa["ch_features"].get(ch_a)
+    fb = pb["ch_features"].get(ch_b)
+    if not fa or not fb or "none" not in fa:
+        return None
+
+    xy_a, desc_a = fa["none"]
+    plane_a = pa["crop"][:, :, _CH_NAME_TO_IDX[ch_a]]
+    plane_b_orig = pb["crop"][:, :, _CH_NAME_TO_IDX[ch_b]]
+    mask_a = pa["mask"]
+    mask_b_orig = pb["mask"]
+    ha, wa = plane_a.shape[:2]
+
+    min_inliers = 14 if cross_channel else 12
+    min_zncc = 0.78 if cross_channel else (0.70 if (cross_figure or ch_a != "blue") else 0.65)
+    min_margin = 0.35 if cross_channel else (0.30 if (cross_figure or ch_a != "blue") else 0.25)
+
+    best: dict[str, Any] | None = None
+    for mode in ("none", "hflip"):
+        if mode not in fb:
+            continue
+        mirror = mode == "hflip"
+        xy_b, desc_b = fb[mode]
         pairs = matcher.knnMatch(desc_b, desc_a, k=2)
         good = [m for m, n in pairs if m.distance < 0.75 * n.distance]
-        if len(good) < 12:
+        if len(good) < min_inliers:
             continue
 
         src = np.float32([xy_b[m.queryIdx] for m in good])
@@ -573,17 +661,22 @@ def detect_dapi_channel_mismatch(
             continue
         inl = inlier_mask.ravel() > 0
         n_inliers = int(inl.sum())
-        if n_inliers < 12:
+        if n_inliers < min_inliers:
             continue
         if _inlier_hull_area(src[inl]) < 400.0 or _inlier_hull_area(dst[inl]) < 400.0:
             continue
 
-        s_max, s_min, _ = _homography_linear_sv(mat)
+        s_max, s_min, det = _homography_linear_sv(mat)
         if s_min < 0.4 or s_max > 2.5:
             continue
+        if mirror and det <= 0.0:
+            # Flip composed with negative-det homography would cancel the reflection.
+            continue
 
-        ha, wa = blue_a.shape[:2]
-        warped_b = cv.warpPerspective(blue_b, mat, (wa, ha))
+        plane_b = cv.flip(plane_b_orig, 1) if mirror else plane_b_orig
+        mask_b = cv.flip(mask_b_orig, 1) if mirror else mask_b_orig
+
+        warped_b = cv.warpPerspective(plane_b, mat, (wa, ha))
         warped_mask_b = cv.warpPerspective(
             mask_b, mat, (wa, ha), flags=cv.INTER_NEAREST
         )
@@ -592,101 +685,252 @@ def detect_dapi_channel_mismatch(
         if cv.countNonZero(valid_u8) < 900:
             continue
 
-        hp_a = _highpass(blue_a)
+        hp_a = _highpass(plane_a)
         hp_b = _highpass(warped_b)
-        dapi_zncc = _zncc(hp_a, hp_b, valid_u8)
-        if dapi_zncc < 0.65:
+        zncc = _zncc(hp_a, hp_b, valid_u8)
+        if zncc < min_zncc:
             continue
-        dapi_null = _shifted_null_max(hp_a, hp_b, valid_u8)
-        dapi_margin = dapi_zncc - dapi_null
-        if dapi_margin < 0.25:
-            continue
-        blue_matches.append((ia, ib))
-
-        # Same-specimen channel splits (DAPI-only vs Merge, Red+DAPI vs Green+DAPI,
-        # and Track 4Y single-channel+DAPI vs dual-channel Merge).
-        if not _same_marker_channels(energy_a, energy_b):
-            continue
-        ra, ga = energy_a
-        rb, gb = energy_b
-        a_dual_b_single = (ra >= 20.0 and ga >= 20.0) and min(rb, gb) < 8.0
-        b_dual_a_single = (rb >= 20.0 and gb >= 20.0) and min(ra, ga) < 8.0
-        if a_dual_b_single or b_dual_a_single:
+        null_max = _shifted_null_max(hp_a, hp_b, valid_u8)
+        margin = zncc - null_max
+        if margin < min_margin:
             continue
 
-        # Evaluate Red & Green channels at the exact DAPI-aligned transform.
-        non_dapi_scores: dict[str, float] = {}
-        for ch_name, ch_idx in (("green", 1), ("red", 2)):
-            ch_a = crop_a[:, :, ch_idx]
-            ch_b = cv.warpPerspective(crop_b[:, :, ch_idx], mat, (wa, ha))
-            std_a = float(cv.meanStdDev(ch_a, mask=valid_u8)[1][0, 0])
-            std_b = float(cv.meanStdDev(ch_b, mask=valid_u8)[1][0, 0])
-            if max(std_a, std_b) < 4.0:
-                continue
-            if min(std_a, std_b) < 2.0:
-                # One panel has signal, the other has none -> channel removed/added.
-                non_dapi_scores[ch_name] = 0.0
-            else:
-                non_dapi_scores[ch_name] = _zncc(
-                    _highpass(ch_a), _highpass(ch_b), valid_u8, min_std=1.0
-                )
-
-        if non_dapi_scores:
-            non_dapi_zncc = max(non_dapi_scores.values())
-        else:
-            non_dapi_zncc = 0.0
-
-        if non_dapi_zncc < 0.25:
-            subtype = "channel_divergent_reuse"
-            score = min(0.99, 0.80 + 0.19 * max(0.0, dapi_zncc - 0.65) / 0.35)
-        elif non_dapi_zncc >= 0.50:
-            subtype = "full_fluorescence_reuse"
-            score = min(0.98, 0.78 + 0.20 * max(0.0, dapi_zncc - 0.65) / 0.35)
-        else:
-            if dapi_zncc < 0.72 or dapi_margin < 0.30:
-                continue
-            # Track 4Y (WM-DAPI-667): require non-DAPI signal well above blue-bleed for partial reuse.
-            if max(ra, ga) < 24.0 or max(rb, gb) < 24.0:
-                continue
-            subtype = "partial_non_dapi_reuse"
-            score = min(0.95, 0.75 + 0.20 * max(0.0, dapi_zncc - 0.72) / 0.28)
-
-        evidence = {
-            "figure": fig_name,
-            "subtype": subtype,
-            "box_a": list(box_a),
-            "box_b": list(box_b),
-            "inliers": n_inliers,
-            "dapi_hp_zncc": round(dapi_zncc, 4),
-            "dapi_null_max": round(dapi_null, 4),
-            "dapi_margin": round(dapi_margin, 4),
-            "non_dapi_zncc": round(non_dapi_zncc, 4),
-            "green_zncc": round(non_dapi_scores["green"], 4) if "green" in non_dapi_scores else None,
-            "red_zncc": round(non_dapi_scores["red"], 4) if "red" in non_dapi_scores else None,
-            "matrix": [[round(float(v), 6) for v in row] for row in mat],
-        }
-        summary = (
-            f"DAPI channel match ({subtype}): dapi_hp_zncc={dapi_zncc:.2f} "
-            f"(margin={dapi_margin:.2f}), non_dapi_zncc={non_dapi_zncc:.2f}"
-        )
-        candidates.append(
-            (
-                ia,
-                ib,
-                _make_hit(
-                    rule="dapi_channel_mismatch",
-                    score=score,
-                    summary=summary,
-                    evidence=evidence,
-                ),
+        if mirror:
+            self_sym = max(
+                _self_symmetry(plane_a, mask_a, 1),
+                _self_symmetry(plane_b_orig, mask_b_orig, 1),
             )
-        )
+            if self_sym > MIRROR_MAX_SELF_SYMMETRY or zncc - self_sym < MIRROR_MIN_SELF_SYM_MARGIN:
+                continue
 
-    subtypes = {(ia, ib): hit["evidence_json"]["subtype"] for ia, ib, hit in candidates}
-    systematic = _systematic_grid_pairs(
-        [p[0] for p in prepared], blue_matches, subtypes=subtypes
-    )
-    return [hit for ia, ib, hit in candidates if (ia, ib) not in systematic]
+        if best is None or zncc > best["zncc"]:
+            best = {
+                "mirror": mirror,
+                "mat": mat,
+                "inliers": n_inliers,
+                "zncc": zncc,
+                "null": null_max,
+                "margin": margin,
+                "valid_u8": valid_u8,
+            }
+    return best
+
+
+def _match_fluorescence_panels(prepared: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Run within-figure and cross-figure DAPI + R/G/B + H-flip fluorescence matching."""
+    if len(prepared) < 2:
+        return []
+
+    matcher = cv.BFMatcher(cv.NORM_L2)
+    candidates: list[tuple[int, int, bool, dict[str, Any]]] = []
+    same_fig_matches: dict[str, list[tuple[int, int]]] = {}
+
+    for (ia, pa), (ib, pb) in combinations(enumerate(prepared), 2):
+        fig_a, fig_b = pa["figure"], pb["figure"]
+        box_a, box_b = pa["box"], pb["box"]
+        cross_fig = fig_a != fig_b
+        if not cross_fig and _intersection_area(box_a, box_b) > 0:
+            continue
+
+        active_a = pa["active"]
+        active_b = pb["active"]
+        energy_a = pa["energy"]
+        energy_b = pb["energy"]
+        is_proper_subset = (active_a < active_b) or (active_b < active_a)
+
+        # Build prioritized channel pairs to test:
+        # 1) Blue-Blue (classic DAPI), 2) Green-Green / Red-Red, 3) Single-channel cross-recolor (G<->R, etc.)
+        channel_pairs: list[tuple[str, str, bool]] = []
+        if "blue" in active_a and "blue" in active_b:
+            channel_pairs.append(("blue", "blue", False))
+        if "green" in active_a and "green" in active_b:
+            channel_pairs.append(("green", "green", False))
+        if "red" in active_a and "red" in active_b:
+            channel_pairs.append(("red", "red", False))
+        if len(active_a) == 1 and len(active_b) == 1 and active_a != active_b:
+            ca_only = next(iter(active_a))
+            cb_only = next(iter(active_b))
+            channel_pairs.append((ca_only, cb_only, True))
+
+        matched_hit: dict[str, Any] | None = None
+        for ch_a, ch_b, cross_ch in channel_pairs:
+            res = _match_fluorescence_channel_pair(
+                matcher,
+                pa,
+                pb,
+                ch_a,
+                ch_b,
+                cross_figure=cross_fig,
+                cross_channel=cross_ch,
+            )
+            if res is None:
+                continue
+
+            mirror = res["mirror"]
+            mat = res["mat"]
+            valid_u8 = res["valid_u8"]
+            zncc = res["zncc"]
+            null_max = res["null"]
+            margin = res["margin"]
+            n_inliers = res["inliers"]
+
+            if not cross_fig and not mirror and not cross_ch:
+                same_fig_matches.setdefault(fig_a, []).append((ia, ib))
+
+            # Unflipped proper-subset splits (DAPI-only vs Merge, Green-only vs Merge,
+            # dual-vs-single Merge) are benign same-specimen channel splits (within or Main/Supp).
+            if not mirror and is_proper_subset:
+                continue
+
+            crop_a = pa["crop"]
+            crop_b = cv.flip(pb["crop"], 1) if mirror else pb["crop"]
+            ha, wa = crop_a.shape[:2]
+
+            if cross_ch:
+                subtype = "cross_channel_recolor_reuse"
+                score = min(0.99, 0.82 + 0.17 * max(0.0, zncc - 0.78) / 0.22)
+                other_scores: dict[str, float] = {}
+                non_dapi_zncc = 0.0
+            else:
+                if ch_a == "blue" and not mirror:
+                    # Preserve Track 4Y / WM-V12 same-marker guards for unflipped DAPI matches.
+                    if not _same_marker_channels(energy_a, energy_b):
+                        continue
+                    ra, ga = energy_a
+                    rb, gb = energy_b
+                    a_dual_b_single = (ra >= 20.0 and ga >= 20.0) and min(rb, gb) < 8.0
+                    b_dual_a_single = (rb >= 20.0 and gb >= 20.0) and min(ra, ga) < 8.0
+                    if a_dual_b_single or b_dual_a_single:
+                        continue
+
+                # Evaluate the other two channels at the exact aligned transform.
+                other_channels = [c for c in ("blue", "green", "red") if c != ch_a]
+                other_scores = {}
+                for oc in other_channels:
+                    cidx = _CH_NAME_TO_IDX[oc]
+                    oa = crop_a[:, :, cidx]
+                    ob = cv.warpPerspective(crop_b[:, :, cidx], mat, (wa, ha))
+                    std_a = float(cv.meanStdDev(oa, mask=valid_u8)[1][0, 0])
+                    std_b = float(cv.meanStdDev(ob, mask=valid_u8)[1][0, 0])
+                    if max(std_a, std_b) < 4.0:
+                        continue
+                    if min(std_a, std_b) < 2.0:
+                        other_scores[oc] = 0.0
+                    else:
+                        other_scores[oc] = _zncc(
+                            _highpass(oa), _highpass(ob), valid_u8, min_std=1.0
+                        )
+
+                non_dapi_zncc = max(other_scores.values()) if other_scores else 0.0
+
+                if non_dapi_zncc < 0.25:
+                    subtype = "channel_divergent_reuse"
+                    score = min(0.99, 0.80 + 0.19 * max(0.0, zncc - 0.65) / 0.35)
+                elif non_dapi_zncc >= 0.50:
+                    subtype = "full_fluorescence_reuse"
+                    score = min(0.98, 0.78 + 0.20 * max(0.0, zncc - 0.65) / 0.35)
+                else:
+                    if zncc < 0.72 or margin < 0.30:
+                        continue
+                    if ch_a == "blue":
+                        ra, ga = energy_a
+                        rb, gb = energy_b
+                        if max(ra, ga) < 24.0 or max(rb, gb) < 24.0:
+                            continue
+                    subtype = "partial_non_dapi_reuse"
+                    score = min(0.95, 0.75 + 0.20 * max(0.0, zncc - 0.72) / 0.28)
+
+            matched_label = f"{ch_a}_vs_{ch_b}" if cross_ch else ch_a
+            evidence: dict[str, Any] = {
+                "figure": fig_a,
+                "subtype": subtype,
+                "matched_channel": matched_label,
+                "mirror": mirror,
+                "box_a": list(box_a),
+                "box_b": list(box_b),
+                "inliers": n_inliers,
+                "dapi_hp_zncc": round(zncc, 4),
+                "dapi_null_max": round(null_max, 4),
+                "dapi_margin": round(margin, 4),
+                "non_dapi_zncc": round(non_dapi_zncc, 4),
+                "green_zncc": round(other_scores["green"], 4) if "green" in other_scores else None,
+                "red_zncc": round(other_scores["red"], 4) if "red" in other_scores else None,
+                "blue_zncc": round(other_scores["blue"], 4) if "blue" in other_scores else None,
+                "matrix": [[round(float(v), 6) for v in row] for row in mat],
+            }
+            if cross_fig:
+                evidence["figure_a"] = fig_a
+                evidence["figure_b"] = fig_b
+                evidence["cross_figure"] = True
+            mirror_tag = " [hflip]" if mirror else ""
+            summary = (
+                f"Fluorescence {matched_label} match ({subtype}{mirror_tag}): "
+                f"hp_zncc={zncc:.2f} (margin={margin:.2f}), other_zncc={non_dapi_zncc:.2f}"
+            )
+            matched_hit = _make_hit(
+                rule="dapi_channel_mismatch",
+                score=score,
+                summary=summary,
+                evidence=evidence,
+            )
+            break
+
+        if matched_hit is not None:
+            candidates.append((ia, ib, cross_fig, matched_hit))
+
+    # Apply systematic 3-row / 2x2 grid suppression per figure on unflipped same-figure matches.
+    suppressed_global: set[tuple[int, int]] = set()
+    for fig, pairs in same_fig_matches.items():
+        fig_indices = sorted({idx for pair in pairs for idx in pair})
+        idx_map = {g: l for l, g in enumerate(fig_indices)}
+        local_boxes = [prepared[g]["box"] for g in fig_indices]
+        local_matches = [(idx_map[i], idx_map[j]) for i, j in pairs]
+        local_subtypes = {
+            (idx_map[ia], idx_map[ib]): hit["evidence_json"]["subtype"]
+            for ia, ib, cfig, hit in candidates
+            if not cfig and prepared[ia]["figure"] == fig and ia in idx_map and ib in idx_map
+            and not hit["evidence_json"].get("mirror")
+        }
+        local_sup = _systematic_grid_pairs(local_boxes, local_matches, subtypes=local_subtypes)
+        for li, lj in local_sup:
+            gi, gj = fig_indices[li], fig_indices[lj]
+            suppressed_global.add((min(gi, gj), max(gi, gj)))
+
+    return [
+        hit
+        for ia, ib, cfig, hit in candidates
+        if cfig
+        or hit["evidence_json"].get("mirror")
+        or (min(ia, ib), max(ia, ib)) not in suppressed_global
+    ]
+
+
+def detect_dapi_channel_mismatch(
+    image: str | Path | np.ndarray,
+    *,
+    caption: str = "",
+    panel_boxes: list[tuple[int, int, int, int]] | None = None,
+    figure_name: str = "",
+) -> list[dict[str, Any]]:
+    """Detect DAPI/fluorescence channel reuse (including H-flip and R/G/B channels).
+
+    Isolates dark-background fluorescence panels, applies CLAHE
+    (``clipLimit=3.0, tileGridSize=(8, 8)``) to active channels, masks corner
+    text/scale bars, and runs SIFT + RANSAC matching (original and H-flipped)
+    across distinct subpanels. Verifies aligned match via border-trimmed
+    high-pass ZNCC against a shifted-offset null, then measures the remaining
+    channels at the exact aligned transform.
+    """
+    if caption and COSTAIN_CAPTION_RX.search(caption):
+        return []
+
+    img, loaded_name = _load_image(image)
+    fig_name = figure_name or loaded_name
+    if is_reprint_or_abstract_figure(fig_name, caption):
+        return []
+    panels = extract_panels(img, panel_boxes=panel_boxes)
+    prepared = _prepare_fluorescence_panels([(fig_name, box, crop) for box, crop in panels])
+    return _match_fluorescence_panels(prepared)
 
 
 # ---------------------------------------------------------------------------
@@ -812,6 +1056,8 @@ def detect_scale_bar_conflict(
     box_a: tuple[int, int, int, int] | None = None,
     box_b: tuple[int, int, int, int] | None = None,
     figure_name: str = "",
+    figure_a: str = "",
+    figure_b: str = "",
 ) -> dict[str, Any] | None:
     """Detect magnification conflict between SIFT homography and printed scale bars.
 
@@ -866,8 +1112,10 @@ def detect_scale_bar_conflict(
         return None
 
     score = min(0.99, 0.85 + 0.14 * min(1.0, (discrepancy - 1.8) / 2.2))
-    evidence = {
-        "figure": figure_name,
+    fig_a = figure_a or figure_name
+    fig_b = figure_b or figure_name
+    evidence: dict[str, Any] = {
+        "figure": figure_name or fig_a,
         "box_a": list(box_a) if box_a is not None else None,
         "box_b": list(box_b) if box_b is not None else None,
         "label_a": raw_label_a,
@@ -881,6 +1129,10 @@ def detect_scale_bar_conflict(
         "implied_scale_ratio": round(float(implied_scale_ratio), 4),
         "discrepancy_ratio": round(float(discrepancy), 4),
     }
+    if fig_a and fig_b and fig_a != fig_b:
+        evidence["figure_a"] = fig_a
+        evidence["figure_b"] = fig_b
+        evidence["cross_figure"] = True
     summary = (
         f"Scale-bar conflict ({raw_label_a} vs {raw_label_b}): "
         f"implied_scale={implied_scale_ratio:.2f}x vs homography={homography_scale:.2f}x "
@@ -1067,45 +1319,23 @@ def _self_symmetry(lum: np.ndarray, mask: np.ndarray, flip_code: int) -> float:
     return _zncc(hp, cv.flip(hp, flip_code), m)
 
 
-def detect_mirror_affine_overlap(
-    image: str | Path | np.ndarray,
-    *,
-    caption: str = "",
-    panel_boxes: list[tuple[int, int, int, int]] | None = None,
-    figure_name: str = "",
+def _prepare_mirror_panels(
+    panel_records: list[tuple[str, tuple[int, int, int, int], np.ndarray, bool, bool]],
 ) -> list[dict[str, Any]]:
-    """Detect mirrored (det(A) < 0) and anisotropic affine microscopy overlaps.
-
-    Tests SIFT against original, horizontally-flipped, and vertically-flipped
-    copies of each subpanel, estimates a 2D affine transform via RANSAC,
-    verifies high-pass ZNCC against a shifted-offset null, and excludes
-    symmetric Hi-C diagonal transpose self-matches and dark-background
-    low-margin false positives.
-    """
-    img, loaded_name = _load_image(image)
-    fig_name = figure_name or loaded_name
-    if GRAPHICAL_ABSTRACT_RX.search(fig_name) or is_reprint_or_abstract_figure(fig_name, caption):
-        return []
-    if caption and MIRROR_SKIP_CAPTION_RX.search(caption):
-        return []
-    hic_caption = bool(caption and HIC_CAPTION_RX.search(caption))
-    neuro_caption = bool(caption and NEURO_HEMISPHERE_CAPTION_RX.search(caption))
-    panels = extract_panels(
-        img, panel_boxes=panel_boxes, min_side=MIRROR_MIN_PANEL_SIDE
-    )
-
+    """Precompute CLAHE SIFT features (original, hflip, vflip) for mirror/anisotropic matching."""
     clahe = cv.createCLAHE(clipLimit=2.5, tileGridSize=(4, 4))
     sift = cv.SIFT_create(nfeatures=600)
 
-    prepared = []
-    for box, crop in panels:
+    prepared: list[dict[str, Any]] = []
+    for fig_name, box, crop, hic_caption, neuro_caption in panel_records:
+        if min(box[2], box[3]) < MIRROR_MIN_PANEL_SIDE:
+            continue
         if _is_text_or_flat_panel(crop) or _is_vector_or_low_entropy_panel(crop):
             continue
         lum = _lightness(crop)
         mask = _annotation_mask(crop)
         norm = clahe.apply(lum)
 
-        # Precompute SIFT on original, hflip, and vflip.
         orientations = {}
         for mode, flip_code in (("none", None), ("hflip", 1), ("vflip", 0)):
             im_o = norm if flip_code is None else cv.flip(norm, flip_code)
@@ -1116,37 +1346,47 @@ def detect_mirror_affine_overlap(
                 orientations[mode] = (xy, desc)
         if "none" not in orientations:
             continue
-        mean_lum = float(lum.mean())
-        sym_matrix = _is_symmetric_matrix_panel(crop)
-        prepared.append((box, crop, lum, mask, orientations, mean_lum, sym_matrix, _pure_white_fraction(crop)))
+        prepared.append(
+            {
+                "figure": fig_name,
+                "box": box,
+                "crop": crop,
+                "lum": lum,
+                "mask": mask,
+                "orientations": orientations,
+                "mean_lum": float(lum.mean()),
+                "sym_matrix": _is_symmetric_matrix_panel(crop),
+                "white_frac": _pure_white_fraction(crop),
+                "hic_caption": hic_caption,
+                "neuro_caption": neuro_caption,
+            }
+        )
+    return prepared
 
+
+def _match_mirror_panels(prepared: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Run within-figure and cross-figure mirror / anisotropic affine overlap detection."""
     if len(prepared) < 2:
         return []
 
     matcher = cv.BFMatcher(cv.NORM_L2)
     hits: list[dict[str, Any]] = []
 
-    for (
-        box_a,
-        _crop_a,
-        lum_a,
-        mask_a,
-        orient_a,
-        mean_a,
-        sym_a,
-        white_a,
-    ), (
-        box_b,
-        _crop_b,
-        lum_b,
-        mask_b,
-        orient_b,
-        mean_b,
-        sym_b,
-        white_b,
-    ) in combinations(prepared, 2):
-        if _intersection_area(box_a, box_b) > 0:
+    for pa, pb in combinations(prepared, 2):
+        fig_a, fig_b = pa["figure"], pb["figure"]
+        box_a, box_b = pa["box"], pb["box"]
+        cross_fig = fig_a != fig_b
+        if not cross_fig and _intersection_area(box_a, box_b) > 0:
             continue
+
+        lum_a, mask_a, orient_a = pa["lum"], pa["mask"], pa["orientations"]
+        lum_b, mask_b, orient_b = pb["lum"], pb["mask"], pb["orientations"]
+        mean_a, mean_b = pa["mean_lum"], pb["mean_lum"]
+        sym_a, sym_b = pa["sym_matrix"], pb["sym_matrix"]
+        white_a, white_b = pa["white_frac"], pb["white_frac"]
+        hic_caption = pa["hic_caption"] or pb["hic_caption"]
+        neuro_caption = pa["neuro_caption"] or pb["neuro_caption"]
+
         xy_a, desc_a = orient_a["none"]
         ha, wa = lum_a.shape[:2]
 
@@ -1232,31 +1472,20 @@ def detect_mirror_affine_overlap(
             ):
                 continue
 
-            if is_mirror and neuro_caption:  # a flip composed with a 180-degree rotation reads as the other axis
+            if is_mirror and neuro_caption:
                 continue
-            if is_mirror and (
-                (
-                    min(white_a, white_b) >= MIRROR_MAX_WHITE_FRACTION
-                )
-            ):
-                # WM-V12-595: bilateral brain hemispheres / 3D crystals / orbitals on a
-                # clipped #ffffff canvas (or captioned as such) mirror by construction.
-                # anisotropic_affine is deliberately exempt.
+            if is_mirror and min(white_a, white_b) >= MIRROR_MAX_WHITE_FRACTION:
                 continue
 
             if is_anisotropic:
                 if min(white_a, white_b) >= ANISO_MAX_WHITE_FRACTION:
-                    continue  # white-canvas tSNE/UMAP scatter or axis-tick text strip
+                    continue
                 if _is_pure_horizontal_shear(a_eff) and _is_bimodal_text_patch(lum_a, valid_u8):
-                    continue  # italic black-on-white text sheared against itself
+                    continue
 
             if is_mirror:
-                # Track 4Y: pure black-and-white hatching / vector-line artwork mirrors trivially.
                 if _is_bimodal_bw_hatching(lum_a, valid_u8) and _is_bimodal_bw_hatching(lum_b, mask_b):
                     continue
-                # Self-symmetric glyphs, icons and tiles trivially match their own flip.
-                # Both axes: RANSAC may compose a 180-degree rotation with the flip,
-                # so a left-right symmetric tile can present as a "vertical" mirror.
                 self_sym = max(
                     _self_symmetry(lum, msk, code)
                     for lum, msk in ((lum_a, mask_a), (lum_b, mask_b))
@@ -1281,8 +1510,8 @@ def detect_mirror_affine_overlap(
                 0.80 + 0.12 * max(0.0, hp_zncc - min_zncc) / (1.0 - min_zncc)
                 + 0.07 * min(1.0, (margin - min_margin) / 0.35),
             )
-            evidence = {
-                "figure": fig_name,
+            evidence: dict[str, Any] = {
+                "figure": fig_a,
                 "transform_type": t_type,
                 "box_a": list(box_a),
                 "box_b": list(box_b),
@@ -1298,6 +1527,10 @@ def detect_mirror_affine_overlap(
                 ),
                 "affine_matrix": [[round(float(v), 6) for v in row] for row in mat],
             }
+            if cross_fig:
+                evidence["figure_a"] = fig_a
+                evidence["figure_b"] = fig_b
+                evidence["cross_figure"] = True
             summary = (
                 f"Mirror/anisotropic overlap ({t_type}): hp_zncc={hp_zncc:.2f} "
                 f"(margin={margin:.2f}), sv=[{s_max:.2f}, {s_min:.2f}], det={det_a:.2f}"
@@ -1315,6 +1548,38 @@ def detect_mirror_affine_overlap(
             hits.append(best_hit)
 
     return hits
+
+
+def detect_mirror_affine_overlap(
+    image: str | Path | np.ndarray,
+    *,
+    caption: str = "",
+    panel_boxes: list[tuple[int, int, int, int]] | None = None,
+    figure_name: str = "",
+) -> list[dict[str, Any]]:
+    """Detect mirrored (det(A) < 0) and anisotropic affine microscopy overlaps.
+
+    Tests SIFT against original, horizontally-flipped, and vertically-flipped
+    copies of each subpanel, estimates a 2D affine transform via RANSAC,
+    verifies high-pass ZNCC against a shifted-offset null, and excludes
+    symmetric Hi-C diagonal transpose self-matches and dark-background
+    low-margin false positives.
+    """
+    img, loaded_name = _load_image(image)
+    fig_name = figure_name or loaded_name
+    if GRAPHICAL_ABSTRACT_RX.search(fig_name) or is_reprint_or_abstract_figure(fig_name, caption):
+        return []
+    if caption and MIRROR_SKIP_CAPTION_RX.search(caption):
+        return []
+    hic_caption = bool(caption and HIC_CAPTION_RX.search(caption))
+    neuro_caption = bool(caption and NEURO_HEMISPHERE_CAPTION_RX.search(caption))
+    panels = extract_panels(
+        img, panel_boxes=panel_boxes, min_side=MIRROR_MIN_PANEL_SIDE
+    )
+    prepared = _prepare_mirror_panels(
+        [(fig_name, box, crop, hic_caption, neuro_caption) for box, crop in panels]
+    )
+    return _match_mirror_panels(prepared)
 
 
 # ---------------------------------------------------------------------------
@@ -1515,6 +1780,108 @@ def _cluster_rows_into_blocks(rows: list[dict[str, Any]]) -> dict[str, list[dict
     return blocks
 
 
+def _parse_densitometry_blocks_for_figure(
+    lines: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    parsed_rows: list[dict[str, Any]] = []
+    for idx, entry in enumerate(lines):
+        text = str(entry.get("text", "")).strip()
+        parsed = _parse_densitometry_row(text)
+        if parsed is None:
+            continue
+        seq, raw_tokens, nontrivial = parsed
+        bbox = _normalize_bbox(entry, idx)
+        block_id = entry.get("panel") if entry.get("panel") is not None else entry.get("block")
+
+        if any(
+            r["seq"] == seq and _bbox_iou(r["bbox"], bbox) >= 0.5
+            for r in parsed_rows
+        ):
+            continue
+
+        parsed_rows.append(
+            {
+                "seq": seq,
+                "raw_tokens": raw_tokens,
+                "nontrivial_decimals": nontrivial,
+                "text": text,
+                "bbox": bbox,
+                "block_id": block_id,
+            }
+        )
+    if not parsed_rows:
+        return {}
+    return _cluster_rows_into_blocks(parsed_rows)
+
+
+def _match_densitometry_blocks(
+    blocks_with_fig: list[tuple[str, str, list[dict[str, Any]]]],
+) -> list[dict[str, Any]]:
+    """Compare densitometry blocks across one or more figures."""
+    if len(blocks_with_fig) < 2:
+        return []
+    hits: list[dict[str, Any]] = []
+    for (fig_a, id_a, rows_a), (fig_b, id_b, rows_b) in combinations(blocks_with_fig, 2):
+        map_a = {r["seq"]: r for r in rows_a}
+        map_b = {r["seq"]: r for r in rows_b}
+        shared_seqs = sorted(set(map_a) & set(map_b))
+        if not shared_seqs:
+            continue
+
+        multi_row_match = len(shared_seqs) >= 2
+        long_single_match = any(
+            len(s) >= 5 and map_a[s]["nontrivial_decimals"] >= 4
+            for s in shared_seqs
+        )
+        if not (multi_row_match or long_single_match):
+            continue
+
+        matched_details = [
+            {
+                "sequence": list(s),
+                "text_a": map_a[s]["text"],
+                "text_b": map_b[s]["text"],
+                "bbox_a": [round(v, 1) for v in map_a[s]["bbox"]],
+                "bbox_b": [round(v, 1) for v in map_b[s]["bbox"]],
+                "length": len(s),
+                "nontrivial_decimals": map_a[s]["nontrivial_decimals"],
+            }
+            for s in shared_seqs
+        ]
+        score = min(0.99, 0.88 + 0.04 * min(3, len(shared_seqs)))
+        cross_fig = fig_a != fig_b
+        evidence: dict[str, Any] = {
+            "figure": fig_a,
+            "block_a": id_a,
+            "block_b": id_b,
+            "shared_row_count": len(shared_seqs),
+            "trigger": "multi_row" if multi_row_match else "long_single_row",
+            "matched_rows": matched_details,
+        }
+        if cross_fig:
+            evidence["figure_a"] = fig_a
+            evidence["figure_b"] = fig_b
+            evidence["cross_figure"] = True
+        seq_preview = "; ".join(
+            "/".join(map_a[s]["raw_tokens"]) for s in shared_seqs[:3]
+        )
+        label_a = f"{fig_a}:{id_a}" if cross_fig else id_a
+        label_b = f"{fig_b}:{id_b}" if cross_fig else id_b
+        summary = (
+            f"Duplicate blot densitometry strip between {label_a} and {label_b}: "
+            f"{len(shared_seqs)} identical row(s) [{seq_preview}]"
+        )
+        hits.append(
+            _make_hit(
+                rule="blot_densitometry_dup",
+                score=score,
+                summary=summary,
+                evidence=evidence,
+            )
+        )
+    return hits
+
+
 def detect_blot_densitometry_dup(
     image: str | Path | np.ndarray | None = None,
     *,
@@ -1544,99 +1911,16 @@ def detect_blot_densitometry_dup(
     if not lines:
         return []
 
-    parsed_rows: list[dict[str, Any]] = []
-    for idx, entry in enumerate(lines):
-        text = str(entry.get("text", "")).strip()
-        parsed = _parse_densitometry_row(text)
-        if parsed is None:
-            continue
-        seq, raw_tokens, nontrivial = parsed
-        bbox = _normalize_bbox(entry, idx)
-        block_id = entry.get("panel") if entry.get("panel") is not None else entry.get("block")
-
-        # Deduplicate overlapping duplicate OCR detections of the exact same box.
-        if any(
-            r["seq"] == seq and _bbox_iou(r["bbox"], bbox) >= 0.5
-            for r in parsed_rows
-        ):
-            continue
-
-        parsed_rows.append(
-            {
-                "seq": seq,
-                "raw_tokens": raw_tokens,
-                "nontrivial_decimals": nontrivial,
-                "text": text,
-                "bbox": bbox,
-                "block_id": block_id,
-            }
-        )
-
-    if len(parsed_rows) < 2:
-        return []
-
-    blocks = _cluster_rows_into_blocks(parsed_rows)
+    blocks = _parse_densitometry_blocks_for_figure(lines)
     if len(blocks) < 2:
         return []
-
-    hits: list[dict[str, Any]] = []
-    for (id_a, rows_a), (id_b, rows_b) in combinations(blocks.items(), 2):
-        map_a = {r["seq"]: r for r in rows_a}
-        map_b = {r["seq"]: r for r in rows_b}
-        shared_seqs = sorted(set(map_a) & set(map_b))
-        if not shared_seqs:
-            continue
-
-        multi_row_match = len(shared_seqs) >= 2
-        long_single_match = any(
-            len(s) >= 5 and map_a[s]["nontrivial_decimals"] >= 4
-            for s in shared_seqs
-        )
-        if not (multi_row_match or long_single_match):
-            continue
-
-        matched_details = [
-            {
-                "sequence": list(s),
-                "text_a": map_a[s]["text"],
-                "text_b": map_b[s]["text"],
-                "bbox_a": [round(v, 1) for v in map_a[s]["bbox"]],
-                "bbox_b": [round(v, 1) for v in map_b[s]["bbox"]],
-                "length": len(s),
-                "nontrivial_decimals": map_a[s]["nontrivial_decimals"],
-            }
-            for s in shared_seqs
-        ]
-        score = min(0.99, 0.88 + 0.04 * min(3, len(shared_seqs)))
-        evidence = {
-            "figure": fig_name,
-            "block_a": id_a,
-            "block_b": id_b,
-            "shared_row_count": len(shared_seqs),
-            "trigger": "multi_row" if multi_row_match else "long_single_row",
-            "matched_rows": matched_details,
-        }
-        seq_preview = "; ".join(
-            "/".join(map_a[s]["raw_tokens"]) for s in shared_seqs[:3]
-        )
-        summary = (
-            f"Duplicate blot densitometry strip between {id_a} and {id_b}: "
-            f"{len(shared_seqs)} identical row(s) [{seq_preview}]"
-        )
-        hits.append(
-            _make_hit(
-                rule="blot_densitometry_dup",
-                score=score,
-                summary=summary,
-                evidence=evidence,
-            )
-        )
-
-    return hits
+    return _match_densitometry_blocks(
+        [(fig_name, bid, rows) for bid, rows in blocks.items()]
+    )
 
 
 # ---------------------------------------------------------------------------
-# Unified Figure Entry Point
+# Unified Figure & Paper Entry Points
 # ---------------------------------------------------------------------------
 
 
@@ -1674,15 +1958,114 @@ def _crop_from_box(image: np.ndarray, box: list[int] | tuple[int, int, int, int]
     return image[y1:y2, x1:x2]
 
 
+def _lookup_image(
+    fig_name: str | None,
+    images_by_name: dict[str, np.ndarray],
+    fallback_img: np.ndarray | None = None,
+    fallback_name: str = "",
+) -> np.ndarray | None:
+    """Resolve a figure name to its BGR image, never cropping from the wrong figure."""
+    if not fig_name:
+        return fallback_img
+    if fig_name in images_by_name:
+        return images_by_name[fig_name]
+    stem = Path(fig_name).stem
+    for name, im in images_by_name.items():
+        if Path(name).stem == stem:
+            return im
+    if fallback_img is not None and (
+        not fallback_name or fig_name == fallback_name or stem == Path(fallback_name).stem
+    ):
+        return fallback_img
+    return None
+
+
+def _run_scale_bar_checks(
+    candidate_pairs: list[dict[str, Any]],
+    images_by_name: dict[str, np.ndarray],
+    *,
+    default_img: np.ndarray | None = None,
+    default_fig_name: str = "",
+) -> list[dict[str, Any]]:
+    """Run scale-bar conflict verification cropping box_a from fig_a and box_b from fig_b."""
+    hits: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, tuple[int, ...], str, tuple[int, ...]]] = set()
+
+    for pair in candidate_pairs:
+        ev = pair.get("evidence_json", pair)
+        box_a = ev.get("box_a")
+        box_b = ev.get("box_b")
+        fig_a = ev.get("figure_a") or ev.get("figure") or ""
+        fig_b = ev.get("figure_b") or ev.get("figure") or ""
+
+        if isinstance(pair.get("a"), (list, tuple)) and len(pair["a"]) == 2:
+            if not fig_a and isinstance(pair["a"][0], str):
+                fig_a = pair["a"][0]
+            if box_a is None:
+                box_a = pair["a"][1]
+        if isinstance(pair.get("b"), (list, tuple)) and len(pair["b"]) == 2:
+            if not fig_b and isinstance(pair["b"][0], str):
+                fig_b = pair["b"][0]
+            if box_b is None:
+                box_b = pair["b"][1]
+        if box_a is None or box_b is None:
+            continue
+
+        fig_a = fig_a or default_fig_name
+        fig_b = fig_b or default_fig_name
+        key_a = tuple(int(round(v)) for v in box_a)
+        key_b = tuple(int(round(v)) for v in box_b)
+        pair_key = (fig_a, key_a, fig_b, key_b)
+        if pair_key in seen_pairs:
+            continue
+        seen_pairs.add(pair_key)
+
+        h_scale = _scale_from_hit(pair)
+        if h_scale is None:
+            continue
+
+        img_a = _lookup_image(fig_a, images_by_name, default_img, default_fig_name)
+        img_b = _lookup_image(fig_b, images_by_name, default_img, default_fig_name)
+        if img_a is None or img_b is None:
+            continue
+
+        crop_a = _crop_from_box(img_a, box_a)
+        crop_b = _crop_from_box(img_b, box_b)
+        if crop_a is None or crop_b is None:
+            continue
+
+        sb_hit = detect_scale_bar_conflict(
+            crop_a,
+            crop_b,
+            h_scale,
+            label_a=ev.get("label_a") or pair.get("label_a"),
+            label_b=ev.get("label_b") or pair.get("label_b"),
+            bar_px_a=ev.get("bar_px_a") or pair.get("bar_px_a"),
+            bar_px_b=ev.get("bar_px_b") or pair.get("bar_px_b"),
+            box_a=key_a,
+            box_b=key_b,
+            figure_name=fig_a or default_fig_name,
+            figure_a=fig_a,
+            figure_b=fig_b,
+        )
+        if sb_hit is not None:
+            hits.append(sb_hit)
+
+    return hits
+
+
 def scan_figure_v12(
     image_path: str | Path | np.ndarray,
     caption: str = "",
     existing_sift_hits: list[dict[str, Any]] | None = None,
     ocr_lines: list[dict[str, Any]] | None = None,
+    images_by_name: dict[str, np.ndarray] | None = None,
 ) -> list[dict[str, Any]]:
     """Run all four v12 visual forensics detectors on a single figure.
 
-    Returns a list of worker.py-compatible hit dicts.
+    Returns a list of worker.py-compatible hit dicts. When ``existing_sift_hits``
+    includes cross-figure pairs, pass ``images_by_name`` so ``box_a`` and
+    ``box_b`` are each cropped from their own source figure.
     """
     img, fig_name = _load_image(image_path)
     hits: list[dict[str, Any]] = []
@@ -1696,51 +2079,140 @@ def scan_figure_v12(
     blot_hits = detect_blot_densitometry_dup(img, ocr_lines=ocr_lines, figure_name=fig_name)
     hits.extend(blot_hits)
 
-    # Check scale-bar conflicts on any existing SIFT hits (and newly found v12 pairs).
     candidate_pairs: list[dict[str, Any]] = []
     if existing_sift_hits:
         candidate_pairs.extend(existing_sift_hits)
     candidate_pairs.extend(dapi_hits)
     candidate_pairs.extend(mirror_hits)
 
-    seen_box_pairs: set[tuple[tuple[int, ...], tuple[int, ...]]] = set()
-    for pair in candidate_pairs:
-        ev = pair.get("evidence_json", pair)
-        box_a = ev.get("box_a")
-        box_b = ev.get("box_b")
-        if box_a is None and isinstance(pair.get("a"), (list, tuple)) and len(pair["a"]) == 2:
-            box_a = pair["a"][1]
-        if box_b is None and isinstance(pair.get("b"), (list, tuple)) and len(pair["b"]) == 2:
-            box_b = pair["b"][1]
-        if box_a is None or box_b is None:
-            continue
-
-        key = (tuple(int(round(v)) for v in box_a), tuple(int(round(v)) for v in box_b))
-        if key in seen_box_pairs:
-            continue
-        seen_box_pairs.add(key)
-
-        h_scale = _scale_from_hit(pair)
-        if h_scale is None:
-            continue
-        crop_a = _crop_from_box(img, box_a)
-        crop_b = _crop_from_box(img, box_b)
-        if crop_a is None or crop_b is None:
-            continue
-
-        sb_hit = detect_scale_bar_conflict(
-            crop_a,
-            crop_b,
-            h_scale,
-            label_a=ev.get("label_a") or pair.get("label_a"),
-            label_b=ev.get("label_b") or pair.get("label_b"),
-            bar_px_a=ev.get("bar_px_a") or pair.get("bar_px_a"),
-            bar_px_b=ev.get("bar_px_b") or pair.get("bar_px_b"),
-            box_a=key[0],
-            box_b=key[1],
-            figure_name=fig_name,
+    lookup = dict(images_by_name) if images_by_name else {}
+    if fig_name:
+        lookup.setdefault(fig_name, img)
+    hits.extend(
+        _run_scale_bar_checks(
+            candidate_pairs,
+            lookup,
+            default_img=img,
+            default_fig_name=fig_name,
         )
-        if sb_hit is not None:
-            hits.append(sb_hit)
-
+    )
     return hits
+
+
+def _cap_panels_round_robin(
+    panels_by_fig: list[tuple[str, list[tuple[tuple[int, int, int, int], np.ndarray]]]],
+    max_panels: int,
+) -> list[tuple[str, tuple[int, int, int, int], np.ndarray]]:
+    """Cap total panels across all figures fairly using round-robin selection."""
+    if max_panels <= 0:
+        return []
+    total = sum(len(ps) for _, ps in panels_by_fig)
+    if total <= max_panels:
+        return [
+            (fig, box, crop)
+            for fig, ps in panels_by_fig
+            for box, crop in ps
+        ]
+    selected: list[tuple[str, tuple[int, int, int, int], np.ndarray]] = []
+    idx = 0
+    while len(selected) < max_panels:
+        added = False
+        for fig, ps in panels_by_fig:
+            if idx < len(ps):
+                box, crop = ps[idx]
+                selected.append((fig, box, crop))
+                added = True
+                if len(selected) >= max_panels:
+                    break
+        if not added:
+            break
+        idx += 1
+    return selected
+
+
+def scan_paper_v12(
+    images_by_name: dict[str, np.ndarray | str | Path],
+    captions_by_name: dict[str, str] | None = None,
+    existing_sift_hits: list[dict[str, Any]] | None = None,
+    *,
+    max_panels: int = 60,
+    ocr_lines_by_name: dict[str, list[dict[str, Any]]] | None = None,
+) -> list[dict[str, Any]]:
+    """Run all four v12 visual forensics detectors across ALL figures of a paper.
+
+    Extracts panels once per figure (capped at ``max_panels`` across the paper
+    so large 30-figure papers remain fast) and runs both within-figure and
+    cross-figure:
+    - ``dapi_channel_mismatch`` (with H-flip and R/G/B single-channel reuse),
+    - ``mirror_affine_overlap`` (respecting per-figure caption/reprint guards),
+    - ``blot_densitometry_dup`` (within-figure and cross-figure),
+    - ``scale_bar_conflict`` (cropping ``box_a`` from ``fig_a`` and ``box_b`` from ``fig_b``).
+    """
+    if not images_by_name:
+        return []
+
+    caps = captions_by_name or {}
+    loaded_images: dict[str, np.ndarray] = {}
+    fig_captions: dict[str, str] = {}
+    panels_by_fig: list[tuple[str, list[tuple[tuple[int, int, int, int], np.ndarray]]]] = []
+
+    for name, img_or_path in images_by_name.items():
+        cap = caps.get(name, "") or caps.get(Path(name).stem, "")
+        if is_reprint_or_abstract_figure(name, cap):
+            continue
+        img, _ = _load_image(img_or_path)
+        loaded_images[name] = img
+        fig_captions[name] = cap
+        panels_by_fig.append((name, extract_panels(img)))
+
+    if not loaded_images:
+        return []
+
+    bounded_panels = _cap_panels_round_robin(panels_by_fig, max_panels=max_panels)
+
+    # 1. Cross-figure + within-figure fluorescence (DAPI + H-flip + R/G/B)
+    fluor_inputs = [
+        (fig, box, crop)
+        for fig, box, crop in bounded_panels
+        if not (fig_captions[fig] and COSTAIN_CAPTION_RX.search(fig_captions[fig]))
+    ]
+    dapi_hits = _match_fluorescence_panels(_prepare_fluorescence_panels(fluor_inputs))
+
+    # 2. Cross-figure + within-figure mirror / anisotropic affine overlap
+    mirror_inputs = []
+    for fig, box, crop in bounded_panels:
+        cap = fig_captions[fig]
+        if GRAPHICAL_ABSTRACT_RX.search(fig):
+            continue
+        if cap and MIRROR_SKIP_CAPTION_RX.search(cap):
+            continue
+        hic_cap = bool(cap and HIC_CAPTION_RX.search(cap))
+        neuro_cap = bool(cap and NEURO_HEMISPHERE_CAPTION_RX.search(cap))
+        mirror_inputs.append((fig, box, crop, hic_cap, neuro_cap))
+    mirror_hits = _match_mirror_panels(_prepare_mirror_panels(mirror_inputs))
+
+    # 3. Cross-figure + within-figure blot densitometry number-strip duplicates
+    dens_blocks: list[tuple[str, str, list[dict[str, Any]]]] = []
+    ocr_map = ocr_lines_by_name or {}
+    for fig, img in loaded_images.items():
+        if fig in ocr_map:
+            lines = ocr_map[fig]
+        elif Path(fig).stem in ocr_map:
+            lines = ocr_map[Path(fig).stem]
+        else:
+            lines = _extract_ocr_lines_from_image(img)
+        if not lines:
+            continue
+        for bid, rows in _parse_densitometry_blocks_for_figure(lines).items():
+            dens_blocks.append((fig, bid, rows))
+    blot_hits = _match_densitometry_blocks(dens_blocks)
+
+    # 4. Cross-figure + within-figure scale-bar conflicts (cropping each box from its own figure)
+    candidate_pairs: list[dict[str, Any]] = []
+    if existing_sift_hits:
+        candidate_pairs.extend(existing_sift_hits)
+    candidate_pairs.extend(dapi_hits)
+    candidate_pairs.extend(mirror_hits)
+    scale_hits = _run_scale_bar_checks(candidate_pairs, loaded_images)
+
+    return [*dapi_hits, *mirror_hits, *blot_hits, *scale_hits]

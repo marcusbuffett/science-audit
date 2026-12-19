@@ -13,7 +13,14 @@ CUES = {
     "sub_band_clone": BLOT,
     "vertical_splice": BLOT,
     "facs_constellation": r"\b(?:FACS|flow cytometr\w*|gating|annexin|CD[0-9]+[+−-]?)\b",
-    "sift_overlap": r"\b(?:microscop\w*|micrographs?|fluorescen\w*|immuno\w*stain\w*|immunohistochem\w*|stain(?:ing|ed)|DAPI|IHC|confocal|histolog\w*|scale bars?)\b",
+    "sift_overlap": (
+        r"\b(?:microscop\w*|micrographs?|fluorescen\w*|immuno\w*stain\w*|"
+        r"immunohistochem\w*|stain(?:ing|ed)|DAPI|IHC|confocal|histolog\w*|"
+        r"scale bars?|transwell|migration|invasion|wound|scratch|matrigel|"
+        r"angiogenesis|tube\s+formation|tem|sem|electron|brightfield|"
+        r"phase[- ]?contrast|ivis|bioluminescen\w*|xenograft\w*|"
+        r"colony|colonies|gel|blot|edu|tunel)\b"
+    ),
     "colony_reuse": r"\b(?:colonies|colony|clonogenic|agar|culture plates?)\b",
     "tumor_reuse": r"\b(?:tumou?rs?|xenografts?|excised|specimens?)\b",
 }
@@ -42,12 +49,34 @@ def supported(hit, labels):
     rule = hit["rule"]
     if rule in CUES:
         assets = [hit[k][0] for k in ("a", "b")] if "a" in hit else [hit["asset"]]
+        missing_caption = False
         for asset in assets:
             key = re.sub(r"^\d+-", "", asset)
             caption = labels.get(key) or labels.get(Path(key).stem, "")
+            if not caption:
+                missing_caption = True
+                continue
             if not re.search(CUES[rule], caption, re.IGNORECASE):
                 return False
-        return True
+        if not missing_caption:
+            return True
+        if rule == "sift_overlap":
+            inliers = hit.get("inliers") or 0
+            zncc = hit.get("zncc")
+            null = hit.get("null")
+            margin = hit.get("margin")
+            if margin is None and isinstance(zncc, (int, float)) and isinstance(null, (int, float)):
+                margin = zncc - null
+            if (
+                isinstance(inliers, (int, float))
+                and isinstance(zncc, (int, float))
+                and isinstance(margin, (int, float))
+                and inliers >= 30
+                and zncc >= 0.85
+                and margin >= 0.50
+            ):
+                return True
+        return False
     if rule in ("effect_outside_ci", "reversed_ci"):
         e = hit["evidence"]
         value = e["cells"][e["detail"]["column"] - 1]

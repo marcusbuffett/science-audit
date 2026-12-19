@@ -28,6 +28,7 @@ from .detectors import (
     source_data_forensics_v9,
     source_data_forensics_v10,
     visual_forensics_v12,
+    visual_forensics_v13,
     visual_sift_forensics,
     xml_forensics_v4,
     xml_forensics_v5,
@@ -54,6 +55,7 @@ V7_RULES = xml_forensics_v7.V7_RULES | source_data_forensics.V7_RULES
 V10_RULES = source_data_forensics_v10.V10_RULES
 V10_NEW_RULES = source_data_forensics_v10.V10_NEW_RULES
 V12_RULES = visual_forensics_v12.V12_RULES
+V13_RULES = visual_forensics_v13.V13_RULES
 FILTERS = {
     "all": "TRUE",
     "pmc_oa": "corpus_source='pmc_oa'",
@@ -101,6 +103,7 @@ def rescan_mode():
         "v10_rescan",
         "v10b_rescan",
         "v12_rescan",
+        "v13_rescan",
     )
 
 
@@ -136,7 +139,17 @@ def v12_rescan_mode():
     return os.getenv("BATCH_SCAN_MODE") == "v12_rescan"
 
 
+def v13_rescan_mode():
+    return os.getenv("BATCH_SCAN_MODE") == "v13_rescan"
+
+
 def scanner_name(hit):
+    if (
+        hit.get("module") == "visual_v13"
+        or hit.get("scanner_name", "").startswith("batch_v13/")
+        or hit["rule"] in V13_RULES
+    ):
+        return "batch_v13/" + hit["rule"]
     if (
         hit.get("module") == "visual_v12"
         or hit.get("scanner_name", "").startswith("batch_v12/")
@@ -170,9 +183,12 @@ def claim_rescan(db, job, count):
         or v10_rescan_mode()
         or v10b_rescan_mode()
         or v12_rescan_mode()
+        or v13_rescan_mode()
     ):
         kind = (
-            "v12"
+            "v13"
+            if v13_rescan_mode()
+            else "v12"
             if v12_rescan_mode()
             else "v10b"
             if v10b_rescan_mode()
@@ -279,7 +295,7 @@ def finish(db, paper, hits, error):
         if rescan:
             if error:
                 return "failed", []
-            if paper.get("rescan_kind") in ("v6", "v7", "v8", "v9", "v10", "v10b", "v12"):
+            if paper.get("rescan_kind") in ("v6", "v7", "v8", "v9", "v10", "v10b", "v12", "v13"):
                 kind = paper["rescan_kind"]
                 result = db.execute(
                     f"""UPDATE grade_s_candidates SET impact_signals =
@@ -335,7 +351,7 @@ def finish(db, paper, hits, error):
             confirmed_pairs: set = set()
             confirmed_scanners: set = set()
             if any(
-                scanner_name(h).startswith(("batch_v10/", "batch_v12/")) for h in hits
+                scanner_name(h).startswith(("batch_v10/", "batch_v12/", "batch_v13/")) for h in hits
             ):
                 for row in db.execute(
                     """SELECT DISTINCT sh.scanner_name,
@@ -360,7 +376,7 @@ def finish(db, paper, hits, error):
                     json.dumps(hit, sort_keys=True).encode()
                 ).hexdigest()
                 name = scanner_name(hit)
-                if name.startswith(("batch_v10/", "batch_v12/")):
+                if name.startswith(("batch_v10/", "batch_v12/", "batch_v13/")):
                     hit_asset = _hit_asset_name(hit)
                     if (
                         (name, hit_asset) in confirmed_pairs
@@ -413,7 +429,7 @@ def rust(root, *, fast=False):
             os.environ["GENCODE"],
             "scan",
             "--modules",
-            "stats,reagent" if fast else "all",
+            "stats,reagent" if fast else "stats,reagent,pdf",
             "--input",
             str(root),
             "--out",
@@ -451,8 +467,10 @@ HIGH_FP_RULES = {
 def skip_high_fp():
     return os.getenv("BATCH_SKIP_HIGH_FP", "0") == "1"
 def fast_mode():
-    # v12_rescan needs images, so it must not activate fast mode.
-    return (rescan_mode() and not v12_rescan_mode()) or os.getenv("BATCH_FAST_CLINICAL_ONLY", "0") == "1"
+    # v12_rescan and v13_rescan need images, so they must not activate fast mode.
+    return (
+        rescan_mode() and not v12_rescan_mode() and not v13_rescan_mode()
+    ) or os.getenv("BATCH_FAST_CLINICAL_ONLY", "0") == "1"
 
 
 def reserved_leads(hits, labels):
@@ -475,6 +493,7 @@ def scan(root):
     v10_only = v10_rescan_mode()
     v10b_only = v10b_rescan_mode()
     v12_only = v12_rescan_mode()
+    v13_only = v13_rescan_mode()
     fast = fast_mode()
     files = sorted(
         f
@@ -501,7 +520,7 @@ def scan(root):
                 if min(image.shape[:2]) >= 12:
                     images[f.name] = image
     has_docs = any(f.suffix.lower() in XML | {".pdf"} for f in files)
-    if v6_only or v7_only or v8_only or v9_only or v10_only or v10b_only or v12_only or not has_docs:
+    if v6_only or v7_only or v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or not has_docs:
         hits = []
     elif v5_only:
         hits = [
@@ -512,7 +531,7 @@ def scan(root):
     else:
         hits = [] if rescan else rust(root, fast=fast)
     books = [f for f in files if f.suffix.lower() in BOOKS]
-    if books and not v12_only:
+    if books and not v12_only and not v13_only:
         disclosed = source_data_forensics_v8.disclosed_books(
             books, (f for f in files if f.suffix.lower() in XML)
         )
@@ -543,7 +562,7 @@ def scan(root):
         else:
             hits.extend(book_hits)
     for f in files:
-        if v8_only or v9_only or v10_only or v10b_only or v12_only:
+        if v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only:
             continue
         if not v5_only and not v6_only and not v7_only and f.suffix.lower() in XML | {".pdf"}:
             hits.extend(clinical_diag_forensics.scan(f, segmentation_only=rescan))
@@ -553,30 +572,26 @@ def scan(root):
             hits.extend(xml_forensics_v5.scan_xml(f))
         if f.suffix.lower() in XML and (v7_only or not rescan):
             hits.extend(xml_forensics_v7.scan_xml(f))
-    if not fast and not v12_only:
-        engines = (
-            (visual_sift_forensics,)
-            if skip_high_fp()
-            else (blot_splice_forensics, visual_sift_forensics, facs_colony_forensics)
-        )
-        for engine in engines:
-            hits.extend(engine.scan(images))
+    if not fast and not v12_only and not v13_only:
+        if skip_high_fp():
+            hits.extend(visual_sift_forensics.scan(images))
+            polar_fn = getattr(facs_colony_forensics, "scan_polar", facs_colony_forensics.scan)
+            hits.extend(polar_fn(images))
+        else:
+            for engine in (blot_splice_forensics, visual_sift_forensics, facs_colony_forensics):
+                hits.extend(engine.scan(images))
     if not fast:
-        # Collect any within-figure SIFT hits keyed by figure name so detect_scale_bar_conflict
-        # can reuse the homography matrix without redundant SIFT matching.
-        sift_hits_by_fig: dict = {}
-        if not v12_only:
-            _seen_per_fig: dict = {}
-            for h in hits:
-                for key in ("a", "b"):
-                    val = h.get(key)
-                    if isinstance(val, (list, tuple)) and val:
-                        fig = val[0]
-                        h_id = id(h)
-                        if h_id not in _seen_per_fig.get(fig, set()):
-                            sift_hits_by_fig.setdefault(fig, []).append(h)
-                            _seen_per_fig.setdefault(fig, set()).add(h_id)
-        # Build figure caption lookup for the DAPI/mirror caption guards.
+        # Collect SIFT hits across the paper so scale_bar_conflict can reuse
+        # homographies (both within-figure and cross-figure) without redundant matching.
+        paper_sift_hits: list = []
+        if not v12_only and not v13_only:
+            paper_sift_hits = [
+                h
+                for h in hits
+                if isinstance(h.get("a"), (list, tuple))
+                and isinstance(h.get("b"), (list, tuple))
+            ]
+        # Build figure caption lookup for the DAPI/mirror/v13 caption guards.
         xml_fig_captions: dict = {}
         try:
             xml_fig_captions = captions(f.read_bytes() for f in files if f.suffix.lower() in XML)
@@ -592,25 +607,43 @@ def scan(root):
             )
         except Exception:
             pass
-        for f in files:
-            if correction_paper:
-                break
-            if f.suffix.lower() not in FIGURES or f.name not in images:
-                continue
-            fig_caption = xml_fig_captions.get(f.name, "") or xml_fig_captions.get(f.stem, "")
-            if visual_forensics_v12.is_reprint_or_abstract_figure(f.name, fig_caption):
-                continue
-            existing_sift = sift_hits_by_fig.get(f.name) or sift_hits_by_fig.get(f.stem)
-            try:
-                hits.extend(
-                    visual_forensics_v12.scan_figure_v12(
-                        f,
-                        caption=fig_caption,
-                        existing_sift_hits=existing_sift or None,
-                    )
-                )
-            except Exception:
-                pass
+        if not correction_paper:
+            eligible_images: dict = {}
+            eligible_captions: dict = {}
+            for f in files:
+                if f.suffix.lower() not in FIGURES or f.name not in images:
+                    continue
+                fig_caption = xml_fig_captions.get(f.name, "") or xml_fig_captions.get(f.stem, "")
+                if visual_forensics_v12.is_reprint_or_abstract_figure(f.name, fig_caption):
+                    continue
+                eligible_images[f.name] = images[f.name]
+                if fig_caption:
+                    eligible_captions[f.name] = fig_caption
+            if eligible_images:
+                if not v13_only:
+                    try:
+                        hits.extend(
+                            visual_forensics_v12.scan_paper_v12(
+                                eligible_images,
+                                captions_by_name=eligible_captions,
+                                existing_sift_hits=paper_sift_hits or None,
+                                max_panels=60,
+                            )
+                        )
+                    except Exception:
+                        pass
+                if not v12_only:
+                    try:
+                        hits.extend(
+                            visual_forensics_v13.scan_paper_v13(
+                                eligible_images,
+                                captions_by_name=eligible_captions,
+                                max_panels=60,
+                                max_strips=60,
+                            )
+                        )
+                    except Exception:
+                        pass
     if skip_high_fp():
         hits = [h for h in hits if h.get("rule") not in HIGH_FP_RULES]
     labels = (

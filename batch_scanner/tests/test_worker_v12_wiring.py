@@ -96,14 +96,15 @@ def test_full_scan_calls_scan_figure_v12_once_per_figure(tmp_path, monkeypatch):
     monkeypatch.setenv("BATCH_SKIP_HIGH_FP", "0")
     monkeypatch.setattr(worker, "rust", lambda *a, **kw: [])
     _noop_engines(monkeypatch)
+    monkeypatch.setattr(worker.visual_forensics_v13, "scan_paper_v13", lambda *a, **kw: [])
 
     calls = []
 
-    def fake_v12(path, caption="", existing_sift_hits=None, ocr_lines=None):
-        calls.append(path)
+    def fake_v12(images_by_name, captions_by_name=None, existing_sift_hits=None, **kw):
+        calls.extend(images_by_name.keys())
         return []
 
-    monkeypatch.setattr(visual_forensics_v12, "scan_figure_v12", fake_v12)
+    monkeypatch.setattr(visual_forensics_v12, "scan_paper_v12", fake_v12)
     worker.scan(tmp_path)
     assert len(calls) == 1
 
@@ -113,6 +114,7 @@ def test_full_scan_v12_hits_appear_in_result(tmp_path, monkeypatch):
     monkeypatch.delenv("BATCH_SCAN_MODE", raising=False)
     monkeypatch.setattr(worker, "rust", lambda *a, **kw: [])
     _noop_engines(monkeypatch)
+    monkeypatch.setattr(worker.visual_forensics_v13, "scan_paper_v13", lambda *a, **kw: [])
 
     fake_hit = {
         "rule": "dapi_channel_mismatch",
@@ -122,22 +124,23 @@ def test_full_scan_v12_hits_appear_in_result(tmp_path, monkeypatch):
         "summary": "DAPI test",
         "evidence_json": {},
     }
-    monkeypatch.setattr(visual_forensics_v12, "scan_figure_v12", lambda *a, **kw: [fake_hit])
+    monkeypatch.setattr(visual_forensics_v12, "scan_paper_v12", lambda *a, **kw: [fake_hit])
     result = worker.scan(tmp_path)
     assert any(h["rule"] == "dapi_channel_mismatch" for h in result)
 
 
 def test_full_scan_v12_exception_does_not_crash_paper(tmp_path, monkeypatch):
-    """An exception inside scan_figure_v12 must not propagate and crash the scan."""
+    """An exception inside scan_paper_v12 must not propagate and crash the scan."""
     _write_tiny_jpg(tmp_path)
     monkeypatch.delenv("BATCH_SCAN_MODE", raising=False)
     monkeypatch.setattr(worker, "rust", lambda *a, **kw: [])
     _noop_engines(monkeypatch)
+    monkeypatch.setattr(worker.visual_forensics_v13, "scan_paper_v13", lambda *a, **kw: [])
 
     def boom(*a, **kw):
         raise RuntimeError("simulated v12 failure")
 
-    monkeypatch.setattr(visual_forensics_v12, "scan_figure_v12", boom)
+    monkeypatch.setattr(visual_forensics_v12, "scan_paper_v12", boom)
     result = worker.scan(tmp_path)  # must not raise
     assert result == []
 
@@ -151,6 +154,7 @@ def test_full_scan_sift_hits_passed_as_existing(tmp_path, monkeypatch):
                         type("_M", (), {"scan": staticmethod(lambda imgs: [])})())
     monkeypatch.setattr(worker, "facs_colony_forensics",
                         type("_M", (), {"scan": staticmethod(lambda imgs: [])})())
+    monkeypatch.setattr(worker.visual_forensics_v13, "scan_paper_v13", lambda *a, **kw: [])
 
     sift_hit = {
         "rule": "sift_overlap",
@@ -164,13 +168,13 @@ def test_full_scan_sift_hits_passed_as_existing(tmp_path, monkeypatch):
 
     received = []
 
-    def spy_v12(path, caption="", existing_sift_hits=None, ocr_lines=None):
+    def spy_v12(images_by_name, captions_by_name=None, existing_sift_hits=None, **kw):
         received.append(existing_sift_hits)
         return []
 
-    monkeypatch.setattr(visual_forensics_v12, "scan_figure_v12", spy_v12)
+    monkeypatch.setattr(visual_forensics_v12, "scan_paper_v12", spy_v12)
     worker.scan(tmp_path)
-    assert received, "scan_figure_v12 must have been called"
+    assert received, "scan_paper_v12 must have been called"
     # The sift_hit references fig1.jpg; it should appear exactly once (deduplicated).
     assert received[0] is not None and len(received[0]) == 1
 
@@ -186,7 +190,7 @@ def test_v12_rescan_skips_rust(tmp_path, monkeypatch):
 
     rust_calls = []
     monkeypatch.setattr(worker, "rust", lambda *a, **kw: rust_calls.append(1) or [])
-    monkeypatch.setattr(visual_forensics_v12, "scan_figure_v12", lambda *a, **kw: [])
+    monkeypatch.setattr(visual_forensics_v12, "scan_paper_v12", lambda *a, **kw: [])
 
     worker.scan(tmp_path)
     assert rust_calls == [], "rust() must not run in v12_rescan"
@@ -200,7 +204,7 @@ def test_v12_rescan_skips_workbook_scanner(tmp_path, monkeypatch):
     import batch_scanner.detectors.source_data_forensics_v10 as sdv10
     book_calls = []
     monkeypatch.setattr(sdv10, "scan_paper", lambda *a, **kw: book_calls.append(1) or [])
-    monkeypatch.setattr(visual_forensics_v12, "scan_figure_v12", lambda *a, **kw: [])
+    monkeypatch.setattr(visual_forensics_v12, "scan_paper_v12", lambda *a, **kw: [])
 
     worker.scan(tmp_path)
     assert book_calls == [], "workbook scanner must not run in v12_rescan"
@@ -214,7 +218,7 @@ def test_v12_rescan_skips_legacy_visual_engines(tmp_path, monkeypatch):
     for attr in ("blot_splice_forensics", "visual_sift_forensics", "facs_colony_forensics"):
         monkeypatch.setattr(worker, attr,
                             type("_M", (), {"scan": staticmethod(lambda imgs: engine_calls.append(1) or [])})())
-    monkeypatch.setattr(visual_forensics_v12, "scan_figure_v12", lambda *a, **kw: [])
+    monkeypatch.setattr(visual_forensics_v12, "scan_paper_v12", lambda *a, **kw: [])
 
     worker.scan(tmp_path)
     assert engine_calls == [], "legacy visual engines must not run in v12_rescan"
@@ -225,11 +229,11 @@ def test_v12_rescan_calls_scan_figure_v12(tmp_path, monkeypatch):
     monkeypatch.setenv("BATCH_SCAN_MODE", "v12_rescan")
 
     v12_calls = []
-    monkeypatch.setattr(visual_forensics_v12, "scan_figure_v12",
-                        lambda *a, **kw: v12_calls.append(1) or [])
+    monkeypatch.setattr(visual_forensics_v12, "scan_paper_v12",
+                        lambda imgs, *a, **kw: v12_calls.extend(imgs.keys()) or [])
 
     worker.scan(tmp_path)
-    assert v12_calls == [1], "scan_figure_v12 must run exactly once per image in v12_rescan"
+    assert len(v12_calls) == 1, "scan_paper_v12 must receive the figure in v12_rescan"
 
 
 def test_v12_rescan_skips_xml_clinical(tmp_path, monkeypatch):
@@ -240,7 +244,7 @@ def test_v12_rescan_skips_xml_clinical(tmp_path, monkeypatch):
     import batch_scanner.detectors.clinical_diag_forensics as cdf
     clin_calls = []
     monkeypatch.setattr(cdf, "scan", lambda *a, **kw: clin_calls.append(1) or [])
-    monkeypatch.setattr(visual_forensics_v12, "scan_figure_v12", lambda *a, **kw: [])
+    monkeypatch.setattr(visual_forensics_v12, "scan_paper_v12", lambda *a, **kw: [])
 
     worker.scan(tmp_path)
     assert clin_calls == [], "clinical scanner must not run in v12_rescan"
