@@ -810,3 +810,34 @@ def test_ft_raw_ct_additive_offset_still_detected(tmp_path, offset):
     a = [round(float(v), 5) for v in rng.uniform(15, 35, 24)]
     b = [round(v + offset * int(rng.integers(1, 6)), 5) for v in a]
     assert _ft_two(tmp_path, a, b, ["Ct control", "Ct treated"])
+
+
+# ---------------------------------------------------------------------------
+# Track 4R: 1/81-family rational guard (WM-606)
+# ---------------------------------------------------------------------------
+
+
+def test_keyboard_rational_81_family_rejected(tmp_path):
+    # 42976/810000 pixel->mm2 style and 532/81000 BH-FDR q-values, printed to float precision.
+    vals = [42976 / 810000, 532 / 81000, 1 / 81, 80 / 81, 7 / 810, 3 / 8100] + _noise(8, 11)
+    assert not by_rule(scan_only(tmp_path, {"Fig": _col_rows(vals)}, "r81.xlsx"), KB)
+    vals = [round(v, 12) for v in vals[:6]] + _noise(8, 12)
+    assert not by_rule(scan_only(tmp_path, {"Fig": _col_rows(vals)}, "r81b.xlsx"), KB)
+
+
+def test_keyboard_81_cycle_skip_and_genuine_runs():
+    from batch_scanner.detectors import source_data_forensics_v10 as v10
+
+    assert v10._is_81_family_rational(532 / 81000, v10._fraction_digits(532 / 81000))
+    assert v10._has_81_cycle_skip("0123456790123")
+    assert v10._has_81_cycle_skip("9876543209876")
+    for typed in (0.123456, 0.2345678, 0.6789012345, 0.54321, 0.12345678, 0.98765432):
+        d = v10._fraction_digits(typed)
+        assert not v10._has_81_cycle_skip(d), typed
+    for typed in (0.123456, 0.2345678, 0.54321, 0.12345678, 0.6543210):
+        assert not v10._is_81_family_rational(typed, v10._fraction_digits(typed)), typed
+
+
+def test_keyboard_genuine_runs_still_caught_after_81_guard(tmp_path):
+    rows = _kb_sheet([10.2345678, 3.5432109, 0.6543210, 7.12345678, 5.2345678])
+    assert by_rule(scan_only(tmp_path, {"Fig": rows}, "g.xlsx"), KB)

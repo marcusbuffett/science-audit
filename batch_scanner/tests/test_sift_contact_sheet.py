@@ -1493,3 +1493,41 @@ def test_v33_min_citations_cli_and_sql():
     assert "COALESCE(p.citations, g.citations, 0) >= %s" in sql
     assert params[-2:] == (50, 77)
     assert sql.count("%s") == len(params)
+
+
+def test_query_excludes_correction_notice_titles():
+    captured: list[str] = []
+
+    class _Cur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params):
+            captured.append(sql)
+
+        def fetchall(self):
+            return []
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+    scs.query_candidates(_Conn(), journal="all")
+    sql = captured[-1]
+    assert "COALESCE(p.title, '') !~*" in sql
+    for word in ("Correction", "Erratum", "Corrigendum", "Retraction", "Expression of Concern"):
+        assert word in sql
+
+
+def test_graphical_abstract_paired_with_main_figure_rejected():
+    assert scs.is_graphical_abstract("Figa_HTML.jpg")
+    assert scs.is_graphical_abstract("ga1.jpg")
+    assert not scs.is_graphical_abstract("5-nihms12345f2.jpg")
+    assert not scs.is_graphical_abstract("sga2f1.jpg")
+    ok, reason, _ = scs.prefilter_pair(_base_pair(a=["Figa_HTML.jpg", [40, 40, 160, 140]]))
+    assert not ok and reason == "graphical_abstract"
+    ok, reason, _ = scs.prefilter_pair(_base_pair())
+    assert reason != "graphical_abstract"

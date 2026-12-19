@@ -156,6 +156,10 @@ static NOT_PRIMER: LazyLock<Regex> = LazyLock::new(|| {
 static MUTAGENESIS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b[ACDEFGHIKLMNPQRSTVWY]\d{1,4}[ACDEFGHIKLMNPQRSTVWY]\b|(?i)\b(?:mut(?:ant|agenesis)?|quikchange|site[- ]?directed|point\s+mutation)\b").unwrap()
 });
+// CRISPR / shRNA cloning top+bottom oligos are annealed reverse complements by design.
+static ANNEALING_OLIGO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bsg[-_ ]?[a-z0-9]|\bgRNA\b|\bcrRNA\b|\bCRISPR\b|\bCas9\b|\bshRNA\b|\btop\b.*\bbottom\b|\boligo\s*(?:top|bottom|sense|antisense)").unwrap()
+});
 static CHIP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bChIP\b|chromatin immunoprecipitation").unwrap());
 static PRIMER_CTX: LazyLock<Regex> = LazyLock::new(|| {
@@ -183,6 +187,7 @@ fn self_pair(row: &str, fwd: &str, rev: &str) -> Option<String> {
         && fwd.len() <= 26
         && PRIMER_CTX.is_match(row)
         && !MUTAGENESIS.is_match(row)
+        && !ANNEALING_OLIGO.is_match(row)
     {
         Some("reverse_complement".into())
     } else {
@@ -1032,6 +1037,19 @@ mod tests {
         }
         // identical strings are never suppressed
         assert_eq!(hit(&format!("ALPHA N49A primer {A} {A}")), 1);
+    }
+
+    #[test]
+    fn crispr_annealing_oligo_reverse_complement_guard() {
+        let hit = |s: &str| self_pair_findings(&claims(s)).len();
+        assert_eq!(hit(&format!("ALPHA forward {A} reverse {}", rc(A))), 1);
+        for label in ["sgAsc", "sgcaspase1", "sg-Aim2", "sgCd36", "sgTlr2", "gRNA", "Cas9 target", "oligo top", "top strand bottom strand"] {
+            assert_eq!(hit(&format!("{label} primer forward {A} reverse {}", rc(A))), 0, "{label}");
+        }
+        // same-strand identical primers are never suppressed
+        assert_eq!(hit(&format!("sgAsc primer forward {A} reverse {A}")), 1);
+        assert_eq!(hit(&format!("Foxp3 primer {A} {A}")), 1);
+        assert_eq!(hit(&format!("TOP1 primer {A} {A}")), 1);
     }
 
     #[test]

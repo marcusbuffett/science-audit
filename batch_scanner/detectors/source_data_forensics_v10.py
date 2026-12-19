@@ -1703,7 +1703,8 @@ _BENIGN_OFFSET_HDR = re.compile(
     r"year|yr|age|date|time\d*|rt|position|start|end|coord\w*|index|id|bin|df|"
     r"wavelength|wavenumber|raman|2\s*-?\s*theta|2θ|xrd|ftir|m\s*/\s*z|mz|mass|"
     r"potential|voltage|ljp|rhe|she|sce|ag/?agcl|axis|x-?axis|y-?axis|"
-    r"intensity|spectr\w*|absorb[ae]nce|od\d*|counts?|a\.?\s*u\.?|arb\.?"
+    r"intensity|spectr\w*|absorb[ae]nce|od\d*|counts?|a\.?\s*u\.?|arb\.?|"
+    r"differences?|measured|true|container|day|adj(?:usted)?|delta|plus\s*\d+|minus\s*\d+|max|min"
     r")(?=$|[^a-z0-9])",
     re.IGNORECASE,
 )
@@ -1904,6 +1905,9 @@ def opposing_group_offset_formula(sheet, emit):
             continue
         same_col = b1["col"] == b2["col"]
         overlap = min(b1["end"], b2["end"]) - max(b1["start"], b2["start"]) + 1
+        # Whole-number same-sign offsets (+30 / +90 days, +1 / +2 steps) are unit or schedule shifts.
+        if decimals(b1["c"]) == 0 and decimals(b2["c"]) == 0 and abs(b1["c"]) >= 10 and abs(b2["c"]) >= 10:
+            continue
         if b1["sign"] < 0:
             # Strict precision for all-negative: require same column partitioned rows with clean small constants
             if not same_col:
@@ -2880,6 +2884,40 @@ def _is_small_rational(v, digits, max_q=_KB_MAX_Q):
     return False
 
 
+_KB_RATIONAL_DENOMS = (81, 999, 9999)
+_KB_81_CYCLES = ("012345679" * 3, "987654320" * 3)
+_KB_81_SKIP_WINDOWS = {
+    cyc[i : i + 8]
+    for cyc in _KB_81_CYCLES
+    for i in range(9)
+    if any(sk in cyc[i : i + 8] for sk in ("679", "320"))
+}
+
+
+def _is_81_family_rational(v, digits):
+    """v is the rounding of n / (D * 10^k) for D in 81 / 999 / 9999 (1/81 = .012345679..., 80/81 = .98765432...).
+
+    The tolerance is the printed precision, so a typed truncation such as .2345678 (19/81 = .2345679)
+    is not absorbed; the grid must stay much coarser than the precision to avoid chance matches.
+    """
+    av = abs(float(v))
+    tol = 0.5 * 10.0 ** -len(digits) + 1e-13
+    for d in _KB_RATIONAL_DENOMS:
+        for k in range(9):
+            grid = d * 10.0**k
+            if grid * tol > 0.05:
+                break
+            t = av * grid
+            if abs(t - round(t)) <= grid * tol:
+                return True
+    return False
+
+
+def _has_81_cycle_skip(digits):
+    """Digits contain an 8-digit window of the 1/81 cycle spanning its 7->9 (or 3->2... 320) skip."""
+    return any(w in digits for w in _KB_81_SKIP_WINDOWS)
+
+
 def keyboard_decimal_tail_run(sheet, emit):
     """>= 3 distinct-valued cells (or 2 with 7-digit runs) whose decimals contain a typed-in
     123456 / 987654 digit run (#9824 .12345678, #9845 98765432)."""
@@ -2909,7 +2947,12 @@ def keyboard_decimal_tail_run(sheet, emit):
                 for end, run in _keyboard_run_spans(digits)
                 if end >= len(digits) - _KB_TAIL_SLACK or len(run) >= _KB_LONG_RUN
             ]
-            if not found or _is_small_rational(v, digits):
+            if (
+                not found
+                or _is_small_rational(v, digits)
+                or _is_81_family_rational(v, digits)
+                or _has_81_cycle_skip(digits)
+            ):
                 continue
             cells.append((int(r) + 1, c + 1, float(v), max(found, key=len)))
             seen.add(float(v))

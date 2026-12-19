@@ -106,6 +106,19 @@ def is_tf_color_print_duplicate(name_a: str, name_b: str) -> bool:
     return _tf_variant_key(a)[0] == _tf_variant_key(b)[0]
 
 
+# Published correction / erratum / retraction notices re-print figures of the original paper.
+CORRECTION_NOTICE_TITLE_SQL = (
+    "COALESCE(p.title, '') !~* "
+    "'^(Author |Publisher |Editorial )?(Correction|Erratum|Corrigendum|Retraction|Expression of Concern)\\y'"
+)
+GRAPHICAL_ABSTRACT_RX = re.compile(r"(?:^|[^a-z0-9])(?:figa(?:_html)?|ga\d*)(?:[^a-z0-9]|$)", re.IGNORECASE)
+
+
+def is_graphical_abstract(name: str) -> bool:
+    """Graphical-abstract asset (Figa_HTML, ga1.jpg) that restates a main figure."""
+    return bool(GRAPHICAL_ABSTRACT_RX.search(Path(normalize_asset_name(name)).stem))
+
+
 def is_elife_response_figure(name: str) -> bool:
     """eLife author-response / decision-letter figure filename."""
     return bool(ELIFE_RESPONSE_RX.search(normalize_asset_name(name)))
@@ -453,6 +466,10 @@ def prefilter_pair(
     if is_elife_response_figure(asset_a) or is_elife_response_figure(asset_b):
         return False, "elife_author_response", {}
 
+    # Graphical abstracts recycle panels of a main figure
+    if not same_figure and (is_graphical_abstract(asset_a) or is_graphical_abstract(asset_b)):
+        return False, "graphical_abstract", {}
+
     # Taylor & Francis colour (_OC) vs print-grayscale (_PB) duplicates / same stem in other format
     if not same_figure and is_tf_color_print_duplicate(asset_a, asset_b):
         return False, "tf_color_print_duplicate", {}
@@ -654,6 +671,8 @@ def query_candidates(
         )
     elif journal != "all":
         raise ValueError(f"Unsupported --journal value: {journal!r}")
+
+    journal_clause += f"\n              AND {CORRECTION_NOTICE_TITLE_SQL}"
 
     if skip_corrected:
         journal_clause += "\n              AND NOT COALESCE(p.has_correction, false)"

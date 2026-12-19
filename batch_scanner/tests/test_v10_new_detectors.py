@@ -674,3 +674,37 @@ def test_digit_alphabet_uniform_step_dac_ramp_skipped(tmp_path):
     cols = ctl + ramps
     rows = [[f"R{j}" for j in range(len(cols))]] + [list(r) for r in zip(*cols)]
     assert not by_rule(scan_only(tmp_path, {"S": rows}), "digit_alphabet_precision_anomaly")
+
+
+# Track 4R: WM-606 opposing_group_offset_formula guards
+
+def _offset_rows(hdr_a, hdr_b, f1, f2, n=20):
+    rng = np.random.default_rng(606)
+    rows = [[hdr_a, hdr_b]]
+    for i in range(n):
+        rows.append([round(float(rng.uniform(20, 80)), 4), f1.format(r=i + 2) if i < n // 2 else f2.format(r=i + 2)])
+    return rows
+
+
+def test_opposing_offset_frap_9927_style_still_caught(tmp_path):
+    rows = _offset_rows("FRAP_rec", "Group", "=A{r}+0.08", "=A{r}-0.09")
+    hits = by_rule(scan_only(tmp_path, {"FRAP": rows}), "opposing_group_offset_formula")
+    assert any(h["mode"] == "opposing_signs" for h in hits)
+
+
+@pytest.mark.parametrize(
+    "hdr",
+    ["Difference", "Measured", "True value", "Tare", "Container", "Day 30", "Date", "dCt", "ΔCt", "Adjusted", "Max", "Min"],
+)
+def test_opposing_offset_benign_headers_rejected(tmp_path, hdr):
+    rows = _offset_rows("Raw", hdr, "=A{r}+0.08", "=A{r}-0.09")
+    assert not by_rule(scan_only(tmp_path, {"S": rows}, "h.xlsx"), "opposing_group_offset_formula")
+
+
+def test_opposing_offset_day_schedule_integer_offsets_rejected(tmp_path):
+    rng = np.random.default_rng(1)
+    rows = [["Sample", "Value", "Scheduled"]]
+    for i in range(20):
+        r = i + 2
+        rows.append(["x", round(float(rng.uniform(30000, 31000)), 0) + i * 700, f"=B{r}+30" if i < 10 else f"=B{r}+90"])
+    assert not by_rule(scan_only(tmp_path, {"S": rows}, "d.xlsx"), "opposing_group_offset_formula")
