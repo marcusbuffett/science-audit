@@ -1,0 +1,6 @@
+# Optional cross-paper visual indexing dependencies (Phase 2).
+# Core image/storage deps (opencv-python-headless, numpy, pillow, scipy,
+# google-cloud-storage) already live in batch_scanner/requirements.txt.
+onnxruntime>=1.19,<2
+usearch>=2.15,<3
+pyarrow>=18,<27
