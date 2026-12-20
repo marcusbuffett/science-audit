@@ -86,6 +86,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "poll_interval_sec": 3.0,
     "s1_prestigious_only": False,
     "s1_min_cites": 0,
+    "s1_fallback_rules": [],
+    "s1_fallback_prestigious_only": True,
     "providers": DEFAULT_PROVIDERS,
 }
 
@@ -415,6 +417,18 @@ class WorkerPoolSupervisor:
             cli_args.extend(["--min-cites", str(int(cfg["s1_min_cites"]))])
         rc, data = run_queue_cli(cli_args)
         claimed = (data.get("claimed") or []) if rc == 0 else []
+        if not claimed and cfg.get("s1_fallback_rules"):
+            fb_rules = cfg["s1_fallback_rules"]
+            if isinstance(fb_rules, list):
+                fb_rules = ",".join(str(r).strip() for r in fb_rules if str(r).strip())
+            if fb_rules:
+                fb_args = ["claim-s1", "--worker", worker_id, "--limit", "1", "--rules", str(fb_rules)]
+                if cfg.get("s1_fallback_prestigious_only", True) or cfg.get("s1_prestigious_only"):
+                    fb_args.append("--prestigious-only")
+                if int(cfg.get("s1_min_cites") or 0) > 0:
+                    fb_args.extend(["--min-cites", str(int(cfg["s1_min_cites"]))])
+                rc, data = run_queue_cli(fb_args)
+                claimed = (data.get("claimed") or []) if rc == 0 else []
         if not claimed:
             return False
         hit = claimed[0]
