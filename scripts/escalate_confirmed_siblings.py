@@ -463,16 +463,30 @@ def select_target_papers(
     min_cites: int,
     paper_ids: list[str] | None,
     skip_ids: set[str],
+    severities: list[str] | None = None,
 ) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
+    sev_list = [s.strip().lower() for s in (severities or ["critical"]) if s.strip()]
+    if not sev_list:
+        sev_list = ["critical"]
     with connect() as conn, conn.cursor() as cur:
         where = [
             "f.effective_verdict = 'confirmed'",
             "f.cross_model_verified = TRUE",
-            "f.effective_severity = 'critical'",
+            "f.effective_severity = ANY(%s)",
         ]
-        params: list[Any] = []
+        params: list[Any] = [sev_list]
         if prestigious_only:
-            where.append("p.venue_tier IN ('flagship', 'leading_specialty')")
+            where.append(
+                "("
+                "p.venue_tier IN ('flagship', 'leading_specialty') "
+                "OR p.journal_canonical ILIKE 'Nature%%' "
+                "OR p.journal_canonical ILIKE 'Nat %%' "
+                "OR p.journal_canonical ILIKE 'Communications %%' "
+                "OR p.journal_canonical ILIKE 'Science%%' "
+                "OR p.journal_canonical = 'eLife' "
+                "OR p.journal_canonical ILIKE 'PLOS Biology%%'"
+                ")"
+            )
         if min_cites > 0:
             where.append("COALESCE(p.citations, 0) >= %s")
             params.append(min_cites)
@@ -580,7 +594,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Positive-Hit Sibling Escalation sweep over confirmed critical papers.")
     ap.add_argument("--limit", type=int, default=50, help="Max confirmed-critical papers to sweep.")
     ap.add_argument("--offset", type=int, default=0, help="Offset in ranked paper list.")
-    ap.add_argument("--prestigious-only", action="store_true", help="Only flagship & leading_specialty venues.")
+    ap.add_argument("--prestigious-only", action="store_true", help="Only flagship & leading_specialty venues (including mis-tiered Nature/Science/eLife/PLOS Biology).")
+    ap.add_argument("--severities", default="critical", help="Comma-separated confirmed severities to escalate (default: critical; e.g. critical,high or high).")
     ap.add_argument("--min-cites", type=int, default=0, help="Minimum citations.")
     ap.add_argument("--concurrency", type=int, default=4, help="Parallel paper workers.")
     ap.add_argument("--max-hits-per-paper", type=int, default=4, help="Cap enqueued hits per paper.")
@@ -590,6 +605,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     skip_ids = set() if (args.no_skip_swept or args.paper_id) else load_swept_set(CHECKPOINT_FILE)
+    severities = [s.strip().lower() for s in args.severities.split(",") if s.strip()]
     targets = select_target_papers(
         limit=args.limit,
         offset=args.offset,
@@ -597,6 +613,7 @@ def main(argv: list[str] | None = None) -> int:
         min_cites=args.min_cites,
         paper_ids=args.paper_id,
         skip_ids=skip_ids,
+        severities=severities,
     )
 
     if not targets:
