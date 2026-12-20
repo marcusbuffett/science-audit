@@ -8,6 +8,7 @@ WITH conf_papers AS MATERIALIZED (
     WHERE f.effective_verdict = 'confirmed'
       AND f.effective_severity IN ('critical', 'high')
       AND f.issue_type <> 'legacy_cell_line'
+      AND NOT f.is_embargoed
     GROUP BY f.paper_id
 ),
 direct_hits AS MATERIALIZED (
@@ -17,6 +18,7 @@ direct_hits AS MATERIALIZED (
       AND effective_verdict = 'confirmed'
       AND effective_severity IN ('critical', 'high')
       AND issue_type <> 'legacy_cell_line'
+      AND NOT is_embargoed
 ),
 corpus AS (
     SELECT
@@ -76,6 +78,7 @@ paper_notices AS (
     FROM conf_papers c
     JOIN papers p ON p.pmcid = c.paper_id
     LEFT JOIN grade_s_candidates g ON g.pmcid = c.paper_id
+    WHERE NOT p.is_embargoed
     GROUP BY 1, 2, 3, 4
 ),
 aliases AS (
