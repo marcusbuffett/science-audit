@@ -135,6 +135,7 @@ def extract_existing_coverage(findings: list[dict[str, Any]]) -> dict[str, Any]:
                 "severity": f.get("effective_severity"),
                 "verdict": f.get("effective_verdict"),
                 "title": str(f.get("title") or "")[:180],
+                "summary": str(f.get("summary") or "")[:400],
             }
         )
 

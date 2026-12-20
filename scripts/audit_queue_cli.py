@@ -362,6 +362,8 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 "sh.status = 'new'",
                 "NOT (sh.scanner_name = ANY(%s))",
                 "(sh.scanner_name = 'batch_v15/sibling_escalation' OR NOT EXISTS (SELECT 1 FROM findings f WHERE f.paper_id = sh.paper_id))",
+                # Prevent two concurrent S1 workers from claiming sibling hits on the same paper simultaneously
+                "NOT EXISTS (SELECT 1 FROM scanner_hits sh2 WHERE sh2.paper_id = sh.paper_id AND sh2.status = 'under_review' AND sh2.claimed_by LIKE 'pool-s1-%%')",
                 # Avoid coarse integer-grid replicate_equals_mean hits
                 "NOT (sh.scanner_name = 'batch_v9/replicate_equals_mean' AND COALESCE((sh.evidence_json->>'q')::float, 1.0) > 0.01)",
                 # Cell-line & wrong-gene-primer hits on standard venues <50c almost never meet the critical-only bar
