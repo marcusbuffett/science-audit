@@ -32,7 +32,7 @@ WITH queue AS (
                 WHEN pmcid LIKE 'PMID%' THEN 'Non-PMC Publisher (PMID)'
                 WHEN starts_with(pmcid,'DV_') THEN 'Harvard Dataverse'
                 ELSE 'Other' END AS source, count(*) AS papers
-    FROM papers GROUP BY 1
+    FROM papers WHERE NOT is_embargoed GROUP BY 1
 ), hits AS (
     SELECT scanner_name COLLATE "C" AS scanner_name, count(*) AS total_hits, count(DISTINCT paper_id COLLATE "C") AS unique_papers,
         count(*) FILTER (WHERE status = 'new') AS unreviewed,
@@ -49,7 +49,7 @@ WITH queue AS (
     SELECT effective_verdict, effective_severity, count(*) AS n,
         count(*) FILTER (WHERE cross_model_verified) AS verified,
         count(*) FILTER (WHERE created_at >= now() - interval '24 hours') AS recent
-    FROM findings GROUP BY 1,2
+    FROM findings WHERE NOT is_embargoed GROUP BY 1,2
 ), stages AS (
     SELECT coalesce(sum(n) FILTER (WHERE effective_verdict = 'under_review'),0) AS under_review,
         coalesce(sum(verified),0) AS s2_reviewed,
@@ -60,7 +60,7 @@ WITH queue AS (
 ), latency AS (
     SELECT r.created_at, extract(epoch FROM r.created_at - f.created_at) / 60 AS minutes
     FROM reviews r JOIN findings f ON f.id = r.finding_id
-    WHERE r.created_at >= now() - interval '7 days'
+    WHERE NOT f.is_embargoed AND r.created_at >= now() - interval '7 days'
 ), timings AS (
     SELECT round(avg(minutes),2) AS s1_to_s2_avg_min,
         percentile_cont(0.5) WITHIN GROUP (ORDER BY minutes) AS s1_to_s2_median_min,

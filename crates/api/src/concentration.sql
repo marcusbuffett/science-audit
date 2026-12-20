@@ -3,6 +3,7 @@ WITH selected AS (
     FROM findings
     WHERE effective_verdict = 'confirmed' AND effective_severity = ANY($1)
         AND (NOT $2 OR issue_type <> 'legacy_cell_line')
+        AND NOT is_embargoed
 ), per_paper AS (
     SELECT paper_id, count(*) AS findings,
         count(*) FILTER (WHERE effective_severity = 'critical') AS critical_count,
@@ -14,6 +15,7 @@ WITH selected AS (
         p.impact_grade, p.impact_clinical, p.impact_industry, p.impact_academic, p.impact_public,
         p.impact_score, p.impact_summary, p.title
     FROM per_paper f JOIN papers p ON p.pmcid = f.paper_id
+    WHERE NOT p.is_embargoed
 ), grades AS (
     SELECT grade, count(paper_id) AS papers, coalesce(sum(critical_count), 0) AS critical_count,
         coalesce(sum(high_count), 0) AS high_count, coalesce(sum(citations), 0) AS total_citations,

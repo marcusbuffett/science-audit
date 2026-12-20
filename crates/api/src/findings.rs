@@ -39,7 +39,7 @@ const ITEM_COLUMNS: &str = "f.id, f.paper_id, p.title AS paper_title, p.doi AS p
     CASE WHEN f.has_visual_proof THEN f.evidence_json #> '{reader_brief,image_compare}' END AS image_compare,
     f.evidence_json #> '{reader_brief,explainer_spec}' AS explainer_spec";
 const JOIN: &str = " FROM findings f JOIN papers p ON f.paper_id = p.pmcid";
-const PUBLIC_FINDING_FILTER: &str = "f.effective_verdict = 'confirmed' AND f.effective_severity IN ('critical', 'high') AND f.issue_type <> 'legacy_cell_line'";
+const PUBLIC_FINDING_FILTER: &str = "f.effective_verdict = 'confirmed' AND f.effective_severity IN ('critical', 'high') AND f.issue_type <> 'legacy_cell_line' AND NOT f.is_embargoed";
 // The aggregate always returns one row, regardless of how many studies are linked.
 const IMPACT_JOIN: &str = "
     CROSS JOIN LATERAL (
@@ -184,9 +184,8 @@ pub async fn overview_bytes(state: &AppState) -> Result<Bytes, ApiError> {
                     SELECT DISTINCT ON (f.paper_id)
                         {ITEM_COLUMNS}, {IMPACT_SCORE} AS _rank_score
                     {JOIN}{IMPACT_JOIN}
-                    WHERE f.effective_verdict = 'confirmed'
-                    AND f.effective_severity IN ('critical', 'high')
-                    AND f.issue_type <> 'legacy_cell_line'
+                    WHERE {PUBLIC_FINDING_FILTER}
+                    AND NOT p.is_embargoed
                     AND f.has_visual_proof
                     ORDER BY f.paper_id, _rank_score DESC, f.id DESC
                 ) AS featured
@@ -571,7 +570,7 @@ fn append_search_hits_cte<'a>(query: &mut QueryBuilder<'a, Postgres>, q: &str) {
     }
     query.push(
         ") UNION SELECT fp.finding_id AS id FROM papers lp \
-        JOIN finding_papers fp ON fp.paper_id = lp.pmcid WHERE (",
+        JOIN finding_papers fp ON fp.paper_id = lp.pmcid WHERE NOT lp.is_embargoed AND (",
     );
     if char_len >= 3 {
         query
@@ -760,7 +759,7 @@ impl Filters {
             .push(" WHERE f.effective_verdict = 'confirmed' AND f.effective_severity = ANY(")
             .push_bind(levels)
             .push(")");
-        query.push(" AND f.issue_type <> 'legacy_cell_line'");
+        query.push(" AND f.issue_type <> 'legacy_cell_line' AND NOT f.is_embargoed AND NOT p.is_embargoed");
         if self.only_novel {
             query.push(" AND p.is_novel_discovery");
         }
@@ -1172,7 +1171,7 @@ pub fn is_valid_pmcid(pmcid: &str) -> bool {
 }
 
 async fn parent(pool: &PgPool, pmcid: &str) -> Result<Paper, sqlx::Error> {
-    sqlx::query_as("SELECT * FROM papers WHERE pmcid = $1")
+    sqlx::query_as("SELECT * FROM papers WHERE pmcid = $1 AND NOT is_embargoed")
         .bind(pmcid)
         .fetch_one(pool)
         .await
@@ -1188,7 +1187,8 @@ async fn related(
          WHERE EXISTS (SELECT 1 FROM finding_papers fp
                        WHERE fp.finding_id = f.id AND fp.paper_id = $1)
            AND f.id IS DISTINCT FROM $2
-           AND {PUBLIC_FINDING_FILTER}{IMPACT}"
+           AND {PUBLIC_FINDING_FILTER}
+           AND NOT p.is_embargoed{IMPACT}"
     ))
     .bind(pmcid)
     .bind(except)
@@ -1219,7 +1219,7 @@ pub async fn detail_bytes(state: &AppState, id: i64) -> Result<Bytes, ApiError> 
                     "SELECT {ITEM_COLUMNS}, f.auditor_agent, f.category_raw, f.initial_severity,
                     f.initial_confidence, f.evidence_json, f.verification_script, f.verification_output,
                     f.verification_sha256, f.cross_model_verified, f.vlm_visual_verified, f.updated_at{JOIN}
-                    WHERE f.id = $1 AND {PUBLIC_FINDING_FILTER}"
+                    WHERE f.id = $1 AND {PUBLIC_FINDING_FILTER} AND NOT p.is_embargoed"
                 ))
                 .bind(id)
                 .fetch_one(&pool)
@@ -1238,7 +1238,7 @@ pub async fn detail_bytes(state: &AppState, id: i64) -> Result<Bytes, ApiError> 
                     sqlx::query_as::<_, LinkedPaper>(
                         "SELECT p.*, fp.role, fp.figure_ref, fp.notes AS link_notes
                          FROM finding_papers fp JOIN papers p ON p.pmcid = fp.paper_id
-                         WHERE fp.finding_id = $1
+                         WHERE fp.finding_id = $1 AND NOT p.is_embargoed
                          ORDER BY (fp.role = 'primary') DESC, p.impact_score DESC NULLS LAST,
                                   p.year DESC NULLS LAST, fp.paper_id"
                     )
@@ -1429,7 +1429,7 @@ pub async fn related_findings_bytes(state: &AppState, id: i64) -> Result<Bytes, 
             move || async move {
                 let seed_res: Result<RelatedSeed, sqlx::Error> = sqlx::query_as(&format!(
                     "SELECT f.paper_id, f.issue_type, p.field_canonical, p.journal_canonical{JOIN}
-                     WHERE f.id = $1 AND {PUBLIC_FINDING_FILTER}"
+                     WHERE f.id = $1 AND {PUBLIC_FINDING_FILTER} AND NOT p.is_embargoed"
                 ))
                 .bind(id)
                 .fetch_one(&pool)
@@ -1469,6 +1469,7 @@ pub async fn related_findings_bytes(state: &AppState, id: i64) -> Result<Bytes, 
                             {IMPACT_SCORE} AS _rank_score
                         {JOIN}{IMPACT_JOIN}
                         WHERE {PUBLIC_FINDING_FILTER}
+                          AND NOT p.is_embargoed
                           AND f.paper_id <> $5
                           AND NOT EXISTS (
                               SELECT 1 FROM finding_papers fp
@@ -1584,6 +1585,7 @@ pub async fn pool_bytes(state: &AppState) -> Result<Bytes, ApiError> {
                          {IMPACT_SCORE} AS _rank_score
                      {JOIN}{IMPACT_JOIN}
                      WHERE {PUBLIC_FINDING_FILTER}
+                       AND NOT p.is_embargoed
                      ORDER BY
                          f.paper_id,
                          (f.evidence_json #> '{{reader_brief,explainer_spec}}' IS NOT NULL) DESC,
@@ -1624,6 +1626,14 @@ mod tests {
         assert!(PUBLIC_FINDING_FILTER.contains("effective_verdict = 'confirmed'"));
         assert!(PUBLIC_FINDING_FILTER.contains("effective_severity IN ('critical', 'high')"));
         assert!(PUBLIC_FINDING_FILTER.contains("issue_type <> 'legacy_cell_line'"));
+        assert!(PUBLIC_FINDING_FILTER.contains("NOT f.is_embargoed"));
+        let levels = vec!["critical".to_string(), "high".to_string()];
+        let list_sql = request.list_query(&levels, 20, 0).into_sql();
+        assert!(list_sql.contains("NOT f.is_embargoed"));
+        assert!(list_sql.contains("NOT p.is_embargoed"));
+        let count_sql = request.count_query(&levels).into_sql();
+        assert!(count_sql.contains("NOT f.is_embargoed"));
+        assert!(count_sql.contains("NOT p.is_embargoed"));
         let request: Filters =
             serde_json::from_value(json!({"page":3,"page_size":500})).unwrap();
         assert_eq!(request.pagination(), (3, 100, 200));

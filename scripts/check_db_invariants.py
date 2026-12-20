@@ -256,6 +256,38 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
     if invalid:
         fail("invalid_image_compare_align", len(invalid), invalid)
 
+    # 10c. Embargoed papers must not have non-embargoed confirmed findings
+    rows = query_json(
+        db_url,
+        """
+        SELECT f.id, f.paper_id
+        FROM findings f
+        JOIN papers p ON p.pmcid = f.paper_id
+        WHERE p.is_embargoed
+          AND NOT f.is_embargoed
+          AND f.effective_verdict = 'confirmed'
+        ORDER BY f.id
+        """,
+    )
+    if rows:
+        fail("embargoed_paper_has_public_finding", len(rows), rows)
+
+    # 10d. Embargoed findings or papers should carry a non-empty embargo_reason
+    rows = query_json(
+        db_url,
+        """
+        SELECT 'finding' AS kind, id::text AS key
+        FROM findings
+        WHERE is_embargoed AND COALESCE(NULLIF(TRIM(embargo_reason), ''), '') = ''
+        UNION ALL
+        SELECT 'paper' AS kind, pmcid AS key
+        FROM papers
+        WHERE is_embargoed AND COALESCE(NULLIF(TRIM(embargo_reason), ''), '') = ''
+        """,
+    )
+    if rows:
+        warn("embargoed_missing_reason", len(rows), rows)
+
     # 11. Check sample of public proof PNGs return HTTP 200
     if check_proof_sample > 0:
         sample_rows = query_json(

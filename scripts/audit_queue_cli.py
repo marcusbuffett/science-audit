@@ -27,6 +27,8 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -238,6 +240,95 @@ def model_family(model_name: str | None) -> str:
     if any(k in s for k in ("gpt", "codex", "openai", "astra", "sol", "terra", "luna", "o1", "o3", "o4")):
         return "openai"
     return s or "unknown"
+
+
+def check_nih_funding(
+    pmid: str | None = None,
+    doi: str | None = None,
+    pmcid: str | None = None,
+    timeout: float = 8.0,
+) -> dict[str, Any]:
+    """Query NIH RePORTER API v2 and Europe PMC grantsList to detect NIH funding.
+
+    Returns {"is_nih_funded": bool, "grants": list[str], "sources": list[str], "errors": list[str]}.
+    """
+    grants: set[str] = set()
+    sources: list[str] = []
+    errors: list[str] = []
+
+    clean_pmid: int | None = None
+    if pmid is not None:
+        m = re.search(r"\d+", str(pmid))
+        if m:
+            clean_pmid = int(m.group(0))
+
+    # 1. Official NIH RePORTER Publications API v2
+    if clean_pmid is not None:
+        try:
+            body = json.dumps({"criteria": {"pmids": [clean_pmid]}, "limit": 50}).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.reporter.nih.gov/v2/publications/search",
+                data=body,
+                headers={"Content-Type": "application/json", "User-Agent": "audit-science/1.0"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            found_any = False
+            for r in data.get("results") or []:
+                proj = (r.get("coreproject") or "").strip()
+                if proj:
+                    grants.add(proj)
+                    found_any = True
+            if found_any:
+                sources.append("nih_reporter")
+        except Exception as exc:
+            errors.append(f"nih_reporter:{exc}")
+
+    # 2. Europe PMC core grantsList fallback (covers brand-new papers before weekly ExPORTER sync, or DOI/PMCID-only papers)
+    epmc_q = None
+    if not grants:
+        if clean_pmid is not None:
+            epmc_q = f"EXT_ID:{clean_pmid} AND SRC:MED"
+        elif pmcid and str(pmcid).upper().startswith("PMC"):
+            epmc_q = f"PMCID:{str(pmcid).upper()}"
+        elif doi:
+            epmc_q = f'DOI:"{doi}"'
+
+    if epmc_q:
+        try:
+            url = (
+                "https://www.ebi.ac.uk/europepmc/webservices/rest/search?"
+                + urllib.parse.urlencode({"query": epmc_q, "resultType": "core", "format": "json", "pageSize": 1})
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": "audit-science/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            results = (data.get("resultList") or {}).get("result") or []
+            if results:
+                gl = ((results[0].get("grantsList") or {}).get("grant")) or []
+                found_epmc = False
+                for g in gl:
+                    agency = (g.get("agency") or "").upper()
+                    gid = (g.get("grantId") or "").strip()
+                    if any(tok in agency for tok in ("NIH", "NATIONAL INSTITUTE", "NCI ", "NHLBI", "NIDDK", "NIAID", "NINDS", "NIGMS", "NIMH", "NIDA", "NIEHS", "NICHD", "NHGRI", "NCATS", "NEI ", "NIAMS", "NIDCR", "NIAAA", "NIBIB", "NLM ", "HHS")):
+                        grants.add(gid or agency)
+                        found_epmc = True
+                    elif re.match(r"^(?:[RFKUPTDMGSC]\d{2}|Z01|ZIA|HHSN|75N9)\w*", gid, re.IGNORECASE) and ("HHS" in agency or "PH" in agency or "US" in agency or not agency):
+                        grants.add(gid)
+                        found_epmc = True
+                if found_epmc:
+                    sources.append("europepmc")
+        except Exception as exc:
+            errors.append(f"europepmc:{exc}")
+
+    sorted_grants = sorted(grants)
+    return {
+        "is_nih_funded": bool(sorted_grants),
+        "grants": sorted_grants,
+        "sources": sources,
+        "errors": errors,
+    }
 
 
 def _iter_strings(obj: Any, path: str = ""):
@@ -567,13 +658,27 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
     paper = payload.get("paper") or {}
     paper_id = payload["paper_id"].strip()
 
+    # Embargo check: automatically embargo newly staged NIH-funded findings unless opted out.
+    is_embargoed = bool(payload.get("is_embargoed", False))
+    embargo_reason = (payload.get("embargo_reason") or "").strip() or None
+    nih_info: dict[str, Any] = {"is_nih_funded": False, "grants": [], "sources": [], "errors": []}
+    if not is_embargoed and not getattr(args, "allow_nih_public", False) and not getattr(args, "no_nih_check", False):
+        nih_info = check_nih_funding(
+            pmid=paper.get("pmid"),
+            doi=paper.get("doi"),
+            pmcid=paper_id if paper_id.startswith("PMC") else None,
+        )
+        if nih_info["is_nih_funded"]:
+            is_embargoed = True
+            embargo_reason = "nih_funded:" + ",".join(nih_info["grants"][:6])
+
     with connect() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(99001)")
 
             # Check for existing finding on same paper + same category/title
             cur.execute(
-                "SELECT id, effective_verdict, title FROM findings WHERE paper_id = %s",
+                "SELECT id, effective_verdict, title, is_embargoed FROM findings WHERE paper_id = %s",
                 (paper_id,),
             )
             existing = cur.fetchall()
@@ -591,6 +696,12 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
                 )
                 return 2
 
+            has_existing_public_confirmed = any(
+                r["effective_verdict"] == "confirmed" and not r["is_embargoed"]
+                for r in existing
+            )
+            paper_should_embargo = is_embargoed and not has_existing_public_confirmed
+
             journal_canon = paper.get("journal_canonical") or paper.get("journal_raw") or ""
             venue_tier = normalize_venue_tier(paper.get("venue_tier"), journal_canon)
             authors_json = normalize_authors(paper.get("authors"))
@@ -603,14 +714,14 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
                     venue_tier, field_canonical, year, citations, url,
                     pubpeer_checked_at, pubpeer_url, pubpeer_comment_count, is_on_pubpeer,
                     is_retracted, has_correction, has_expression_of_concern,
-                    notice_details, status
+                    notice_details, status, is_embargoed, embargo_reason, embargoed_at
                 )
                 VALUES (
                     %s, %s, %s, %s, %s::jsonb, %s, %s,
                     %s, %s, %s, %s, %s,
                     NOW(), %s, %s, %s,
                     %s, %s, %s,
-                    %s::jsonb, 'audited'
+                    %s::jsonb, 'audited', %s, %s, CASE WHEN %s THEN NOW() ELSE NULL END
                 )
                 ON CONFLICT (pmcid) DO UPDATE SET
                     doi = COALESCE(EXCLUDED.doi, papers.doi),
@@ -628,6 +739,9 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
                     has_correction = EXCLUDED.has_correction,
                     has_expression_of_concern = EXCLUDED.has_expression_of_concern,
                     notice_details = COALESCE(EXCLUDED.notice_details, papers.notice_details),
+                    is_embargoed = papers.is_embargoed OR EXCLUDED.is_embargoed,
+                    embargo_reason = COALESCE(papers.embargo_reason, EXCLUDED.embargo_reason),
+                    embargoed_at = COALESCE(papers.embargoed_at, EXCLUDED.embargoed_at),
                     updated_at = NOW()
                 """,
                 (
@@ -650,6 +764,9 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
                     bool(paper.get("has_correction", False)),
                     bool(paper.get("has_expression_of_concern", False)),
                     json.dumps(paper.get("notice_details") or {}),
+                    paper_should_embargo,
+                    embargo_reason if paper_should_embargo else None,
+                    paper_should_embargo,
                 ),
             )
 
@@ -674,7 +791,8 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
                     lay_title, lay_summary, lay_what_happened, lay_why_it_matters,
                     visual_proofs, evidence_json,
                     verification_script, verification_output, verification_sha256,
-                    cross_model_verified, vlm_visual_verified, source_hit_id, source_metadata
+                    cross_model_verified, vlm_visual_verified, source_hit_id, source_metadata,
+                    is_embargoed, embargo_reason, embargoed_at
                 )
                 VALUES (
                     %s, %s, %s, %s, %s,
@@ -683,7 +801,8 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
                     %s, %s, %s, %s,
                     %s::jsonb, %s::jsonb,
                     %s, %s, %s,
-                    FALSE, %s, %s, %s::jsonb
+                    FALSE, %s, %s, %s::jsonb,
+                    %s, %s, CASE WHEN %s THEN NOW() ELSE NULL END
                 )
                 """,
                 (
@@ -711,6 +830,9 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
                     bool(payload.get("vlm_visual_verified", False)),
                     args.hit_id,
                     json.dumps({"stage1_model": args.model, "stage1_family": model_family(args.model)}),
+                    is_embargoed,
+                    embargo_reason,
+                    is_embargoed,
                 ),
             )
 
@@ -761,6 +883,9 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
                 "paper_id": paper_id,
                 "verification_sha256": script_sha,
                 "effective_verdict": "under_review",
+                "is_embargoed": is_embargoed,
+                "embargo_reason": embargo_reason,
+                "nih_funding": nih_info,
             }
         )
     )
@@ -912,7 +1037,14 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
             cur.execute("SELECT pg_advisory_xact_lock(99001)")
 
             cur.execute(
-                "SELECT id, paper_id, effective_verdict, cross_model_verified, verification_script, verification_sha256, evidence_json FROM findings WHERE id = %s FOR UPDATE",
+                """
+                SELECT f.id, f.paper_id, f.effective_verdict, f.cross_model_verified,
+                       f.verification_script, f.verification_sha256, f.evidence_json,
+                       f.is_embargoed, f.embargo_reason, p.pmid, p.doi, p.is_embargoed AS paper_embargoed
+                FROM findings f
+                LEFT JOIN papers p ON p.pmcid = f.paper_id
+                WHERE f.id = %s FOR UPDATE OF f
+                """,
                 (args.finding_id,),
             )
             f_row = cur.fetchone()
@@ -1019,6 +1151,29 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
             ]
             set_vals: list[Any] = [verdict, final_sev, final_sha]
 
+            # Defense-in-depth NIH embargo guard on confirmation.
+            s2_embargo = bool(f_row["is_embargoed"] or f_row["paper_embargoed"])
+            s2_embargo_reason = f_row["embargo_reason"]
+            if (
+                verdict == "confirmed"
+                and not s2_embargo
+                and not getattr(args, "allow_nih_public", False)
+                and not getattr(args, "no_nih_check", False)
+            ):
+                nih_chk = check_nih_funding(
+                    pmid=f_row["pmid"],
+                    doi=f_row["doi"],
+                    pmcid=f_row["paper_id"] if str(f_row["paper_id"]).startswith("PMC") else None,
+                )
+                if nih_chk["is_nih_funded"]:
+                    s2_embargo = True
+                    s2_embargo_reason = "nih_funded:" + ",".join(nih_chk["grants"][:6])
+            if s2_embargo and not f_row["is_embargoed"]:
+                set_parts.append("is_embargoed = TRUE")
+                set_parts.append("embargo_reason = COALESCE(embargo_reason, %s)")
+                set_parts.append("embargoed_at = COALESCE(embargoed_at, NOW())")
+                set_vals.append(s2_embargo_reason or "nih_funded")
+
             if impact:
                 set_parts.append("conclusion_impact = %s")
                 set_vals.append(impact)
@@ -1069,6 +1224,7 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
             cur2.execute(
                 """
                 SELECT f.id, f.effective_verdict, f.effective_severity, f.cross_model_verified,
+                       f.is_embargoed, f.embargo_reason,
                        (SELECT COUNT(*) FROM reviews r WHERE r.finding_id = f.id) AS n_reviews
                 FROM findings f WHERE f.id = %s
                 """,
@@ -1120,12 +1276,105 @@ def cmd_archive_zero_tp(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_embargo(args: argparse.Namespace) -> int:
+    if not args.finding_id and not args.paper_id:
+        print(json.dumps({"ok": False, "error": "Provide --finding-id or --paper-id"}))
+        return 2
+    flag = not bool(args.lift)
+    reason = (args.reason or "").strip() or None
+    if flag and not reason:
+        print(json.dumps({"ok": False, "error": "--reason is required when embargoing"}))
+        return 2
+
+    with connect() as conn:
+        with conn.cursor() as cur:
+            updated_papers = 0
+            updated_findings = 0
+            if args.paper_id:
+                if flag:
+                    cur.execute(
+                        """
+                        UPDATE papers
+                        SET is_embargoed = TRUE, embargo_reason = %s,
+                            embargoed_at = COALESCE(embargoed_at, NOW()), updated_at = NOW()
+                        WHERE pmcid = %s
+                        """,
+                        (reason, args.paper_id),
+                    )
+                    updated_papers = cur.rowcount
+                    cur.execute(
+                        """
+                        UPDATE findings
+                        SET is_embargoed = TRUE, embargo_reason = COALESCE(embargo_reason, %s),
+                            embargoed_at = COALESCE(embargoed_at, NOW()), updated_at = NOW()
+                        WHERE paper_id = %s
+                        """,
+                        (reason, args.paper_id),
+                    )
+                    updated_findings = cur.rowcount
+                else:
+                    cur.execute(
+                        """
+                        UPDATE papers
+                        SET is_embargoed = FALSE, embargo_reason = NULL, embargoed_at = NULL, updated_at = NOW()
+                        WHERE pmcid = %s
+                        """,
+                        (args.paper_id,),
+                    )
+                    updated_papers = cur.rowcount
+                    cur.execute(
+                        """
+                        UPDATE findings
+                        SET is_embargoed = FALSE, embargo_reason = NULL, embargoed_at = NULL, updated_at = NOW()
+                        WHERE paper_id = %s
+                        """,
+                        (args.paper_id,),
+                    )
+                    updated_findings = cur.rowcount
+            if args.finding_id:
+                if flag:
+                    cur.execute(
+                        """
+                        UPDATE findings
+                        SET is_embargoed = TRUE, embargo_reason = %s,
+                            embargoed_at = COALESCE(embargoed_at, NOW()), updated_at = NOW()
+                        WHERE id = %s
+                        """,
+                        (reason, args.finding_id),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE findings
+                        SET is_embargoed = FALSE, embargo_reason = NULL, embargoed_at = NULL, updated_at = NOW()
+                        WHERE id = %s
+                        """,
+                        (args.finding_id,),
+                    )
+                updated_findings += cur.rowcount
+        conn.commit()
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "is_embargoed": flag,
+                "reason": reason if flag else None,
+                "updated_papers": updated_papers,
+                "updated_findings": updated_findings,
+            }
+        )
+    )
+    return 0
+
+
 def cmd_status(_args: argparse.Namespace) -> int:
     with connect() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT COUNT(*) FILTER (WHERE effective_verdict = 'confirmed' AND cross_model_verified = TRUE) AS cmv_confirmed,
+                       COUNT(*) FILTER (WHERE effective_verdict = 'confirmed' AND NOT is_embargoed) AS public_confirmed,
+                       COUNT(*) FILTER (WHERE is_embargoed) AS embargoed_findings,
                        COUNT(*) FILTER (WHERE effective_verdict = 'under_review') AS under_review,
                        COUNT(*) FILTER (WHERE effective_verdict = 'confirmed' AND cross_model_verified = TRUE AND updated_at >= NOW() - INTERVAL '1 hour') AS conf_1h,
                        COUNT(*) FILTER (WHERE effective_verdict = 'confirmed' AND cross_model_verified = TRUE AND updated_at >= NOW() - INTERVAL '24 hours') AS conf_24h,
@@ -1197,6 +1446,8 @@ def build_parser() -> argparse.ArgumentParser:
     p1.add_argument("--model", required=True)
     p1.add_argument("--hit-id", type=int, default=None)
     p1.add_argument("--payload", required=True)
+    p1.add_argument("--allow-nih-public", action="store_true", help="Do not auto-embargo NIH-funded findings")
+    p1.add_argument("--no-nih-check", action="store_true", help="Skip live NIH funding check")
     p1.set_defaults(func=cmd_promote_s1)
 
     c2 = sub.add_parser("claim-s2")
@@ -1210,7 +1461,16 @@ def build_parser() -> argparse.ArgumentParser:
     m2.add_argument("--model", required=True)
     m2.add_argument("--finding-id", type=int, required=True)
     m2.add_argument("--payload", required=True)
+    m2.add_argument("--allow-nih-public", action="store_true", help="Do not auto-embargo NIH-funded findings")
+    m2.add_argument("--no-nih-check", action="store_true", help="Skip live NIH funding check")
     m2.set_defaults(func=cmd_commit_s2)
+
+    em = sub.add_parser("embargo")
+    em.add_argument("--finding-id", type=int, default=None)
+    em.add_argument("--paper-id", default=None)
+    em.add_argument("--reason", default="")
+    em.add_argument("--lift", action="store_true", help="Remove embargo instead of setting it")
+    em.set_defaults(func=cmd_embargo)
 
     az = sub.add_parser("archive-zero-tp")
     az.add_argument("--dry-run", action="store_true")

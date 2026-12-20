@@ -4,6 +4,8 @@ WITH facets AS (
     WHERE f.effective_verdict = 'confirmed'
       AND f.effective_severity IN ('critical', 'high')
       AND f.issue_type <> 'legacy_cell_line'
+      AND NOT f.is_embargoed
+      AND NOT p.is_embargoed
 )
 SELECT
     to_jsonb(ARRAY(SELECT jsonb_build_object('value', field_canonical, 'count', count(DISTINCT paper_id))
