@@ -31,6 +31,7 @@ V9_RULES = {
     "short_period_tile",
     "arithmetic_grid",
     "keyboard_step_runs",
+    "seeded_stream_layout",
 }
 EXCLUDE = re.compile(
     r"\b(?:x|y|schedule\w*|day|hour|minute|second|pooled?|summary|log\w*|dilution|serial|sorted)\b",
@@ -39,6 +40,19 @@ EXCLUDE = re.compile(
 WINDOW = re.compile(r"window|sliding|rolling|moving average", re.IGNORECASE)
 SUFFIX = tuple("01234567890123"[j : j + 5] for j in range(10))
 LOG = logging.getLogger(__name__)
+# Once a seeded stream is anchored in a workbook, every other trace is searched
+# for in its first LOCATE_DRAWS draws (from up to LOCATE_STARTS start rows), so
+# columns or rows that pick the stream up after a gap or out of order are found.
+LOCATE_DRAWS = 8192
+LOCATE_STARTS = 16
+LOCATE_WINDOW = 16
+# Streams mapped per workbook.
+LAYOUT_STREAMS = 16
+# Rows of at least LOCATE_WINDOW values join the seeded-stream search
+# (row-major layouts: one group per row, draws running along it). They are
+# collected before the sheet's segment budget, with their own caps.
+ROW_TRACES = 128
+ROW_TRACES_BOOK = 512
 
 
 @dataclass(eq=False)
@@ -542,9 +556,28 @@ def peaks(a, z):
             yield dict(best, offset=int(start))
 
 
+def stream_name(method, seed):
+    """Legacy seeded_stream hits name streams as sdf.seeds() does; map them to
+    the names sdf._prng_stream() accepts (it raises ValueError on the others)."""
+    if method == "numpy normal":
+        return "numpy RandomState normal", seed
+    if method == "numpy uniform":
+        return "numpy/MATLAB uniform", seed
+    if method == "MATLAB uniform":
+        return "numpy/MATLAB uniform", seed or 5489
+    return method, seed
+
+
 def enrich(segments, legacy, hints, emit):
+    # Hits keep the legacy name and seed of a stream they map.
+    legacy_names = {}
+    for h in legacy:
+        if "seed" in h and "method" in h:
+            name = stream_name(h["method"], h["seed"])
+            if name != (h["method"], h["seed"]):
+                legacy_names[name] = h["method"], h["seed"]
     leads = {
-        (h["method"], h["seed"])
+        stream_name(h["method"], h["seed"])
         for h in legacy
         if h["rule"]
         in {
@@ -561,18 +594,37 @@ def enrich(segments, legacy, hints, emit):
         for h in legacy
         if "column" in h and h["rule"] in {"seeded_stream", "seeded_stream_affine"}
     }
+    meta, bank = sdf.affine_prng_bank()
+    # No legacy detector reads rows. A row lead is kept only if the stream's
+    # prefix replays the row window within rounding, and a peak on a row pays
+    # for the whole bank it was picked from unless the paper states the seed.
+    row_leads = set()
     for a in segments:
-        if (a.sheet, get_column_letter(a.index)) not in seeded_columns or len(a.x) < 32:
+        row = a.orientation == "row"
+        if row:
+            if len(a.x) < max(LOCATE_WINDOW, bank.shape[1]):
+                continue
+        elif (
+            len(a.x) < 32 or (a.sheet, get_column_letter(a.index)) not in seeded_columns
+        ):
             continue
-        meta, bank = sdf.affine_prng_bank()
         windows_x = sliding_window_view(a.x, bank.shape[1])
         for start in range(0, len(windows_x), 128):
             w = windows_x[start : start + 128]
             u = w - w.mean(axis=1, keepdims=True)
             u /= np.maximum(1e-30, np.linalg.norm(u, axis=1, keepdims=True))
             r = abs(u.astype(np.float32) @ bank.T)
-            for idx in np.unique(r.argmax(axis=1)[r.max(axis=1) >= 0.945]):
-                leads.add(meta[idx])
+            if not row:
+                for idx in np.unique(r.argmax(axis=1)[r.max(axis=1) >= 0.945]):
+                    leads.add(meta[idx])
+                continue
+            close = r.max(axis=1) >= 0.945
+            for i, idx in zip(np.flatnonzero(close), r.argmax(axis=1)[close]):
+                if meta[idx] not in row_leads and replay(
+                    w[i], sdf._prng_stream(*meta[idx], bank.shape[1]), a.q
+                ):
+                    row_leads.add(meta[idx])
+    leads |= row_leads
     streams = list(
         dict.fromkeys(
             [*sorted(leads), *((m, s) for s in hints for m in sdf.PRNG_METHODS)]
@@ -581,10 +633,20 @@ def enrich(segments, legacy, hints, emit):
     if not streams or not segments:
         return
     trials = max(1, len(streams) * sum(len(a.x) for a in segments))
+    screen = Screen(segments)
+    layouts = 0
     for method, seed in streams[:160]:
         z = sdf._prng_stream(method, seed, sum(len(a.x) for a in segments))
+        label, label_seed = legacy_names.get((method, seed), (method, seed))
+        # MATLAB's rng(0) is the twister's reference seed 5489.
+        disclosed = (
+            seed in hints
+            or label_seed in hints
+            or (method == "numpy/MATLAB uniform" and seed == 5489 and 0 in hints)
+        )
         cursor = 0
         anchor = None
+        found = []
         for a in segments:
             n = len(a.x)
 
@@ -594,17 +656,39 @@ def enrich(segments, legacy, hints, emit):
                 rule="seeded_stream_affine",
                 *,
                 a=a,
-                method=method,
-                seed=seed,
+                method=label,
+                seed=label_seed,
+                threshold=None,
                 **extra,
             ):
+                if "loc" in fit:
+                    # Cells covered, counting deleted outliers; draws = cells.
+                    # The threshold is the one this detector applied, so
+                    # layout() can re-check it on the part's own cells.
+                    span = n if "draw_offset" in extra else fit["n"]
+                    found.append(
+                        dict(
+                            segment=a,
+                            mode=mode,
+                            offset=fit.get("offset", 0),
+                            span=span,
+                            threshold=threshold,
+                            draw_offset=extra.get("draw_offset", 0),
+                            loc=fit["loc"],
+                            scale=fit["scale"],
+                            floor=fit.get("floor"),
+                            outlier_rows=extra.get(
+                                "outlier_rows", fit.get("outlier_rows", [])
+                            ),
+                        )
+                    )
                 emit(
                     rule,
                     a,
                     method=method,
                     seed=seed,
                     match_mode=mode,
-                    seed_disclosed=seed in hints,
+                    seed_disclosed=disclosed,
                     **fit,
                     **extra,
                 )
@@ -612,36 +696,79 @@ def enrich(segments, legacy, hints, emit):
             if cursor and a.sheet == anchor.sheet and cursor + n <= len(z):
                 draws = z[cursor : cursor + n]
                 fit = replay(a.x, draws, a.q)
-                if fit and v8._bits(a.x, a.q, n) >= v8.MIN_BITS:
-                    report("continuation", fit, draw_offset=cursor, anchor=anchor.ref)
+                if (
+                    fit
+                    and v8._bits(a.x, a.q, n) >= v8.MIN_BITS
+                    and rows_hold(a, fit, z, v8.MIN_BITS, span=n, draw_offset=cursor)
+                ):
+                    report(
+                        "continuation",
+                        fit,
+                        threshold=v8.MIN_BITS,
+                        draw_offset=cursor,
+                        anchor=anchor.ref,
+                    )
                     cursor += n
                     continue
                 if 10 <= n <= 15:
+                    pair_threshold = v8.MIN_BITS + math.log2(math.comb(n, 2))
                     for drop in combinations(range(n), 2):
                         fit = replay(np.delete(a.x, drop), np.delete(draws, drop), a.q)
-                        if fit and v8._bits(a.x, a.q, n - 2) >= v8.MIN_BITS + math.log2(
-                            math.comb(n, 2)
+                        outliers = [a.start + t for t in drop]
+                        if (
+                            fit
+                            and v8._bits(a.x, a.q, n - 2) >= pair_threshold
+                            and rows_hold(
+                                a,
+                                fit,
+                                z,
+                                pair_threshold,
+                                span=n,
+                                draw_offset=cursor,
+                                outlier_rows=outliers,
+                            )
                         ):
                             report(
                                 "two_deletions",
                                 fit,
                                 "chained_short_group_prng",
+                                threshold=pair_threshold,
                                 draw_offset=cursor,
                                 anchor=anchor.ref,
-                                outlier_rows=[a.start + t for t in drop],
+                                outlier_rows=outliers,
                                 T_local=trials * math.comb(n, 2),
                             )
                             break
             cursor = 0
             for fit in peaks(a, z):
                 local_trials = trials * (fit["n"] if "outlier_rows" in fit else 1)
+                if a.orientation == "row" and not disclosed:
+                    local_trials *= len(meta)
+                # Rows are new here: score them on the matched cells only.
+                spread = (
+                    a.x[fit["offset"] : fit["offset"] + fit["n"]]
+                    if a.orientation == "row"
+                    else a.x
+                )
+                peak_threshold = v8.MIN_BITS + math.log2(local_trials)
                 if v8._bits(
-                    a.x, a.q, fit["n"] - len(fit.get("outlier_rows", []))
-                ) < v8.MIN_BITS + math.log2(local_trials):
+                    spread, a.q, fit["n"] - len(fit.get("outlier_rows", []))
+                ) < peak_threshold or not rows_hold(
+                    a,
+                    fit,
+                    z,
+                    peak_threshold,
+                    offset=fit["offset"],
+                    span=fit["n"],
+                    draw_offset=0,
+                    outlier_rows=fit.get("outlier_rows", []),
+                    floor=fit["floor"],
+                ):
                     continue
                 report(
                     "floor" if fit["floor"] is not None else "peak",
                     fit,
+                    threshold=peak_threshold,
                     T_local=local_trials,
                 )
                 cursor = fit["n"]
@@ -654,6 +781,290 @@ def enrich(segments, legacy, hints, emit):
                 for group in list(candidates.values())[:5]:
                     if fit := ols(a, group[:5], z[:n]):
                         report("ols_residual", fit)
+        if found:
+            if layouts == LAYOUT_STREAMS:
+                LOG.info("v9 layout cap: %s %s not mapped", method, seed)
+                continue
+            layouts += 1
+            layout(
+                found,
+                screen,
+                stream=(method, seed),
+                label=(label, label_seed),
+                z=z,
+                trials=trials,
+                disclosed=disclosed,
+                emit=emit,
+            )
+
+
+class Screen:
+    """Unit-normalised start windows of every trace, built once per workbook."""
+
+    def __init__(self, segments):
+        self.parts, starts = [], []
+        for a in segments:
+            if (
+                v8.HELPER.search(a.label)
+                or v8.HELPER.search(a.sheet)
+                or len(a.x) < LOCATE_WINDOW
+            ):
+                continue
+            u = unit_windows(a.x)
+            self.parts.append((a, len(starts), len(u)))
+            starts.extend(u)
+        self.starts = np.array(starts, np.float32).reshape(-1, LOCATE_WINDOW)
+
+    def candidates(self, windows, skip):
+        """(segment, start, draw) pairs whose windows correlate at 0.99 or more."""
+        hits = defaultdict(list)
+        owner = np.repeat(np.arange(len(self.parts)), [n for _, _, n in self.parts])
+        base = np.array([b for _, b, _ in self.parts], int)
+        for lo in range(0, len(self.starts), 1024):
+            corr = abs(self.starts[lo : lo + 1024] @ windows.T)
+            for i, p in zip(*np.nonzero(corr >= 0.99)):
+                k = owner[lo + i]
+                a = self.parts[k][0]
+                if id(a) not in skip:
+                    hits[id(a)].append((lo + i - base[k], int(p)))
+        return [(a, hits[id(a)]) for a, _, _ in self.parts if hits.get(id(a))]
+
+
+def unit_windows(x, limit=LOCATE_STARTS):
+    u = sliding_window_view(x, LOCATE_WINDOW)[:limit]
+    u = u - u.mean(axis=1, keepdims=True)
+    return u / np.maximum(1e-30, np.linalg.norm(u, axis=1, keepdims=True))
+
+
+def strict(y, draws, q, floor=None):
+    """replay() on values re-centred on the rounding grid, so an offset (say
+    1e13 + one-decimal values) does not widen replay()'s 1e-13 * max|y|
+    slack beyond the rounding step. The slack that remains comes from the
+    spread; resolution() charges it in the bits."""
+    c = float(np.round(np.median(y) / q) * q)
+    fit = replay(y - c, draws, q, None if floor is None else floor - c)
+    if fit:
+        return dict(fit, loc=fit["loc"] + c, floor=floor)
+    return None
+
+
+def resolution(y, q):
+    """The step a strict() match actually pins each cell to: the rounding
+    step, or replay()'s slack on the spread when that is wider (values with
+    14 or more significant digits). Unrelated cells that agree only within
+    that slack carry no evidence."""
+    return max(q, 2e-13 * float(np.max(abs(y - np.median(y)))))
+
+
+def verify(y, draws, q):
+    """Longest prefix of y that strict() accepts against draws: the whole of
+    it if possible, else by binary search (replay() is quadratic, about 0.1 s
+    for 4000 cells)."""
+    m = min(len(y), len(draws))
+    fit = strict(y[:m], draws[:m], q) if m >= LOCATE_WINDOW else None
+    if fit:
+        return m, fit
+    left, right, best = LOCATE_WINDOW - 1, m, None
+    while right - left > 1:
+        n = (right + left) // 2
+        fit = strict(y[:n], draws[:n], q)
+        if fit:
+            left, best = n, fit
+        else:
+            right = n
+    return left, best
+
+
+def locate(x, q, pairs, z, threshold, stop=None):
+    """Verify screened (start, draw) pairs; yield non-overlapping runs in start order."""
+    end = 0
+    for s, p in sorted(pairs):
+        if s < end:
+            continue
+        left, best = verify(x[s:stop], z[p:], q)
+        # Score the run on its own spread, not the whole trace's.
+        run = x[s : s + left]
+        if best and v8._bits(run, resolution(run, q), left) >= threshold:
+            end = s + left
+            yield dict(
+                best, offset=int(s), span=left, draw_offset=int(p), threshold=threshold
+            )
+
+
+def cells(a, offset, span):
+    first, last = a.start + offset, a.start + offset + span - 1
+    if a.orientation == "row":
+        return f"{get_column_letter(first)}{a.index}:{get_column_letter(last)}{a.index}"
+    letter = get_column_letter(a.index)
+    return f"{letter}{first}:{letter}{last}"
+
+
+def rows_hold(a, fit, z, threshold, *, span, draw_offset, offset=0, **part):
+    """Rows are new to these detectors, so a row hit must also fit strictly
+    on its retained cells and reach its detector's threshold there; the
+    strict line then replaces replay()'s in the hit. Columns pass unchanged."""
+    if a.orientation != "row":
+        return True
+    bits, strict_fit = strength(
+        dict(segment=a, offset=offset, span=span, draw_offset=draw_offset, **part), z
+    )
+    if bits < threshold:
+        return False
+    fit.update(loc=strict_fit["loc"], scale=strict_fit["scale"])
+    return True
+
+
+def retained(f):
+    """Cell offsets of a part within its span, without deleted outliers."""
+    a = f["segment"]
+    dropped = {r - a.start - f["offset"] for r in f.get("outlier_rows", [])}
+    return np.array([t for t in range(f["span"]) if t not in dropped], int)
+
+
+def ulps(y):
+    """About two units in the last place at the trace's largest magnitude."""
+    return 2 * np.finfo(float).eps * max(1.0, float(np.max(np.abs(y))))
+
+
+def finest_step(y):
+    """The decimal step every cell is rounded to, to two ulps (v8._precision
+    accepts 95% of cells; a coarser step on most cells proves nothing about
+    the rest). A part printed at mixed precision is held to its finest step
+    and usually fails: conservative. Unrounded values get ulps."""
+    tol = ulps(y)
+    for d in range(20):
+        if 10.0**-d < tol:
+            break
+        if np.all(abs(y - y.round(d)) <= tol):
+            return 10.0**-d
+    return tol
+
+
+def strength(f, z):
+    """Re-verify one part strictly on its own retained cells at their finest
+    step, widened by two ulps for storage error and charged for it.
+    Returns (bits, fit), or (0, None) if they fail."""
+    a, t = f["segment"], retained(f)
+    y, d = a.x[f["offset"] + t], z[f["draw_offset"] + t]
+    q = finest_step(y) + ulps(y)
+    fit = strict(y, d, q, f.get("floor"))
+    if fit:
+        return v8._bits(y, resolution(y, q), len(y)), fit
+    return 0.0, None
+
+
+def layout(found, screen, *, stream, label, z, trials, disclosed, emit):
+    """One hit per anchored stream listing every trace it explains, wherever it starts.
+
+    Continuation follows only the trace right after an anchor, so an unrelated
+    column in between, a shuffled column order or a row-major layout ends the
+    chain; and the separate seeded_stream_affine hits share one scanner name,
+    which the worker stores once per paper.
+    """
+    longest = max(len(a.x) for a, _, _ in screen.parts) if screen.parts else 0
+    if len(z) < LOCATE_DRAWS + longest:
+        z = sdf._prng_stream(*stream, LOCATE_DRAWS + longest)
+    windows = unit_windows(z[:LOCATE_DRAWS], None).astype(np.float32)
+    trials = trials * LOCATE_DRAWS * LOCATE_STARTS
+    threshold = v8.MIN_BITS + math.log2(trials)
+    found = list(found)
+    for a, pairs in screen.candidates(windows, {id(f["segment"]) for f in found}):
+        found.extend(
+            dict(fit, segment=a, mode="located")
+            for fit in locate(a.x, a.q, pairs, z, threshold)
+        )
+    # Gaps of every matched trace (before, between and after its runs), until
+    # no gap yields another run. Traces with no match are screened only from
+    # their first LOCATE_STARTS cells.
+    queue = list({id(f["segment"]): f["segment"] for f in found}.values())
+    while queue:
+        a = queue.pop()
+        if v8.HELPER.search(a.label):
+            continue
+        taken = sorted(
+            (f["offset"], f["offset"] + f["span"]) for f in found if f["segment"] is a
+        )
+        edges = [0, *[e for span in taken for e in span], len(a.x)]
+        for lo, hi in zip(edges[::2], edges[1::2]):
+            if hi - lo < LOCATE_WINDOW:
+                continue
+            u = unit_windows(a.x[lo:hi]).astype(np.float32)
+            pairs = [
+                (lo + i, int(p))
+                for i, p in zip(*np.nonzero(abs(u @ windows.T) >= 0.99))
+            ]
+            more = [
+                dict(fit, segment=a, mode="located")
+                for fit in locate(a.x, a.q, pairs, z, threshold, stop=hi)
+            ]
+            if more:
+                found.extend(more)
+                queue.append(a)
+                break
+    # Plotting jitter, permutations and the like are legitimate streams. Every
+    # other part is re-verified strictly on its own retained cells and must
+    # still reach the threshold its detector applied (peaks() scores a column
+    # on its whole spread, which unrelated values can inflate).
+    kept = []
+    for f in found:
+        if v8.HELPER.search(f["segment"].label) or v8.HELPER.search(f["segment"].sheet):
+            continue
+        bits, fit = strength(f, z)
+        if bits >= f["threshold"]:
+            kept.append(
+                dict(f, loc=fit["loc"], scale=fit["scale"], q=fit["q"], bits=bits)
+            )
+    found = kept
+    draws = set()
+    for f in found:
+        draws.update((f["draw_offset"] + retained(f)).tolist())
+    # Copies of one run (unit conversions, averages, repeated templates) are
+    # one piece of evidence: report only when the stream spans more than that.
+    # This also hides one seed reused for two groups with different location
+    # and scale, which cannot be told apart from an offset unit conversion.
+    # A shifted copy plus a stray matching cell adds a draw or two: require at
+    # least a window's worth of new draws (or the shortest part's).
+    if not found:
+        return
+    sizes = [len(retained(f)) for f in found]
+    if len(draws) - max(sizes) < min(LOCATE_WINDOW, min(sizes)):
+        return
+    found.sort(key=lambda f: (f["draw_offset"], f["segment"].ref))
+    covered, parts = [], []
+    for f in found:
+        a, lo = f["segment"], f["draw_offset"]
+        hi = lo + f["span"]
+        parts.append(
+            dict(
+                a=a.ref,
+                mode=f["mode"],
+                cells=cells(a, f["offset"], f["span"]),
+                draws=[lo, hi - 1],
+                n=f["span"],
+                loc=f["loc"],
+                scale=f["scale"],
+                q=f["q"],
+                bits=round(f["bits"], 1),
+                floor=f.get("floor"),
+                outlier_rows=f.get("outlier_rows", []),
+                reuses_draws=any(lo < b and c < hi for c, b in covered),
+            )
+        )
+        covered.append((lo, hi))
+    emit(
+        "seeded_stream_layout",
+        None,
+        method=label[0],
+        seed=label[1],
+        match_mode="layout",
+        seed_disclosed=disclosed,
+        n_segments=len(parts),
+        n_cells=sum(p["n"] for p in parts),
+        distinct_draws=len(draws),
+        segments=parts[:64],
+        segments_truncated=len(parts) > 64,
+        T_local=trials,
+    )
 
 
 MASS = re.compile(r"mass\s*defect|exact\s*mass|m\s*/\s*z", re.IGNORECASE)
@@ -909,6 +1320,7 @@ class Paper(v8.Paper):
     def begin(self, asset):
         self.asset = asset
         self.segments = []
+        self.rows = []
         self.remaining = 900
         self.trace_left = 40000
 
@@ -994,6 +1406,34 @@ class Paper(v8.Paper):
                 )
         usage = formulas_into(matrix, formulas)
         matrix = matrix[:height, :width]
+        rows = 0
+        for i, x in enumerate(matrix):
+            label = ids.get(i + 1, "")
+            if excluded(label) or v8.HELPER.search(label) or v8.HELPER.search(sheet):
+                continue
+            for l, r in runs(np.isfinite(x)):
+                y = x[l:r]
+                if (
+                    r - l < LOCATE_WINDOW
+                    or sdf._is_monotonic(y)
+                    or np.unique(y).size < 8
+                ):
+                    continue
+                if rows == ROW_TRACES or len(self.rows) == ROW_TRACES_BOOK:
+                    self.drops["row_traces"] += 1
+                    continue
+                rows += 1
+                self.rows.append(
+                    Segment(
+                        sheet,
+                        "row",
+                        i + 1,
+                        int(l) + 1,
+                        label,
+                        y.copy(),
+                        v8._precision(y),
+                    )
+                )
         budget = min(80, self.remaining)
         for orientation, values, names in (
             ("column", matrix.T, headers),
@@ -1098,7 +1538,7 @@ class Paper(v8.Paper):
         pooled(self.segments, self.emit)
         local = [h for h in self.hits if h.get("asset") == self.asset]
         enrich(
-            [a for a in self.segments if len(a.x) >= 8],
+            [a for a in self.segments if len(a.x) >= 8] + self.rows,
             legacy + local,
             self.hints,
             self.emit,
