@@ -542,9 +542,28 @@ def peaks(a, z):
             yield dict(best, offset=int(start))
 
 
+def stream_name(method, seed):
+    """Legacy seeded_stream hits name streams as sdf.seeds() does; map them to
+    the names sdf._prng_stream() accepts (it raises ValueError on the others)."""
+    if method == "numpy normal":
+        return "numpy RandomState normal", seed
+    if method == "numpy uniform":
+        return "numpy/MATLAB uniform", seed
+    if method == "MATLAB uniform":
+        return "numpy/MATLAB uniform", seed or 5489
+    return method, seed
+
+
 def enrich(segments, legacy, hints, emit):
+    # Hits keep the legacy name and seed of a stream they map.
+    legacy_names = {}
+    for h in legacy:
+        if "seed" in h and "method" in h:
+            name = stream_name(h["method"], h["seed"])
+            if name != (h["method"], h["seed"]):
+                legacy_names[name] = h["method"], h["seed"]
     leads = {
-        (h["method"], h["seed"])
+        stream_name(h["method"], h["seed"])
         for h in legacy
         if h["rule"]
         in {
@@ -583,6 +602,7 @@ def enrich(segments, legacy, hints, emit):
     trials = max(1, len(streams) * sum(len(a.x) for a in segments))
     for method, seed in streams[:160]:
         z = sdf._prng_stream(method, seed, sum(len(a.x) for a in segments))
+        label, label_seed = legacy_names.get((method, seed), (method, seed))
         cursor = 0
         anchor = None
         for a in segments:
@@ -594,8 +614,8 @@ def enrich(segments, legacy, hints, emit):
                 rule="seeded_stream_affine",
                 *,
                 a=a,
-                method=method,
-                seed=seed,
+                method=label,
+                seed=label_seed,
                 **extra,
             ):
                 emit(
@@ -604,7 +624,7 @@ def enrich(segments, legacy, hints, emit):
                     method=method,
                     seed=seed,
                     match_mode=mode,
-                    seed_disclosed=seed in hints,
+                    seed_disclosed=seed in hints or label_seed in hints,
                     **fit,
                     **extra,
                 )
