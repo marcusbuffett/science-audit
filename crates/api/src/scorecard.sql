@@ -28,6 +28,7 @@ corpus AS (
         COUNT(*) FILTER (WHERE has_source_data IS TRUE) AS with_workbooks
     FROM grade_s_candidates
     WHERE scan_status IN ('scanned_clean', 'flagged')
+      AND NOT is_private
       AND corpus_source NOT LIKE 'blast_radius%'
     GROUP BY 1, 2
 ),
@@ -57,6 +58,8 @@ rule_agg AS (
     LEFT JOIN direct_hits dh ON dh.source_hit_id = sh.id
     LEFT JOIN conf_papers cp ON cp.paper_id = sh.paper_id
     WHERE g.scan_status IN ('scanned_clean', 'flagged')
+      AND NOT g.is_private
+      AND NOT sh.is_private
       AND g.corpus_source NOT LIKE 'blast_radius%'
     GROUP BY 1, 2
 ),
@@ -65,7 +68,7 @@ paper_notices AS (
         COALESCE(NULLIF(trim(p.journal_canonical), ''), '') AS p_journal,
         COALESCE(NULLIF(trim(g.journal), ''), '') AS g_journal,
         COALESCE(NULLIF(trim(p.venue_tier), ''), 'standard') AS venue_tier,
-        (g.pmcid IS NOT NULL AND g.scan_status IN ('scanned_clean', 'flagged') AND g.corpus_source NOT LIKE 'blast_radius%') AS is_unbiased,
+        (g.pmcid IS NOT NULL AND NOT g.is_private AND g.scan_status IN ('scanned_clean', 'flagged') AND g.corpus_source NOT LIKE 'blast_radius%') AS is_unbiased,
         COUNT(*) AS confirmed_papers,
         COALESCE(SUM(c.findings_count), 0)::bigint AS confirmed_findings,
         COALESCE(SUM(c.critical_count), 0)::bigint AS critical_findings,
@@ -90,6 +93,8 @@ aliases AS (
     JOIN grade_s_candidates g ON g.pmcid = p.pmcid
     WHERE g.journal IS NOT NULL AND trim(g.journal) <> ''
       AND p.journal_canonical IS NOT NULL AND trim(p.journal_canonical) <> ''
+      AND NOT p.is_embargoed
+      AND NOT g.is_private
     GROUP BY 1
 )
 SELECT

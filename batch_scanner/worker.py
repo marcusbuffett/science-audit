@@ -100,21 +100,22 @@ V14_MODULES = {
 }
 V15_RULES = source_data_forensics_v15.V15_RULES
 FILTERS = {
-    "all": "TRUE",
-    "pmc_oa": "corpus_source='pmc_oa'",
-    "staged_publisher": "(impact_signals ? 'staged_gcs_prefix') AND COALESCE((impact_signals->>'staged_files')::int, 0) > 0",
-    "staged_offline": "(impact_signals ? 'staged_at') AND COALESCE((impact_signals->>'staged_files')::int, 0) > 0",
-    "S_only": "predicted_grade='S'",
-    "A_only": "predicted_grade='A'",
-    "B_only": "predicted_grade='B'",
-    "nih_author_manuscript": "corpus_source='nih_author_manuscript'",
-    "springer_nature": "corpus_source='springer_nature'",
-    "datacite_repo": "corpus_source='datacite_repo'",
-    "non_pmc": "corpus_source IN ('springer_nature','datacite_repo','blast_radius_springer','blast_radius_non_pmc')",
-    "blast_radius": "(impact_signals ? 'blast_radius' OR corpus_source IN ('blast_radius_pmc','blast_radius_springer','blast_radius_non_pmc'))",
-    "blast_radius_pmc": "(corpus_source='blast_radius_pmc' OR (impact_signals ? 'blast_radius' AND left(pmcid, 3)='PMC'))",
-    "blast_radius_springer": "(corpus_source='blast_radius_springer' OR (impact_signals ? 'blast_radius' AND corpus_source='springer_nature'))",
-    "blast_radius_non_pmc": "corpus_source IN ('blast_radius_springer','blast_radius_non_pmc')",
+    "all": "NOT is_private",
+    "pmc_oa": "NOT is_private AND corpus_source='pmc_oa'",
+    "staged_publisher": "NOT is_private AND (impact_signals ? 'staged_gcs_prefix') AND COALESCE((impact_signals->>'staged_files')::int, 0) > 0",
+    "staged_offline": "NOT is_private AND (impact_signals ? 'staged_at') AND COALESCE((impact_signals->>'staged_files')::int, 0) > 0",
+    "S_only": "NOT is_private AND predicted_grade='S'",
+    "A_only": "NOT is_private AND predicted_grade='A'",
+    "B_only": "NOT is_private AND predicted_grade='B'",
+    "nih_author_manuscript": "NOT is_private AND corpus_source='nih_author_manuscript'",
+    "springer_nature": "NOT is_private AND corpus_source='springer_nature'",
+    "datacite_repo": "NOT is_private AND corpus_source='datacite_repo'",
+    "non_pmc": "NOT is_private AND corpus_source IN ('springer_nature','datacite_repo','blast_radius_springer','blast_radius_non_pmc')",
+    "blast_radius": "NOT is_private AND (impact_signals ? 'blast_radius' OR corpus_source IN ('blast_radius_pmc','blast_radius_springer','blast_radius_non_pmc'))",
+    "blast_radius_pmc": "NOT is_private AND (corpus_source='blast_radius_pmc' OR (impact_signals ? 'blast_radius' AND left(pmcid, 3)='PMC'))",
+    "blast_radius_springer": "NOT is_private AND (corpus_source='blast_radius_springer' OR (impact_signals ? 'blast_radius' AND corpus_source='springer_nature'))",
+    "blast_radius_non_pmc": "NOT is_private AND corpus_source IN ('blast_radius_springer','blast_radius_non_pmc')",
+    "public_biotech": "is_private = TRUE AND private_scope = 'public_biotech'",
 }
 
 
@@ -308,7 +309,7 @@ def claim_rescan(db, job, count):
                     jsonb_build_object('v5_claimed', now()), updated_at=now()
                 WHERE pmcid IN (
                     SELECT pmcid FROM grade_s_candidates
-                    WHERE {grade_clause} AND scan_status IN ('scanned_clean','flagged')
+                    WHERE {grade_clause} AND NOT is_private AND scan_status IN ('scanned_clean','flagged')
                     AND NOT (impact_signals ? 'v5_done')
                     AND (NOT (impact_signals ? 'v5_claimed')
                          OR (impact_signals->>'v5_claimed')::timestamptz < now()-interval '65 minutes')
@@ -323,7 +324,7 @@ def claim_rescan(db, job, count):
                 jsonb_build_object('v4_xml_claimed', now()), updated_at=now()
             WHERE pmcid IN (
                 SELECT pmcid FROM grade_s_candidates
-                WHERE predicted_grade='S' AND scan_status IN ('scanned_clean','flagged')
+                WHERE predicted_grade='S' AND NOT is_private AND scan_status IN ('scanned_clean','flagged')
                 AND NOT (impact_signals ? 'v4_xml_done')
                 AND (NOT (impact_signals ? 'v4_xml_claimed')
                      OR (impact_signals->>'v4_xml_claimed')::timestamptz < now()-interval '65 minutes')
@@ -521,9 +522,11 @@ def finish(db, paper, hits, error, *, assets=None):
                     job=paper["rescan_job"] if rescan else paper["batch_job_id"],
                     grade=paper["predicted_grade"],
                 )
+                is_priv = bool(paper.get("is_private", False))
+                priv_scope = paper.get("private_scope") if is_priv else None
                 db.execute(
-                    """INSERT INTO scanner_hits (id,paper_id,scanner_name,score,status,summary,evidence_json)
-                 VALUES (%s,%s,%s,%s,'new',%s,%s)""",
+                    """INSERT INTO scanner_hits (id,paper_id,scanner_name,score,status,summary,evidence_json,is_private,private_scope)
+                 VALUES (%s,%s,%s,%s,'new',%s,%s,%s,%s)""",
                     (
                         next_id,
                         paper["pmcid"],
@@ -531,6 +534,8 @@ def finish(db, paper, hits, error, *, assets=None):
                         hit.get("score", 0.95),
                         "Review " + hit["rule"].replace("_", " "),
                         Jsonb(evidence),
+                        is_priv,
+                        priv_scope,
                     ),
                 )
                 ids.append(next_id)

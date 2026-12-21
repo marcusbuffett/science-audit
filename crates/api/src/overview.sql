@@ -8,7 +8,7 @@ WITH confirmed AS (
 )
 SELECT
     (
-        (SELECT count(*) FROM grade_s_candidates WHERE scan_status IN ('scanned_clean', 'flagged'))
+        (SELECT count(*) FROM grade_s_candidates WHERE scan_status IN ('scanned_clean', 'flagged') AND NOT is_private)
         + (SELECT count(*) FROM papers p
            WHERE NOT p.is_embargoed
              AND NOT EXISTS (

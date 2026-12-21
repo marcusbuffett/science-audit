@@ -195,6 +195,7 @@ def publish(root, live):
     bucket_name = require_env("GCS_PUBLIC_BUCKET").removeprefix("gs://")
     with connect() as pg:
         rows = pg.execute(f"""SELECT id,paper_id,title,evidence_json FROM findings WHERE {CONFIRMED}
+          AND NOT is_embargoed
           AND category_raw IN ('image_reuse','image_similarity','flow_cytometry') ORDER BY id""").fetchall()
         hits = {
             r["id"]: r["evidence_json"] for r in pg.execute("SELECT id,evidence_json FROM scanner_hits")

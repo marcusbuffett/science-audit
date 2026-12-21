@@ -288,6 +288,48 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
     if rows:
         warn("embargoed_missing_reason", len(rows), rows)
 
+    # 10e. Private candidates / hits / biotech claims must NEVER link to non-embargoed findings
+    rows = query_json(
+        db_url,
+        """
+        SELECT f.id, f.paper_id, g.private_scope
+        FROM findings f
+        JOIN grade_s_candidates g ON g.pmcid = f.paper_id
+        WHERE g.is_private
+          AND NOT f.is_embargoed
+        ORDER BY f.id
+        """,
+    )
+    if rows:
+        fail("private_candidate_has_public_finding", len(rows), rows)
+
+    rows = query_json(
+        db_url,
+        """
+        SELECT f.id, f.paper_id, sh.id AS hit_id, sh.private_scope
+        FROM findings f
+        JOIN scanner_hits sh ON sh.id = f.source_hit_id
+        WHERE sh.is_private
+          AND NOT f.is_embargoed
+        ORDER BY f.id
+        """,
+    )
+    if rows:
+        fail("private_hit_has_public_finding", len(rows), rows)
+
+    rows = query_json(
+        db_url,
+        """
+        SELECT c.id AS claim_id, c.ticker, c.linked_finding_id AS finding_id
+        FROM issuer_clinical_claims c
+        JOIN findings f ON f.id = c.linked_finding_id
+        WHERE NOT f.is_embargoed
+        ORDER BY c.id
+        """,
+    )
+    if rows:
+        fail("private_biotech_claim_linked_public_finding", len(rows), rows)
+
     # 11. Check sample of public proof PNGs return HTTP 200
     if check_proof_sample > 0:
         sample_rows = query_json(

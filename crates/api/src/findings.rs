@@ -1634,6 +1634,16 @@ mod tests {
         let count_sql = request.count_query(&levels).into_sql();
         assert!(count_sql.contains("NOT f.is_embargoed"));
         assert!(count_sql.contains("NOT p.is_embargoed"));
+        // Verify static SQL endpoints exclude both embargoed and private rows.
+        assert!(include_str!("overview.sql").contains("NOT is_private"));
+        assert!(include_str!("overview.sql").contains("NOT is_embargoed"));
+        assert!(include_str!("pipeline.sql").contains("NOT is_private"));
+        assert!(include_str!("pipeline.sql").contains("NOT is_embargoed"));
+        assert!(include_str!("scorecard.sql").contains("NOT is_private"));
+        assert!(include_str!("scorecard.sql").contains("NOT sh.is_private"));
+        assert!(include_str!("scorecard.sql").contains("NOT f.is_embargoed"));
+        assert!(include_str!("concentration.sql").contains("NOT is_embargoed"));
+        assert!(include_str!("options.sql").contains("NOT f.is_embargoed"));
         let request: Filters =
             serde_json::from_value(json!({"page":3,"page_size":500})).unwrap();
         assert_eq!(request.pagination(), (3, 100, 200));

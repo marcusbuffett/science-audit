@@ -433,6 +433,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
     limit = max(1, min(int(args.limit), 10))
     lease_min = max(5, int(args.lease_minutes))
     rules_filter = [r.strip() for r in (args.rules or "").split(",") if r.strip()]
+    private_scope = (getattr(args, "private_scope", "") or "").strip()
 
     with connect() as conn:
         with conn.cursor() as cur:
@@ -472,10 +473,17 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
             )
             params.extend(f"%{sub}%" for sub in EXCLUDED_TABULAR_JOURNAL_SUBSTRINGS)
 
+            if private_scope:
+                where_clauses.append("sh.is_private = TRUE")
+                where_clauses.append("sh.private_scope = %s")
+                params.append(private_scope)
+            else:
+                where_clauses.append("NOT sh.is_private")
+
             if rules_filter:
                 where_clauses.append("sh.scanner_name = ANY(%s)")
                 params.append(rules_filter)
-            else:
+            elif not private_scope:
                 where_clauses.append("sh.scanner_name = ANY(%s)")
                 params.append(list(GOLD_RULES) + list(MID_RULES))
 
@@ -556,6 +564,20 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 meta = cur.fetchone()
                 item["paper_meta"] = dict(meta) if meta else {}
                 item["is_prestigious_venue"] = (item["paper_meta"].get("journal") or "") in PRESTIGIOUS_JOURNALS
+                if private_scope:
+                    cur.execute(
+                        """
+                        SELECT l.ticker, i.company_name, l.link_type, l.nct_id, l.filing_accession
+                        FROM issuer_paper_links l
+                        JOIN public_biotech_issuers i ON i.ticker = l.ticker
+                        WHERE l.paper_id = %s
+                        ORDER BY l.confidence DESC, l.ticker
+                        """,
+                        (item["paper_id"],),
+                    )
+                    item["issuer_links"] = [dict(r) for r in cur.fetchall()]
+                    item["is_private"] = True
+                    item["private_scope"] = private_scope
         conn.commit()
 
     print(json.dumps({"worker": args.worker, "claimed": claimed}, default=str))
@@ -658,9 +680,42 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
     paper = payload.get("paper") or {}
     paper_id = payload["paper_id"].strip()
 
-    # Embargo check: automatically embargo newly staged NIH-funded findings unless opted out.
+    # Embargo check: automatically embargo private-scope targets (unconditionally)
+    # and newly staged NIH-funded findings unless opted out.
     is_embargoed = bool(payload.get("is_embargoed", False))
     embargo_reason = (payload.get("embargo_reason") or "").strip() or None
+    private_scope_detected: str | None = None
+    linked_tickers: list[str] = []
+    with connect() as pconn:
+        with pconn.cursor() as pcur:
+            if args.hit_id:
+                pcur.execute(
+                    "SELECT is_private, private_scope FROM scanner_hits WHERE id = %s",
+                    (args.hit_id,),
+                )
+                hrow = pcur.fetchone()
+                if hrow and hrow["is_private"]:
+                    private_scope_detected = hrow["private_scope"] or "public_biotech"
+            if not private_scope_detected:
+                pcur.execute(
+                    "SELECT is_private, private_scope FROM grade_s_candidates WHERE pmcid = %s AND is_private",
+                    (paper_id,),
+                )
+                crow = pcur.fetchone()
+                if crow:
+                    private_scope_detected = crow["private_scope"] or "public_biotech"
+            if private_scope_detected:
+                pcur.execute(
+                    "SELECT DISTINCT ticker FROM issuer_paper_links WHERE paper_id = %s ORDER BY ticker",
+                    (paper_id,),
+                )
+                linked_tickers = [r["ticker"] for r in pcur.fetchall()]
+    if private_scope_detected:
+        is_embargoed = True
+        if not embargo_reason:
+            suffix = ",".join(linked_tickers[:8]) if linked_tickers else private_scope_detected
+            embargo_reason = f"private_biotech:{suffix}"
+
     nih_info: dict[str, Any] = {"is_nih_funded": False, "grants": [], "sources": [], "errors": []}
     if not is_embargoed and not getattr(args, "allow_nih_public", False) and not getattr(args, "no_nih_check", False):
         nih_info = check_nih_funding(
@@ -895,12 +950,18 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
 def cmd_claim_s2(args: argparse.Namespace) -> int:
     claimer_family = model_family(args.model)
     lease_min = max(10, int(args.lease_minutes))
+    private_scope = (getattr(args, "private_scope", "") or "").strip()
+    scope_clause = (
+        "AND f.is_embargoed = TRUE AND COALESCE(f.embargo_reason, '') LIKE 'private_biotech%'"
+        if private_scope == "public_biotech"
+        else "AND NOT (f.is_embargoed = TRUE AND COALESCE(f.embargo_reason, '') LIKE 'private_biotech%')"
+    )
 
     with connect() as conn:
         with conn.cursor() as cur:
             # Find 1 eligible under_review finding whose Stage-1 reviewer belongs to a DIFFERENT model family.
             cur.execute(
-                """
+                f"""
                 WITH eligible AS (
                     SELECT f.id,
                            f.effective_severity,
@@ -912,6 +973,7 @@ def cmd_claim_s2(args: argparse.Namespace) -> int:
                     LEFT JOIN papers p ON p.pmcid = f.paper_id
                     WHERE f.effective_verdict = 'under_review'
                       AND f.cross_model_verified = FALSE
+                      {scope_clause}
                       AND (
                           (f.source_metadata->'s2_lease'->>'claimed_at') IS NULL
                           OR (f.source_metadata->'s2_lease'->>'claimed_at')::timestamptz < NOW() - (%s * INTERVAL '1 minute')
@@ -1386,9 +1448,10 @@ def cmd_status(_args: argparse.Namespace) -> int:
 
             cur.execute(
                 """
-                SELECT COUNT(*) FILTER (WHERE status = 'new' AND scanner_name = ANY(%s)) AS gold_new,
-                       COUNT(*) FILTER (WHERE status = 'new' AND scanner_name = ANY(%s)) AS mid_new,
-                       COUNT(*) FILTER (WHERE status = 'new' AND scanner_name = ANY(%s)) AS zero_tp_new,
+                SELECT COUNT(*) FILTER (WHERE status = 'new' AND NOT is_private AND scanner_name = ANY(%s)) AS gold_new,
+                       COUNT(*) FILTER (WHERE status = 'new' AND NOT is_private AND scanner_name = ANY(%s)) AS mid_new,
+                       COUNT(*) FILTER (WHERE status = 'new' AND NOT is_private AND scanner_name = ANY(%s)) AS zero_tp_new,
+                       COUNT(*) FILTER (WHERE status = 'new' AND is_private) AS private_new,
                        COUNT(*) FILTER (WHERE status = 'under_review' AND claimed_by LIKE 'pool-s1-%%') AS active_s1_leases
                 FROM scanner_hits
                 """,
@@ -1432,6 +1495,7 @@ def build_parser() -> argparse.ArgumentParser:
     c1.add_argument("--min-cites", type=int, default=0)
     c1.add_argument("--prestigious-only", action="store_true")
     c1.add_argument("--rules", default="")
+    c1.add_argument("--private-scope", default="", help="Claim only private hits matching this scope (e.g. public_biotech)")
     c1.set_defaults(func=cmd_claim_s1)
 
     d1 = sub.add_parser("dismiss-s1")
@@ -1454,6 +1518,7 @@ def build_parser() -> argparse.ArgumentParser:
     c2.add_argument("--worker", required=True)
     c2.add_argument("--model", required=True)
     c2.add_argument("--lease-minutes", type=int, default=35)
+    c2.add_argument("--private-scope", default="", help="Claim only private findings matching this scope (e.g. public_biotech)")
     c2.set_defaults(func=cmd_claim_s2)
 
     m2 = sub.add_parser("commit-s2")

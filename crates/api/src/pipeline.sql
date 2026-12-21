@@ -14,7 +14,7 @@ WITH queue AS (
             AND scanned_at >= now() - interval '1 hour') AS scanned_last_1h,
         count(*) FILTER (WHERE scan_status IN ('flagged','scanned_clean')
             AND scanned_at >= now() - interval '24 hours') AS scanned_last_24h
-    FROM grade_s_candidates GROUP BY corpus_source, predicted_grade
+    FROM grade_s_candidates WHERE NOT is_private GROUP BY corpus_source, predicted_grade
 ), totals AS (
     SELECT coalesce(sum(total),0) AS total_candidates,
         coalesce(sum(flagged + scanned_clean),0) AS scanned_total,
@@ -39,7 +39,7 @@ WITH queue AS (
         count(*) FILTER (WHERE status = 'promoted') AS promoted,
         count(*) FILTER (WHERE status = 'dismissed') AS dismissed,
         count(*) FILTER (WHERE created_at >= now() - interval '24 hours') AS recent
-    FROM scanner_hits GROUP BY 1
+    FROM scanner_hits WHERE NOT is_private GROUP BY 1
 ), scanners AS (
     SELECT hits.*, substring(scanner_name from '^batch_(v[0-9]+)') AS version,
         round(100.0 * promoted / nullif(promoted + dismissed,0), 1) AS promo_rate_pct,
