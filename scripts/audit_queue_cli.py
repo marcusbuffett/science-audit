@@ -952,9 +952,9 @@ def cmd_claim_s2(args: argparse.Namespace) -> int:
     lease_min = max(10, int(args.lease_minutes))
     private_scope = (getattr(args, "private_scope", "") or "").strip()
     scope_clause = (
-        "AND f.is_embargoed = TRUE AND COALESCE(f.embargo_reason, '') LIKE 'private_biotech%'"
+        "AND f.is_embargoed = TRUE AND COALESCE(f.embargo_reason, '') LIKE 'private_biotech%%'"
         if private_scope == "public_biotech"
-        else "AND NOT (f.is_embargoed = TRUE AND COALESCE(f.embargo_reason, '') LIKE 'private_biotech%')"
+        else "AND NOT (f.is_embargoed = TRUE AND COALESCE(f.embargo_reason, '') LIKE 'private_biotech%%')"
     )
 
     with connect() as conn:
@@ -1100,8 +1100,9 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
 
             cur.execute(
                 """
-                SELECT f.id, f.paper_id, f.effective_verdict, f.cross_model_verified,
+                SELECT f.id, f.paper_id, f.issue_type, f.effective_verdict, f.cross_model_verified,
                        f.verification_script, f.verification_sha256, f.evidence_json,
+                       f.has_visual_proof, f.has_catalog_explainer,
                        f.is_embargoed, f.embargo_reason, p.pmid, p.doi, p.is_embargoed AS paper_embargoed
                 FROM findings f
                 LEFT JOIN papers p ON p.pmcid = f.paper_id
@@ -1174,6 +1175,35 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
                     if bun_errs:
                         print(json.dumps({"ok": False, "errors": bun_errs}))
                         return 2
+                will_have_explainer = (
+                    spec_chk is not None
+                    or bool(f_row["has_visual_proof"])
+                    or bool(f_row["has_catalog_explainer"])
+                )
+                is_public_headline = (
+                    final_sev in ("critical", "high")
+                    and (f_row["issue_type"] or "") != "legacy_cell_line"
+                    and not bool(f_row["is_embargoed"] or f_row["paper_embargoed"])
+                )
+                if (
+                    is_public_headline
+                    and not will_have_explainer
+                    and not getattr(args, "allow_no_explainer", False)
+                ):
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "errors": [
+                                    "public critical/high confirmation requires reader_brief.explainer_spec "
+                                    "(build via scripts/explainer_spec_builder.py) or visual proof; "
+                                    "pass --allow-no-explainer only if no template fits (finding stays held "
+                                    "out of public counts/newest until an explainer is added)"
+                                ],
+                            }
+                        )
+                    )
+                    return 2
 
             cur.execute("SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM reviews")
             review_id = int(cur.fetchone()["next_id"])
@@ -1286,7 +1316,7 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
             cur2.execute(
                 """
                 SELECT f.id, f.effective_verdict, f.effective_severity, f.cross_model_verified,
-                       f.is_embargoed, f.embargo_reason,
+                       f.is_embargoed, f.embargo_reason, f.has_explainer,
                        (SELECT COUNT(*) FROM reviews r WHERE r.finding_id = f.id) AS n_reviews
                 FROM findings f WHERE f.id = %s
                 """,
@@ -1436,6 +1466,8 @@ def cmd_status(_args: argparse.Namespace) -> int:
                 """
                 SELECT COUNT(*) FILTER (WHERE effective_verdict = 'confirmed' AND cross_model_verified = TRUE) AS cmv_confirmed,
                        COUNT(*) FILTER (WHERE effective_verdict = 'confirmed' AND NOT is_embargoed) AS public_confirmed,
+                       COUNT(*) FILTER (WHERE effective_verdict = 'confirmed' AND effective_severity IN ('critical', 'high') AND issue_type <> 'legacy_cell_line' AND NOT is_embargoed AND has_explainer) AS public_headline_ready,
+                       COUNT(*) FILTER (WHERE effective_verdict = 'confirmed' AND effective_severity IN ('critical', 'high') AND issue_type <> 'legacy_cell_line' AND NOT is_embargoed AND NOT has_explainer) AS public_waiting_explainer,
                        COUNT(*) FILTER (WHERE is_embargoed) AS embargoed_findings,
                        COUNT(*) FILTER (WHERE effective_verdict = 'under_review') AS under_review,
                        COUNT(*) FILTER (WHERE effective_verdict = 'confirmed' AND cross_model_verified = TRUE AND updated_at >= NOW() - INTERVAL '1 hour') AS conf_1h,
@@ -1528,6 +1560,7 @@ def build_parser() -> argparse.ArgumentParser:
     m2.add_argument("--payload", required=True)
     m2.add_argument("--allow-nih-public", action="store_true", help="Do not auto-embargo NIH-funded findings")
     m2.add_argument("--no-nih-check", action="store_true", help="Skip live NIH funding check")
+    m2.add_argument("--allow-no-explainer", action="store_true", help="Allow confirming a critical/high public finding without explainer_spec/visual proof (held out of public counts/newest until added)")
     m2.set_defaults(func=cmd_commit_s2)
 
     em = sub.add_parser("embargo")
