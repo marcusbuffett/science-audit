@@ -87,6 +87,8 @@ def test_streams_require_issue_and_generator(generator):
     ("Profiles are identical", "Series"),
     ("Repeated rows and columns", "Series"),
     ("Two curves have a fixed shift of 0.012", "Series"),
+    ("Live RAND() formulas supply 4,348 peptide counts", "VolatileFormula"),
+    ("Body surface area uses RANDBETWEEN across 2005", "VolatileFormula"),
     ("Counting different rows", "Bespoke"),
     ("A p-value changed", "Bespoke"),
 ])
@@ -116,7 +118,7 @@ def test_priority_registration_and_template_filter():
 
 @pytest.mark.parametrize(("route", "size"), [
     ("PairedCrops", 5), ("PairedCrops_needs_crops", 3), ("Streams", 3),
-    ("Averages", 4), ("Offsets", 4), ("Series", 3), ("Bespoke", 1),
+    ("Averages", 4), ("Offsets", 4), ("Series", 3), ("VolatileFormula", 4), ("Bespoke", 1),
 ])
 def test_batch_sizes_and_payload(route, size):
     rows = [finding(i, summary="private routing field") for i in range(2 * size, 0, -1)]

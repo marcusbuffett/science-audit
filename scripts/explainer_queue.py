@@ -25,6 +25,7 @@ BATCH_SIZES = {
     "Averages": 4,
     "Offsets": 4,
     "Series": 3,
+    "VolatileFormula": 4,
     "Bespoke": 1,
 }
 
@@ -79,6 +80,10 @@ STREAM = re.compile(
     r"\b(seed(?:ed|s)?|mt19937|matlab|numpy|python|prng|lcg|random (?:number )?sequences?)\b",
     re.IGNORECASE,
 )
+VOLATILE_FORMULA = re.compile(
+    r"(?:\brand\s*\(\)|\brandbetween\b|\bvolatile[\s_]+rand(?:[\s_]+formula)?\b)",
+    re.IGNORECASE,
+)
 AVERAGE = re.compile(
     r"\b(midpoints?|averages? of (?:the )?(?:two|other|first|both)|halfway between|mean of (?:the )?(?:other|two|first|both|replicates))\b",
     re.IGNORECASE,
@@ -113,6 +118,8 @@ def classify(row):
     text = re.sub(r"[_‐‑–-]+", " ", text)
     if issue == "synthetic_or_prng_data" and (STREAM.search(text) or re.search(r"\bR\b", text)):
         return "Streams"
+    if VOLATILE_FORMULA.search(text):
+        return "VolatileFormula"
     # Mentioning the published average curve in a summary does not make
     # the underlying discrepancy a midpoint relationship.
     titles = " ".join(row.get(k) or "" for k in ("title", "lay_title"))

@@ -200,6 +200,7 @@ Your job is to perform a complete, primary-source forensic audit of ONE single c
    - Download the live official primary source (publisher Source Data `.xlsx`/`.csv`, PMC JATS XML, official VoR PDF/figures) into `{scratch_dir}`.
    - For `.xlsx` Source Data: inspect BOTH `openpyxl(..., data_only=False)` (live formulas!) AND `data_only=True`.
    - Fast-dismiss genuine benign patterns (explicitly labeled Average/Mean/Median/CI/SE/Total columns even above blank rows; legitimate normalization/unit/baseline shifts `SD(X-c)=SD(X)`; `1/60` DMS/bin or `1/256` float32 quantization; `45°` `atan2` angles; shared controls replotted with identical means; minor single-sheet `STDEV`-includes-mean slips).
+   - For live Excel `=RAND()`/`=RANDBETWEEN()` formulas: grade isolated 1–2 cell formulas with negligible impact on summary statistics or skipped by downstream calculations as `medium` (below retention bar — dismiss rather than promoting as `high`/`critical`). For genuine systemic or figure-impacting volatile formulas, ALWAYS build `explainer_spec` with `build_volatile_formula_spec` (`kind: "volatile_formula"`), never `averages/derived`.
    - For genuine anomalies: check whether sibling sheets/workbooks share the pattern, verify whether the published figure actually plots these exact numbers, recompute any affected p-values, and verify ZERO disclosure in Methods/legends.
 2. **Retention Bar:**
    - **Prestigious venue** (`is_prestigious_venue: true` — Nature*, Cell*, Science*, eLife, PLOS Biology, EMBO*, NAR, Genome Biol, PLOS Genet/Pathog, JCI, PNAS): promote **`critical` AND `high`** at ANY citation count.
@@ -256,6 +257,7 @@ Your job is to adversarially verify ONE single Stage-1 finding (`finding_id={fid
    - Check Crossref (forward & reverse `updates:`), OpenAlex (live citations), Europe PMC, and live publisher HTML for retractions, corrections, or EoCs.
 3. **Copy & Explainer Spec Audit:**
    - Check `AGENTS.md` neutrality (zero accusations of fraud/fabrication/intent; zero internal detector jargon). Fix any inaccurate numbers, unverified claims, or broken `explainer_spec` via `finding_updates` in your commit payload.
+   - For live Excel `=RAND()`/`=RANDBETWEEN()` findings: downgrade isolated 1–2 cell formulas with negligible summary/figure impact to `medium`, and require `kind: "volatile_formula"` (`build_volatile_formula_spec`) for any confirmed `critical`/`high` live-`RAND()` finding.
 4. **Commit Atomically via `{QUEUE_CLI} commit-s2`:**
    Write JSON to `{payload_path}`:
    ```json
