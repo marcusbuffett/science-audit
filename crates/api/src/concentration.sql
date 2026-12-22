@@ -4,6 +4,7 @@ WITH selected AS (
     WHERE effective_verdict = 'confirmed' AND effective_severity = ANY($1)
         AND (NOT $2 OR issue_type <> 'legacy_cell_line')
         AND NOT is_embargoed
+        AND has_explainer
 ), per_paper AS (
     SELECT paper_id, count(*) AS findings,
         count(*) FILTER (WHERE effective_severity = 'critical') AS critical_count,

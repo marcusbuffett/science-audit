@@ -3655,35 +3655,90 @@ export type OffsetFrame = {
   scope: string
 }
 
+function isZeroShift(a: string, b: string, delta: string): boolean {
+  return a === b || /^[+−-]?0(?:\.0+)?$/.test(delta.trim())
+}
+
 export function OffsetScene({ frame, progress }: { frame: OffsetFrame; progress: number }) {
   const { title, source, colA, colB, rows, caption, fill, scope } = frame
   const tally = ease(progress, 0.62, 0.22)
-  const longTail = rows.some(([, , , tail]) => tail.length > 10)
-  const monoSize = longTail
-    ? 10.5
-    : rows.some(([a, b, d, tail]) => !tail || tail.length > 7 || a.length - tail.length > 5 || b.length - tail.length > 5 || d.length > 6)
-      ? 13
-      : 16
+  const allExact = rows.length > 0 && rows.every(([a, b, d]) => isZeroShift(a, b, d))
+  const longTail = !allExact && rows.some(([, , , tail]) => tail.length > 10)
+  const maxValLen = Math.max(0, ...rows.flatMap(([a, b]) => [a.length, b.length]))
+  const monoSize = allExact
+    ? (maxValLen > 16 ? 10.5 : maxValLen > 11 ? 13 : 16)
+    : longTail
+      ? 10.5
+      : rows.some(([a, b, d, tail]) => !tail || tail.length > 7 || a.length - tail.length > 5 || b.length - tail.length > 5 || d.length > 6)
+        ? 13
+        : 16
   const cw = monoSize * 0.6 // IBM Plex Mono
+  const colAx = allExact ? 86 : 76
+  const colBx = allExact ? 274 : 284
+  const ariaSummary = allExact
+    ? `${colA} and ${colB} match identically across all shown rows`
+    : `${colA} to ${colB}: ${rows.map(([a, b, d]) => (isZeroShift(a, b, d) ? 'exact match' : d)).join(', ')} ${frame.shiftUnit ?? 'points'}`
   return (
     <svg viewBox="0 0 360 240" width="100%" display="block" role="img"
-      aria-label={`${title}, ${source}. ${colA} to ${colB}: ${rows.map(r => r[2]).join(', ')} ${frame.shiftUnit ?? 'points'}. ${caption}. ${scope}`}
+      aria-label={`${title}, ${source}. ${ariaSummary}. ${caption}. ${scope}`}
       fontFamily="DM Sans, sans-serif" fill="#21172a" fontSize="14">
       <text x="20" y="25" fontWeight="700" fontSize="15">{title}</text>
       <text x="340" y="25" fill={muted} textAnchor="end">{source}</text>
       <path d="M20 36H340" stroke="#d4cdbc" />
       <g textAnchor="middle" fontWeight="600">
-        <text x="76" y="56">{colA}</text>
-        <text x="180" y="56" fill={muted}>Shift</text>
-        <text x="284" y="56">{colB}</text>
+        <text x={colAx} y="56">{colA}</text>
+        <text x="180" y="56" fill={muted}>{allExact ? 'Match' : 'Shift'}</text>
+        <text x={colBx} y="56">{colB}</text>
       </g>
       <g fontFamily="IBM Plex Mono, monospace" fontSize={monoSize}>
         {rows.map(([a, b, delta, tail], i) => {
           const reveal = ease(progress, 0.15 + i * 0.11, 0.14)
           const y = 80 + 25 * i
+          const exact = isZeroShift(a, b, delta)
           return (
             <g key={i}>
               {[a, b].map((value, j) => {
+                if (allExact) {
+                  const cx = j ? colBx : colAx
+                  const fullW = cw * value.length
+                  const pad = 3
+                  const rectX = Math.max(18, cx - fullW / 2 - pad)
+                  const rectW = Math.min(342 - rectX, fullW + pad * 2)
+                  return (
+                    <g key={j}>
+                      <rect x={rectX} y={y - monoSize} width={rectW * reveal} height={monoSize + 5} rx="3" fill="#d9eee6" />
+                      <text x={cx} y={y} textAnchor="middle" fill={reveal > 0.5 ? teal : undefined}>{value}</text>
+                    </g>
+                  )
+                }
+                if (exact) {
+                  if (!tail) {
+                    const cx = j ? 284 : 76
+                    const fullW = cw * value.length
+                    const pad = 2
+                    const rectX = Math.max(18, cx - fullW / 2 - pad)
+                    const rectW = Math.min(342 - rectX, fullW + pad * 2)
+                    return (
+                      <g key={j}>
+                        <rect x={rectX} y={y - monoSize} width={rectW * reveal} height={monoSize + 5} rx="3" fill="#d9eee6" />
+                        <text x={cx} y={y} textAnchor="middle" fill={reveal > 0.5 ? teal : undefined}>{value}</text>
+                      </g>
+                    )
+                  }
+                  const x = longTail ? (j ? 250 : 52) : (j ? 264 : 56)
+                  const prefix = value.slice(0, -tail.length)
+                  const textStart = x - cw * prefix.length
+                  const fullW = cw * value.length
+                  const pad = 2
+                  const rectX = Math.max(18, textStart - pad)
+                  const rectW = Math.min(342 - rectX, fullW + pad * 2)
+                  return (
+                    <g key={j}>
+                      <rect x={rectX} y={y - monoSize} width={rectW * reveal} height={monoSize + 5} rx="3" fill="#d9eee6" />
+                      <text x={textStart} y={y} fill={reveal > 0.5 ? teal : undefined}>{value}</text>
+                    </g>
+                  )
+                }
                 if (!tail) {
                   return <text key={j} x={j ? 284 : 76} y={y} textAnchor="middle">{value}</text>
                 }
@@ -3699,8 +3754,13 @@ export function OffsetScene({ frame, progress }: { frame: OffsetFrame; progress:
                   </g>
                 )
               })}
-              <text x={168 + 12 * reveal} y={y} textAnchor="middle" fill="#cb3916"
-                fontWeight="600" opacity={reveal}>{delta}</text>
+              {exact ? (
+                <text x={allExact ? 180 : 168 + 12 * reveal} y={y} textAnchor="middle" fill={teal}
+                  fontWeight="700" fontSize={Math.max(monoSize + 2, 16)} opacity={reveal}>=</text>
+              ) : (
+                <text x={168 + 12 * reveal} y={y} textAnchor="middle" fill="#cb3916"
+                  fontWeight="600" opacity={reveal}>{delta}</text>
+              )}
             </g>
           )
         })}

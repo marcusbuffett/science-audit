@@ -5,6 +5,7 @@ WITH confirmed AS (
     WHERE effective_verdict = 'confirmed'
       AND issue_type <> 'legacy_cell_line'
       AND NOT is_embargoed
+      AND (effective_severity NOT IN ('critical', 'high') OR has_explainer)
 )
 SELECT
     (

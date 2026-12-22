@@ -6,6 +6,7 @@ WITH facets AS (
       AND f.issue_type <> 'legacy_cell_line'
       AND NOT f.is_embargoed
       AND NOT p.is_embargoed
+      AND f.has_explainer
 )
 SELECT
     to_jsonb(ARRAY(SELECT jsonb_build_object('value', field_canonical, 'count', count(DISTINCT paper_id))

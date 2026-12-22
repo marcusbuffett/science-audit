@@ -189,3 +189,33 @@ test('ListScene keeps the static catalog first and falls through to database spe
   assert.equal(planScene({ ...base, id: Number(pid), paper_id: ppaper }).scene, 'pair')
   assert.equal(planScene({ ...base, id: Number(pid), paper_id: ppaper, image_compare: undefined }), null)
 })
+
+test('OffsetScene renders zero-shift rows with full-number highlight and "=" instead of red "0"', () => {
+  const allZero = {
+    kind: 'offsets', title: 'Two times, matching readings', source: 'Fig. 4a',
+    colA: 'Group A', colB: 'Group B', shiftLabel: 'Difference',
+    rows: [
+      { a: '3.550283', b: '3.550283', shift: '0', tail: '.550283' },
+      { a: '10.896672', b: '10.896672', shift: '0', tail: '.896672' },
+    ],
+    result: '12 of 12 pairs match identically', detail: 'Exact copies across all rows',
+  }
+  assert.ok(parseExplainerSpec(allZero))
+  const svgAll = render(allZero, 1)
+  assert.match(svgAll, />Match<\/text>/, 'all-exact cards use Match header instead of Shift')
+  assert.doesNotMatch(svgAll, />Shift<\/text>/)
+  assert.doesNotMatch(svgAll, /fill="#cb3916"[^>]*>0<\/text>/, 'no red 0 on exact-match rows')
+  assert.equal((svgAll.match(/>=<\/text>/g) || []).length, 2, 'teal = between identical values')
+  assert.match(svgAll, /fill="#007267">3\.550283<\/text>/, 'full number highlighted, not just decimals')
+  assert.match(svgAll, /fill="#007267">10\.896672<\/text>/)
+  assert.doesNotMatch(svgAll, /NaN|Infinity|undefined/)
+
+  // Mixed card: row 0 is shift=0 (437.664 vs 437.664), row 1 is shift=-50 (508.792 vs 458.792)
+  const svgMixed = render(handwritten.offsets, 1)
+  assert.match(svgMixed, />Shift<\/text>/, 'mixed cards retain Shift header')
+  assert.equal((svgMixed.match(/>=<\/text>/g) || []).length, 1, 'zero-shift row uses =')
+  assert.match(svgMixed, /fill="#cb3916"[^>]*>−50<\/text>/, 'nonzero row keeps red shift')
+  assert.doesNotMatch(svgMixed, /fill="#cb3916"[^>]*>0<\/text>/)
+  assert.match(svgMixed, /fill="#007267">437\.664<\/text>/, 'zero-shift row highlights full number')
+  assert.match(svgMixed, />508<tspan fill="#007267">\.792<\/tspan>/, 'shifted row keeps decimal-tail highlight')
+})

@@ -39,7 +39,7 @@ const ITEM_COLUMNS: &str = "f.id, f.paper_id, p.title AS paper_title, p.doi AS p
     CASE WHEN f.has_visual_proof THEN f.evidence_json #> '{reader_brief,image_compare}' END AS image_compare,
     f.evidence_json #> '{reader_brief,explainer_spec}' AS explainer_spec";
 const JOIN: &str = " FROM findings f JOIN papers p ON f.paper_id = p.pmcid";
-const PUBLIC_FINDING_FILTER: &str = "f.effective_verdict = 'confirmed' AND f.effective_severity IN ('critical', 'high') AND f.issue_type <> 'legacy_cell_line' AND NOT f.is_embargoed";
+const PUBLIC_FINDING_FILTER: &str = "f.effective_verdict = 'confirmed' AND f.effective_severity IN ('critical', 'high') AND f.issue_type <> 'legacy_cell_line' AND NOT f.is_embargoed AND f.has_explainer";
 // The aggregate always returns one row, regardless of how many studies are linked.
 const IMPACT_JOIN: &str = "
     CROSS JOIN LATERAL (
@@ -759,7 +759,7 @@ impl Filters {
             .push(" WHERE f.effective_verdict = 'confirmed' AND f.effective_severity = ANY(")
             .push_bind(levels)
             .push(")");
-        query.push(" AND f.issue_type <> 'legacy_cell_line' AND NOT f.is_embargoed AND NOT p.is_embargoed");
+        query.push(" AND f.issue_type <> 'legacy_cell_line' AND NOT f.is_embargoed AND NOT p.is_embargoed AND f.has_explainer");
         if self.only_novel {
             query.push(" AND p.is_novel_discovery");
         }
@@ -1627,23 +1627,30 @@ mod tests {
         assert!(PUBLIC_FINDING_FILTER.contains("effective_severity IN ('critical', 'high')"));
         assert!(PUBLIC_FINDING_FILTER.contains("issue_type <> 'legacy_cell_line'"));
         assert!(PUBLIC_FINDING_FILTER.contains("NOT f.is_embargoed"));
+        assert!(PUBLIC_FINDING_FILTER.contains("f.has_explainer"));
         let levels = vec!["critical".to_string(), "high".to_string()];
         let list_sql = request.list_query(&levels, 20, 0).into_sql();
         assert!(list_sql.contains("NOT f.is_embargoed"));
         assert!(list_sql.contains("NOT p.is_embargoed"));
+        assert!(list_sql.contains("f.has_explainer"));
         let count_sql = request.count_query(&levels).into_sql();
         assert!(count_sql.contains("NOT f.is_embargoed"));
         assert!(count_sql.contains("NOT p.is_embargoed"));
-        // Verify static SQL endpoints exclude both embargoed and private rows.
+        assert!(count_sql.contains("f.has_explainer"));
+        // Verify static SQL endpoints exclude both embargoed and private rows,
+        // and gate public counts/facets on explainer readiness.
         assert!(include_str!("overview.sql").contains("NOT is_private"));
         assert!(include_str!("overview.sql").contains("NOT is_embargoed"));
+        assert!(include_str!("overview.sql").contains("has_explainer"));
         assert!(include_str!("pipeline.sql").contains("NOT is_private"));
         assert!(include_str!("pipeline.sql").contains("NOT is_embargoed"));
         assert!(include_str!("scorecard.sql").contains("NOT is_private"));
         assert!(include_str!("scorecard.sql").contains("NOT sh.is_private"));
         assert!(include_str!("scorecard.sql").contains("NOT f.is_embargoed"));
         assert!(include_str!("concentration.sql").contains("NOT is_embargoed"));
+        assert!(include_str!("concentration.sql").contains("has_explainer"));
         assert!(include_str!("options.sql").contains("NOT f.is_embargoed"));
+        assert!(include_str!("options.sql").contains("f.has_explainer"));
         let request: Filters =
             serde_json::from_value(json!({"page":3,"page_size":500})).unwrap();
         assert_eq!(request.pagination(), (3, 100, 200));
