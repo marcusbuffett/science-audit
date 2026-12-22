@@ -111,7 +111,27 @@ export type SeriesSpec = { kind: 'series' } & (
   | { variant: 'curve_check'; data: CurveCheckData }
 )
 
-export type DynamicExplainerSpec = OffsetsSpec | AveragesSpec | StreamsSpec | PairedCropsSpec | SeriesSpec
+export interface VolatileFormulaSpec {
+  kind: 'volatile_formula'
+  title: string
+  source: string
+  cellRange: string
+  formula: string
+  rows: { cell: string; saved: string; recalcs: [string, string, string] }[]
+  affected: number
+  total: number
+  scopeLabel: string
+  result: string
+  detail: string
+}
+
+export type DynamicExplainerSpec =
+  | OffsetsSpec
+  | AveragesSpec
+  | StreamsSpec
+  | PairedCropsSpec
+  | SeriesSpec
+  | VolatileFormulaSpec
 
 // ---------------------------------------------------------------------------
 // Runtime validation. Anything malformed becomes null; nothing here throws.
@@ -250,6 +270,16 @@ function parseSeries(s: Obj): SeriesSpec | null {
   return s as unknown as SeriesSpec
 }
 
+function parseVolatileFormula(s: Obj): VolatileFormulaSpec | null {
+  if (!['title', 'source', 'cellRange', 'formula', 'scopeLabel', 'result', 'detail'].every(k => str(s[k]))) return null
+  if (!int(s.total, 1, 1e9) || !int(s.affected, 1, 1e9) || s.affected > s.total) return null
+  if (!list(s.rows, 2, 3)) return null
+  for (const r of s.rows) {
+    if (!isObj(r) || !str(r.cell) || !str(r.saved) || !strings(r.recalcs, 3)) return null
+  }
+  return s as unknown as VolatileFormulaSpec
+}
+
 // Returns the spec when it is safe to render, otherwise null.
 export function parseExplainerSpec(raw: unknown): DynamicExplainerSpec | null {
   try {
@@ -260,6 +290,7 @@ export function parseExplainerSpec(raw: unknown): DynamicExplainerSpec | null {
       case 'streams': return parseStreams(raw)
       case 'paired_crops': return parsePairedCrops(raw)
       case 'series': return parseSeries(raw)
+      case 'volatile_formula': return parseVolatileFormula(raw)
       default: return null
     }
   } catch {
@@ -523,6 +554,105 @@ function CurveComparison({ data, progress }: { data: CurveCheckData; progress: n
   )
 }
 
+function VolatileFormula({ spec, progress }: { spec: VolatileFormulaSpec; progress: number }) {
+  const { title, source, cellRange, formula, rows, affected, total, scopeLabel, result, detail } = spec
+  const formulaReveal = ease(progress, 0.04, 0.18)
+  const recalcStarted = progress >= 0.20
+  const step = progress < 0.42 ? 0 : progress < 0.64 ? 1 : 2
+  const stepStart = step === 0 ? 0.20 : step === 1 ? 0.42 : 0.64
+  const stepFade = ease(progress, stepStart, stepStart + 0.12)
+  const barFill = ease(progress, 0.68, 0.88) * (affected / total)
+  const done = ease(progress, 0.78, 0.92)
+
+  // Fit range pill and formula string cleanly inside the 324-unit Excel formula bar.
+  const rangeSize = cellRange.length > 13 ? 10 : 11
+  const rangeW = Math.min(112, Math.max(58, cellRange.length * rangeSize * 0.62 + 24))
+  const formulaAvail = 324 - rangeW - 14
+  const formulaSize = Math.min(12, Math.max(8.5, Math.floor((formulaAvail / (formula.length * 0.6)) * 2) / 2))
+
+  const valMaxLen = Math.max(
+    ...rows.flatMap(r => [r.saved.length, ...r.recalcs.map(v => v.length)]),
+  )
+  const cellMaxLen = Math.max(...rows.map(r => r.cell.length))
+  const monoSize = valMaxLen > 9 || cellMaxLen > 10 ? 11.5 : 13
+  const cw = monoSize * 0.6
+  const ratioText = `${affected.toLocaleString('en-US')} / ${total.toLocaleString('en-US')}`
+  const headerRight = recalcStarted ? `Recalc #${step + 1}` : 'On reopen'
+  const label = [
+    `${title}, ${source}.`,
+    `Cells ${cellRange} contain formula ${formula}.`,
+    ...rows.map(r => `${r.cell} saved as ${r.saved}, changes on recalculation to ${r.recalcs.join(', ')}`),
+    `${scopeLabel}: ${ratioText}. ${result}. ${detail}.`,
+  ].join(' ')
+
+  return (
+    <svg viewBox="0 0 360 240" width="100%" display="block" role="img" aria-label={label}
+      fontFamily="DM Sans, sans-serif" fontSize="14" fill="#21172a">
+      <text x="18" y="23" fontWeight="700" fontSize="14.5">{title}</text>
+      <text x="342" y="23" textAnchor="end" fill={muted} fontSize="13">{source}</text>
+      <path d="M18 33H342" stroke="#d4cdbc" />
+
+      {/* Spreadsheet fx formula bar */}
+      <g>
+        <rect x="18" y="39" width="324" height="24" rx="4" fill="#f5f1e8" stroke="#d4cdbc" />
+        <path d={`M${18 + rangeW} 39v24`} stroke="#d4cdbc" />
+        <text x="24" y="55" fontStyle="italic" fontWeight="700" fontSize="11.5" fill={muted}>fx</text>
+        <text x="41" y="55" fontFamily="IBM Plex Mono, monospace" fontSize={rangeSize} fill="#4c4352">{cellRange}</text>
+        <text x={18 + rangeW + 7} y="55" fontFamily="IBM Plex Mono, monospace" fontSize={formulaSize}
+          fontWeight="600" fill="#cb3916" opacity={0.35 + 0.65 * formulaReveal}>{formula}</text>
+      </g>
+
+      {/* Saved vs live recalculation columns */}
+      <g fontSize="12" fontWeight="600" fill={muted}>
+        <text x="18" y="81">Cell</text>
+        <text x="148" y="81" textAnchor="middle">Saved in file</text>
+        <text x="278" y="81" textAnchor="middle" fill={recalcStarted ? '#cb3916' : muted}>{headerRight}</text>
+      </g>
+      <g fontFamily="IBM Plex Mono, monospace" fontSize={monoSize}>
+        {rows.map((r, i) => {
+          const y = 102 + i * (rows.length === 2 ? 27 : 22)
+          const live = r.recalcs[step]
+          const changed = live !== r.saved
+          const pillW = Math.min(108, Math.max(54, cw * Math.max(live.length, r.saved.length) + 12))
+          return (
+            <g key={r.cell}>
+              <text x="18" y={y} fill={muted}>{r.cell}</text>
+              <text x="148" y={y} textAnchor="middle">{r.saved}</text>
+              {recalcStarted ? (
+                <>
+                  <text x="208" y={y} textAnchor="middle" fontWeight="700"
+                    fill={changed ? '#cb3916' : teal} opacity={stepFade}>{changed ? '≠' : '='}</text>
+                  <rect x={278 - pillW / 2} y={y - monoSize - 1} width={pillW} height={monoSize + 5} rx="3"
+                    fill="#ffe5d0" opacity={0.45 + 0.55 * stepFade} />
+                  <text x="278" y={y} textAnchor="middle" fontWeight="600" fill="#cb3916" opacity={stepFade}>{live}</text>
+                </>
+              ) : (
+                <>
+                  <text x="208" y={y} textAnchor="middle" fill="#b9b2a8">→</text>
+                  <text x="278" y={y} textAnchor="middle" fill="#b9b2a8">?</text>
+                </>
+              )}
+            </g>
+          )
+        })}
+      </g>
+
+      {/* True affected-rows scope bar */}
+      <g fontSize="12.5">
+        <text x="18" y="169" fill={muted}>{scopeLabel}</text>
+        <text x="342" y="169" textAnchor="end" fontFamily="IBM Plex Mono, monospace" fontWeight="700" fill={teal}>{ratioText}</text>
+        <rect x="18" y="175" width="324" height="8" rx="3" fill="#e3dfd6" />
+        <rect x="18" y="175" width={Math.max(0, 324 * barFill)} height="8" rx="3" fill={teal} />
+      </g>
+
+      <g opacity={0.25 + 0.75 * done}>
+        <text x="18" y="206" fontWeight="700" fontSize="14.5" fill={teal}>{result}</text>
+        <text x="18" y="226" fill={muted} fontSize="12.5">{detail}</text>
+      </g>
+    </svg>
+  )
+}
+
 export function DynamicExplainer({ spec: raw, item, progress, onError }: {
   spec: unknown
   item: Pick<Item, 'id' | 'image_compare'>
@@ -566,5 +696,7 @@ export function DynamicExplainer({ spec: raw, item, progress, onError }: {
         case 'overlay': return <Overlay data={spec.data} progress={p} />
         case 'curve_check': return <CurveComparison data={spec.data} progress={p} />
       }
+    case 'volatile_formula':
+      return <VolatileFormula spec={spec} progress={p} />
   }
 }

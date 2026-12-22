@@ -25,7 +25,7 @@ import math
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable, Sequence
 
-KINDS = ("offsets", "averages", "streams", "paired_crops", "series")
+KINDS = ("offsets", "averages", "streams", "paired_crops", "series", "volatile_formula")
 AVERAGES_VARIANTS = ("midpoint", "imputed", "derived")
 SERIES_VARIANTS = ("curve_check", "recordings", "scaled", "overlay")
 PARTITION_COLORS = ("teal", "tealMid", "tealLight")
@@ -166,6 +166,8 @@ def validate_explainer_spec(spec: Any) -> list[str]:
         _paired_crops(c, root)
     elif kind == "series":
         _series(c, root)
+    elif kind == "volatile_formula":
+        _volatile_formula(c, root)
     else:
         c.err("spec.kind", f"must be one of {', '.join(KINDS)}")
     return c.errors
@@ -512,6 +514,40 @@ def _curve_check(c: _Checker, d: dict) -> None:
             c.points(p.get("release"), f"{where}.release", (0, width), CURVE_Y, minimum=2)
 
 
+def _volatile_formula(c: _Checker, root: dict) -> None:
+    path = "spec"
+    _header(c, root, path, 324)
+    c.text(root, "cellRange", path, 11, 120, mono=True)
+    formula = c.text(root, "formula", path, 8.5, 252, 600, mono=True)
+    if formula and not formula.startswith("="):
+        c.err(f"{path}.formula", "formula must start with '='")
+    if formula and len(formula) > 54:
+        c.err(f"{path}.formula", "formula too long for formula bar (max 54 chars)")
+    c.text(root, "scopeLabel", path, 12.5, 230)
+    c.text(root, "result", path, 14.5, 324, 700)
+    c.text(root, "detail", path, 12.5, 324)
+    total = c.integer(root.get("total"), f"{path}.total", 1, 10**9)
+    affected = c.integer(root.get("affected"), f"{path}.affected", 1, 10**9)
+    if total is not None and affected is not None and affected > total:
+        c.err(f"{path}.affected", "must not exceed total")
+    rows = c.array(root.get("rows"), f"{path}.rows", 2, 3)
+    for i, row in enumerate(rows or []):
+        where = f"{path}.rows[{i}]"
+        r = c.obj(row, where)
+        if r is None:
+            continue
+        c.text(r, "cell", where, 11.5, 96, mono=True)
+        saved = c.text(r, "saved", where, 11.5, 104, mono=True)
+        recalcs = c.array(r.get("recalcs"), f"{where}.recalcs", 3, 3)
+        parsed_recalcs: list[str] = []
+        for j, v in enumerate(recalcs or []):
+            val = c.text({"v": v}, "v", f"{where}.recalcs[{j}]", 11.5, 104, mono=True)
+            if val is not None:
+                parsed_recalcs.append(val)
+        if saved and len(parsed_recalcs) == 3 and all(v == saved for v in parsed_recalcs):
+            c.err(f"{where}.recalcs", "recalcs must differ from saved value")
+
+
 def _overlay(c: _Checker, d: dict) -> None:
     path = "spec.data"
     c.text(d, "title", path, 15, 320, 650)
@@ -721,6 +757,51 @@ def build_streams_spec(generator: str, source: str, column: str, first_row: int,
     if cells:
         spec["cells"] = list(cells)
     return _finish(spec)
+
+
+def build_volatile_formula_spec(
+    title: str,
+    source: str,
+    cell_range: str,
+    formula: str,
+    rows: Sequence[dict | Sequence[Any]],
+    affected: int,
+    total: int,
+    scope_label: str,
+    result: str,
+    detail: str,
+) -> dict:
+    """Live Excel RAND()/RANDBETWEEN() explainer showing formula bar + animated recalculations.
+
+    Each row is ``{cell, saved, recalcs: [r1, r2, r3]}`` or ``(cell, saved, [r1, r2, r3])``.
+    """
+    out_rows = []
+    for row in rows:
+        if isinstance(row, dict):
+            out_rows.append({
+                "cell": str(row["cell"]),
+                "saved": str(row["saved"]),
+                "recalcs": [str(x) for x in row["recalcs"]],
+            })
+        else:
+            out_rows.append({
+                "cell": str(row[0]),
+                "saved": str(row[1]),
+                "recalcs": [str(x) for x in row[2]],
+            })
+    return _finish({
+        "kind": "volatile_formula",
+        "title": title,
+        "source": source,
+        "cellRange": cell_range,
+        "formula": formula,
+        "rows": out_rows,
+        "affected": int(affected),
+        "total": int(total),
+        "scopeLabel": scope_label,
+        "result": result,
+        "detail": detail,
+    })
 
 
 def build_paired_crops_spec(label_a: str, label_b: str, aligned_fade: bool = False) -> dict:
@@ -936,6 +1017,18 @@ def sample_specs() -> dict[str, dict]:
             "Subtract 5, then halve", "(a − 5) / 2 = b", "All 60 points match", "Max difference 1e-12",
             [{"caption": "All 60 readings", "a_y": steps, "b_y": [(v - 5) / 2 for v in steps],
               "scale_y": 0.5, "offset_y": -2.5, "release": (10, 40)}]),
+        "volatile_formula": build_volatile_formula_spec(
+            "Body surface area", "S1 · Sheet1", "G5962:G7159",
+            "=RANDBETWEEN(85111,130000)/100000",
+            [
+                ("G5962", "0.87750", ["1.04219", "0.91844", "1.21503"]),
+                ("G5963", "1.14525", ["0.90312", "1.27641", "0.99418"]),
+                ("G5964", "0.93412", ["1.18805", "0.86290", "1.11274"]),
+            ],
+            1198, 1198, "2005 survey rows",
+            "All 1,198 in 2005 use RANDBETWEEN",
+            "Sheet 2 holds different fixed values for every row",
+        ),
     }
 
 

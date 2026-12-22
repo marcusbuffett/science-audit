@@ -571,11 +571,30 @@ select {
   height: 26px;
   border-radius: 5px;
   border: 1px solid var(--line);
-  background: rgba(255, 252, 244, 0.88);
+  background: rgba(255, 252, 244, 0.96);
   color: var(--muted);
   cursor: pointer;
   padding: 0;
-  transition: color 0.15s, border-color 0.15s;
+  transition: opacity 0.15s, color 0.15s, border-color 0.15s;
+}
+@media (hover: hover) {
+  .scene-replay {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .record-media:hover .scene-replay,
+  .record-media:focus-within .scene-replay {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+@media (hover: none) {
+  .scene-replay {
+    top: auto;
+    bottom: 6px;
+    right: 6px;
+    opacity: 0.78;
+  }
 }
 .scene-replay:hover,
 .scene-replay:focus-visible {

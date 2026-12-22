@@ -60,6 +60,7 @@ const variants = {
   'series scaled': built.series_scaled,
   'series overlay': built.series_overlay,
   'series curve_check': built.series_curve_check,
+  volatile_formula: built.volatile_formula,
   'handwritten offsets': handwritten.offsets,
   'handwritten midpoint': handwritten.midpoint,
 }
@@ -151,6 +152,9 @@ test('every malformed spec returns null instead of throwing', () => {
   mutate('series curve_check', s => { s.data.plots[0].lines = [s.data.plots[0].lines[0]] })
   mutate('series curve_check', s => { s.data.plots[0].rise = 1e6 })
   mutate('series curve_check', s => { s.data.labels = ['one'] })
+  mutate('volatile_formula', s => { s.rows = s.rows.slice(0, 1) })
+  mutate('volatile_formula', s => { s.rows[0].recalcs = ['1', '2'] })
+  mutate('volatile_formula', s => { s.affected = s.total + 1 })
   for (const [i, spec] of bad.entries()) {
     assert.equal(parseExplainerSpec(spec), null, 'bad spec #' + i)
     assert.equal(render(spec, 0.5), '', 'bad spec #' + i + ' renders nothing')
@@ -218,4 +222,21 @@ test('OffsetScene renders zero-shift rows with full-number highlight and "=" ins
   assert.doesNotMatch(svgMixed, /fill="#cb3916"[^>]*>0<\/text>/)
   assert.match(svgMixed, /fill="#007267">437\.664<\/text>/, 'zero-shift row highlights full number')
   assert.match(svgMixed, />508<tspan fill="#007267">\.792<\/tspan>/, 'shifted row keeps decimal-tail highlight')
+})
+
+test('VolatileFormula displays the full formula bar, animates recalculation steps, and shows true affected ratio', () => {
+  const f0 = render(built.volatile_formula, 0.05)
+  const f1 = render(built.volatile_formula, 0.30)
+  const f2 = render(built.volatile_formula, 0.55)
+  const f3 = render(built.volatile_formula, 0.90)
+  assert.match(f0, /=RANDBETWEEN\(85111,130000\)\/100000/)
+  assert.match(f0, />On reopen<\/text>/)
+  assert.match(f1, />Recalc #1<\/text>/)
+  assert.match(f1, />1\.04219<\/text>/)
+  assert.match(f2, />Recalc #2<\/text>/)
+  assert.match(f2, />0\.91844<\/text>/)
+  assert.match(f3, />Recalc #3<\/text>/)
+  assert.match(f3, />1\.21503<\/text>/)
+  assert.match(f3, />1,198 \/ 1,198<\/text>/)
+  assert.match(f3, />≠<\/text>/)
 })

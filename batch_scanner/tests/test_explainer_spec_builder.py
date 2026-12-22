@@ -239,6 +239,24 @@ def test_curve_check_rejects_a_false_relation():
         curve_spec(scale_y=-0.5)
 
 
+# ---- volatile_formula ------------------------------------------------------
+
+def test_volatile_formula_validation():
+    good = SAMPLES["volatile_formula"]
+    assert b.validate_explainer_spec(good) == []
+    for edit, text in [
+        (lambda s: s.update(formula="RANDBETWEEN(1,10)"), "start with '='"),
+        (lambda s: s.update(affected=2000), "exceed total"),
+        (lambda s: s.update(rows=[]), "2–3"),
+        (lambda s: s["rows"][0].update(recalcs=["1.0", "2.0"]), "3"),
+        (lambda s: s["rows"][0].update(recalcs=["0.87750", "0.87750", "0.87750"]), "differ from saved"),
+        (lambda s: s.update(result=""), "empty"),
+    ]:
+        spec = clone(good)
+        edit(spec)
+        assert any(text in e for e in b.validate_explainer_spec(spec)), text
+
+
 # ---- validator edge cases --------------------------------------------------
 
 @pytest.mark.parametrize("spec", [None, 3, "offsets", [], {}, {"kind": "mystery"}, {"kind": "series"},
