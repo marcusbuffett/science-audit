@@ -44,7 +44,7 @@ ZONES = (
     "us-east1-d",
 )
 VM_PREFIX = "science-audit-spot-oa-"
-MAX_VMS_PER_REGION = 6  # 6 * 32 = 192 vCPUs <= 200 N2_CPUS and <= 8 IN_USE_ADDRESSES
+MAX_VMS_PER_REGION = 8  # 8 * 16 = 128 vCPUs <= 200 N2_CPUS and <= 8 IN_USE_ADDRESSES
 STATE_DIR = Path.home() / ".cache/science-audit-scanner"
 STATE_FILE = STATE_DIR / "fleet_keeper_state.json"
 REFILL_ORDER = (
@@ -344,7 +344,8 @@ def main() -> None:
         region_counts[z.rsplit("-", 1)[0]] += 1
 
     pending_total = status["pmc_oa_pending"] + status["nihms_pending"]
-    quota_max_vms = max(1, cpu_limit // vcpus_per_vm)
+    free_vcpus = max(0, cpu_limit - cpu_usage)
+    quota_max_vms = len(active) + (free_vcpus // vcpus_per_vm)
     cap_vms = min(args.target_vms, quota_max_vms) if args.auto_scale_to_quota else args.target_vms
 
     print(

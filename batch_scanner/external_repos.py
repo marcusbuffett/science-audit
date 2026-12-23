@@ -115,16 +115,16 @@ class RepositoryClient:
         repo, ident = link["repo"], link["id"]
         if repo == "zenodo":
             record = self._json(f"https://zenodo.org/api/records/{ident}")
-            meta = record["metadata"]
+            meta = record.get("metadata") or {}
             link.update(
                 version=meta.get("version") or ident, license=meta.get("license")
             )
-            for f in record["files"]:
-                yield (
-                    f["key"],
-                    f["links"].get("content") or f["links"]["self"],
-                    f.get("size"),
-                )
+            for f in record.get("files") or []:
+                links = f.get("links") or {}
+                dl = links.get("content") or links.get("self")
+                name = f.get("key")
+                if name and dl:
+                    yield (name, dl, f.get("size"))
         elif repo == "figshare":
             version = link.get("version")
             record = self._json(
@@ -134,38 +134,52 @@ class RepositoryClient:
             link.update(
                 version=record.get("version", version), license=record.get("license")
             )
-            for f in record["files"]:
-                yield f["name"], f["downloadUrl"], f.get("size")
+            for f in record.get("files") or []:
+                name = f.get("name")
+                dl = f.get("download_url") or f.get("downloadUrl")
+                if name and dl:
+                    yield name, dl, f.get("size")
         elif repo == "osf":
             pages = [f"https://api.osf.io/v2/nodes/{ident}/files/osfstorage/"]
             seen = set()
-            while pages and len(seen) < 50:
+            while pages and len(seen) < 12:
                 url = pages.pop(0)
                 if not url or url in seen or not url.startswith("https://api.osf.io/"):
                     continue
                 seen.add(url)
                 page = self._json(url)
-                pages.append(page.get("links", {}).get("next"))
-                for f in page["data"]:
-                    attrs = f["attributes"]
+                pages.append((page.get("links") or {}).get("next"))
+                for f in page.get("data") or []:
+                    attrs = f.get("attributes") or {}
                     if attrs.get("kind") == "folder":
-                        pages.append(
-                            f["relationships"]["files"]["links"]["related"]["href"]
+                        rel = (
+                            (f.get("relationships") or {})
+                            .get("files", {})
+                            .get("links", {})
+                            .get("related", {})
+                            .get("href")
                         )
+                        if rel:
+                            pages.append(rel)
                     else:
-                        link["version"] = attrs.get("current_version") or attrs.get(
-                            "date_modified"
-                        )
-                        yield attrs["name"], f["links"]["download"], attrs.get("size")
+                        dl = (f.get("links") or {}).get("download")
+                        name = attrs.get("name")
+                        if name and dl:
+                            link["version"] = attrs.get("current_version") or attrs.get(
+                                "date_modified"
+                            )
+                            yield name, dl, attrs.get("size")
         elif repo == "github":
             base = f"https://api.github.com/repos/{ident}"
             ref = quote(link.get("version") or "HEAD", safe="")
-            sha = self._json(f"{base}/commits/{ref}")["sha"]
+            sha = (self._json(f"{base}/commits/{ref}") or {}).get("sha")
+            if not sha:
+                return
             link["version"] = sha
-            tree = self._json(f"{base}/git/trees/{sha}?recursive=1")
-            for f in tree["tree"]:
-                path = f["path"]
-                if f["type"] != "blob" or (
+            tree = self._json(f"{base}/git/trees/{sha}?recursive=1") or {}
+            for f in tree.get("tree") or []:
+                path = f.get("path")
+                if not path or f.get("type") != "blob" or (
                     f.get("size", 0) < 4096
                     and not re.search(
                         r"(?:^|/)(?:data|source|fig)", path, re.IGNORECASE

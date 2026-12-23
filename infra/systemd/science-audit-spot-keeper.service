@@ -10,4 +10,4 @@ Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONPATH=/home/marcus/projects/science-audit:/home/marcus/projects/science-audit/python
 Environment=PATH=/home/marcus/.local/share/science-audit-scanner/venv/bin:/home/marcus/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=GCP_PROJECT=mbuffett-personal
-ExecStart=/home/marcus/.local/share/science-audit-scanner/venv/bin/python /home/marcus/projects/science-audit/scripts/ensure_spot_scanners.py --project mbuffett-personal --target-vms 12 --auto-scale-to-quota --machine-type n2-highcpu-32 --workers 28 --max-hours 8 --max-papers 150000 --cloud-run-tasks 80 --cloud-run-max-usd 110 --auto-refill --refill-threshold 150000
+ExecStart=/home/marcus/.local/share/science-audit-scanner/venv/bin/python /home/marcus/projects/science-audit/scripts/ensure_spot_scanners.py --project mbuffett-personal --target-vms 16 --auto-scale-to-quota --machine-type n2-highcpu-16 --workers 14 --max-hours 8 --max-papers 150000 --cloud-run-tasks 80 --cloud-run-max-usd 110 --auto-refill --refill-threshold 150000

@@ -772,3 +772,60 @@ def test_stage_a_cli_parsing(tmp_path):
     )
     with pytest.raises(SystemExit):
         downloader.parse_args(["--concurrency", "0", "--local-dir", str(tmp_path), "--no-gcs"])
+
+
+def test_figshare_download_url_and_non_transient_repo_errors_preserve_springer_tables(tmp_path, monkeypatch, clock):
+    from batch_scanner.external_repos import RepositoryClient
+
+    # 1. Figshare API v2 uses snake_case `download_url` (not `downloadUrl`).
+    figshare_meta = json.dumps({
+        "version": 1,
+        "license": {"name": "CC BY 4.0"},
+        "files": [{"name": "data.csv", "download_url": "https://ndownloader.figshare.com/files/1", "size": len(CSV)}],
+    }).encode()
+    transport(monkeypatch, [(200, figshare_meta, None), (200, CSV, None)])
+    rc = RepositoryClient(tmp_path / "fig", interval=0.0)
+    try:
+        res = rc.fetch({"repo": "figshare", "id": "28550636", "url": "https://doi.org/10.6084/m9.figshare.28550636", "version": None})
+        assert len(res) == 1 and res[0]["status"] == "downloaded"
+    finally:
+        rc.close()
+
+    # 2. If a Nature paper has valid Springer tables + a restricted/403 or 500 external repo link,
+    #    staging keeps the Springer tables instead of discarding the entire paper.
+    html_body = (
+        f'<a href="{BOOK}">Source Data</a>'
+        '<section id="data-availability">'
+        'https://doi.org/10.7910/DVN/NHWVAJ https://doi.org/10.17605/OSF.IO/K275U'
+        '</section>'
+    ).encode()
+    transport(monkeypatch, [
+        (200, html_body, None),
+        (200, CSV, None),
+        (403, b"forbidden", None),
+        (500, b"osf down", None),
+    ])
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    signals = downloader.stage(PAPER, pacing.HostPacer(), stage_dir, None)
+    assert signals["staged_files"] == 1
+    assert signals["staged_urls"] == [BOOK]
+
+
+def test_oversized_single_springer_file_preserves_remaining_tables(tmp_path, monkeypatch, clock):
+    book2 = "https://static-content.springer.com/esm/example2.csv"
+    html_body = f'<a href="{BOOK}">1</a><a href="{book2}">2</a>'.encode()
+    transport(monkeypatch, [(200, html_body, None), (200, CSV, None), (200, CSV, None)])
+
+    orig_download = Package.download_tables
+    def flaky_download(self, url, name, slots=fetch.PUBLISHER_BOOK_MAX_FILES):
+        if url == book2:
+            raise ValueError("table too large")
+        return orig_download(self, url, name, slots)
+
+    monkeypatch.setattr(Package, "download_tables", flaky_download)
+    stage_dir = tmp_path / "stage2"
+    stage_dir.mkdir()
+    signals = downloader.stage(PAPER, pacing.HostPacer(), stage_dir, None)
+    assert signals["staged_files"] == 1
+    assert signals["staged_urls"] == [BOOK]

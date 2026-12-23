@@ -19,7 +19,7 @@ from lxml import html as markup
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from .pacing import FetchError, HostPacer, PublisherAdapter
+from .pacing import FetchError, HostPacer, PublisherAdapter, RateLimited
 
 S3 = "https://pmc-oa-opendata.s3.amazonaws.com/"
 EU = "https://www.ebi.ac.uk/europepmc/webservices/rest/"
@@ -472,7 +472,11 @@ class Package:
             raise FetchError("no supported publisher or repository")
         errors = []
         tables = self.fetch_tables(urls, strict=True, errors=errors)
-        if staging and errors:
+        # Non-transient per-file errors (e.g. oversized table ValueError or corrupt zip)
+        # should not discard other already-downloaded publisher tables.
+        if staging and errors and not tables and any(
+            e.get("error") not in ("ValueError", "BadZipFile") for e in errors
+        ):
             raise FetchError("incomplete publisher download")
         if not links or len(tables) >= PUBLISHER_BOOK_MAX_FILES or self.remaining <= 0:
             return
@@ -493,12 +497,22 @@ class Package:
                 ):
                     break
                 seen.add(key)
-                if link["repo"] in ("dryad", "dataverse"):
-                    _fetch_public_dataset(client, link, staging=staging)
-                    continue
-                for result in client.fetch(link):
-                    if result.get("error") in NETWORK_ERRORS or (staging and result.get("error")):
-                        raise FetchError("repository " + result["error"])
+                try:
+                    if link["repo"] in ("dryad", "dataverse"):
+                        _fetch_public_dataset(client, link, staging=staging)
+                        continue
+                    for result in client.fetch(link):
+                        if result.get("error") in NETWORK_ERRORS and not tables:
+                            raise FetchError("repository " + result["error"])
+                except RateLimited:
+                    raise
+                except FetchError as exc:
+                    # External repo 401/403/404 or any external error when Springer
+                    # tables were already downloaded should not discard the paper.
+                    msg = str(exc)
+                    if tables or any(code in msg for code in ("HTTP 401", "HTTP 403", "HTTP 404")):
+                        continue
+                    raise
         finally:
             self.remaining = client.package.remaining
             client.close()
@@ -651,12 +665,8 @@ def _fetch_public_dataset(client, link, *, staging=False):
                 )
                 client.count += len(paths)
             except (requests.RequestException, ValueError, zipfile.BadZipFile) as exc:
-                if staging:
-                    raise FetchError(f"dataset {type(exc).__name__}") from exc
                 _raise_transient(exc)
     except (requests.RequestException, ValueError, KeyError, etree.ParserError) as exc:
-        if staging:
-            raise FetchError(f"dataset {type(exc).__name__}") from exc
         _raise_transient(exc)
 
 
