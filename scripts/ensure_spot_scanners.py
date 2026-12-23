@@ -48,12 +48,12 @@ MAX_VMS_PER_REGION = 8  # 8 * 16 = 128 vCPUs <= 200 N2_CPUS and <= 8 IN_USE_ADDR
 STATE_DIR = Path.home() / ".cache/science-audit-scanner"
 STATE_FILE = STATE_DIR / "fleet_keeper_state.json"
 REFILL_ORDER = (
-    "hindawi_dove_spandidos",
-    "mdpi_all",
-    "frontiers_all",
-    "bmc_all",
     "wiley_elsevier_oup_oa",
+    "bmc_all",
     "remaining_pmc_oa",
+    "frontiers_all",
+    "mdpi_all",
+    "hindawi_dove_spandidos",
 )
 # Cloud Run Gen2 1 vCPU + 2 GiB ≈ $0.1044/task-hr
 USD_PER_CR_TASK_HOUR = 0.1044
@@ -257,6 +257,18 @@ def maybe_refill_queue(state: dict, pmc_oa_pending: int, threshold: int) -> bool
         if proc.returncode == 0:
             state.setdefault("ingested_presets", []).append(preset)
             save_state(state)
+            # Enrich newly ingested pending papers with NIH iCite citation counts
+            # so Spot scanners work highest-citation / highest-impact first.
+            backfill_script = ROOT / "scripts/backfill_pending_citations.py"
+            if backfill_script.is_file():
+                bf = subprocess.run(
+                    [sys.executable, str(backfill_script), "--apply"],
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    text=True,
+                )
+                if bf.stdout:
+                    print(bf.stdout[-400:], flush=True)
             return True
         print(f"Refill preset '{preset}' failed: {proc.stderr[-400:]}", flush=True)
         return False
