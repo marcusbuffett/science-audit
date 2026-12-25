@@ -275,7 +275,7 @@ def run_queue_cli(cli_args: list[str], timeout: int = 30) -> tuple[int, dict[str
 def build_s1_prompt(worker_id: str, model: str, hit: dict[str, Any], scratch_dir: Path) -> str:
     hit_id = hit["id"]
     payload_path = scratch_dir / "promote_payload.json"
-    hit_json = json.dumps(hit, indent=2, default=str)
+    hit_json = json.dumps(hit, separators=(",", ":"), ensure_ascii=False, default=str)
     sibling_note = ""
     if hit.get("scanner_name") == "batch_v15/sibling_escalation":
         sibling_note = (
@@ -491,6 +491,32 @@ End your turn with a single-line JSON summary: `{{"pmcid": "{pmcid}", "outcome":
 # ---------------------------------------------------------------------------
 
 
+CLAUDE_USER_SETTINGS = Path.home() / ".claude" / "settings.json"
+
+
+def _claude_guard_settings() -> str:
+    try:
+        hooks = json.loads(CLAUDE_USER_SETTINGS.read_text(encoding="utf-8")).get("hooks") or {}
+    except FileNotFoundError:
+        hooks = {}
+    guards = hooks.get("PreToolUse")
+    return json.dumps({"hooks": {"PreToolUse": guards}} if guards else {})
+
+
+def lean_claude_args() -> list[str]:
+    return [
+        "--setting-sources",
+        "",
+        "--settings",
+        _claude_guard_settings(),
+        "--append-system-prompt-file",
+        str(REPO_ROOT / "AGENTS.md"),
+        "--tools",
+        "Bash,Read,Write,Edit",
+        "--disable-slash-commands",
+    ]
+
+
 def build_provider_cmd(
     provider: str,
     pcfg: dict[str, Any],
@@ -503,6 +529,7 @@ def build_provider_cmd(
     model = pcfg["model"]
     effort = pcfg.get("effort", "medium")
     if provider == "claude":
+        lean = pcfg.get("lean_context", True)
         return (
             [
                 binary,
@@ -516,11 +543,12 @@ def build_provider_cmd(
                 "--strict-mcp-config",
                 "--mcp-config",
                 '{"mcpServers":{}}',
+                *(lean_claude_args() if lean else []),
                 "--output-format",
                 "json",
                 prompt,
             ],
-            None,
+            {**os.environ, "FORCE_PROMPT_CACHING_5M": "1"} if lean else None,
         )
     if provider == "codex":
         codex_home = ensure_headless_codex_home()
