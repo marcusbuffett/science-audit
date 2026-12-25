@@ -46,7 +46,7 @@ def test_build_provider_cmd_strips_mcps_and_routes_agy_acp() -> None:
     )
     assert "--strict-mcp-config" in claude_cmd
     assert '{"mcpServers":{}}' in claude_cmd
-    assert claude_env is None
+    assert claude_env is not None and claude_env["FORCE_PROMPT_CACHING_5M"] == "1"
 
     codex_cmd, codex_env = build_provider_cmd(
         "codex",
