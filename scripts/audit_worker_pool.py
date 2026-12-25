@@ -358,7 +358,9 @@ Your job is to perform a complete, primary-source forensic audit of ONE single c
      ```bash
      {PYTHON_BIN} {QUEUE_CLI} dismiss-s1 --worker {worker_id} --hit-id {hit_id} --reason-code <short_code> --note "<concise verified reason>"
      ```
+     This command is complete as written: `--reason-code` is any short snake_case label, and `{{"ok": true, ...}}` is the committed readback. Do not read the CLI source or `--help` for it.
    - **If genuine & meets retention bar:**
+     First run `{PYTHON_BIN} {QUEUE_CLI} contract` once: it prints every required field, allowed value and `explainer_spec` builder signature. Use it instead of reading the CLI or builder source.
      Write a JSON payload to `{payload_path}` with keys:
      `paper_id`, `paper` (`doi`, `pmid`, `title`, `authors`, `journal_canonical`, `year`, `citations`, `url`, `is_retracted`, `has_correction`, `has_expression_of_concern`, `notice_details`), `pubpeer` (`positive_control_count`, `comment_count`, `url`), `category_canonical`, `issue_type`, `initial_severity`, `conclusion_impact`, `title`, `summary`, `lay_title`, `lay_summary`, `lay_what_happened`, `lay_why_it_matters`, `verification_script` (standalone runnable Python reproducing the exact proof live!), `verification_output` (exact stdout from running it), `rationale`, `counter_checks_json`, `evidence_json` (must contain canonical `reader_brief` with `paper_overview`, `what_we_found_title`, `what_we_found`, `scope_tone`, `scope_verdict`, `scope_explanation`, `visual`; AND an `explainer_spec` built with `scripts/explainer_spec_builder.py`!).
      Then commit atomically via:
@@ -410,14 +412,14 @@ Your job is to adversarially verify ONE single Stage-1 finding (`finding_id={fid
    {{
      "verdict": "confirmed | dismissed",
      "final_severity": "critical | high | medium | low | inconsequential",
-     "conclusion_impact": "changes_or_invalidates_outcome | undermines_key_figure | minor_or_unclear_impact | cosmetic_or_none",
+     "conclusion_impact": "changes_or_invalidates_outcome | undermines_key_figure | methodological_concern | minor_reporting_error | unknown",
      "rationale": "Concise factual Stage-2 independent verification measurements, adversarial checks, and any corrections made.",
      "counter_checks_json": {{"pubpeer_comments": 0, "pubpeer_pos_control": 17, "reproduced": true}},
      "finding_updates": {{}},
      "paper_updates": {{}}
    }}
    ```
-   (Only include keys in `finding_updates` / `paper_updates` that you actually need to fix or refresh.)
+   (Only include keys in `finding_updates` / `paper_updates` that you actually need to fix or refresh. If you must rebuild an `explainer_spec`, `{PYTHON_BIN} {QUEUE_CLI} contract` prints the builder signatures and allowed values; do not read their source.)
    Then run:
    ```bash
    {PYTHON_BIN} {QUEUE_CLI} commit-s2 --worker {worker_id} --model {model} --finding-id {fid} --payload {payload_path}
@@ -444,7 +446,7 @@ Your job is to build, primary-source verify, validate, and commit ONE `reader_br
 - Summary: `finding_id={fid}` | `paper_id={finding.get('paper_id')}` | `{paper.get('journal_canonical')} ({paper.get('year')}, {paper.get('citations')}c)` | `severity={finding.get('effective_severity')}` | `issue_type={finding.get('issue_type')}` | `title={finding.get('title')}`
 
 ### Protocol
-1. Read `{finding_file}` and inspect `scripts/explainer_spec_builder.py` to choose the exact builder matching `issue_type`:
+1. Read `{finding_file}`, run `{PYTHON_BIN} {QUEUE_CLI} contract` for the builder signatures (do not read the source), and choose the exact builder matching `issue_type`:
    - `synthetic_or_prng_data` with PRNG seed/generator → `build_streams_spec` (verify the 4 replay values match JS `toFixed` display!).
    - Live Excel `=RAND()` / `=RANDBETWEEN()` → `build_volatile_formula_spec` (`kind: "volatile_formula"`).
    - Analysis-code bugs (R/Python script errors, wrong formula, stale constants, filter/unit bugs) → `build_code_value_shift_spec` (`kind: "code_proof"`, `variant: "value_shift"`, plain English, no raw code in animation). Train/test split leakage → `build_code_split_leak_spec` (`kind: "code_proof"`, `variant: "split_leak"`). Also populate static `reader_brief.code_diff` when exact source lines are verified.

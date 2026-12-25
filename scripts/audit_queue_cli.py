@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -40,6 +41,7 @@ if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from scripts.audit_db import connect
+from scripts import explainer_spec_builder
 from scripts.explainer_spec_builder import validate_explainer_spec
 
 # ---------------------------------------------------------------------------
@@ -212,6 +214,23 @@ VALID_ISSUE_TYPES = {
     "other",
 }
 VALID_S2_VERDICTS = {"confirmed", "dismissed"}
+PROMOTE_REQUIRED_FIELDS: tuple[str, ...] = (
+    "paper_id",
+    "title",
+    "summary",
+    "lay_title",
+    "lay_summary",
+    "lay_what_happened",
+    "lay_why_it_matters",
+    "category_canonical",
+    "issue_type",
+    "initial_severity",
+    "conclusion_impact",
+    "verification_script",
+    "verification_output",
+    "rationale",
+)
+READER_BRIEF_REQUIRED_FIELDS = ("paper_overview", "what_we_found", "scope_verdict", "scope_explanation")
 
 
 def normalize_authors(raw: Any) -> str:
@@ -406,7 +425,7 @@ def validate_reader_brief(rb: Any) -> list[str]:
     if not isinstance(rb, dict):
         return ["evidence_json.reader_brief must be a dict"]
     errs: list[str] = []
-    for req in ("paper_overview", "what_we_found", "scope_verdict", "scope_explanation"):
+    for req in READER_BRIEF_REQUIRED_FIELDS:
         if not isinstance(rb.get(req), str) or not rb[req].strip():
             errs.append(f"reader_brief.{req} is required and must be non-empty")
     for legacy in ("what_happened", "why_it_matters"):
@@ -650,23 +669,7 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
     payload = json.loads(Path(args.payload).read_text(encoding="utf-8"))
     errors: list[str] = []
 
-    # Required top-level fields
-    for req in (
-        "paper_id",
-        "title",
-        "summary",
-        "lay_title",
-        "lay_summary",
-        "lay_what_happened",
-        "lay_why_it_matters",
-        "category_canonical",
-        "issue_type",
-        "initial_severity",
-        "conclusion_impact",
-        "verification_script",
-        "verification_output",
-        "rationale",
-    ):
+    for req in PROMOTE_REQUIRED_FIELDS:
         val = payload.get(req)
         if not isinstance(val, str) or not val.strip():
             errors.append(f"missing or empty required field: {req}")
@@ -1873,6 +1876,28 @@ def cmd_commit_discovery(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_contract(_args: argparse.Namespace) -> int:
+    builders = [
+        name
+        for name, fn in inspect.getmembers(explainer_spec_builder, inspect.isfunction)
+        if name.startswith("build_") and (name.endswith("_spec") or name == "build_partition")
+    ]
+    print("promote-s1 payload, required non-empty strings:", ", ".join(PROMOTE_REQUIRED_FIELDS))
+    print("also required: pubpeer.positive_control_count >= 15, pubpeer.comment_count, evidence_json.reader_brief")
+    print("reader_brief, required non-empty strings:", ", ".join(READER_BRIEF_REQUIRED_FIELDS))
+    print("initial_severity / final_severity:", " | ".join(sorted(VALID_SEVERITIES)))
+    print("conclusion_impact:", " | ".join(sorted(VALID_IMPACTS)))
+    print("issue_type:", " | ".join(sorted(VALID_ISSUE_TYPES)))
+    print("commit-s2 verdict:", " | ".join(sorted(VALID_S2_VERDICTS)))
+    print("\nexplainer_spec builders (from scripts.explainer_spec_builder import ...):")
+    for name in builders:
+        fn = getattr(explainer_spec_builder, name)
+        print(f"\n{name}{inspect.signature(fn)}")
+        if fn.__doc__:
+            print("    " + inspect.cleandoc(fn.__doc__).replace("\n", "\n    "))
+    return 0
+
+
 def cmd_status(_args: argparse.Namespace) -> int:
     with connect() as conn:
         with conn.cursor() as cur:
@@ -2035,6 +2060,9 @@ def build_parser() -> argparse.ArgumentParser:
     az = sub.add_parser("archive-zero-tp")
     az.add_argument("--dry-run", action="store_true")
     az.set_defaults(func=cmd_archive_zero_tp)
+
+    ct = sub.add_parser("contract", help="Print payload fields, allowed values and explainer builder signatures")
+    ct.set_defaults(func=cmd_contract)
 
     st = sub.add_parser("status")
     st.set_defaults(func=cmd_status)
