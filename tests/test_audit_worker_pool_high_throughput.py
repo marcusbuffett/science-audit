@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from scripts.audit_worker_pool import (
     build_provider_cmd,
     discover_agy_gemini_dirs,
     ensure_headless_codex_home,
+    quota_reset_seconds,
 )
 
 
@@ -105,3 +107,17 @@ def test_discover_agy_dirs_excludes_main_t3_account(tmp_path: Path, monkeypatch)
     monkeypatch.setattr("scripts.audit_worker_pool.T3_AGY_ROOT", tmp_path)
     dirs = discover_agy_gemini_dirs()
     assert dirs == [str(d_sec)]
+
+
+def test_quota_reset_parses_codex_and_claude_messages() -> None:
+    now = datetime(2026, 12, 20, 2, 35, tzinfo=timezone.utc)
+    assert quota_reset_seconds(
+        "You've hit your weekly limit · resets Dec 24, 10am (UTC) · out of usage credits", now
+    ) == timedelta(days=4, hours=7, minutes=25).total_seconds()
+    assert quota_reset_seconds("limit · resets 1:30am (UTC)", now) == timedelta(hours=22, minutes=55).total_seconds()
+
+    local = datetime(2026, 12, 25, 4, 33).astimezone()
+    message = "You’ve hit your usage limit. Visit https://x.test or try again at Dec 27th, 2026 4:33 AM."
+    assert quota_reset_seconds(message, local) == timedelta(days=2).total_seconds()
+    assert quota_reset_seconds(message, local + timedelta(days=3)) is None
+    assert quota_reset_seconds("rate limit exceeded", now) is None
