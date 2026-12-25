@@ -491,9 +491,9 @@ def test_null_workbook_is_quiet_and_fast(tmp_path):
         precise(rng, 40, 0.2, 3, 6),
     )
     path = book(tmp_path / "null.xlsx", sheets)
-    started = time.perf_counter()
+    started = time.process_time()  # CPU time: wall time fails on a busy machine
     hits = v10.scan_paper([path], only=True)
-    elapsed = time.perf_counter() - started
+    elapsed = time.process_time() - started
     assert hits == []
     assert elapsed < 3.0, elapsed
 

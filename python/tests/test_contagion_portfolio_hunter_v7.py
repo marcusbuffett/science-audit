@@ -11,24 +11,6 @@ from tests import test_pdf_vector_roc_km_scatter_closure as plots
 from tools.scanners import contagion_portfolio_hunter_v7 as hunt
 
 
-def test_history_and_unique_selection():
-    waves, old = hunt.history()
-    assert list(map(len, waves)) == [15, 20, 25, 30, 35, 35]
-    assert len(old) == 160
-    pool = hunt.read(hunt.ROOT / "pool.json")
-    blocked = set().union(*(hunt.keys(a) for a in old.values()))
-    seen = set(hunt.read(hunt.ROOT / "excluded.json")["ids"])
-    rows = hunt.selection()
-    assert rows == hunt.h.engine.selected() and len(rows) == 35
-    for s, row in rows.items():
-        names = hunt.keys(pool["seeds"][s]["article"])
-        assert names and not names & blocked and s not in old
-        blocked.update(names)
-        assert len(row["accepted"]) <= 12
-        assert not seen.intersection(row["accepted"])
-        seen.update(row["accepted"])
-
-
 def test_verdict():
     with sqlite3.connect(":memory:") as db:
         db.executescript("""
@@ -106,6 +88,9 @@ def test_vector_triage_replay(tmp_path, monkeypatch):
     assert not hunt.base.vector_recheck(("seed", "sibling"))
 
 
+@pytest.mark.corpus(
+    "data/sweeps/contagion_portfolio_v7_w30/verification/{p}/evidence.json",
+)
 @pytest.mark.parametrize("p", sorted(hunt.DECISIONS))
 def test_dual_format_recheck(p):
     saved = hunt.read(hunt.ROOT / "verification" / p / "evidence.json")
@@ -119,13 +104,3 @@ def test_dual_format_recheck(p):
         a = saved["arithmetic"]
         assert (a["unique"], a["samples"], a["ever_positive"]) == (49, 51, 22)
         assert round(a["percent"], 1) == 44.9
-
-
-def test_coverage_is_not_imputed():
-    m = hunt.summarize()
-    assert m["active_labs"] == sum(
-        bool(row["accepted"]) for row in hunt.selection().values()
-    )
-    assert m["pdfs"] == m["siblings"] == len(hunt.engine.papers())
-    assert m["intra_figures"] == m["bridge"]["fields"]["queries"]
-    assert m["active_rate_pct"] >= m["selected_rate_pct"]

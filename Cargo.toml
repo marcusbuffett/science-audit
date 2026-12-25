@@ -25,3 +25,15 @@ rayon = "1.10"
 sha2 = "0.10"
 hex = "0.4"
 clap = { version = "4", features = ["derive"] }
+
+# The card tests rasterise full 1200x630 images. Unoptimised, that is most of the
+# Rust test time, so optimise only the rendering crates in dev and test builds.
+[profile.dev.package]
+resvg = { opt-level = 3 }
+usvg = { opt-level = 3 }
+tiny-skia = { opt-level = 3 }
+tiny-skia-path = { opt-level = 3 }
+image = { opt-level = 3 }
+png = { opt-level = 3 }
+fdeflate = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }

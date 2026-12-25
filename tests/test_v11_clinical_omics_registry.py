@@ -520,6 +520,10 @@ def _rct_xml_with_table(
     return _make_jats(title=title, abstract=abstract, methods=methods, table_xml=tbl)
 
 
+def _carlisle(hits):
+    return [h for h in hits if h["rule"] == "rct_carlisle_stouffer_randomization"]
+
+
 def test_carlisle_impossibly_similar_table_flagged():
     """8 independent baseline variables with virtually identical means across n=100 arms."""
     rows = [
@@ -534,6 +538,7 @@ def test_carlisle_impossibly_similar_table_flagged():
     ]
     xml = _rct_xml_with_table(rows)
     hits = mod.scan_xml_bytes(xml, enable_ctgov=False, enable_geo=False)
+    hits = _carlisle(hits)
     assert len(hits) == 1
     assert hits[0]["rule"] == "rct_carlisle_stouffer_randomization"
     ev = hits[0]["evidence"]
@@ -556,6 +561,7 @@ def test_carlisle_impossibly_imbalanced_table_flagged():
     ]
     xml = _rct_xml_with_table(rows)
     hits = mod.scan_xml_bytes(xml, enable_ctgov=False, enable_geo=False)
+    hits = _carlisle(hits)
     assert len(hits) == 1
     assert hits[0]["rule"] == "rct_carlisle_stouffer_randomization"
     ev = hits[0]["evidence"]
@@ -640,7 +646,14 @@ def test_carlisle_negative_controls_excluded(title, abstract, methods):
     ]
     xml = _rct_xml_with_table(rows, title=title, abstract=abstract, methods=methods)
     hits = mod.scan_xml_bytes(xml, enable_ctgov=False, enable_geo=False)
-    assert hits == []
+    assert _carlisle(hits) == []
+    if "stratified by age" in methods:
+        # The Bolland rule may still audit the covariates that were not stratified on.
+        (hit,) = hits
+        dropped = " ".join(hit["evidence"]["dropped_stratified_rows"]).lower()
+        assert "age" in dropped and "bmi" in dropped
+    else:
+        assert hits == []
 
 
 def test_carlisle_excludes_sem_tables():
@@ -717,6 +730,7 @@ def test_carlisle_nejm_subrow_mean_and_lancet_paren_sd():
     ]
     xml_nejm = _rct_xml_with_table(nejm_rows)
     hits_nejm = mod.scan_xml_bytes(xml_nejm, enable_ctgov=False, enable_geo=False)
+    hits_nejm = _carlisle(hits_nejm)
     assert len(hits_nejm) == 1
     assert hits_nejm[0]["evidence"]["n_variables"] == 8
 
@@ -737,6 +751,7 @@ def test_carlisle_nejm_subrow_mean_and_lancet_paren_sd():
         foot="Data are n (%), mean (SD), or median (IQR).",
     )
     hits_lancet = mod.scan_xml_bytes(xml_lancet, enable_ctgov=False, enable_geo=False)
+    hits_lancet = _carlisle(hits_lancet)
     assert len(hits_lancet) == 1
     assert hits_lancet[0]["evidence"]["n_variables"] == 8
 

@@ -146,6 +146,10 @@ def test_art(kind):
     assert not list(s.segment(a))
 
 
+@pytest.mark.corpus(
+    "data/papers/{paper}/figures/{file_a}",
+    "data/papers/{paper}/figures/{file_b}",
+)
 @pytest.mark.parametrize(
     "paper,file_a,file_b,origin_a,origin_b,scale,angle,flip",
     [

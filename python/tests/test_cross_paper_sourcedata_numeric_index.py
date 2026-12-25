@@ -35,6 +35,7 @@ def postings(p):
     return {(r[0], r[6].decode()) for r in scanner.RECORD.iter_unpack(dst.read_bytes())}
 
 
+@pytest.mark.corpus("python/data/sweeps/cross_paper_sourcedata_index_w28/engine.cpp")
 @pytest.mark.parametrize(
     "x,y,o1,o2,ext,kind",
     [
@@ -58,6 +59,7 @@ def test_positive(tmp_path, x, y, o1, o2, ext, kind):
     assert kind in {k for h, k in a & b}
 
 
+@pytest.mark.corpus("python/data/sweeps/cross_paper_sourcedata_index_w28/engine.cpp")
 @pytest.mark.parametrize(
     "x,label",
     [
@@ -85,6 +87,7 @@ def test_negative(tmp_path, x, label):
     )
 
 
+@pytest.mark.corpus("python/data/sweeps/cross_paper_sourcedata_index_w28/engine.cpp")
 @pytest.mark.parametrize("public", [True, False])
 def test_acknowledged(tmp_path, public):
     assert postings(put(tmp_path / "PMC1.xlsx", X)) & postings(
@@ -107,6 +110,10 @@ def test_acknowledged(tmp_path, public):
     assert not scanner.provenance(a, b, ["gene: X", "gene: Y"])["suppressed"]
 
 
+@pytest.mark.corpus(
+    "python/data/sweeps/cross_paper_sourcedata_index_w28/engine.cpp",
+    "python/data/sweeps/cross_paper_sourcedata_index_w28/reduce.cpp",
+)
 def test_replay_and_identity(tmp_path):
     books = []
     for i, p in enumerate(["PMC1", "PMC1", "PMC2"]):
@@ -139,6 +146,7 @@ def test_metadata_precision():
     )
 
 
+@pytest.mark.corpus("python/data/sweeps/cross_paper_sourcedata_index_w28/engine.cpp")
 def test_log_counts_and_collapsed_z(tmp_path):
     from math import log
 
@@ -148,6 +156,7 @@ def test_log_counts_and_collapsed_z(tmp_path):
     assert "3" not in {k for h, k in postings(put(tmp_path / "outlier.csv", X + [1e7]))}
 
 
+@pytest.mark.corpus("python/data/sweeps/cross_paper_sourcedata_index_w28/engine.cpp")
 def test_duplicate_worksheet_names_and_offsets(tmp_path):
     path = tmp_path / "two.xlsx"
     w = openpyxl.Workbook()
@@ -167,6 +176,10 @@ def test_duplicate_worksheet_names_and_offsets(tmp_path):
     )
 
 
+@pytest.mark.corpus(
+    "python/data/sweeps/cross_paper_sourcedata_index_w28/engine.cpp",
+    "python/data/sweeps/cross_paper_sourcedata_index_w28/matrix.cpp",
+)
 def test_compressed_delimited_matrix(tmp_path):
     import zipfile
 

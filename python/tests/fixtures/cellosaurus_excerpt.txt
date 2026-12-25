@@ -1,0 +1,54 @@
+ID   MDA-MB-435
+AC   CVCL_0417
+CC   Problematic cell line: Contaminated.
+//
+ID   SW626
+AC   CVCL_1725
+CC   Problematic cell line: Contaminated.
+//
+ID   L-02
+AC   CVCL_6926
+SY   HL-7702
+CC   Problematic cell line: Contaminated.
+//
+ID   SMMC-7721
+AC   CVCL_0534
+SY   SMMC7721
+CC   Problematic cell line: Contaminated.
+//
+ID   CNE-2
+AC   CVCL_6889
+SY   CNE2
+CC   Problematic cell line: Contaminated.
+//
+ID   CNE-1
+AC   CVCL_6888
+SY   CNE1
+CC   Problematic cell line: Contaminated.
+//
+ID   SGC-7901
+AC   CVCL_0520
+SY   SGC7901
+CC   Problematic cell line: Contaminated.
+//
+ID   EC9706
+AC   CVCL_E307
+CC   Problematic cell line: Contaminated.
+//
+ID   NCI-ADR-RES
+AC   CVCL_1452
+SY   NCI/ADR-RES
+CC   Problematic cell line: Contaminated.
+//
+ID   KB
+AC   CVCL_0372
+CC   Problematic cell line: Contaminated.
+//
+ID   WISH
+AC   CVCL_1909
+CC   Problematic cell line: Contaminated.
+//
+ID   T24
+AC   CVCL_0554
+SY   T-24
+CC   Population: Caucasian.

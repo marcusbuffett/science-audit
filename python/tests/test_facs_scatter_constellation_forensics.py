@@ -133,6 +133,7 @@ def test_negative(seed):
     assert not match(a, b)
 
 
+@pytest.mark.corpus("data/papers/PMC{pmc}/figures")
 @pytest.mark.parametrize(
     "pmc,patterns,expected",
     [
