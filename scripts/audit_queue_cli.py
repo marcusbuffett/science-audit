@@ -1683,7 +1683,7 @@ def cmd_claim_discovery(args: argparse.Namespace) -> int:
                 """
                 UPDATE grade_s_candidates
                 SET impact_signals = impact_signals - 'discovery_lease'
-                WHERE (impact_signals->'discovery_lease'->>'claimed_at') IS NOT NULL
+                WHERE impact_signals ? 'discovery_lease'
                   AND (impact_signals->'discovery_lease'->>'claimed_at')::timestamptz
                       < NOW() - make_interval(mins => %s)
                 """,

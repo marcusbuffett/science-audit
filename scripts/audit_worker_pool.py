@@ -107,6 +107,7 @@ def release_failed_worker_lease(stage: str, worker_id: str) -> None:
                     UPDATE grade_s_candidates
                     SET impact_signals = impact_signals - 'discovery_lease'
                     WHERE impact_signals->'discovery_lease'->>'worker' = %s
+                      AND impact_signals ? 'discovery_lease'
                       AND NOT COALESCE((impact_signals->>'discovery_done')::boolean, FALSE)
                     """,
                     (worker_id,),
