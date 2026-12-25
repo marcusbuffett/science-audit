@@ -1459,6 +1459,183 @@ def cmd_embargo(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_claim_explainer(args: argparse.Namespace) -> int:
+    """Atomically lease one confirmed public high/critical finding missing an explainer_spec."""
+    with connect() as conn:
+        with conn.cursor() as cur:
+            # Release expired explainer leases
+            cur.execute(
+                """
+                UPDATE findings
+                SET source_metadata = source_metadata - 'explainer_lease'
+                WHERE (source_metadata->'explainer_lease'->>'claimed_at') IS NOT NULL
+                  AND (source_metadata->'explainer_lease'->>'claimed_at')::timestamptz
+                      < NOW() - make_interval(mins => %s)
+                """,
+                (args.lease_minutes,),
+            )
+
+            cur.execute(
+                """
+                WITH picked AS (
+                    SELECT f.id
+                    FROM findings f
+                    JOIN papers p ON p.pmcid = f.paper_id
+                    WHERE f.effective_verdict = 'confirmed'
+                      AND f.effective_severity IN ('critical', 'high')
+                      AND f.issue_type <> 'legacy_cell_line'
+                      AND NOT COALESCE(f.is_embargoed, FALSE)
+                      AND NOT f.has_explainer
+                      AND (f.source_metadata->'explainer_lease'->>'claimed_at') IS NULL
+                      AND (f.source_metadata->'explainer_skip'->>'reason') IS NULL
+                      AND (
+                          f.issue_type <> 'unexplained_image_duplication'
+                          OR (
+                              COALESCE(f.evidence_json->'reader_brief'->'image_compare'->>'panel_a_url', '') <> ''
+                              AND COALESCE(f.evidence_json->'reader_brief'->'image_compare'->>'panel_b_url', '') <> ''
+                          )
+                      )
+                    ORDER BY f.cross_model_verified DESC,
+                             (f.effective_severity = 'critical') DESC,
+                             COALESCE(p.citations, 0) DESC,
+                             f.id DESC
+                    FOR UPDATE OF f SKIP LOCKED
+                    LIMIT 1
+                )
+                UPDATE findings f
+                SET source_metadata = COALESCE(f.source_metadata, '{}'::jsonb) || %s::jsonb
+                FROM picked
+                WHERE f.id = picked.id
+                RETURNING f.id, f.paper_id, f.category_canonical, f.issue_type,
+                          f.effective_severity, f.conclusion_impact, f.title, f.summary,
+                          f.lay_title, f.lay_summary, f.lay_what_happened, f.lay_why_it_matters,
+                          f.verification_script, f.verification_output, f.evidence_json
+                """,
+                (
+                    json.dumps(
+                        {
+                            "explainer_lease": {
+                                "worker": args.worker,
+                                "claimed_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        }
+                    ),
+                ),
+            )
+            row = cur.fetchone()
+            claimed = dict(row) if row else None
+            if claimed:
+                cur.execute(
+                    """
+                    SELECT pmcid, doi, pmid, title, authors, journal_canonical, year, citations, url
+                    FROM papers
+                    WHERE pmcid = %s
+                    """,
+                    (claimed["paper_id"],),
+                )
+                paper = cur.fetchone()
+                if paper:
+                    claimed["paper"] = dict(paper)
+        conn.commit()
+    print(json.dumps({"worker": args.worker, "claimed": claimed}, default=str))
+    return 0
+
+
+def cmd_commit_explainer(args: argparse.Namespace) -> int:
+    """Validate and save reader_brief.explainer_spec onto an existing confirmed finding."""
+    payload = json.loads(Path(args.payload).read_text(encoding="utf-8"))
+    spec = payload.get("explainer_spec") if isinstance(payload, dict) and "explainer_spec" in payload else payload
+    if not isinstance(spec, dict):
+        print(json.dumps({"ok": False, "errors": ["payload must contain an explainer_spec JSON object"]}))
+        return 2
+
+    errors: list[str] = []
+    errors.extend(validate_explainer_spec(spec))
+    if not errors:
+        errors.extend(validate_explainer_bun(spec))
+    errors.extend(lint_copy({"evidence_json": {"explainer_spec": spec}}))
+    if errors:
+        print(json.dumps({"ok": False, "errors": errors}))
+        return 2
+
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE findings
+                SET evidence_json = jsonb_set(
+                        CASE
+                            WHEN jsonb_typeof(COALESCE(evidence_json, '{}'::jsonb)->'reader_brief') = 'object'
+                                THEN COALESCE(evidence_json, '{}'::jsonb)
+                            ELSE jsonb_set(COALESCE(evidence_json, '{}'::jsonb), '{reader_brief}', '{}'::jsonb, true)
+                        END,
+                        '{reader_brief,explainer_spec}',
+                        %s::jsonb,
+                        true
+                    ),
+                    source_metadata = (COALESCE(source_metadata, '{}'::jsonb) - 'explainer_lease' - 'explainer_skip')
+                                      || %s::jsonb,
+                    updated_at = NOW()
+                WHERE id = %s
+                RETURNING id, has_explainer, (evidence_json->'reader_brief'->'explainer_spec'->>'kind') AS kind
+                """,
+                (
+                    json.dumps(spec),
+                    json.dumps(
+                        {
+                            "explainer_backfill": {
+                                "worker": args.worker,
+                                "model": args.model,
+                                "saved_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        }
+                    ),
+                    args.finding_id,
+                ),
+            )
+            row = cur.fetchone()
+            if not row:
+                print(json.dumps({"ok": False, "errors": [f"finding {args.finding_id} not found"]}))
+                return 2
+        conn.commit()
+    print(json.dumps({"ok": True, "finding": dict(row)}, default=str))
+    return 0
+
+
+def cmd_skip_explainer(args: argparse.Namespace) -> int:
+    """Release an explainer lease and mark finding skipped if no valid data explainer can be built."""
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE findings
+                SET source_metadata = (COALESCE(source_metadata, '{}'::jsonb) - 'explainer_lease')
+                                      || %s::jsonb
+                WHERE id = %s
+                RETURNING id
+                """,
+                (
+                    json.dumps(
+                        {
+                            "explainer_skip": {
+                                "worker": args.worker,
+                                "reason": args.reason,
+                                "skipped_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        }
+                    ),
+                    args.finding_id,
+                ),
+            )
+            row = cur.fetchone()
+            if not row:
+                print(json.dumps({"ok": False, "errors": [f"finding {args.finding_id} not found"]}))
+                return 2
+        conn.commit()
+    print(json.dumps({"ok": True, "skipped": args.finding_id, "reason": args.reason}))
+    return 0
+
+
 def cmd_status(_args: argparse.Namespace) -> int:
     with connect() as conn:
         with conn.cursor() as cur:
@@ -1472,7 +1649,8 @@ def cmd_status(_args: argparse.Namespace) -> int:
                        COUNT(*) FILTER (WHERE effective_verdict = 'under_review') AS under_review,
                        COUNT(*) FILTER (WHERE effective_verdict = 'confirmed' AND cross_model_verified = TRUE AND updated_at >= NOW() - INTERVAL '1 hour') AS conf_1h,
                        COUNT(*) FILTER (WHERE effective_verdict = 'confirmed' AND cross_model_verified = TRUE AND updated_at >= NOW() - INTERVAL '24 hours') AS conf_24h,
-                       COUNT(*) FILTER (WHERE effective_verdict = 'under_review' AND (source_metadata->'s2_lease'->>'claimed_at') IS NOT NULL) AS active_s2_leases
+                       COUNT(*) FILTER (WHERE effective_verdict = 'under_review' AND (source_metadata->'s2_lease'->>'claimed_at') IS NOT NULL) AS active_s2_leases,
+                       COUNT(*) FILTER (WHERE (source_metadata->'explainer_lease'->>'claimed_at') IS NOT NULL) AS active_s4_leases
                 FROM findings
                 """
             )
@@ -1562,6 +1740,24 @@ def build_parser() -> argparse.ArgumentParser:
     m2.add_argument("--no-nih-check", action="store_true", help="Skip live NIH funding check")
     m2.add_argument("--allow-no-explainer", action="store_true", help="Allow confirming a critical/high public finding without explainer_spec/visual proof (held out of public counts/newest until added)")
     m2.set_defaults(func=cmd_commit_s2)
+
+    ce = sub.add_parser("claim-explainer")
+    ce.add_argument("--worker", required=True)
+    ce.add_argument("--lease-minutes", type=int, default=25)
+    ce.set_defaults(func=cmd_claim_explainer)
+
+    me = sub.add_parser("commit-explainer")
+    me.add_argument("--worker", required=True)
+    me.add_argument("--model", required=True)
+    me.add_argument("--finding-id", type=int, required=True)
+    me.add_argument("--payload", required=True)
+    me.set_defaults(func=cmd_commit_explainer)
+
+    se = sub.add_parser("skip-explainer")
+    se.add_argument("--worker", required=True)
+    se.add_argument("--finding-id", type=int, required=True)
+    se.add_argument("--reason", required=True)
+    se.set_defaults(func=cmd_skip_explainer)
 
     em = sub.add_parser("embargo")
     em.add_argument("--finding-id", type=int, default=None)

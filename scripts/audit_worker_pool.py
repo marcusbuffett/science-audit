@@ -39,6 +39,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 VENV_PY = Path.home() / ".local" / "share" / "science-audit-scanner" / "venv" / "bin" / "python"
 PYTHON_BIN = str(VENV_PY if VENV_PY.exists() else Path(sys.executable))
 QUEUE_CLI = str(REPO_ROOT / "scripts" / "audit_queue_cli.py")
+AGY_ACP_EXEC = str(REPO_ROOT / "scripts" / "agy_acp_exec.py")
 
 STATE_DIR = REPO_ROOT / "data_tmp" / "worker_pool"
 CONFIG_PATH = STATE_DIR / "config.json"
@@ -46,6 +47,47 @@ STATE_PATH = STATE_DIR / "state.json"
 PID_PATH = STATE_DIR / "daemon.pid"
 LOG_PATH = STATE_DIR / "events.jsonl"
 WORKER_LOG_DIR = STATE_DIR / "logs"
+CODEX_HEADLESS_HOME = STATE_DIR / "codex_home"
+T3_AGY_ROOT = Path.home() / ".t3" / "userdata" / "providers" / "antigravity"
+
+_AGY_DIR_RR = 0
+
+
+def discover_agy_gemini_dirs() -> list[str]:
+    if not T3_AGY_ROOT.is_dir():
+        return []
+    return [
+        str(p)
+        for p in sorted(T3_AGY_ROOT.iterdir())
+        if p.is_dir() and (p / "antigravity-acp").is_dir()
+    ]
+
+
+def ensure_headless_codex_home() -> Path:
+    """Create a minimal CODEX_HOME with auth.json symlinked and zero MCP servers/plugins."""
+    CODEX_HEADLESS_HOME.mkdir(parents=True, exist_ok=True)
+    src_auth = Path.home() / ".codex" / "auth.json"
+    dst_auth = CODEX_HEADLESS_HOME / "auth.json"
+    if src_auth.exists() and not dst_auth.exists():
+        dst_auth.symlink_to(src_auth)
+    cfg_path = CODEX_HEADLESS_HOME / "config.toml"
+    cfg_text = (
+        'approval_policy = "never"\n'
+        'sandbox_mode = "danger-full-access"\n'
+        'model = "gpt-6.3-astra"\n'
+        'model_reasoning_effort = "medium"\n'
+        'service_tier = "priority"\n'
+        'model_provider = "openai-http"\n\n'
+        "[model_providers.openai-http]\n"
+        'name = "OpenAI"\n'
+        "requires_openai_auth = true\n"
+        "supports_websockets = false\n\n"
+        "[features]\n"
+        "js_repl = false\n"
+    )
+    if not cfg_path.exists() or cfg_path.read_text(encoding="utf-8") != cfg_text:
+        cfg_path.write_text(cfg_text, encoding="utf-8")
+    return CODEX_HEADLESS_HOME
 
 # Default provider registry (ordered by preference per stage).
 DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
@@ -78,16 +120,19 @@ DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
 DEFAULT_CONFIG: dict[str, Any] = {
     "s1_target": 2,
     "s2_target": 2,
+    "s4_target": 0,
     "s1_providers": ["codex", "agy", "claude"],
     "s2_providers": ["claude", "codex", "agy"],
+    "s4_providers": ["codex", "agy"],
     "s1_timeout_sec": 1080,  # 18 min per single-hit audit
     "s2_timeout_sec": 1200,  # 20 min per single-finding CMV
-    "min_free_ram_gb": 4.0,
-    "poll_interval_sec": 3.0,
+    "s4_timeout_sec": 600,   # 10 min per single-finding explainer backfill
+    "min_free_ram_gb": 5.0,
+    "poll_interval_sec": 2.0,
     "s1_prestigious_only": False,
     "s1_min_cites": 0,
     "s1_fallback_rules": [],
-    "s1_fallback_prestigious_only": True,
+    "s1_fallback_prestigious_only": False,
     "providers": DEFAULT_PROVIDERS,
 }
 
@@ -282,56 +327,121 @@ End your turn with a single-line JSON summary: `{{"finding_id": {fid}, "verdict"
 """
 
 
+def build_s4_prompt(worker_id: str, model: str, finding: dict[str, Any], scratch_dir: Path) -> str:
+    fid = finding["id"]
+    finding_file = scratch_dir / "finding.json"
+    finding_file.write_text(json.dumps(finding, indent=2, default=str), encoding="utf-8")
+    payload_path = scratch_dir / "explainer_payload.json"
+    paper = finding.get("paper") or {}
+    return f"""You are **{worker_id}** (Stage-4 Explainer Builder, model `{model}`) operating inside `{REPO_ROOT}`.
+Your job is to build, primary-source verify, validate, and commit ONE `reader_brief.explainer_spec` for confirmed finding `id={fid}` via `{QUEUE_CLI} commit-explainer`. Do NOT write raw SQL. Do NOT modify repo files.
+
+### Context
+- Full finding JSON (read this first!): `{finding_file}`
+- Scratch directory (temp files only): `{scratch_dir}`
+- Python interpreter: `{PYTHON_BIN}`
+- Summary: `finding_id={fid}` | `paper_id={finding.get('paper_id')}` | `{paper.get('journal_canonical')} ({paper.get('year')}, {paper.get('citations')}c)` | `severity={finding.get('effective_severity')}` | `issue_type={finding.get('issue_type')}` | `title={finding.get('title')}`
+
+### Protocol
+1. Read `{finding_file}` and inspect `scripts/explainer_spec_builder.py` to choose the exact builder matching `issue_type`:
+   - `synthetic_or_prng_data` with PRNG seed/generator → `build_streams_spec` (verify the 4 replay values match JS `toFixed` display!).
+   - Live Excel `=RAND()` / `=RANDBETWEEN()` → `build_volatile_formula_spec` (`kind: "volatile_formula"`).
+   - Exact midpoint / replicate-equals-mean → `build_averages_spec("midpoint", ...)`.
+   - Integer/constant offset or fractional-tail carryover → `build_offsets_spec(...)` (never use shift of `0`!).
+   - Cloned/scaled/shifted curves/traces/series → `build_series_*_spec(...)`.
+   - `wrong_target_reagent`, `miscalculation_or_reporting`, `impossible_statistics`, `retracted_source_dependency`, or tabular summary discrepancies → `build_averages_spec("derived", ...)` with crisp factual comparison rows (`label`, `rule`, `value`) and `partition`.
+   - `unexplained_image_duplication` (only when `image_compare.panel_a_url` and `panel_b_url` already exist) → `build_paired_crops_spec(...)`.
+2. Verify every number/label against the finding's `verification_output`, `evidence_json`, or primary source. Follow `AGENTS.md` neutral factual prose (zero accusations of fraud/fabrication/intent; zero internal scanner jargon).
+3. Write `{{"explainer_spec": <spec>}}` to `{payload_path}` and commit via:
+   ```bash
+   {PYTHON_BIN} {QUEUE_CLI} commit-explainer --worker {worker_id} --model {model} --finding-id {fid} --payload {payload_path}
+   ```
+   (`commit-explainer` validates with Python `validate_explainer_spec`, Bun `parseExplainerSpec`, and `lint_copy`. If it prints errors, fix `{payload_path}` and re-run until `"ok": true`!)
+4. Only if a valid, primary-source-grounded explainer genuinely cannot be constructed from the finding or primary source, release via:
+   ```bash
+   {PYTHON_BIN} {QUEUE_CLI} skip-explainer --worker {worker_id} --finding-id {fid} --reason "<concise reason>"
+   ```
+
+End your turn with a single-line JSON summary: `{{"finding_id": {fid}, "action": "committed|skipped", "kind": "..."}}`.
+"""
+
+
 # ---------------------------------------------------------------------------
 # Provider command construction & slot management
 # ---------------------------------------------------------------------------
 
 
-def build_provider_cmd(provider: str, pcfg: dict[str, Any], prompt: str) -> list[str]:
+def build_provider_cmd(
+    provider: str,
+    pcfg: dict[str, Any],
+    prompt: str,
+    *,
+    timeout_sec: int = 1080,
+) -> tuple[list[str], dict[str, str] | None]:
+    global _AGY_DIR_RR
     binary = pcfg["bin"]
     model = pcfg["model"]
     effort = pcfg.get("effort", "medium")
     if provider == "claude":
-        return [
-            binary,
-            "-p",
-            "--model",
-            model,
-            "--effort",
-            effort,
-            "--permission-mode",
-            "bypassPermissions",
-            "--output-format",
-            "json",
-            prompt,
-        ]
+        return (
+            [
+                binary,
+                "-p",
+                "--model",
+                model,
+                "--effort",
+                effort,
+                "--permission-mode",
+                "bypassPermissions",
+                "--strict-mcp-config",
+                "--mcp-config",
+                '{"mcpServers":{}}',
+                "--output-format",
+                "json",
+                prompt,
+            ],
+            None,
+        )
     if provider == "codex":
-        return [
-            binary,
-            "exec",
-            "-m",
-            model,
-            "-c",
-            f"model_reasoning_effort={effort}",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--skip-git-repo-check",
-            prompt,
-        ]
+        codex_home = ensure_headless_codex_home()
+        env = os.environ.copy()
+        env["CODEX_HOME"] = str(codex_home)
+        return (
+            [
+                binary,
+                "exec",
+                "-m",
+                model,
+                "-c",
+                f"model_reasoning_effort={effort}",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--skip-git-repo-check",
+                prompt,
+            ],
+            env,
+        )
     if provider == "agy":
-        return [
+        gdirs = pcfg.get("gemini_dirs") or discover_agy_gemini_dirs()
+        cmd = [
+            PYTHON_BIN,
+            AGY_ACP_EXEC,
+            "--bin",
             binary,
             "--model",
             model,
             "--effort",
             effort,
-            "--mode",
-            "auto",
-            "--dangerously-skip-permissions",
-            "--disable-slash-commands",
-            "--output-format",
-            "json",
-            f"-p={prompt}",
+            "--cwd",
+            str(REPO_ROOT),
+            "--timeout",
+            str(timeout_sec),
         ]
+        if gdirs:
+            gdir = gdirs[_AGY_DIR_RR % len(gdirs)]
+            _AGY_DIR_RR += 1
+            cmd.extend(["--gemini-dir", gdir])
+        cmd.append(prompt)
+        return cmd, None
     raise ValueError(f"unsupported provider: {provider}")
 
 
@@ -369,7 +479,7 @@ class WorkerPoolSupervisor:
         self.total_completed = 0
         self.total_failed = 0
         self.started_at = time.time()
-        self._rr_idx: dict[str, int] = {"s1": 0, "s2": 0}
+        self._rr_idx: dict[str, int] = {"s1": 0, "s2": 0, "s4": 0}
 
     def _get_health(self, provider: str) -> ProviderHealth:
         if provider not in self.health:
@@ -437,7 +547,8 @@ class WorkerPoolSupervisor:
         scratch = Path(f"/tmp/{worker_id}")
         scratch.mkdir(parents=True, exist_ok=True)
         prompt = build_s1_prompt(worker_id, pcfg["model"], hit, scratch)
-        cmd = build_provider_cmd(provider, pcfg, prompt)
+        timeout_sec = int(cfg.get("s1_timeout_sec", 1080))
+        cmd, env = build_provider_cmd(provider, pcfg, prompt, timeout_sec=timeout_sec)
         log_file = WORKER_LOG_DIR / f"{worker_id}.log"
         log_fh = log_file.open("w", encoding="utf-8")
         proc = subprocess.Popen(
@@ -447,6 +558,7 @@ class WorkerPoolSupervisor:
             stderr=subprocess.STDOUT,
             text=True,
             cwd=str(REPO_ROOT),
+            env=env,
         )
         self.slots[worker_id] = ActiveSlot(
             slot_id=worker_id,
@@ -459,7 +571,7 @@ class WorkerPoolSupervisor:
             log_file=log_file,
             log_fh=log_fh,
             started_at=time.time(),
-            timeout_sec=int(cfg.get("s1_timeout_sec", 1080)),
+            timeout_sec=timeout_sec,
         )
         append_event(
             {
@@ -476,20 +588,84 @@ class WorkerPoolSupervisor:
         return True
 
     def _spawn_s2(self, cfg: dict[str, Any]) -> bool:
-        picked = self._pick_provider("s2", cfg)
+        plist: list[str] = cfg.get("s2_providers") or []
+        if not plist:
+            return False
+        tried: set[str] = set()
+        for _ in range(len(plist)):
+            picked = self._pick_provider("s2", cfg)
+            if not picked:
+                return False
+            provider, pcfg = picked
+            if provider in tried:
+                return False
+            tried.add(provider)
+            self.seq += 1
+            worker_id = f"pool-s2-{provider}-{self.seq}"
+            rc, data = run_queue_cli(["claim-s2", "--worker", worker_id, "--model", pcfg["model"]])
+            finding = data.get("claimed") if rc == 0 else None
+            if not finding:
+                continue
+            scratch = Path(f"/tmp/{worker_id}")
+            scratch.mkdir(parents=True, exist_ok=True)
+            prompt = build_s2_prompt(worker_id, pcfg["model"], finding, scratch)
+            timeout_sec = int(cfg.get("s2_timeout_sec", 1200))
+            cmd, env = build_provider_cmd(provider, pcfg, prompt, timeout_sec=timeout_sec)
+            log_file = WORKER_LOG_DIR / f"{worker_id}.log"
+            log_fh = log_file.open("w", encoding="utf-8")
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                text=True,
+                cwd=str(REPO_ROOT),
+                env=env,
+            )
+            self.slots[worker_id] = ActiveSlot(
+                slot_id=worker_id,
+                stage="s2",
+                provider=provider,
+                model=pcfg["model"],
+                item_id=int(finding["id"]),
+                proc=proc,
+                scratch_dir=scratch,
+                log_file=log_file,
+                log_fh=log_fh,
+                started_at=time.time(),
+                timeout_sec=timeout_sec,
+            )
+            append_event(
+                {
+                    "event": "spawn",
+                    "stage": "s2",
+                    "worker_id": worker_id,
+                    "provider": provider,
+                    "model": pcfg["model"],
+                    "finding_id": finding["id"],
+                    "paper_id": finding.get("paper_id"),
+                    "stage1_model": finding.get("stage1_model"),
+                }
+            )
+            return True
+        return False
+
+    def _spawn_s4(self, cfg: dict[str, Any]) -> bool:
+        picked = self._pick_provider("s4", cfg)
         if not picked:
             return False
         provider, pcfg = picked
         self.seq += 1
-        worker_id = f"pool-s2-{provider}-{self.seq}"
-        rc, data = run_queue_cli(["claim-s2", "--worker", worker_id, "--model", pcfg["model"]])
+        worker_id = f"pool-s4-{provider}-{self.seq}"
+        rc, data = run_queue_cli(["claim-explainer", "--worker", worker_id])
         finding = data.get("claimed") if rc == 0 else None
         if not finding:
             return False
         scratch = Path(f"/tmp/{worker_id}")
         scratch.mkdir(parents=True, exist_ok=True)
-        prompt = build_s2_prompt(worker_id, pcfg["model"], finding, scratch)
-        cmd = build_provider_cmd(provider, pcfg, prompt)
+        prompt = build_s4_prompt(worker_id, pcfg["model"], finding, scratch)
+        timeout_sec = int(cfg.get("s4_timeout_sec", 600))
+        cmd, env = build_provider_cmd(provider, pcfg, prompt, timeout_sec=timeout_sec)
         log_file = WORKER_LOG_DIR / f"{worker_id}.log"
         log_fh = log_file.open("w", encoding="utf-8")
         proc = subprocess.Popen(
@@ -499,10 +675,11 @@ class WorkerPoolSupervisor:
             stderr=subprocess.STDOUT,
             text=True,
             cwd=str(REPO_ROOT),
+            env=env,
         )
         self.slots[worker_id] = ActiveSlot(
             slot_id=worker_id,
-            stage="s2",
+            stage="s4",
             provider=provider,
             model=pcfg["model"],
             item_id=int(finding["id"]),
@@ -511,18 +688,18 @@ class WorkerPoolSupervisor:
             log_file=log_file,
             log_fh=log_fh,
             started_at=time.time(),
-            timeout_sec=int(cfg.get("s2_timeout_sec", 1200)),
+            timeout_sec=timeout_sec,
         )
         append_event(
             {
                 "event": "spawn",
-                "stage": "s2",
+                "stage": "s4",
                 "worker_id": worker_id,
                 "provider": provider,
                 "model": pcfg["model"],
                 "finding_id": finding["id"],
                 "paper_id": finding.get("paper_id"),
-                "stage1_model": finding.get("stage1_model"),
+                "issue_type": finding.get("issue_type"),
             }
         )
         return True
@@ -577,9 +754,11 @@ class WorkerPoolSupervisor:
                 else:
                     err_text = tail.lower()
             is_auth_err = (not json_ok) and any(p in err_text for p in AUTH_ERROR_PATTERNS)
+            strict_rate_patterns = ("usage limit", "rate limit", "too many requests", "quota exceeded")
             is_rate_err = (not json_ok) and (
                 (isinstance(parsed_json, dict) and parsed_json.get("api_error_status") in (429, 529))
-                or any(p in err_text for p in RATE_LIMIT_PATTERNS)
+                or any(p in err_text for p in strict_rate_patterns)
+                or (rc != 0 and any(p in err_text for p in RATE_LIMIT_PATTERNS))
             )
 
             if (json_ok or rc == 0) and not is_auth_err and not is_rate_err:
@@ -596,7 +775,7 @@ class WorkerPoolSupervisor:
                     h.last_error = "auth_required"
                     status = "auth_error"
                 elif is_rate_err:
-                    backoff = min(1800.0, 120.0 * (2 ** min(h.consecutive_errors - 1, 4)))
+                    backoff = min(300.0, 20.0 * (2 ** min(h.consecutive_errors - 1, 4)))
                     h.cooldown_until = now + backoff
                     h.last_error = f"rate_limit_backoff_{int(backoff)}s"
                     status = "rate_limited"
@@ -635,10 +814,11 @@ class WorkerPoolSupervisor:
             "updated_at": utc_now(),
             "uptime_sec": round(now - self.started_at, 1),
             "free_ram_gb": round(available_ram_gb(), 2),
-            "targets": {"s1": cfg["s1_target"], "s2": cfg["s2_target"]},
+            "targets": {"s1": cfg["s1_target"], "s2": cfg["s2_target"], "s4": cfg.get("s4_target", 0)},
             "active_counts": {
                 "s1": self._active_by_stage("s1"),
                 "s2": self._active_by_stage("s2"),
+                "s4": self._active_by_stage("s4"),
                 "total": len(self.slots),
             },
             "totals": {"completed": self.total_completed, "failed": self.total_failed},
@@ -702,6 +882,13 @@ class WorkerPoolSupervisor:
                             if not self._spawn_s2(cfg):
                                 break
                         while (
+                            self._active_by_stage("s4") < int(cfg.get("s4_target", 0))
+                            and available_ram_gb() >= min_ram
+                            and (self.max_tasks == 0 or (self.total_completed + self.total_failed + len(self.slots)) < self.max_tasks)
+                        ):
+                            if not self._spawn_s4(cfg):
+                                break
+                        while (
                             self._active_by_stage("s1") < int(cfg.get("s1_target", 0))
                             and available_ram_gb() >= min_ram
                             and (self.max_tasks == 0 or (self.total_completed + self.total_failed + len(self.slots)) < self.max_tasks)
@@ -749,10 +936,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         cfg["s1_target"] = args.s1
     if args.s2 is not None:
         cfg["s2_target"] = args.s2
+    if args.s4 is not None:
+        cfg["s4_target"] = args.s4
     if args.s1_providers:
         cfg["s1_providers"] = [p.strip() for p in args.s1_providers.split(",") if p.strip()]
     if args.s2_providers:
         cfg["s2_providers"] = [p.strip() for p in args.s2_providers.split(",") if p.strip()]
+    if args.s4_providers:
+        cfg["s4_providers"] = [p.strip() for p in args.s4_providers.split(",") if p.strip()]
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n")
     sup = WorkerPoolSupervisor(max_tasks=args.max_tasks)
     return sup.run()
@@ -764,12 +955,28 @@ def cmd_scale(args: argparse.Namespace) -> int:
         cfg["s1_target"] = args.s1
     if args.s2 is not None:
         cfg["s2_target"] = args.s2
+    if args.s4 is not None:
+        cfg["s4_target"] = args.s4
     if args.s1_providers:
         cfg["s1_providers"] = [p.strip() for p in args.s1_providers.split(",") if p.strip()]
     if args.s2_providers:
         cfg["s2_providers"] = [p.strip() for p in args.s2_providers.split(",") if p.strip()]
+    if args.s4_providers:
+        cfg["s4_providers"] = [p.strip() for p in args.s4_providers.split(",") if p.strip()]
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n")
-    print(json.dumps({"ok": True, "s1_target": cfg["s1_target"], "s2_target": cfg["s2_target"], "s1_providers": cfg["s1_providers"], "s2_providers": cfg["s2_providers"]}))
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "s1_target": cfg["s1_target"],
+                "s2_target": cfg["s2_target"],
+                "s4_target": cfg.get("s4_target", 0),
+                "s1_providers": cfg["s1_providers"],
+                "s2_providers": cfg["s2_providers"],
+                "s4_providers": cfg.get("s4_providers", []),
+            }
+        )
+    )
     return 0
 
 
@@ -820,16 +1027,20 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run")
     r.add_argument("--s1", type=int, default=None)
     r.add_argument("--s2", type=int, default=None)
+    r.add_argument("--s4", type=int, default=None)
     r.add_argument("--s1-providers", default="")
     r.add_argument("--s2-providers", default="")
+    r.add_argument("--s4-providers", default="")
     r.add_argument("--max-tasks", type=int, default=0, help="0 = run continuously")
     r.set_defaults(func=cmd_run)
 
     sc = sub.add_parser("scale")
     sc.add_argument("--s1", type=int, default=None)
     sc.add_argument("--s2", type=int, default=None)
+    sc.add_argument("--s4", type=int, default=None)
     sc.add_argument("--s1-providers", default="")
     sc.add_argument("--s2-providers", default="")
+    sc.add_argument("--s4-providers", default="")
     sc.set_defaults(func=cmd_scale)
 
     st = sub.add_parser("status")
