@@ -51,6 +51,7 @@ except ImportError:
 import numpy as np
 from defusedxml import ElementTree as ET
 from PIL import Image
+from tools.scanners.pixels import channel_spread
 
 from ._pdf_safe import disable_struct_tree, shrink_store
 
@@ -1481,7 +1482,7 @@ def _is_noisy_experimental_panel(
     panel_bg_med = float(np.median(inner_g))
     if crop.ndim == 3:
         inner_bgr = crop[my : h - my, mx : w - mx]
-        chroma = inner_bgr.max(axis=2).astype(np.int16) - inner_bgr.min(axis=2).astype(np.int16)
+        chroma = channel_spread(inner_bgr).astype(np.int16)
         vivid_bright = ((chroma >= 60) & (inner_g >= 110)).mean()
         if float(vivid_bright) > 0.25:
             return False, sigma_bg, panel_bg_med, 0.0
@@ -1581,7 +1582,7 @@ def scan_inpainting_deadzone(
             continue
 
         panel_chroma = (
-            crop.max(axis=2).astype(np.int16) - crop.min(axis=2).astype(np.int16)
+            channel_spread(crop).astype(np.int16)
             if crop.ndim == 3
             else np.zeros_like(gray, dtype=np.int16)
         )
@@ -1814,7 +1815,7 @@ def _is_blot_like_strip(bgr_crop: np.ndarray) -> bool:
         return False
 
     # Western blots are grayscale or monochrome chemiluminescence/fluorescence
-    chroma = bgr_crop.max(axis=2).astype(np.int16) - bgr_crop.min(axis=2).astype(np.int16)
+    chroma = channel_spread(bgr_crop).astype(np.int16)
     if float(chroma.mean()) > 24.0:
         # Allow single-channel fluorescence blots (LI-COR green/red) where one channel dominates
         ch_stds = sorted(float(bgr_crop[:, :, c].std()) for c in range(3))
@@ -1962,7 +1963,7 @@ def _extract_raw_membranes(
                                     with Image.open(io.BytesIO(raw)) as pil_im:
                                         dec = cv.cvtColor(np.asarray(pil_im.convert("RGB")), cv.COLOR_RGB2BGR)
                             # Skip colorful non-blot plots/schematics on supplementary PDFs
-                            chroma = float((dec.max(axis=2).astype(np.int16) - dec.min(axis=2).astype(np.int16)).mean())
+                            chroma = float(channel_spread(dec).mean())
                             gray = cv.cvtColor(dec, cv.COLOR_BGR2GRAY)
                             if float(gray.std()) < 6.0 or float((gray >= 246).mean()) > 0.88:
                                 continue

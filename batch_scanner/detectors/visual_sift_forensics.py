@@ -4,6 +4,7 @@ from itertools import combinations
 
 import cv2 as cv
 import numpy as np
+from tools.scanners import pixels
 from tools.scanners import (
     multiscale_rotation_sift_microscopy_zoom_forensics_scanner as sift,
 )
@@ -11,7 +12,7 @@ from tools.scanners import (
 
 def views(image):
     yield "lightness", image
-    chroma = float(np.ptp(image, axis=2).mean())
+    chroma = float(pixels.channel_spread(image).mean())
     if image.mean() < 110 and chroma > 3.5:
         clahe = None
         for name, plane in zip("BGR", cv.split(image)):
@@ -41,7 +42,7 @@ def overlay_mask(image):
     h, w = image.shape[:2]
     if image.ndim == 2:
         image = cv.cvtColor(image, cv.COLOR_GRAY2BGR)
-    lo, hi = image.min(axis=2), image.max(axis=2)
+    lo, hi = pixels.channel_range(image)
     lum = sift.plane(image)
     side = min(h, w)
     background = cv.medianBlur(lum, max(3, min(21, (side // 8) | 1)))
