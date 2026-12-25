@@ -568,8 +568,10 @@ export function FindingDetail() {
 
       {/* 8. Other findings on this paper — ONLY shown when sibling findings exist */}
       {siblings.length > 0 && (
-        <section className="fd-related-section">
-          <h2 className="mt-8">Other findings on this paper</h2>
+        <section className="fd-related-section" aria-label="Other findings on this paper">
+          <div className="fd-related-head">
+            <h2>Other findings on this paper</h2>
+          </div>
           <Related headline={siblings} diagnostics={[]} other={[]} />
         </section>
       )}
