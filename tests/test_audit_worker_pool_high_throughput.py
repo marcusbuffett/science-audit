@@ -63,7 +63,10 @@ def test_build_provider_cmd_strips_mcps_and_routes_agy_acp() -> None:
     assert agy_env is None
 
 
-def test_default_config_includes_s4_stage() -> None:
+def test_default_config_includes_s4_and_s5_stages() -> None:
     assert "s4_target" in DEFAULT_CONFIG
     assert "s4_providers" in DEFAULT_CONFIG
+    assert DEFAULT_CONFIG["s5_target"] == 2
+    assert "codex" in DEFAULT_CONFIG["s5_providers"]
+    assert "agy" in DEFAULT_CONFIG["s5_providers"]
     assert DEFAULT_CONFIG["s1_prestigious_only"] is False

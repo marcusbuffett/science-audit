@@ -121,12 +121,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "s1_target": 2,
     "s2_target": 2,
     "s4_target": 0,
+    "s5_target": 2,
     "s1_providers": ["codex", "agy", "claude"],
     "s2_providers": ["claude", "codex", "agy"],
     "s4_providers": ["codex", "agy"],
+    "s5_providers": ["codex", "agy"],
     "s1_timeout_sec": 1080,  # 18 min per single-hit audit
     "s2_timeout_sec": 1200,  # 20 min per single-finding CMV
     "s4_timeout_sec": 600,   # 10 min per single-finding explainer backfill
+    "s5_timeout_sec": 1500,  # 25 min per open-ended Discovery Flywheel audit
     "min_free_ram_gb": 5.0,
     "poll_interval_sec": 2.0,
     "s1_prestigious_only": False,
@@ -366,6 +369,65 @@ End your turn with a single-line JSON summary: `{{"finding_id": {fid}, "action":
 """
 
 
+def build_s5_prompt(worker_id: str, model: str, paper: dict[str, Any], scratch_dir: Path) -> str:
+    pmcid = paper["pmcid"]
+    paper_file = scratch_dir / "paper.json"
+    paper_file.write_text(json.dumps(paper, indent=2, default=str), encoding="utf-8")
+    disc_payload = scratch_dir / "discovery_payload.json"
+    promote_payload = scratch_dir / "promote_payload.json"
+    return f"""You are **{worker_id}** (Stage-5 Open-Ended Forensic Discovery Agent, model `{model}`) operating inside `{REPO_ROOT}`.
+This high-impact paper **ALREADY PASSED all existing deterministic scanners cleanly (`scanned_clean`)**. Your mission is the **Discovery Flywheel**: audit its actual primary sources from first principles to find **novel, decisive anomalies or domain-law impossibilities that our current scanners missed**, AND distill any newly discovered failure mode into a concrete generalizable detector proposal in `detector_ideas`.
+
+### Target Paper
+- Metadata JSON: `{paper_file}`
+- Scratch dir (ALL downloads/temp files go here; never modify repo files): `{scratch_dir}`
+- Python interpreter: `{PYTHON_BIN}`
+- Paper: `{pmcid}` | DOI `{paper.get('doi')}` | PMID `{paper.get('pmid')}` | `{paper.get('journal')} ({paper.get('year')}, {paper.get('citations')}c, prestigious={paper.get('is_prestigious_venue')}, has_source_data={paper.get('has_source_data')})`
+- Title: `{paper.get('title')}`
+
+### Discovery Protocol
+1. **Fetch real primary sources into `{scratch_dir}`:**
+   - Download PMC JATS XML / publisher HTML, ALL available Source Data `.xlsx`/`.csv`/`.zip` files, PDF figures, and check for any linked GitHub/Zenodo/Figshare code or data repos.
+2. **Hunt from first principles for things existing scanners MISS:**
+   - **Domain / Instrument-Physics Impossibilities:** chemical/spectroscopic constants (XPS spin-orbit doublets, XRD peaks, conservation/efficiency bounds), clinical baseline balance (Carlisle/Bolland), Kaplan-Meier step-size quantization, qPCR/Ct arithmetic, thermodynamic/unit/biological impossibilities, drawn-in-Illustrator Bezier spectra.
+   - **Cross-Modal Contradictions:** text statistics vs tables vs Source Data `.xlsx` vs plotted vector figure values vs linked code/scripts vs ClinicalTrials.gov registry or preprint.
+   - **Subtle Data / File / Statistical Forensics:** hidden workbook sheets/pivot caches/formulas, anomalous noise floors or rounding/precision patterns, impossible sample-size conservation or undocumented exclusions, subtle cross-experiment data recycling, or code bugs (data leakage, seed shopping, hardcoded overrides) that invalidate a headline figure.
+3. **If you uncover a GENUINE `critical` or `high` anomaly:**
+   - Run the mandatory live PubPeer gate (`POST https://pubpeer.com/v3/publications?devkey=PubPeerChrome` with `10.1038/s41419-019-1320-z` positive control >= 15) and 4-source notice check (Crossref, OpenAlex, Europe PMC, publisher HTML).
+   - Write a complete validated payload to `{promote_payload}` (with runnable `verification_script`, `reader_brief`, and `explainer_spec` built via `scripts/explainer_spec_builder.py`) and commit it to Stage-2 cross-model review via:
+     ```bash
+     {PYTHON_BIN} {QUEUE_CLI} promote-s1 --worker {worker_id} --model {model} --payload {promote_payload}
+     ```
+     (Note: omit `--hit-id` since this is a zero-prior-hit discovery!)
+4. **ALWAYS finish by committing your Discovery Flywheel report via `commit-discovery`:**
+   Write JSON to `{disc_payload}`:
+   ```json
+   {{
+     "outcome": "finding_promoted | suspicious_pattern | clean",
+     "finding_id": null,
+     "summary": "Concise factual summary of what primary sources you inspected and what you found.",
+     "checks_performed": ["source_data_audit", "text_vs_table_math", "domain_physics", "..."],
+     "detector_ideas": [
+       {{
+         "name": "short_snake_case_detector_name",
+         "domain": "spectroscopy | clinical | molecular_biology | source_data | vector_pdf | code",
+         "description": "Concrete, falsifiable invariant that a fast corpus-wide scanner can check.",
+         "algorithm": "Exact mathematical/structural test and thresholds.",
+         "fp_notes": "Main benign false-positive traps and how to guard against them."
+       }}
+     ]
+   }}
+   ```
+   (Leave `detector_ideas` empty `[]` if you didn't uncover a genuinely novel, generalizable scanner idea — quality over noise!)
+   Then run:
+   ```bash
+   {PYTHON_BIN} {QUEUE_CLI} commit-discovery --worker {worker_id} --model {model} --pmcid {pmcid} --payload {disc_payload}
+   ```
+
+End your turn with a single-line JSON summary: `{{"pmcid": "{pmcid}", "outcome": "...", "finding_id": null_or_int, "ideas": int}}`.
+"""
+
+
 # ---------------------------------------------------------------------------
 # Provider command construction & slot management
 # ---------------------------------------------------------------------------
@@ -479,7 +541,7 @@ class WorkerPoolSupervisor:
         self.total_completed = 0
         self.total_failed = 0
         self.started_at = time.time()
-        self._rr_idx: dict[str, int] = {"s1": 0, "s2": 0, "s4": 0}
+        self._rr_idx: dict[str, int] = {"s1": 0, "s2": 0, "s4": 0, "s5": 0}
 
     def _get_health(self, provider: str) -> ProviderHealth:
         if provider not in self.health:
@@ -704,6 +766,60 @@ class WorkerPoolSupervisor:
         )
         return True
 
+    def _spawn_s5(self, cfg: dict[str, Any]) -> bool:
+        picked = self._pick_provider("s5", cfg)
+        if not picked:
+            return False
+        provider, pcfg = picked
+        self.seq += 1
+        worker_id = f"pool-s5-{provider}-{self.seq}"
+        rc, data = run_queue_cli(["claim-discovery", "--worker", worker_id])
+        paper = data.get("claimed") if rc == 0 else None
+        if not paper:
+            return False
+        scratch = Path(f"/tmp/{worker_id}")
+        scratch.mkdir(parents=True, exist_ok=True)
+        prompt = build_s5_prompt(worker_id, pcfg["model"], paper, scratch)
+        timeout_sec = int(cfg.get("s5_timeout_sec", 1500))
+        cmd, env = build_provider_cmd(provider, pcfg, prompt, timeout_sec=timeout_sec)
+        log_file = WORKER_LOG_DIR / f"{worker_id}.log"
+        log_fh = log_file.open("w", encoding="utf-8")
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            text=True,
+            cwd=str(REPO_ROOT),
+            env=env,
+        )
+        self.slots[worker_id] = ActiveSlot(
+            slot_id=worker_id,
+            stage="s5",
+            provider=provider,
+            model=pcfg["model"],
+            item_id=0,
+            proc=proc,
+            scratch_dir=scratch,
+            log_file=log_file,
+            log_fh=log_fh,
+            started_at=time.time(),
+            timeout_sec=timeout_sec,
+        )
+        append_event(
+            {
+                "event": "spawn",
+                "stage": "s5",
+                "worker_id": worker_id,
+                "provider": provider,
+                "model": pcfg["model"],
+                "pmcid": paper.get("pmcid"),
+                "journal": paper.get("journal"),
+                "citations": paper.get("citations"),
+            }
+        )
+        return True
+
     def _reap_finished(self) -> None:
         now = time.time()
         done_ids: list[str] = []
@@ -814,11 +930,17 @@ class WorkerPoolSupervisor:
             "updated_at": utc_now(),
             "uptime_sec": round(now - self.started_at, 1),
             "free_ram_gb": round(available_ram_gb(), 2),
-            "targets": {"s1": cfg["s1_target"], "s2": cfg["s2_target"], "s4": cfg.get("s4_target", 0)},
+            "targets": {
+                "s1": cfg["s1_target"],
+                "s2": cfg["s2_target"],
+                "s4": cfg.get("s4_target", 0),
+                "s5": cfg.get("s5_target", 0),
+            },
             "active_counts": {
                 "s1": self._active_by_stage("s1"),
                 "s2": self._active_by_stage("s2"),
                 "s4": self._active_by_stage("s4"),
+                "s5": self._active_by_stage("s5"),
                 "total": len(self.slots),
             },
             "totals": {"completed": self.total_completed, "failed": self.total_failed},
@@ -889,6 +1011,13 @@ class WorkerPoolSupervisor:
                             if not self._spawn_s4(cfg):
                                 break
                         while (
+                            self._active_by_stage("s5") < int(cfg.get("s5_target", 0))
+                            and available_ram_gb() >= min_ram
+                            and (self.max_tasks == 0 or (self.total_completed + self.total_failed + len(self.slots)) < self.max_tasks)
+                        ):
+                            if not self._spawn_s5(cfg):
+                                break
+                        while (
                             self._active_by_stage("s1") < int(cfg.get("s1_target", 0))
                             and available_ram_gb() >= min_ram
                             and (self.max_tasks == 0 or (self.total_completed + self.total_failed + len(self.slots)) < self.max_tasks)
@@ -938,12 +1067,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         cfg["s2_target"] = args.s2
     if args.s4 is not None:
         cfg["s4_target"] = args.s4
+    if args.s5 is not None:
+        cfg["s5_target"] = args.s5
     if args.s1_providers:
         cfg["s1_providers"] = [p.strip() for p in args.s1_providers.split(",") if p.strip()]
     if args.s2_providers:
         cfg["s2_providers"] = [p.strip() for p in args.s2_providers.split(",") if p.strip()]
     if args.s4_providers:
         cfg["s4_providers"] = [p.strip() for p in args.s4_providers.split(",") if p.strip()]
+    if args.s5_providers:
+        cfg["s5_providers"] = [p.strip() for p in args.s5_providers.split(",") if p.strip()]
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n")
     sup = WorkerPoolSupervisor(max_tasks=args.max_tasks)
     return sup.run()
@@ -957,12 +1090,16 @@ def cmd_scale(args: argparse.Namespace) -> int:
         cfg["s2_target"] = args.s2
     if args.s4 is not None:
         cfg["s4_target"] = args.s4
+    if args.s5 is not None:
+        cfg["s5_target"] = args.s5
     if args.s1_providers:
         cfg["s1_providers"] = [p.strip() for p in args.s1_providers.split(",") if p.strip()]
     if args.s2_providers:
         cfg["s2_providers"] = [p.strip() for p in args.s2_providers.split(",") if p.strip()]
     if args.s4_providers:
         cfg["s4_providers"] = [p.strip() for p in args.s4_providers.split(",") if p.strip()]
+    if args.s5_providers:
+        cfg["s5_providers"] = [p.strip() for p in args.s5_providers.split(",") if p.strip()]
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n")
     print(
         json.dumps(
@@ -971,9 +1108,11 @@ def cmd_scale(args: argparse.Namespace) -> int:
                 "s1_target": cfg["s1_target"],
                 "s2_target": cfg["s2_target"],
                 "s4_target": cfg.get("s4_target", 0),
+                "s5_target": cfg.get("s5_target", 0),
                 "s1_providers": cfg["s1_providers"],
                 "s2_providers": cfg["s2_providers"],
                 "s4_providers": cfg.get("s4_providers", []),
+                "s5_providers": cfg.get("s5_providers", []),
             }
         )
     )
@@ -1028,9 +1167,11 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--s1", type=int, default=None)
     r.add_argument("--s2", type=int, default=None)
     r.add_argument("--s4", type=int, default=None)
+    r.add_argument("--s5", type=int, default=None)
     r.add_argument("--s1-providers", default="")
     r.add_argument("--s2-providers", default="")
     r.add_argument("--s4-providers", default="")
+    r.add_argument("--s5-providers", default="")
     r.add_argument("--max-tasks", type=int, default=0, help="0 = run continuously")
     r.set_defaults(func=cmd_run)
 
@@ -1038,9 +1179,11 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--s1", type=int, default=None)
     sc.add_argument("--s2", type=int, default=None)
     sc.add_argument("--s4", type=int, default=None)
+    sc.add_argument("--s5", type=int, default=None)
     sc.add_argument("--s1-providers", default="")
     sc.add_argument("--s2-providers", default="")
     sc.add_argument("--s4-providers", default="")
+    sc.add_argument("--s5-providers", default="")
     sc.set_defaults(func=cmd_scale)
 
     st = sub.add_parser("status")

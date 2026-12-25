@@ -1636,6 +1636,191 @@ def cmd_skip_explainer(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_claim_discovery(args: argparse.Namespace) -> int:
+    """Atomically lease one high-impact scanned_clean paper for open-ended Discovery Flywheel audit."""
+    with connect() as conn:
+        with conn.cursor() as cur:
+            # Release expired discovery leases
+            cur.execute(
+                """
+                UPDATE grade_s_candidates
+                SET impact_signals = impact_signals - 'discovery_lease'
+                WHERE (impact_signals->'discovery_lease'->>'claimed_at') IS NOT NULL
+                  AND (impact_signals->'discovery_lease'->>'claimed_at')::timestamptz
+                      < NOW() - make_interval(mins => %s)
+                """,
+                (args.lease_minutes,),
+            )
+
+            cur.execute(
+                """
+                WITH picked AS (
+                    SELECT g.pmcid
+                    FROM grade_s_candidates g
+                    WHERE g.scan_status = 'scanned_clean'
+                      AND NOT COALESCE(g.is_private, FALSE)
+                      AND (
+                          g.journal = ANY(%s)
+                          OR COALESCE(g.citations, 0) >= 100
+                      )
+                      AND NOT COALESCE((g.impact_signals->>'discovery_done')::boolean, FALSE)
+                      AND (g.impact_signals->'discovery_lease'->>'claimed_at') IS NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM findings f
+                          WHERE f.paper_id = g.pmcid
+                             OR (g.pmid IS NOT NULL AND g.pmid <> '' AND f.paper_id = 'PMID' || g.pmid)
+                      )
+                    ORDER BY COALESCE(g.has_source_data, FALSE) DESC,
+                             (g.journal = ANY(%s)) DESC,
+                             (
+                                 COALESCE(g.fda_clearances, 0) > 0
+                                 OR COALESCE(g.guideline_pmids, 0) > 0
+                                 OR COALESCE(g.citing_ncts, 0) > 0
+                             ) DESC,
+                             (COALESCE(g.year, 0) >= 2022) DESC,
+                             COALESCE(g.citations, 0) DESC,
+                             g.pmcid
+                    FOR UPDATE OF g SKIP LOCKED
+                    LIMIT 1
+                )
+                UPDATE grade_s_candidates g
+                SET impact_signals = COALESCE(g.impact_signals, '{}'::jsonb) || %s::jsonb
+                FROM picked
+                WHERE g.pmcid = picked.pmcid
+                RETURNING g.pmcid, g.pmid, g.doi, g.title, g.journal, g.year, g.citations,
+                          g.corpus_source, g.s3_bucket, g.s3_key, g.source_urls,
+                          g.has_source_data, g.fda_clearances, g.citing_ncts, g.guideline_pmids
+                """,
+                (
+                    list(PRESTIGIOUS_JOURNALS),
+                    list(PRESTIGIOUS_JOURNALS),
+                    json.dumps(
+                        {
+                            "discovery_lease": {
+                                "worker": args.worker,
+                                "claimed_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        }
+                    ),
+                ),
+            )
+            row = cur.fetchone()
+            claimed = dict(row) if row else None
+            if claimed:
+                claimed["is_prestigious_venue"] = (claimed.get("journal") or "") in PRESTIGIOUS_JOURNALS
+        conn.commit()
+    print(json.dumps({"worker": args.worker, "claimed": claimed}, default=str))
+    return 0
+
+
+def cmd_commit_discovery(args: argparse.Namespace) -> int:
+    """Record completion of a Discovery Flywheel audit and store any proposed detector_ideas."""
+    payload = json.loads(Path(args.payload).read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        print(json.dumps({"ok": False, "errors": ["payload must be a JSON object"]}))
+        return 2
+
+    outcome = str(payload.get("outcome") or "clean").strip()
+    summary = str(payload.get("summary") or "").strip()
+    finding_id = payload.get("finding_id")
+    ideas = payload.get("detector_ideas") or []
+    if not isinstance(ideas, list):
+        ideas = []
+
+    inserted_idea_ids: list[int] = []
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE grade_s_candidates
+                SET impact_signals = (COALESCE(impact_signals, '{}'::jsonb) - 'discovery_lease')
+                                     || %s::jsonb
+                WHERE pmcid = %s
+                RETURNING pmcid
+                """,
+                (
+                    json.dumps(
+                        {
+                            "discovery_done": True,
+                            "discovery_outcome": outcome,
+                            "discovery_finding_id": finding_id,
+                            "discovery_worker": args.worker,
+                            "discovery_model": args.model,
+                            "discovery_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    ),
+                    args.pmcid,
+                ),
+            )
+            row = cur.fetchone()
+            if not row:
+                print(json.dumps({"ok": False, "errors": [f"pmcid {args.pmcid} not found in grade_s_candidates"]}))
+                return 2
+
+            for idea in ideas:
+                if not isinstance(idea, dict):
+                    continue
+                name = str(idea.get("name") or "").strip()
+                desc = str(idea.get("description") or "").strip()
+                if not name or not desc:
+                    continue
+                # Deduplicate by exact name
+                cur.execute("SELECT id FROM detector_ideas WHERE lower(name) = lower(%s) LIMIT 1", (name,))
+                if cur.fetchone():
+                    continue
+                cur.execute("SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM detector_ideas")
+                next_id = int(cur.fetchone()["next_id"])
+                meta = {
+                    "source": "discovery_flywheel",
+                    "agent_name": args.worker,
+                    "model": args.model,
+                    "origin_pmcid": args.pmcid,
+                    "origin_finding_id": finding_id,
+                    "domain": idea.get("domain") or "general",
+                    "expected_fp_notes": idea.get("fp_notes") or "",
+                    "algorithm_sketch": idea.get("algorithm") or "",
+                }
+                cur.execute(
+                    """
+                    INSERT INTO detector_ideas (id, name, description, status, metadata_json)
+                    VALUES (%s, %s, %s, 'proposed', %s::jsonb)
+                    """,
+                    (next_id, name, desc, json.dumps(meta)),
+                )
+                inserted_idea_ids.append(next_id)
+        conn.commit()
+
+    report_dir = REPO_ROOT / "data_tmp" / "discovery_flywheel"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    record = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "pmcid": args.pmcid,
+        "worker": args.worker,
+        "model": args.model,
+        "outcome": outcome,
+        "finding_id": finding_id,
+        "summary": summary,
+        "inserted_idea_ids": inserted_idea_ids,
+        "detector_ideas": ideas,
+        "checks_performed": payload.get("checks_performed") or [],
+    }
+    with (report_dir / "reports.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, default=str) + "\n")
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "pmcid": args.pmcid,
+                "outcome": outcome,
+                "finding_id": finding_id,
+                "inserted_idea_ids": inserted_idea_ids,
+            }
+        )
+    )
+    return 0
+
+
 def cmd_status(_args: argparse.Namespace) -> int:
     with connect() as conn:
         with conn.cursor() as cur:
@@ -1680,11 +1865,28 @@ def cmd_status(_args: argparse.Namespace) -> int:
             )
             s2_by_s1 = [dict(r) for r in cur.fetchall()]
 
+            cur.execute(
+                """
+                SELECT COUNT(*) FILTER (WHERE COALESCE((impact_signals->>'discovery_done')::boolean, FALSE)) AS discovery_done,
+                       COUNT(*) FILTER (WHERE (impact_signals->'discovery_lease'->>'claimed_at') IS NOT NULL) AS active_s5_leases
+                FROM grade_s_candidates
+                """
+            )
+            d_stats = dict(cur.fetchone())
+            cur.execute(
+                """
+                SELECT COUNT(*) FILTER (WHERE status = 'proposed' AND metadata_json->>'source' = 'discovery_flywheel') AS flywheel_ideas
+                FROM detector_ideas
+                """
+            )
+            d_stats.update(dict(cur.fetchone()))
+
     print(
         json.dumps(
             {
                 "findings": f_stats,
                 "scanner_hits": h_stats,
+                "discovery": d_stats,
                 "under_review_by_stage1_model": s2_by_s1,
             },
             indent=2,
@@ -1758,6 +1960,18 @@ def build_parser() -> argparse.ArgumentParser:
     se.add_argument("--finding-id", type=int, required=True)
     se.add_argument("--reason", required=True)
     se.set_defaults(func=cmd_skip_explainer)
+
+    cd = sub.add_parser("claim-discovery")
+    cd.add_argument("--worker", required=True)
+    cd.add_argument("--lease-minutes", type=int, default=45)
+    cd.set_defaults(func=cmd_claim_discovery)
+
+    md = sub.add_parser("commit-discovery")
+    md.add_argument("--worker", required=True)
+    md.add_argument("--model", required=True)
+    md.add_argument("--pmcid", required=True)
+    md.add_argument("--payload", required=True)
+    md.set_defaults(func=cmd_commit_discovery)
 
     em = sub.add_parser("embargo")
     em.add_argument("--finding-id", type=int, default=None)
