@@ -2,6 +2,7 @@ mod align;
 mod analytics;
 mod cache;
 mod findings;
+mod newsletter;
 mod og;
 mod ratelimit;
 mod scorecard;
@@ -12,7 +13,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
-    routing::get,
+    routing::{get, post},
 };
 use bytes::Bytes;
 use cache::AppCache;
@@ -43,6 +44,7 @@ pub struct AppState {
     pub redirect_hosts: Arc<Vec<String>>,
     pub general_limiter: Arc<RateLimiter>,
     pub expensive_limiter: Arc<RateLimiter>,
+    pub subscribe_limiter: Arc<RateLimiter>,
     pub trusted_proxy_hops: usize,
     pub origin_secret: Option<Arc<String>>,
     pub og_render_sem: Arc<Semaphore>,
@@ -244,6 +246,7 @@ fn app(state: AppState, dir: PathBuf) -> Router {
             get(scorecard::scorecard).post(scorecard::scorecard),
         )
         .route("/filters.options", get(analytics::options).post(analytics::options))
+        .route("/newsletter.subscribe", post(newsletter::subscribe))
         .fallback((
             StatusCode::NOT_FOUND,
             Json(json!({"error":"Unknown method"})),
@@ -414,6 +417,7 @@ fn build_state(pool: PgPool, dir: &PathBuf) -> AppState {
             expensive_rps,
             rate_limit_enabled,
         )),
+        subscribe_limiter: Arc::new(RateLimiter::new(5.0, 0.05, rate_limit_enabled)),
         trusted_proxy_hops,
         origin_secret,
         og_render_sem: Arc::new(Semaphore::new(max_og_renders.max(1))),

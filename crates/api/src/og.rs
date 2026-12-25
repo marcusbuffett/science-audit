@@ -105,33 +105,6 @@ fn format_number(n: i64) -> String {
     out.chars().rev().collect()
 }
 
-fn label(value: &str) -> String {
-    match value {
-        "unexplained_image_duplication" => "Unexplained image duplication".into(),
-        "cross_paper_image_reuse" => "Cross-paper image reuse".into(),
-        "vector_or_data_duplication" => "Vector or data duplication".into(),
-        "synthetic_or_prng_data" => "Synthetic or PRNG data".into(),
-        "impossible_statistics" => "Impossible statistics".into(),
-        "miscalculation_or_reporting" => "Miscalculation or reporting error".into(),
-        "wrong_target_reagent" => "Wrong-target reagent".into(),
-        "retracted_source_dependency" => "Retracted source".into(),
-        "legacy_cell_line" => "Legacy cell line".into(),
-        "critical" => "Critical".into(),
-        "high" => "High".into(),
-        "medium" => "Medium".into(),
-        "low" => "Low".into(),
-        "inconsequential" => "Inconsequential".into(),
-        other => {
-            let spaced = other.replace('_', " ");
-            let mut chars = spaced.chars();
-            match chars.next() {
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                None => String::new(),
-            }
-        }
-    }
-}
-
 struct Meta<'a> {
     title: String,
     description: String,
@@ -143,8 +116,11 @@ struct Meta<'a> {
 
 fn inject_html(template: &str, meta: &Meta<'_>, initial_entries: &[(&str, &Bytes)]) -> Bytes {
     let t = html_escape(&meta.title);
-    // The homepage image and site_name already identify the site on small cards.
-    let social_title = t.strip_prefix("Audit Science — ").unwrap_or(&t);
+    // Strip redundant site name from social card titles (site_name already displays it).
+    let social_title = t
+        .strip_prefix("Audit Science — ")
+        .or_else(|| t.strip_suffix(" — Audit Science"))
+        .unwrap_or(&t);
     let d = html_escape(&meta.description);
     let u = html_escape(&meta.url);
     let img = html_escape(&meta.image);
@@ -525,11 +501,11 @@ pub async fn finding_page(State(state): State<AppState>, Path(id): Path<i64>) ->
                         .or_else(|| f["summary"].as_str())
                         .unwrap_or(DEFAULT_DESC);
                     meta.title = if venue.is_empty() {
-                        format!("{} — {SITE_NAME}", truncate(headline, 72))
+                        format!("{} — {SITE_NAME}", truncate(headline, 96))
                     } else {
-                        format!("{} ({venue}) — {SITE_NAME}", truncate(headline, 64))
+                        format!("{} ({venue}) — {SITE_NAME}", truncate(headline, 86))
                     };
-                    meta.description = truncate(&format!("[Critical] {summary}"), 210);
+                    meta.description = truncate(summary, 210);
                     meta.image_alt = truncate(headline, 120);
                 }
                 Ok::<Bytes, ApiError>(inject_html(&st.index_html, &meta, &initial))
@@ -854,70 +830,33 @@ struct CompareArt {
     disclosure: String,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_card_svg(
-    accent: &str,
-    pill_bg: &str,
-    pill_border: &str,
-    pill_text: &str,
-    secondary_pills: &[String],
     headline: &str,
-    body: &str,
-    footer_left: &str,
-    footer_right: &str,
+    meta_left: &str,
+    meta_right: &str,
     art: Option<&CompareArt>,
 ) -> String {
     let headline_clean = og_sanitize(headline);
-    let body_clean = og_sanitize(body);
-    // With an image pair the copy moves to a narrower left column.
-    let (h_chars, h_lines, h_size, h_step, h_y) = if art.is_some() { (25, 4, 38, 46, 234) } else { (40, 3, 48, 58, 244) };
-    let (b_chars, b_lines, b_size, b_step) = if art.is_some() { (45, 3, 21, 30) } else { (74, 2, 24, 35) };
+    // Keep headlines compact so full titles fit cleanly without ellipses or body copy clutter.
+    let (h_chars, h_lines, h_size, h_step) = if art.is_some() {
+        (28, 6, 36, 46)
+    } else {
+        (44, 5, 46, 58)
+    };
     let headline_lines = wrap_lines(&headline_clean, h_chars, h_lines);
-    let body_lines = wrap_lines(&body_clean, b_chars, b_lines);
-    let pill_right = if art.is_some() { 570.0 } else { 1124.0 };
-    let pill_text = &if art.is_some() { truncate(pill_text, 40) } else { pill_text.to_owned() };
-
-    let mut pills_svg = String::new();
-    let main_cap = if art.is_some() { pill_right - 76.0 } else { 860.0 };
-    let main_w = (pill_text.chars().count() as f32 * 10.6 + 34.0).min(main_cap);
-    pills_svg.push_str(&format!(
-        r##"<rect x="76" y="138" width="{main_w:.0}" height="38" rx="19" fill="{pill_bg}" stroke="{pill_border}" stroke-width="1.5"/>
-        <text x="93" y="162" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="16" font-weight="700" fill="{accent}" letter-spacing="0.8">{}</text>"##,
-        html_escape(&pill_text.to_uppercase())
-    ));
-    let mut x = 76.0 + main_w + 14.0;
-    for sp in secondary_pills {
-        let w = sp.chars().count() as f32 * 10.2 + 30.0;
-        if x + w > pill_right {
-            break;
-        }
-        pills_svg.push_str(&format!(
-            r##"<rect x="{x:.0}" y="138" width="{w:.0}" height="38" rx="19" fill="#ffffff" stroke="#d9d8d0" stroke-width="1.5"/>
-            <text x="{:.0}" y="162" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="15" font-weight="600" fill="#4f5663" letter-spacing="0.6">{}</text>"##,
-            x + 15.0,
-            html_escape(&sp.to_uppercase())
-        ));
-        x += w + 12.0;
-    }
+    let body_top = 188.0_f32;
+    let body_bottom = 556.0_f32;
+    let block_h = headline_lines.len().saturating_sub(1) as f32 * h_step as f32;
+    let h_y = (body_top + (body_bottom - body_top - block_h) / 2.0) as i32;
 
     let mut h_svg = String::new();
     let mut y = h_y;
     for line in &headline_lines {
         h_svg.push_str(&format!(
-            r##"<text x="76" y="{y}" font-family="Liberation Serif, DejaVu Serif, Georgia, serif" font-size="{h_size}" font-weight="700" fill="#14181f">{}</text>"##,
+            r##"<text x="72" y="{y}" font-family="Liberation Serif, DejaVu Serif, Georgia, serif" font-size="{h_size}" font-weight="500" fill="#21172a">{}</text>"##,
             html_escape(line)
         ));
         y += h_step;
-    }
-
-    let mut b_svg = String::new();
-    let mut by = y + 22;
-    for line in &body_lines {
-        b_svg.push_str(&format!(
-            r##"<text x="76" y="{by}" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="{b_size}" font-weight="400" fill="#4f5663">{}</text>"##,
-            html_escape(line)
-        ));
-        by += b_step;
     }
 
     let mark = brand_mark();
@@ -925,23 +864,18 @@ fn build_card_svg(
 
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
-  <rect width="1200" height="630" fill="#f5f4ef"/>
-  <rect x="36" y="36" width="1128" height="558" rx="18" fill="#ffffff" stroke="#e4e3db" stroke-width="2"/>
-  <rect x="36" y="36" width="1128" height="9" rx="4" fill="{accent}"/>
-  <g transform="translate(95 86)">{mark}</g>
-  <text x="126" y="96" font-family="Liberation Sans, sans-serif" font-size="30" letter-spacing="-1" font-weight="700" fill="#21172a">{SITE_NAME}</text>
-  <text x="1124" y="94" text-anchor="end" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="18" fill="#6b7280">audit.science</text>
-  <line x1="76" y1="118" x2="1124" y2="118" stroke="#ecebe4" stroke-width="1.5"/>
-  {pills_svg}
+  <rect width="1200" height="630" fill="#fcf9ee"/>
+  <g transform="translate(91 74)">{mark}</g>
+  <text x="122" y="84" font-family="Liberation Sans, sans-serif" font-size="30" letter-spacing="-1" font-weight="700" fill="#21172a">{SITE_NAME}</text>
+  <text x="1128" y="82" text-anchor="end" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="18" fill="#706a64">audit.science</text>
+  <line x1="72" y1="108" x2="1128" y2="108" stroke="#e2ddd2" stroke-width="1.5"/>
+  <text x="72" y="148" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="22" font-weight="600" fill="#5b5552">{}</text>
+  <text x="1128" y="148" text-anchor="end" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="18" fill="#7d7670">{}</text>
   {h_svg}
-  {b_svg}
   {art_svg}
-  <line x1="76" y1="518" x2="1124" y2="518" stroke="#ecebe4" stroke-width="1.5"/>
-  <text x="76" y="558" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="22" font-weight="600" fill="#1f2530">{}</text>
-  <text x="1124" y="558" text-anchor="end" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="19" fill="#6b7280">{}</text>
 </svg>"##,
-        html_escape(&truncate(footer_left, 56)),
-        html_escape(&truncate(footer_right, 34)),
+        html_escape(&truncate(meta_left, 64)),
+        html_escape(&truncate(meta_right, 34)),
     )
 }
 
@@ -958,8 +892,8 @@ const COMPARE_X: f64 = 596.0;
 const TILE_W: f64 = 255.0;
 const TILE_GAP: f64 = 18.0;
 const TILE_MAX_H: f64 = 290.0;
-const COLUMN_TOP: f64 = 150.0;
-const COLUMN_H: f64 = 350.0;
+const COLUMN_TOP: f64 = 185.0;
+const COLUMN_H: f64 = 370.0;
 const CAPTION_DROP: f64 = 28.0;
 const NOTE_DROP: f64 = 28.0;
 const NOTE_STEP: f64 = 19.0;
@@ -1244,28 +1178,11 @@ pub async fn og_default(State(state): State<AppState>) -> Response {
 async fn finding_card_svg(id: i64, v: &Value) -> String {
     let f = &v["finding"];
     let p = &v["paper"];
-    let (accent, bg, border) = ("#b42336", "#fce4e8", "#e6b2bc");
-    let pill = format!(
-        "Critical · {}",
-        label(f["issue_type"].as_str().unwrap_or("discrepancy"))
-    );
-    let mut extras = Vec::new();
-    if f["is_retracted"].as_bool() == Some(true) {
-        extras.push("Retracted".to_owned());
-    }
-    if let Some(g) = p["impact_grade"].as_str() {
-        extras.push(format!("Grade {g}"));
-    }
     let headline = f["lay_title"]
         .as_str()
         .filter(|s| !s.is_empty())
         .or_else(|| f["title"].as_str())
         .unwrap_or("Verified audit finding");
-    let summary = f["lay_summary"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| f["summary"].as_str())
-        .unwrap_or(DEFAULT_DESC);
     let journal = p["journal_canonical"]
         .as_str()
         .unwrap_or("Published article");
@@ -1277,9 +1194,13 @@ async fn finding_card_svg(id: i64, v: &Value) -> String {
         .as_i64()
         .map(|c| format!(" · {} citations", format_number(c)))
         .unwrap_or_default();
-    let footer_left = format!("{journal}{year}{cites}");
+    let meta_left = format!("{journal}{year}{cites}");
     let pmcid = p["pmcid"].as_str().unwrap_or("");
-    let footer_right = format!("{pmcid} · Finding #{id}");
+    let meta_right = if pmcid.is_empty() {
+        format!("Finding #{id}")
+    } else {
+        pmcid.to_owned()
+    };
 
     let art = match f["evidence_json"]["reader_brief"].get("image_compare") {
         Some(ic) if ic.is_object() => load_compare_art(ic).await,
@@ -1288,18 +1209,7 @@ async fn finding_card_svg(id: i64, v: &Value) -> String {
     if let Some(art) = &art {
         tracing::debug!(finding = id, disclosure = %art.disclosure, "OG card with panel pair");
     }
-    build_card_svg(
-        accent,
-        bg,
-        border,
-        &pill,
-        &extras,
-        headline,
-        summary,
-        &footer_left,
-        &footer_right,
-        art.as_ref(),
-    )
+    build_card_svg(headline, &meta_left, &meta_right, art.as_ref())
 }
 
 pub async fn og_finding(
@@ -1392,29 +1302,7 @@ pub async fn og_paper(
                 let v: Value = serde_json::from_slice(&bytes)
                     .map_err(|_| ApiError::Database(sqlx::Error::RowNotFound))?;
                 let p = &v["paper"];
-                let headline_n = v["headline_findings"]
-                    .as_array()
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                let (accent, bg, border) = ("#b42336", "#fce4e8", "#e6b2bc");
-                let pill = format!(
-                    "Paper dossier · {} critical {}",
-                    headline_n,
-                    if headline_n == 1 {
-                        "finding"
-                    } else {
-                        "findings"
-                    }
-                );
-                let mut extras = Vec::new();
-                if let Some(g) = p["impact_grade"].as_str() {
-                    extras.push(format!("Grade {g}"));
-                }
                 let title = p["title"].as_str().unwrap_or(&pmcid_owned);
-                let summary = p["impact_summary"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Inspect every independently verified finding, evidence summary, and review record for this paper.");
                 let journal = p["journal_canonical"].as_str().unwrap_or("");
                 let year = p["year"]
                     .as_i64()
@@ -1425,13 +1313,7 @@ pub async fn og_paper(
                     .map(|c| format!(" · {} citations", format_number(c)))
                     .unwrap_or_default();
                 let svg = build_card_svg(
-                    accent,
-                    bg,
-                    border,
-                    &pill,
-                    &extras,
                     title,
-                    summary,
                     &format!("{journal}{year}{cites}"),
                     &pmcid_owned,
                     None,
@@ -1490,26 +1372,34 @@ mod tests {
     fn renders_crisp_og_png_and_escapes_html_script() {
         let fonts = load_fonts();
         let svg = build_card_svg(
-            "#b42336",
-            "#fce4e8",
-            "#e6b2bc",
-            "Critical · Synthetic or PRNG data",
-            &["Grade S".into()],
             "All 6,396 adult-mouse muscle fiber sizes match a hidden formula",
-            "Every fiber measurement and blank cell is reproduced to machine precision.",
             "Nature Aging · 2025 · 35 citations",
-            "PMC12350153 · Finding #1043",
+            "PMC12350153",
             None,
         );
         let png = render_svg_to_png(&svg, &fonts).expect("PNG render");
         assert!(svg.contains("audit.science"));
         assert!(svg.contains(SITE_NAME));
+        assert!(!svg.contains("height=\"9\""));
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(png.len() > 2000);
 
         let escaped = json_script_escape(r#"{"x":"</script><img onerror=1>&\u2028"}"#);
         assert!(!escaped.contains("</script>"));
         assert!(!escaped.contains('&'));
+
+        let meta = Meta {
+            title: "Two panels flipped (Nature 2024) — Audit Science".into(),
+            description: "Summary".into(),
+            url: "https://audit.science/finding/1".into(),
+            image: "https://audit.science/og/finding/1.png".into(),
+            image_alt: "Alt".into(),
+            og_type: "article",
+        };
+        let html = inject_html("<head><title>Audit Science</title></head>", &meta, &[]);
+        let html = std::str::from_utf8(&html).unwrap();
+        assert!(html.contains(r#"property="og:title" content="Two panels flipped (Nature 2024)""#));
+        assert!(html.contains(r#"name="twitter:title" content="Two panels flipped (Nature 2024)""#));
     }
 
     // ── image-comparison previews ───────────────────────────────────────────
@@ -1557,10 +1447,7 @@ mod tests {
     }
 
     fn render_card(art: Option<&CompareArt>) -> tiny_skia::Pixmap {
-        let svg = build_card_svg(
-            "#b42336", "#fce4e8", "#e6b2bc", "Critical · Image duplication", &[], "Two panels show the same tissue",
-            "One panel is a rotated copy of the other.", "PLOS ONE · 2012", "PMC3813626 · Finding #10111", art,
-        );
+        let svg = build_card_svg("Two panels show the same tissue", "PLOS ONE · 2012", "PMC3813626", art);
         tiny_skia::Pixmap::decode_png(&render_svg_to_png(&svg, &load_fonts()).unwrap()).unwrap()
     }
 
@@ -1680,34 +1567,16 @@ mod tests {
 
     #[test]
     fn cards_without_images_are_unchanged_and_image_cards_keep_copy_clear_of_the_tiles() {
-        let plain = build_card_svg(
-            "#b42336", "#fce4e8", "#e6b2bc", "Critical · Image duplication", &["Grade S".into()],
-            "Headline", "Body copy.", "Journal", "PMC1 · Finding #1", None,
-        );
+        let plain = build_card_svg("Headline", "Journal", "PMC1", None);
         assert!(!plain.contains("<image") && !plain.contains("Aligned:"));
         let (a, b) = synthetic_pair(ROT_M, (310, 220), |c| c);
         let art = compare_art(&ic_json(ROT_M, (310, 220), None), &a, &b);
-        let long = "Critical · A very long issue type label that would run under the images";
         let svg = build_card_svg(
-            "#b42336", "#fce4e8", "#e6b2bc", long, &["Retracted".into(), "Grade S".into()],
             "A deliberately long headline that needs several lines to say what happened here",
-            "A long body sentence repeated so the copy column has to wrap onto more than one line, again and again.",
-            "Journal", "PMC1 · Finding #1", Some(&art),
+            "Journal · 2024", "PMC1", Some(&art),
         );
-        // Pills never reach into the image column.
-        for cap in svg.split(r#"<rect x=""#).skip(3).take(3) {
-            if let Some((x, rest)) = cap.split_once('"') {
-                if let Ok(x) = x.parse::<f64>() {
-                    if x < COMPARE_X - 20.0 {
-                        let w: f64 = rest.split(r#"width=""#).nth(1).and_then(|t| t.split('"').next()).and_then(|t| t.parse().ok()).unwrap_or(0.0);
-                        assert!(x + w <= 575.0, "pill at {x} width {w}");
-                    }
-                }
-            }
-        }
         assert!(svg.contains("Aligned: rotated 8.9° clockwise, cropped to overlap"));
         let card = render_card(Some(&art));
-        // Image column pixels differ from the empty card, and the left copy column is untouched by them.
         let empty = render_card(None);
         assert_ne!(card.pixel(800, 300).unwrap(), empty.pixel(800, 300).unwrap());
     }

@@ -604,3 +604,28 @@ export interface ScorecardData {
 export function fetchPipeline() {
   return fetchRpc('stats.pipeline', {})
 }
+
+export async function subscribeNewsletter(
+  email: string,
+  sourcePage?: string,
+  website?: string,
+): Promise<{ ok: boolean }> {
+  const response = await fetch('/rpc/newsletter.subscribe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({
+      email,
+      source_page: sourcePage || '/',
+      website: website || '',
+    }),
+  })
+  const payload = (await response.json().catch(() => ({}))) as { ok?: boolean; error?: string }
+  if (!response.ok) {
+    throw new Error(
+      response.status === 429
+        ? 'Too many attempts. Please wait a minute and try again.'
+        : payload.error || 'Couldn’t save your email. Please try again.',
+    )
+  }
+  return { ok: Boolean(payload.ok) }
+}

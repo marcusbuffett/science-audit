@@ -7,6 +7,7 @@ import { ForesightLink } from './components/ForesightLink'
 import { FindingDetailSkeleton, PaperDetailSkeleton } from './components/Skeletons'
 import { DetailExplainer } from './components/featured/DetailExplainer'
 import { RandomFindingButton } from './components/RandomFindingButton'
+import { ShareMenu } from './components/ShareMenu'
 import { getReaderBrief, type ReaderBrief } from './readerBrief'
 import { ExternalLink } from './components/ExternalLink'
 import { useEffect, useMemo, useState } from 'react'
@@ -274,11 +275,19 @@ export function FindingDetail() {
       <div className="fd-topbar">
         <Back />
         <div className="fd-topbar-actions">
-          <CopyLinkButton />
           <RandomFindingButton
             currentPaperId={paper.pmcid}
             labelText="Random finding"
             className="fd-action-btn"
+          />
+          <ShareMenu
+            url={`https://audit.science/finding/${f.id}`}
+            title={title(f)}
+            text={`${title(f)}${
+              paper.journal_canonical
+                ? ` (${paper.journal_canonical}${paper.year ? ` ${paper.year}` : ''})`
+                : ''
+            }`}
           />
         </div>
       </div>
