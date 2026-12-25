@@ -12,6 +12,7 @@ All detectors return JSON-serializable hit dicts compatible with
 from __future__ import annotations
 
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -100,6 +101,24 @@ NUMBER_TOKEN_RX = re.compile(
 def tesseract_available() -> bool:
     """Return True if the ``tesseract`` CLI binary is installed on PATH."""
     return shutil.which("tesseract") is not None
+
+
+def _run_tesseract(
+    image: np.ndarray, *args: str, timeout: float
+) -> subprocess.CompletedProcess[str] | None:
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmp:
+        cv.imwrite(tmp.name, image)
+        try:
+            return subprocess.run(
+                ["tesseract", tmp.name, "stdout", *args],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
 
 
 def _load_image(image_or_path: str | Path | np.ndarray) -> tuple[np.ndarray, str]:
@@ -974,20 +993,11 @@ def _ocr_scale_label_from_crop(crop: np.ndarray) -> str | None:
             cv.threshold(255 - up, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)[1],
         ]
         for proc in candidates:
-            with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmp:
-                cv.imwrite(tmp.name, proc)
-                try:
-                    res = subprocess.run(
-                        ["tesseract", tmp.name, "stdout", "--psm", "6"],
-                        capture_output=True,
-                        text=True,
-                        timeout=5,
-                        check=False,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    return None
-                if res.returncode == 0 and parse_scale_label_um(res.stdout):
-                    return res.stdout.strip()
+            res = _run_tesseract(proc, "--psm", "6", timeout=5)
+            if res is None:
+                return None
+            if res.returncode == 0 and parse_scale_label_um(res.stdout):
+                return res.stdout.strip()
     return None
 
 
@@ -1675,19 +1685,8 @@ def _extract_ocr_lines_from_image(image: np.ndarray) -> list[dict[str, Any]]:
     if not tesseract_available():
         return []
     gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY) if image.ndim == 3 else image
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmp:
-        cv.imwrite(tmp.name, gray)
-        try:
-            res = subprocess.run(
-                ["tesseract", tmp.name, "stdout", "--psm", "11", "tsv"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return []
-    if res.returncode != 0 or not res.stdout:
+    res = _run_tesseract(gray, "--psm", "11", "tsv", timeout=15)
+    if res is None or res.returncode != 0 or not res.stdout:
         return []
 
     grouped: dict[tuple[str, str, str], list[tuple[int, int, int, int, str]]] = {}
