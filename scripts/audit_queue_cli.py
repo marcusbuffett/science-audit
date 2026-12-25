@@ -1670,13 +1670,12 @@ def cmd_claim_discovery(args: argparse.Namespace) -> int:
                           WHERE f.paper_id = g.pmcid
                              OR (g.pmid IS NOT NULL AND g.pmid <> '' AND f.paper_id = 'PMID' || g.pmid)
                       )
-                    ORDER BY COALESCE(g.has_source_data, FALSE) DESC,
-                             (g.journal = ANY(%s)) DESC,
-                             (
-                                 (jsonb_typeof(g.fda_clearances) = 'array' AND jsonb_array_length(g.fda_clearances) > 0)
-                                 OR (jsonb_typeof(g.guideline_pmids) = 'array' AND jsonb_array_length(g.guideline_pmids) > 0)
-                                 OR (jsonb_typeof(g.citing_ncts) = 'array' AND jsonb_array_length(g.citing_ncts) > 0)
+                    ORDER BY (
+                                 g.corpus_source = 'springer_nature'
+                                 OR g.journal LIKE 'Nat %%'
+                                 OR g.journal IN ('Nature', 'Science', 'Cell', 'Sci Adv', 'eLife', 'EMBO J', 'EMBO Rep', 'Cell Rep')
                              ) DESC,
+                             (g.journal = ANY(%s) AND g.journal <> 'Nucleic Acids Res') DESC,
                              (COALESCE(g.year, 0) >= 2022) DESC,
                              COALESCE(g.citations, 0) DESC,
                              g.pmcid
