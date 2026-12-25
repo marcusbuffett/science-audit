@@ -740,8 +740,8 @@ function CodeValueShift({ spec, progress }: { spec: CodeValueShiftSpec; progress
   const amber = '#c47a13'
 
   const { title, source, beforeLabel, afterLabel, maxValue, rows, reference, window: win, result, detail } = spec
-  const barX = 108
-  const barW = 136
+  const barX = 104
+  const barW = 164
   const valX = 342
   const totalSlots = rows.length + (reference ? 1 : 0)
   const rowStep = win ? (totalSlots <= 2 ? 28 : 22) : (totalSlots <= 2 ? 40 : totalSlots === 3 ? 32 : 26)
@@ -786,18 +786,15 @@ function CodeValueShift({ spec, progress }: { spec: CodeValueShiftSpec; progress
           <g key={r.label}>
             <text x="18" y={y + barH - 3} fontSize="12" fill="#21172a">{r.label}</text>
             <rect x={barX} y={y} width={barW} height={barH} rx="3" fill="#e6e1d7" />
-            {/* Ghost bar & dashed tick at published value */}
-            <rect x={barX} y={y} width={Math.max(0, bFrac * barW)} height={barH} rx="3"
-              fill={crimson} opacity={0.18 * shift} />
             <rect x={barX} y={y} width={Math.max(0, curFrac * barW)} height={barH} rx="3"
               fill={afterActive ? teal : crimson} opacity={0.9} />
             {shift > 0.05 && (
               <line x1={ghostX} y1={y - 2} x2={ghostX} y2={y + barH + 2}
                 stroke={crimson} strokeWidth="1.5" strokeDasharray="2.5,2" opacity={0.85 * shift} />
             )}
-            <text x={valX} y={y + barH - 3} textAnchor="end" fontFamily="IBM Plex Mono, monospace" fontSize="10.5"
+            <text x={valX} y={y + barH - 2.5} textAnchor="end" fontFamily="IBM Plex Mono, monospace" fontSize="12"
               fontWeight="700" fill={afterActive ? teal : crimson}>
-              {shift < 0.45 ? r.beforeText : `${r.beforeText}→${r.afterText}`}
+              {shift < 0.45 ? r.beforeText : r.afterText}
             </text>
           </g>
         )
@@ -813,7 +810,7 @@ function CodeValueShift({ spec, progress }: { spec: CodeValueShiftSpec; progress
             <text x="18" y={y + barH - 3} fontSize="12" fontWeight="600" fill={amber}>{reference.label}</text>
             <rect x={barX} y={y} width={barW} height={barH} rx="3" fill="#e6e1d7" />
             <rect x={barX} y={y} width={Math.max(0, rFrac * barW)} height={barH} rx="3" fill={amber} opacity={0.85} />
-            <text x={valX} y={y + barH - 3} textAnchor="end" fontFamily="IBM Plex Mono, monospace" fontSize="10.5"
+            <text x={valX} y={y + barH - 2.5} textAnchor="end" fontFamily="IBM Plex Mono, monospace" fontSize="12"
               fontWeight="700" fill={amber}>{reference.text}</text>
           </g>
         )

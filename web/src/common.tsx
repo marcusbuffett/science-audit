@@ -149,7 +149,6 @@ export function Card({ item: f }: { item: Item }) {
         <ImpactPreview paper={f} />
         <div className="meta">
           <ForesightLink to={'/paper/' + f.paper_id}>{f.journal_canonical || f.paper_id}</ForesightLink>
-          <Tier value={f.venue_tier} />
           {f.year && <span>{f.year}</span>}
           <span>{number(f.citations)} citations</span>
         </div>

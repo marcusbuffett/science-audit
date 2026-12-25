@@ -232,9 +232,13 @@ test('CodeProof scenes start at full published bar width and animate value shift
   const v0 = render(built.code_proof_value_shift, 0.0)
   const v1 = render(built.code_proof_value_shift, 0.90)
   assert.match(v0, /Published \(measured vs\. 0%\)/)
-  // At progress=0 the published bar is already at full 0.73 * 136 = 99.28 width (no intro grow-up)
-  assert.match(v0, /width="99\.28"/)
-  assert.match(v1, /0\.73→0\.19/)
+  // At progress=0 the published bar is already at full 0.73 * 164 = 119.72 width (no intro grow-up)
+  assert.match(v0, /width="119\.72"/)
+  assert.match(v0, />0\.73<\/text>/)
+  // After shifting, show only the fixed value (no before→after compound string) and no red ghost fill
+  assert.match(v1, />0\.19<\/text>/)
+  assert.doesNotMatch(v1, /0\.73→0\.19/)
+  assert.doesNotMatch(v1, /opacity="0\.18"/)
 
   const s0 = render(built.code_proof_split_leak, 0.05)
   const s1 = render(built.code_proof_split_leak, 0.90)

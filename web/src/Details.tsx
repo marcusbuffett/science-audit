@@ -12,8 +12,8 @@ import { ExternalLink } from './components/ExternalLink'
 import { useEffect, useMemo, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { ArrowLeft, ArrowUpRight, Check, Copy, Link2 } from 'lucide-react'
-import { useRpc, type LinkedPaper, type Paper, type RelatedItem } from './api'
-import { Badges, Card, title, summary, label, number, Status, ProofImage, Related, Tier, cleanMarkup } from './common'
+import { useRpc, type LinkedPaper, type Paper } from './api'
+import { Badges, Card, title, summary, label, number, Status, ProofImage, Related, cleanMarkup } from './common'
 import { filterUnseenRelated, getLastFeedUrl, getVisitedPapers, recordVisitedPaper } from './history'
 
 function parseCorrectionNotice(paper: Paper, brief: ReaderBrief | null) {
@@ -138,7 +138,6 @@ function PaperContext({
       {authors.length > 0 && <p className="fd-authors">{authors.join(', ')}</p>}
       <div className="meta">
         <b>{p.journal_canonical}</b>
-        <Tier value={p.venue_tier} />
         {p.year && <span>{p.year}</span>}
         <span>{number(p.citations)} citations</span>
         <span className="font-mono">{p.pmcid}</span>
@@ -220,21 +219,6 @@ function CopyLinkButton() {
       <span>{copied ? 'Copied link' : 'Copy link'}</span>
     </button>
   )
-}
-
-function matchReasonLabel(item: RelatedItem): string {
-  switch (item.match_reason) {
-    case 'same_issue_and_field':
-      return `Same anomaly & field · ${label(item.issue_type)}`
-    case 'same_issue':
-      return `Same anomaly · ${label(item.issue_type)}`
-    case 'same_field':
-      return `Same field · ${label(item.field_canonical)}`
-    case 'same_journal':
-      return `Same journal · ${item.journal_canonical}`
-    default:
-      return 'High-impact audit'
-  }
 }
 
 export function FindingDetail() {
@@ -391,7 +375,7 @@ export function FindingDetail() {
 
         {brief?.code_diff && <CodeDiff data={brief.code_diff} />}
 
-        {brief?.visual && <StructuredVisual data={brief.visual} embedded />}
+        {!brief?.code_diff && brief?.visual && <StructuredVisual data={brief.visual} embedded />}
 
         {showStaticProofs && (
           <div className="fd-static-proofs">
@@ -609,7 +593,6 @@ export function FindingDetail() {
           <div className="fd-related-list">
             {unseenRelated.map((item) => (
               <div key={item.id} className="fd-related-item">
-                <div className="fd-related-reason">{matchReasonLabel(item)}</div>
                 <Card item={item} />
               </div>
             ))}
