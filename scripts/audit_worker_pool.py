@@ -341,8 +341,14 @@ Your job is to perform a complete, primary-source forensic audit of ONE single c
 
 ### Audit Protocol
 1. **Primary-Source Download & Dual-Mode Verification:**
-   - Download the live official primary source (publisher Source Data `.xlsx`/`.csv`, PMC JATS XML, official VoR PDF/figures) into `{scratch_dir}`.
+   - **ALWAYS run our zero-503 primary-source fetcher FIRST** before hitting publisher URLs directly (it pulls pre-staged GCS publisher Source Data bundles `staged_gcs_prefix`, PMC Open Access S3 XML/PDF/MOESM `.xlsx` files, and Europe PMC/Crossref metadata without hitting Springer/Nature 503 bot-blocks):
+     ```bash
+     {PYTHON_BIN} {REPO_ROOT}/scripts/fetch_paper_source.py --paper-id {hit.get('paper_id')} --out {scratch_dir}/sources
+     ```
+     (For cross-paper hits with a partner paper ID in `evidence_json`, run `fetch_paper_source.py` for BOTH papers!)
+   - Only fall back to live publisher URLs for files not returned by `fetch_paper_source.py`. **Never dismiss a hit solely for an HTTP 503 / bot-block if `fetch_paper_source.py` has not been run first.**
    - For `.xlsx` Source Data: inspect BOTH `openpyxl(..., data_only=False)` (live formulas!) AND `data_only=True`.
+   - For misidentified cell lines (`cell_line_misidentification` / `legacy_cell_line`): ALWAYS build an `explainer_spec` with `build_averages_spec("derived", ...)` comparing claimed tissue vs Cellosaurus registry identity and affected figures.
    - Fast-dismiss genuine benign patterns (explicitly labeled Average/Mean/Median/CI/SE/Total columns even above blank rows; legitimate normalization/unit/baseline shifts `SD(X-c)=SD(X)`; `1/60` DMS/bin or `1/256` float32 quantization; `45°` `atan2` angles; shared controls replotted with identical means; minor single-sheet `STDEV`-includes-mean slips).
    - For live Excel `=RAND()`/`=RANDBETWEEN()` formulas: grade isolated 1–2 cell formulas with negligible impact on summary statistics or skipped by downstream calculations as `medium` (below retention bar — dismiss rather than promoting as `high`/`critical`). For genuine systemic or figure-impacting volatile formulas, ALWAYS build `explainer_spec` with `build_volatile_formula_spec` (`kind: "volatile_formula"`), never `averages/derived`.
    - For analysis-code bugs (R/Python script errors, wrong regression formula, stale hardcoded parameters, filter/unit bugs, train/test split leakage): ALWAYS build `explainer_spec` with `build_code_value_shift_spec` or `build_code_split_leak_spec` (`kind: "code_proof"` — plain-English animated metric shift or split-leakage grid, NO raw code inside the animation!) AND include a static `reader_brief.code_diff` object (`file`, `commit`, `lines: [{{line, kind: "context"|"removed"|"added", code}}]`, `explanation`, `metrics: [{{label, before, after, note}}]`) so the finding detail page displays the exact code diff below the explainer.
@@ -394,7 +400,7 @@ Your job is to adversarially verify ONE single Stage-1 finding (`finding_id={fid
 
 ### Mandatory Adversarial Verification Protocol
 1. **Fresh Primary-Source Re-Verification (TRY TO BREAK THE FINDING!):**
-   - Re-download every referenced Source Data workbook / PMC XML / VoR PDF / figure fresh from official publisher/PMC URLs into `{scratch_dir}`.
+   - Run `{PYTHON_BIN} {REPO_ROOT}/scripts/fetch_paper_source.py --paper-id {finding.get('paper_id')} --out {scratch_dir}/sources` FIRST (pulls staged GCS publisher bundles and PMC Open Access S3 XML/PDF/MOESM `.xlsx` without Springer 503 bot-blocks; for cross-paper findings, also fetch the partner paper). Download any remaining needed figures/PDFs into `{scratch_dir}`.
    - For workbooks: inspect BOTH `openpyxl(..., data_only=False)` AND `data_only=True`. Re-derive all mathematical identities, ratios, midpoints, offsets, p-values, and null probabilities independently. Verify published figures plot these exact data and rule out benign normalization/formula/imputation/rounding explanations.
    - For primers/reagents: re-fetch verbatim Table sequences from JATS XML/PDF and verify against live RefSeq/Ensembl/GRCm39 & human transcripts; check whether orthogonal assays (WB/ELISA/IHC) carry the paper's conclusions.
    - For cell lines: re-fetch full PMC article XML/PDF, verify ALL cell lines used across every figure & Methods, confirm zero disclosure, and verify live Cellosaurus accessions (`CVCL_*`).
@@ -453,7 +459,7 @@ Your job is to build, primary-source verify, validate, and commit ONE `reader_br
    - Exact midpoint / replicate-equals-mean → `build_averages_spec("midpoint", ...)`.
    - Integer/constant offset or fractional-tail carryover → `build_offsets_spec(...)` (never use shift of `0`!).
    - Cloned/scaled/shifted curves/traces/series → `build_series_*_spec(...)`.
-   - `wrong_target_reagent`, `miscalculation_or_reporting`, `impossible_statistics`, `retracted_source_dependency`, or tabular summary discrepancies → `build_averages_spec("derived", ...)` with crisp factual comparison rows (`label`, `rule`, `value`) and `partition`.
+   - `wrong_target_reagent`, `cell_line_misidentification`, `legacy_cell_line`, `miscalculation_or_reporting`, `impossible_statistics`, `retracted_source_dependency`, or tabular summary discrepancies → `build_averages_spec("derived", ...)` with crisp factual comparison rows (`label`, `rule`, `value`) and `partition`.
    - `unexplained_image_duplication` (only when `image_compare.panel_a_url` and `panel_b_url` already exist) → `build_paired_crops_spec(...)`.
 2. Verify every number/label against the finding's `verification_output`, `evidence_json`, or primary source. Follow `AGENTS.md` neutral factual prose (zero accusations of fraud/fabrication/intent; zero internal scanner jargon).
 3. Write `{{"explainer_spec": <spec>}}` to `{payload_path}` and commit via:

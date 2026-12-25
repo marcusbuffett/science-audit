@@ -607,7 +607,11 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                            COALESCE(p.journal_canonical, g.journal) AS journal,
                            COALESCE(p.year, g.year) AS year,
                            COALESCE(p.citations, g.citations, 0) AS citations,
-                           COALESCE(p.url, '') AS url
+                           COALESCE(p.url, '') AS url,
+                           g.s3_bucket,
+                           g.s3_key,
+                           g.impact_signals->>'staged_gcs_prefix' AS staged_gcs_prefix,
+                           g.impact_signals->>'staged_local_dir' AS staged_local_dir
                     FROM (SELECT %s::text AS pmcid) k
                     LEFT JOIN papers p ON p.pmcid = k.pmcid
                     LEFT JOIN grade_s_candidates g ON g.pmcid = k.pmcid
@@ -1088,9 +1092,13 @@ def cmd_claim_s2(args: argparse.Namespace) -> int:
                        f.verification_output, f.verification_sha256,
                        p.doi, p.pmid, p.title AS paper_title, p.journal_canonical,
                        p.year, p.citations, p.url, p.pubpeer_comment_count,
-                       p.has_correction, p.is_retracted, p.notice_details
+                       p.has_correction, p.is_retracted, p.notice_details,
+                       g.s3_bucket, g.s3_key,
+                       g.impact_signals->>'staged_gcs_prefix' AS staged_gcs_prefix,
+                       g.impact_signals->>'staged_local_dir' AS staged_local_dir
                 FROM findings f
                 LEFT JOIN papers p ON p.pmcid = f.paper_id
+                LEFT JOIN grade_s_candidates g ON g.pmcid = f.paper_id
                 WHERE f.id = %s
                 """,
                 (picked_id,),
