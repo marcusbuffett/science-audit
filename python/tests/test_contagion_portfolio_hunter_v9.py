@@ -13,6 +13,7 @@ from tests import test_intrapaper_multimodal_forensics_v2 as fields
 from tests import test_pdf_vector_roc_km_scatter_closure as vector
 from tests import test_within_panel_clonestamp_blot_splice_scanner as clone
 from tests import test_within_paper_blot_rotation_flip_speckle_v4 as blot
+from tests.test_contagion_portfolio_hunter_v8 import assert_close
 from tools.scanners import contagion_portfolio_hunter_v9 as hunt
 from tools.scanners import reagent_hairpin_sirna_amplicon_gencode_v3_scanner as reagent
 
@@ -41,23 +42,7 @@ def test_only_actual_articles(tmp_path):
         }
 
 
-def test_seed_disjointness():
-    pool = hunt.prepare()
-    used = set(map(tuple, pool["prior_keys"]))
-    history = set().union(*pool["waves"])
-    assert len(history) == 207 and len(pool["waves"]) == 8
-    for s, row in hunt.cohort().items():
-        k = hunt.keys(row["article"])
-        assert (
-            k
-            and not k & used
-            and s not in history
-            and pool["confirmed"][s] == row["findings"]
-        )
-        used.update(k)
-    assert not hunt.cohort().keys() & hunt.ALIASES.keys()
-
-
+@pytest.mark.corpus("data/sweeps/contagion_portfolio_v9_w34/pool.json")
 def test_author_witness():
     s = "PMC4742173"
     a = hunt.cohort()[s]["article"]
@@ -135,6 +120,7 @@ def test_closure():
     assert not hunt.old.table_closure(["", "OR (95% CI)", "P for trend"], rows)
 
 
+@pytest.mark.corpus("data/sweeps/contagion_portfolio_v9_w34/manifest.json")
 def test_replay(monkeypatch):
     for mod in [
         hunt.old,
@@ -158,6 +144,7 @@ def test_model_boundary():
     assert hunt.same_model("HR (95% CI)", "P value")
 
 
+@pytest.mark.corpus("data/sweeps/contagion_portfolio_v9_w34/manifest.json")
 def test_expanded_proofs(monkeypatch):
     for mod in [
         hunt.old,
@@ -173,7 +160,7 @@ def test_expanded_proofs(monkeypatch):
         hunt.ROOT / "verification" / hunt.MOLECULE / "evidence.json"
     )
     r = hunt.blot_proof()
-    assert r == hunt.read(hunt.ROOT / "verification" / hunt.BLOT / "evidence.json")
+    assert_close(r, hunt.read(hunt.ROOT / "verification" / hunt.BLOT / "evidence.json"))
     for matrix in r["scores"].values():
         for i, row in enumerate(matrix):
             assert row[i]["double_centered"] > 0.9

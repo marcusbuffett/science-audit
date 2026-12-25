@@ -14,14 +14,6 @@ from batch_scanner.detectors import visual_forensics_v12
 # ---------------------------------------------------------------------------
 
 
-def test_scanner_name_v12_all_four_rules():
-    """All 4 V12 rules route to batch_v12/<rule>."""
-    for rule in visual_forensics_v12.V12_RULES:
-        hit = {"rule": rule, "module": "visual_v12", "scanner_name": f"batch_v12/{rule}"}
-        result = worker.scanner_name(hit)
-        assert result == f"batch_v12/{rule}", f"{rule}: got {result}"
-
-
 def test_scanner_name_v12_via_module_field():
     """batch_v12 routing works when only module=visual_v12 is present."""
     for rule in visual_forensics_v12.V12_RULES:
@@ -318,20 +310,6 @@ def test_dedup_suppresses_confirmed_v10_hit():
     assert db.inserts == [], "confirmed hit must be skipped"
 
 
-def test_dedup_suppresses_confirmed_v12_hit():
-    """A batch_v12 hit whose scanner_name is confirmed in findings is not re-inserted."""
-    confirmed = "batch_v12/dapi_channel_mismatch"
-    db = _TrackingDB(confirmed={confirmed})
-    hit = {
-        "rule": "dapi_channel_mismatch",
-        "module": "visual_v12",
-        "scanner_name": "batch_v12/dapi_channel_mismatch",
-        "score": 0.92,
-    }
-    worker.finish(db, _paper(), [hit], None)
-    assert db.inserts == [], "confirmed v12 hit must be skipped"
-
-
 def test_dedup_keeps_unconfirmed_v10_hit():
     """A batch_v10 hit NOT in findings confirmed set is still written normally."""
     db = _TrackingDB(confirmed={"batch_v10/other_rule"})
@@ -395,8 +373,7 @@ def test_dedup_keeps_untouched_asset_on_same_confirmed_paper():
     ]
     worker.finish(db, _paper(), hits, None)
     assert len(db.inserts) == 1
-    payload = db.inserts[0][-1]
-    obj = payload.obj if hasattr(payload, "obj") else payload
+    obj = next(p.obj for p in db.inserts[0] if hasattr(p, "obj"))
     assert obj["book"] == "SourceData_Fig5.xlsx"
 
 

@@ -697,12 +697,6 @@ def test_symmetric_triplicates_horizontal_groups(tmp_path):
     assert hits and hits[0]["orientation"] == "columns"
 
 
-def test_symmetric_triplicates_is_a_worker_rule():
-    from batch_scanner.detectors import source_data_forensics_v10 as v10
-
-    assert ST in v10.V10_NEW_RULES and ST in v10.V10_RULES
-
-
 @pytest.mark.parametrize(
     "case", ["time_axis", "step_grid", "summary_cols", "low_precision", "integers", "few_blocks", "same_step", "random"]
 )

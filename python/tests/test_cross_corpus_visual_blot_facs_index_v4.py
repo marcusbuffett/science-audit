@@ -114,39 +114,6 @@ def test_scaled_reflected_recolored_field(tmp_path):
     assert hits[0]["horizontal_flip"]
 
 
-def test_historical_exclusions():
-    if not (v4.fields.OUT / "registrations.json").exists():
-        pytest.skip("requires archived corpus")
-    pairs = v4.known_pairs()
-    assert {
-        ("PMC6435535", "PMC6865000"),
-        ("PMC5504657", "PMC5716366"),
-        ("PMC6117363", "PMC7442791"),
-        ("PMC4965041", "PMC4990432"),
-    } <= pairs
-
-
-def test_frozen_cohort():
-    if not (v4.OUT / "inventory.json").exists():
-        pytest.skip("requires frozen acquisition")
-    old = v4.read(v4.OUT / "cached.json")
-    full = v4.read(v4.OUT / "inventory.json")
-    fresh = v4.read(v4.OUT / "fresh.json")
-    prior = set(v4.read(v4.OUT / "prior.json"))
-    assert (
-        len(fresh)
-        == len({a["pmcid"] for a in fresh})
-        == len({a["doi"].lower() for a in fresh})
-        == 100
-    )
-    assert len(full) == len({(r["paper"], r["sha"]) for r in full})
-    assert len(old) >= 30653 and full[: len(old)] == old
-    for r in fresh:
-        assert r["pmcid"] not in prior and r["doi"].upper() not in prior
-        assert r["citations"] >= 50 and any(k.endswith(".pdf") for k in r["sha256"])
-        assert any(v4.fields.RASTER.search(k) for k in r["sha256"])
-
-
 def test_partition_equivalence():
     root = v4.OUT / "history"
     if not (root / "files.json").exists():

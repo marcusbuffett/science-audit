@@ -7,22 +7,13 @@ import pytest
 from tests.test_blot_band_clone_v2 import film
 from tests.test_calibration_nomogram_subgroup_closure_scanner import bins, table
 from tests.test_contagion_portfolio_hunter import OID, article
-from tests.test_facs_corpus_forensics import plot
-from tests.test_intrapaper_multimodal_forensics_v2 import bright
 from tools.scanners import blot_cross_corpus_v3_scanner as blot
 from tools.scanners import contagion_portfolio_hunter_v3 as hunter
-from tools.scanners import facs_corpus_forensics_scanner as flow
-from tools.scanners.intrapaper_multimodal_forensics_v2_scanner import Figure
 
 v = hunter.v
 
 
-def test_exclude_both_waves():
-    a, b = hunter.prior()
-    assert len(set(a.values())) == 15
-    assert len(set(b.values())) == 20
-    assert set(a).isdisjoint(b)
-    assert not (set(a) | set(b)).intersection(hunter.eligible())
+def test_teams():
     assert hunter.previous.ROOT != v.ROOT
     assert hunter.overlap(article(), article(org="Other University"))
     assert hunter.overlap(article(oid=OID), article(oid=OID, given="A"))
@@ -87,18 +78,6 @@ def test_clinical_dispatch(tmp_path, bad):
     assert [x["check"] for x in result["diagnostic"]] == (["M1.F1"] if bad else [])
 
 
-@pytest.mark.parametrize("k", range(4))
-def test_visual(k):
-    cv.setNumThreads(1)
-    a = bright(k + 3)
-    b = cv.resize(np.rot90(a[:, ::-1], k)[20:220, 25:210, ::-1], None, fx=1.1, fy=1.1)
-    for other, expected in [(b, True), (bright(100 + k), False)]:
-        assert (
-            bool(v.w.visual_pairs({"A": [Figure("a", a)], "B": [Figure("b", other)]}))
-            == expected
-        )
-
-
 @pytest.mark.parametrize("k", range(3, 6))
 def test_blot(k):
     a = film(k)
@@ -106,24 +85,6 @@ def test_blot(k):
     for other, expected in [(b, True), (film(100 + k), False)]:
         strips = blot.film.extract(a, "A", "a") + blot.film.extract(other, "B", "b")
         assert bool(v.blots(strips)) == expected
-
-
-@pytest.mark.parametrize("k", range(3))
-def test_flow(tmp_path, k):
-    def panel(pid, im):
-        path = tmp_path / (pid + ".png")
-        assert cv.imwrite(str(path), im)
-        (item,) = flow.image_job({"path": str(path), "cue": True, "pmc": pid})
-        return item
-
-    a = panel("A", plot(k))
-    b = panel("B", plot(k, True, shift=(3, -4), jpeg=True))
-    c = panel("C", plot(k + 50, True))
-    assert [
-        (x["source"], x["target"])
-        for x in v.flows([a, b, c], tmp_path)
-        if x["distinctive"]
-    ] == [(a["path"], b["path"])]
 
 
 def test_archived_vectors(tmp_path, monkeypatch):

@@ -223,6 +223,7 @@ def historical(name, page):
         return s.matches(doc, s.panels(p, s.compact(p)))
 
 
+@pytest.mark.corpus("data/papers/PMC6318225/mmc1.pdf")
 def test_historical_form():
     h = historical("PMC6318225/mmc1.pdf", 10)
     assert sorted(v["n"] for v in h if v.get("xref") == [1208]) == [169, 211]
@@ -232,6 +233,7 @@ def test_historical_form():
     )
 
 
+@pytest.mark.corpus("data/papers/PMC8222224/*MOESM1_*.pdf")
 def test_historical_dots():
     h = next(v for v in historical("PMC8222224/*MOESM1_*.pdf", 12) if v["n"] == 208)
     assert h["dxy"] < 0.00003
@@ -251,6 +253,7 @@ def test_condition_columns():
         assert len(hits) == 1 and hits[0]["n"] == 12 and hits[0]["dxy"] < 0.002
 
 
+@pytest.mark.corpus("data/papers/PMC9044631/PMC9044631.2.pdf")
 def test_historical_dense_roi():
     # Only the panel letter is selectable. Use a manually verified region, separate
     # from the blind sweep which correctly records this page as over the path cap.

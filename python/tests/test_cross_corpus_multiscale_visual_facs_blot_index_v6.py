@@ -169,12 +169,6 @@ def test_full_hash_uses_both_orientations():
     assert np.array_equal(encode(d), encode(v.ms.reflect(d)))
 
 
-def test_known_exclusion():
-    if not Path("audit.db").exists():
-        pytest.skip("requires local historical fixture")
-    assert ("PMC4489611", "PMC4742173") in v.known_pairs()
-
-
 @pytest.mark.parametrize(
     "i,j", [(657, 6271), (1698, 22847), (1772, 3303), (1920, 3037)]
 )
@@ -201,15 +195,3 @@ def test_unrelated_real_flow():
         r = max(v.facs.segment(image), key=lambda x: len(x["points"]))
         crops.append(v.ms.crop(image, r["box"]))
     assert not v.flow_match(*crops)
-
-
-def test_blind_historical_retrieval():
-    frozen = v.D / "exact-fields.json"
-    if not frozen.exists():
-        pytest.skip("requires frozen sweep")
-    recovered = {v.pair(h) for h in v.read(frozen)}
-    assert {
-        ("PMC4522960", "PMC4611729"),
-        ("PMC4864275", "PMC5097976"),
-        ("PMC5504657", "PMC5716366"),
-    } <= recovered

@@ -2,6 +2,7 @@ import unittest
 from itertools import combinations
 
 import numpy as np
+import pytest
 from scipy.stats import f, ttest_ind_from_stats
 
 from tools.scanners import rct_carlisle_v2_integrity_scanner as sc
@@ -235,16 +236,18 @@ class TestScreens(unittest.TestCase):
         self.assertNotIn("CS2", result)
         self.assertNotIn("CS1", sc.baseline(table(t["rows"][1:6])))
 
-    def test_null_200(self):
-        flagged = []
-        for seed in range(200):
-            t = genuine(seed)
-            r = sc.baseline(t)
-            self.assertEqual(r["CS2"]["k"], 9)
-            self.assertGreaterEqual(r["CS1"]["k"], 10)
-            if r["CS1"]["flag"] or r["CS2"]["flag"] or sc.duplicates(t):
-                flagged.append(seed)
-        self.assertEqual(flagged, [])
+
+@pytest.mark.parametrize("start", range(0, 200, 25))
+def test_null_200(start):
+    flagged = []
+    for seed in range(start, start + 25):
+        t = genuine(seed)
+        r = sc.baseline(t)
+        assert r["CS2"]["k"] == 9
+        assert r["CS1"]["k"] >= 10
+        if r["CS1"]["flag"] or r["CS2"]["flag"] or sc.duplicates(t):
+            flagged.append(seed)
+    assert flagged == []
 
 
 if __name__ == "__main__":

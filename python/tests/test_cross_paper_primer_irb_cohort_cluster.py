@@ -1,8 +1,14 @@
 """Independent JATS pairs. All tokens and results are synthetic."""
 
+from pathlib import Path
+from unittest.mock import patch
+
 import pytest
 
 from tools.scanners import cross_paper_primer_irb_cohort_cluster_scanner as s
+from tools.scanners import oligo_blast_scanner
+
+HGNC = Path(__file__).parent / "fixtures/hgnc_subset.tsv"  # real rows, only the genes used here
 
 SEQ = "ACGTTAGCATGTCAGGTA"
 RC = "TACCTGACATGCTAACGT"
@@ -10,7 +16,8 @@ RC = "TACCTGACATGCTAACGT"
 
 @pytest.fixture(scope="module")
 def registry():
-    return s.human.Registry()
+    with patch.object(oligo_blast_scanner, "HGNC", HGNC), patch.object(s.human, "HGNC", HGNC):
+        return s.human.Registry()
 
 
 def paper(registry, i, body, title=None, author=None, hospital=None, abstract=""):

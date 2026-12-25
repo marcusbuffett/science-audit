@@ -1,10 +1,13 @@
 """End-to-end JATS fixtures. All loci and uniqueness checks use the local v47 release."""
 
 from collections import Counter
+from pathlib import Path
 from time import perf_counter
+from unittest.mock import patch
 
 import pytest
 
+from tools.scanners import oligo_blast_scanner
 from tools.scanners import reagent_hairpin_sirna_amplicon_gencode_v3_scanner as s
 
 
@@ -158,13 +161,16 @@ def benchmark():
     }
 
 
+@pytest.mark.corpus("python/data/reference/human_v47.tsv")
 def test_end_to_end():
     benchmark()
 
 
 @pytest.fixture(scope="module")
 def symbols():
-    return s.v2.Registry()
+    hgnc = Path(__file__).parent / "fixtures/hgnc_subset.tsv"
+    with patch.object(oligo_blast_scanner, "HGNC", hgnc), patch.object(s.v2, "HGNC", hgnc):
+        return s.v2.Registry()
 
 
 @pytest.mark.parametrize("strand", ["+", "-"])
