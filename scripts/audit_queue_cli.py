@@ -61,6 +61,11 @@ ZERO_TP_RULES: tuple[str, ...] = (
     "batch_v9/keyboard_step_runs",
     "batch_v14/omics_cloned_expression_samples",
     "batch_v9/arithmetic_grid",
+    "batch_v16/qpcr_ddct_algebra_and_jensen_violation",
+    "batch_v16/pharma_hill_ic50_and_synergy_violation",
+    "batch_v16/genetics_hwe_and_pk_nca_table_closure",
+    "batch_v16/xps_spin_orbit_splitting_and_xrd_bragg_physics",
+    "batch_v16/electrochem_faradaic_thermodynamic_and_bet_physics",
 )
 
 # High-EV rules prioritized first by claim-s1.
@@ -69,13 +74,8 @@ GOLD_RULES: tuple[str, ...] = (
     "batch_v16/cross_paper_curve_reuse",
     "batch_v16/cross_paper_tail_dx_reuse",
     "batch_v16/cross_paper_workbook_genealogy",
-    "batch_v16/qpcr_ddct_algebra_and_jensen_violation",
-    "batch_v16/pharma_hill_ic50_and_synergy_violation",
     "batch_v16/km_vector_step_quantization_and_risk_lattice",
-    "batch_v16/genetics_hwe_and_pk_nca_table_closure",
     "batch_v16/spec_bezier_handdrawn_spectrum",
-    "batch_v16/xps_spin_orbit_splitting_and_xrd_bragg_physics",
-    "batch_v16/electrochem_faradaic_thermodynamic_and_bet_physics",
     "batch_v16/ctgov_false_prospective_registration",
     "batch_v16/ctgov_posted_result_flip",
     "batch_v11/rct_bolland_categorical_and_variance_balance",
