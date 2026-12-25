@@ -119,6 +119,16 @@ MID_RULES: tuple[str, ...] = (
     "batch_v11/cross_modal_km_closure",
 )
 
+OFFSET_CLONE_RULE = "batch_v8/offset_clone_splice"
+
+LOW_YIELD_RULES: tuple[str, ...] = (
+    "batch_v10/rank1_synthetic_replicates",
+    "batch_v15/grim_lattice_fracture",
+    "batch_v15/piecewise_linear_spectral_patch",
+    "batch_v10/keyboard_decimal_tail_run",
+    "batch_v9/zero_clipped_offset",
+)
+
 PRESTIGIOUS_JOURNALS: tuple[str, ...] = (
     "Nature",
     "Nature Medicine",
@@ -503,7 +513,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 params.append(rules_filter)
             elif not private_scope:
                 where_clauses.append("sh.scanner_name = ANY(%s)")
-                params.append(list(GOLD_RULES) + list(MID_RULES))
+                params.append([*GOLD_RULES, *MID_RULES, OFFSET_CLONE_RULE])
 
             if args.min_cites > 0:
                 where_clauses.append("COALESCE(g.citations, p.citations, 0) >= %s")
@@ -522,6 +532,10 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                            COALESCE(g.journal, p.journal_canonical, '') AS journal,
                            COALESCE(g.citations, p.citations, 0) AS cites,
                            CASE
+                               WHEN sh.scanner_name = ANY(%s) THEN 3
+                               WHEN sh.scanner_name = %s THEN
+                                   CASE WHEN sh.evidence_json->'a'->>0 = sh.evidence_json->'b'->>0
+                                             AND sh.evidence_json->>'asset_b' IS NULL THEN 1 ELSE 2 END
                                WHEN sh.scanner_name = ANY(%s) THEN 1
                                WHEN sh.scanner_name = ANY(%s) THEN 2
                                ELSE 3
@@ -559,6 +573,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 + params
                 + [max(limit * 20, 60), limit, args.worker]
             )
+            full_params = [list(LOW_YIELD_RULES), OFFSET_CLONE_RULE, *full_params]
             cur.execute(sql, full_params)
             claimed = [dict(r) for r in cur.fetchall()]
 
