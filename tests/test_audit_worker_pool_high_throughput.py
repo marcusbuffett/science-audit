@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from scripts.agy_acp_exec import normalize_model_id
+from scripts.agy_acp_exec import detect_quota_in_text, normalize_model_id, parse_reset_seconds
 from scripts.audit_worker_pool import (
     DEFAULT_CONFIG,
     build_provider_cmd,
+    discover_agy_gemini_dirs,
     ensure_headless_codex_home,
 )
 
@@ -70,3 +71,27 @@ def test_default_config_includes_s4_and_s5_stages() -> None:
     assert "codex" in DEFAULT_CONFIG["s5_providers"]
     assert "agy" in DEFAULT_CONFIG["s5_providers"]
     assert DEFAULT_CONFIG["s1_prestigious_only"] is False
+
+
+def test_agy_quota_banner_and_reset_parsing() -> None:
+    banner = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 23m20s."
+    is_q, reset_s = detect_quota_in_text(banner)
+    assert is_q is True
+    assert reset_s == 23 * 60 + 20
+    assert parse_reset_seconds("Resets in 1h5m3s.") == 3903
+    assert parse_reset_seconds("Resets in 3s.") == 3
+    assert detect_quota_in_text("Normal forensic audit summary: 429 nm peak")[0] is False
+
+
+def test_discover_agy_dirs_excludes_main_t3_account(tmp_path: Path, monkeypatch) -> None:
+    d_main = tmp_path / "main_dir"
+    (d_main / "antigravity-acp").mkdir(parents=True)
+    (d_main / "profile.json").write_text('{"email": "mbuffett1@gmail.com"}', encoding="utf-8")
+
+    d_sec = tmp_path / "sec_dir"
+    (d_sec / "antigravity-acp").mkdir(parents=True)
+    (d_sec / "profile.json").write_text('{"email": "me@mbuffett.com"}', encoding="utf-8")
+
+    monkeypatch.setattr("scripts.audit_worker_pool.T3_AGY_ROOT", tmp_path)
+    dirs = discover_agy_gemini_dirs()
+    assert dirs == [str(d_sec)]

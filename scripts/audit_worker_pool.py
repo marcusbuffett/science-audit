@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -53,14 +54,66 @@ T3_AGY_ROOT = Path.home() / ".t3" / "userdata" / "providers" / "antigravity"
 _AGY_DIR_RR = 0
 
 
-def discover_agy_gemini_dirs() -> list[str]:
+DEFAULT_AGY_EXCLUDE_EMAILS = ("mbuffett1@gmail.com",)
+
+
+def _agy_dir_emails(gdir: Path) -> set[str]:
+    emails: set[str] = set()
+    for p in list(gdir.glob("*")) + list((gdir / "antigravity-acp").glob("*")):
+        if p.is_file() and p.stat().st_size < 500_000:
+            try:
+                txt = p.read_text(errors="ignore")
+            except OSError:
+                continue
+            for m in re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", txt):
+                emails.add(m.lower())
+    return emails
+
+
+def discover_agy_gemini_dirs(exclude_emails: tuple[str, ...] = DEFAULT_AGY_EXCLUDE_EMAILS) -> list[str]:
     if not T3_AGY_ROOT.is_dir():
         return []
-    return [
-        str(p)
-        for p in sorted(T3_AGY_ROOT.iterdir())
-        if p.is_dir() and (p / "antigravity-acp").is_dir()
-    ]
+    excl = {e.lower() for e in exclude_emails if e}
+    dirs: list[str] = []
+    for p in sorted(T3_AGY_ROOT.iterdir()):
+        if p.is_dir() and (p / "antigravity-acp").is_dir():
+            if excl and (_agy_dir_emails(p) & excl):
+                continue
+            dirs.append(str(p))
+    return dirs
+
+
+def release_failed_worker_lease(stage: str, worker_id: str) -> None:
+    """Immediately release any DB lease left behind by a failed/rate-limited worker."""
+    if stage not in ("s1", "s5"):
+        return
+    try:
+        sys.path.insert(0, str(REPO_ROOT))
+        from scripts.audit_db import connect
+
+        with connect() as conn, conn.cursor() as cur:
+            if stage == "s1":
+                cur.execute(
+                    """
+                    UPDATE scanner_hits
+                    SET status = 'new', claimed_by = NULL, claimed_at = NULL
+                    WHERE status = 'under_review' AND claimed_by = %s
+                    """,
+                    (worker_id,),
+                )
+            elif stage == "s5":
+                cur.execute(
+                    """
+                    UPDATE grade_s_candidates
+                    SET impact_signals = impact_signals - 'discovery_lease'
+                    WHERE impact_signals->'discovery_lease'->>'worker' = %s
+                      AND NOT COALESCE((impact_signals->>'discovery_done')::boolean, FALSE)
+                    """,
+                    (worker_id,),
+                )
+            conn.commit()
+    except Exception:
+        pass
 
 
 def ensure_headless_codex_home() -> Path:
@@ -140,6 +193,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 RATE_LIMIT_PATTERNS = (
+    "individual quota reached",
+    "quota reached",
     "usage limit",
     "rate limit",
     "429",
@@ -856,9 +911,16 @@ class WorkerPoolSupervisor:
                 pass
             h = self._get_health(slot.provider)
 
-            # Trust structured CLI JSON status when rc==0 so scientific text ("capacity", "429 nm") never false-triggers backoff.
+            # Trust structured CLI JSON status when rc==0, EXCEPT when output contains an explicit quota banner
+            # (agy acp emits '⚠ Individual quota reached...' as an assistant text chunk with rc==0).
+            tail_low = tail.lower()
+            has_quota_banner = (
+                "individual quota reached" in tail_low
+                or "please upgrade your subscription to increase your limits" in tail_low
+            )
             json_ok = (
                 rc == 0
+                and not has_quota_banner
                 and isinstance(parsed_json, dict)
                 and parsed_json.get("is_error") is False
                 and parsed_json.get("api_error_status") is None
@@ -868,11 +930,19 @@ class WorkerPoolSupervisor:
                 if isinstance(parsed_json, dict) and (parsed_json.get("error") or parsed_json.get("is_error")):
                     err_text = json.dumps(parsed_json).lower()
                 else:
-                    err_text = tail.lower()
+                    err_text = tail_low
             is_auth_err = (not json_ok) and any(p in err_text for p in AUTH_ERROR_PATTERNS)
-            strict_rate_patterns = ("usage limit", "rate limit", "too many requests", "quota exceeded")
+            strict_rate_patterns = (
+                "individual quota reached",
+                "quota reached",
+                "usage limit",
+                "rate limit",
+                "too many requests",
+                "quota exceeded",
+            )
             is_rate_err = (not json_ok) and (
-                (isinstance(parsed_json, dict) and parsed_json.get("api_error_status") in (429, 529))
+                has_quota_banner
+                or (isinstance(parsed_json, dict) and parsed_json.get("api_error_status") in (429, 529))
                 or any(p in err_text for p in strict_rate_patterns)
                 or (rc != 0 and any(p in err_text for p in RATE_LIMIT_PATTERNS))
             )
@@ -886,12 +956,16 @@ class WorkerPoolSupervisor:
                 h.consecutive_errors += 1
                 h.failed += 1
                 self.total_failed += 1
+                release_failed_worker_lease(slot.stage, slot.slot_id)
                 if is_auth_err:
                     h.cooldown_until = now + 3600.0  # 1h cooldown until user authenticates CLI
                     h.last_error = "auth_required"
                     status = "auth_error"
                 elif is_rate_err:
                     backoff = min(300.0, 20.0 * (2 ** min(h.consecutive_errors - 1, 4)))
+                    reset_sec = parsed_json.get("reset_seconds") if isinstance(parsed_json, dict) else None
+                    if isinstance(reset_sec, (int, float)) and reset_sec > 0:
+                        backoff = min(7200.0, max(backoff, float(reset_sec) + 30.0))
                     h.cooldown_until = now + backoff
                     h.last_error = f"rate_limit_backoff_{int(backoff)}s"
                     status = "rate_limited"

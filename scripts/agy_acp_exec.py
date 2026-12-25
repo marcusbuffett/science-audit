@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -22,14 +23,57 @@ from typing import Any
 
 DEFAULT_AGY_BIN = "/usr/bin/agy"
 DEFAULT_T3_AGY_ROOT = Path.home() / ".t3" / "userdata" / "providers" / "antigravity"
+DEFAULT_EXCLUDE_EMAILS = ("mbuffett1@gmail.com",)
+
+QUOTA_TEXT_PATTERNS = (
+    "individual quota reached",
+    "quota reached",
+    "please upgrade your subscription to increase your limits",
+    "usage limit reached",
+    "quota exceeded",
+    "rate limit exceeded",
+)
 
 
-def discover_gemini_dirs() -> list[str]:
+def parse_reset_seconds(text: str) -> int | None:
+    """Parse 'Resets in 1h23m45s' / 'Resets in 14m45s' / 'Resets in 3s' into seconds."""
+    m = re.search(r"resets?\s+in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?", text, re.IGNORECASE)
+    if not m:
+        return None
+    h, mins, s = (int(x) if x else 0 for x in m.groups())
+    total = h * 3600 + mins * 60 + s
+    return total if total > 0 else None
+
+
+def detect_quota_in_text(text: str) -> tuple[bool, int | None]:
+    low = (text or "").lower()
+    if any(p in low for p in QUOTA_TEXT_PATTERNS):
+        return True, parse_reset_seconds(text)
+    return False, None
+
+
+def dir_emails(gdir: Path) -> set[str]:
+    emails: set[str] = set()
+    for p in list(gdir.glob("*")) + list((gdir / "antigravity-acp").glob("*")):
+        if p.is_file() and p.stat().st_size < 500_000:
+            try:
+                txt = p.read_text(errors="ignore")
+            except OSError:
+                continue
+            for m in re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", txt):
+                emails.add(m.lower())
+    return emails
+
+
+def discover_gemini_dirs(exclude_emails: tuple[str, ...] = DEFAULT_EXCLUDE_EMAILS) -> list[str]:
     if not DEFAULT_T3_AGY_ROOT.is_dir():
         return []
+    excl = {e.lower() for e in exclude_emails if e}
     dirs: list[str] = []
     for child in sorted(DEFAULT_T3_AGY_ROOT.iterdir()):
         if child.is_dir() and (child / "antigravity-acp").is_dir():
+            if excl and (dir_emails(child) & excl):
+                continue
             dirs.append(str(child))
     return dirs
 
@@ -253,14 +297,28 @@ def main() -> int:
             text_out = "".join(collected_text).strip()
             if text_out:
                 print(text_out, flush=True)
-            summary = {
-                "is_error": False,
-                "api_error_status": None,
-                "model": chosen_model,
-                "stop_reason": res.get("stopReason"),
-                "usage": res.get("usage"),
-                "duration_sec": round(time.monotonic() - t0, 2),
-            }
+            is_quota, reset_sec = detect_quota_in_text(text_out)
+            if is_quota:
+                summary = {
+                    "is_error": True,
+                    "api_error_status": 429,
+                    "error": text_out[-400:],
+                    "reset_seconds": reset_sec,
+                    "model": chosen_model,
+                    "stop_reason": res.get("stopReason"),
+                    "usage": res.get("usage"),
+                    "duration_sec": round(time.monotonic() - t0, 2),
+                }
+                exit_code = 1
+            else:
+                summary = {
+                    "is_error": False,
+                    "api_error_status": None,
+                    "model": chosen_model,
+                    "stop_reason": res.get("stopReason"),
+                    "usage": res.get("usage"),
+                    "duration_sec": round(time.monotonic() - t0, 2),
+                }
     except Exception as exc:
         msg = str(exc)
         api_status = 429 if ("429" in msg or "quota" in msg.lower() or "rate limit" in msg.lower()) else None
