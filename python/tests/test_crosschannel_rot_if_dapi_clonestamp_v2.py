@@ -203,6 +203,7 @@ def test_replay():
     assert hits and hits == detect(ims)
 
 
+@pytest.mark.corpus("data/papers/{pmc}/figures/{pat}")
 @pytest.mark.parametrize(
     "pmc,pat,channel,dx,dy",
     [
@@ -226,6 +227,7 @@ def test_history(pmc, pat, channel, dx, dy):
     pytest.fail(str(hits))
 
 
+@pytest.mark.corpus("data/papers/PMC3920940/figures/*f3.jpg")
 def test_real_distinct():
     path = next(Path("data/papers/PMC3920940/figures").glob("*f3.jpg"))
     im = s.fields.decode(str(path))

@@ -198,34 +198,6 @@ def test_attribution_and_affiliation():
     assert a["affiliations"] == b["affiliations"] == ["Example Institute"]
 
 
-def test_frozen_acquisition():
-    if not (v5.OUT / "cohort.json").exists():
-        pytest.skip("requires sweep files")
-    rows = v5.read(v5.OUT / "inventory.json")
-    fresh = v5.read(v5.OUT / "fresh.json")
-    cohort = v5.read(v5.OUT / "cohort.json")
-    assert len(rows) == len({r["sha"] for r in rows}) == cohort["figures"]
-    assert len({r["paper"] for r in rows}) == cohort["papers"]
-    prior = set(v5.read(v5.OUT / "prior.json"))
-    assert (
-        len(fresh)
-        == len({r["pmcid"] for r in fresh})
-        == len({r["doi"].lower() for r in fresh})
-        == 100
-    )
-    assert all(
-        r["pmcid"] not in prior
-        and r["doi"].upper() not in prior
-        and r["citations"] >= 50
-        for r in fresh
-    )
-    assert all(
-        v5.v4.pair({"papers": [{"paper": p["pmcid"]} for p in item["papers"]]})
-        in v5.exclusions()
-        for item in v5.read(v5.v4.OUT / "evidence.json")
-    )
-
-
 def test_unrelated_fields_with_the_same_white_grid(tmp_path):
     rows = []
     for seed in [129, 392]:

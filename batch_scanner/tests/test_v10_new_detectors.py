@@ -629,10 +629,10 @@ def test_non_adjacent_column_mean_random_sheet_is_quiet_and_fast(tmp_path):
 
     rng = np.random.default_rng(23)
     cols = _nam_cols(rng, 2000, 60)
-    t0 = time.time()
+    t0 = time.process_time()  # CPU time: wall time fails on a busy machine
     hits = scan_only(tmp_path, {"S": _tbl([f"C{i}" for i in range(60)], *cols)})
     assert not by_rule(hits, NAM)
-    assert time.time() - t0 < 20
+    assert time.process_time() - t0 < 20
 
 
 @pytest.mark.parametrize("headers", [("AV", "Avrg", "ctrs_overall"), ("16th percentile", "84th percentile", "Overall")])

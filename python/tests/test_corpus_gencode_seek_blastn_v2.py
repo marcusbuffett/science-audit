@@ -1,8 +1,13 @@
 """Invented strings in toy spliced records. No assays or biological sequences."""
 
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from tools.scanners import corpus_gencode_seek_blastn_v2_scanner as v
+from tools.scanners import oligo_blast_scanner
+
+HGNC = Path(__file__).parent / "fixtures/hgnc_subset.tsv"  # real rows, only the genes used here
 
 A = "ATAGGATAGCGTTCGATACT"
 B = "CGATCGGCTTAGCAACTGAC"
@@ -64,7 +69,8 @@ def scenarios():
 class TestScreen(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.sy = v.Registry()
+        with patch.object(oligo_blast_scanner, "HGNC", HGNC), patch.object(v, "HGNC", HGNC):
+            cls.sy = v.Registry()
 
     def test_planted(self):
         for name, xml, expected in scenarios():

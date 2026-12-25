@@ -29,9 +29,9 @@ or `nih_author_manuscript` for the manuscript subset across grades.
 gcloud run jobs execute science-audit-batch-scanner --project "$GCP_PROJECT" --region us-central1 --tasks 50 --update-env-vars BATCH_MAX_PAPERS=1000,BATCH_CORPUS_FILTER=S_only --wait
 ```
 
-Use a Python 3.12 environment with the packages in `requirements.txt` and pytest.
-The binary test uses a temporary reference. Set `BATCH_TEST_SQL=1` with a
-configured database connection to include the temporary-table integration test.
+Use a Python 3.12 environment with the packages in `../requirements-dev.txt`.
+The binary test uses a temporary reference. The SQL tests start a throwaway local
+Postgres, so they need `initdb`, and never use the configured database.
 
 ```bash
 stage=$(mktemp -d)
@@ -40,7 +40,7 @@ cargo build --manifest-path "$stage/Cargo.toml"
 cargo test --manifest-path "$stage/Cargo.toml"
 export PATH="$stage/target/debug:$PATH" PYTHONPATH=.:python OPENBLAS_NUM_THREADS=1
 python -m batch_scanner.smoke
-python -m pytest -q batch_scanner/tests
+python -m pytest -q -n 8 batch_scanner/tests
 ```
 
 Use the staged binary for batch tests. The staging script applies

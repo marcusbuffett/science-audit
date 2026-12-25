@@ -163,8 +163,8 @@ def test_parse_pvalue():
     assert parse_pvalue("invalid") is None
 
 
-def test_db_fail_closed_private_embargo_triggers():
-    """Verify inside a rolled-back transaction that PostgreSQL refuses to create public rows for private biotech targets."""
+def test_db_fail_closed_private_embargo_triggers(scratch_db):
+    """Verify against a throwaway database that PostgreSQL refuses to create public rows for private biotech targets."""
     from scripts.audit_db import connect
 
     test_pmcid = "PMC999999999"

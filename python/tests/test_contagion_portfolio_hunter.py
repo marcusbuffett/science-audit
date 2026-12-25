@@ -77,7 +77,7 @@ class Portfolio(unittest.TestCase):
 
     def test_manifest(self):
         with (
-            TemporaryDirectory(dir=hunter.ROOT) as temp,
+            TemporaryDirectory() as temp,
             patch.object(hunter, "ROOT", Path(temp)),
         ):
             for seed in ["P", "Q"]:

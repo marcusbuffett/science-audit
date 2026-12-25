@@ -165,15 +165,19 @@ Every confirmed finding's `evidence_json.reader_brief` MUST strictly match `Read
 # Rust workspace (API + core + scanners)
 cargo test --workspace
 
-# The batch worker uses a patched scanner binary.
+# Python, all of it (about 5 CPU minutes, 2 on the clock at -n 8). The batch worker uses a patched scanner binary.
 stage=$(mktemp -d)
 bash infra/stage_batch_scanner.sh "$stage"
 cargo build --manifest-path "$stage/Cargo.toml"
-PATH="$stage/target/debug:$PATH" PYTHONPATH=.:python uv run --with pytest --with-requirements batch_scanner/requirements.txt pytest -q batch_scanner/tests/
+PATH="$stage/target/debug:$PATH" uv run --python 3.12 --with-requirements requirements-dev.txt pytest -q -n 8
 
 # Frontend typecheck + build
 (cd web && pnpm build && node --test tests/*.test.mjs)
 ```
+Tests cannot reach the live database: `conftest.py` blocks `DATABASE_URL`. A test that needs SQL takes the `scratch_db` fixture, a throwaway local Postgres with the migrations applied (skipped if `initdb` is missing).
+
+Tests that check a detector against a real paper are marked `@pytest.mark.corpus("data/...")` and skip when the file is absent. Run them before changing those detectors: `GCS_CORPUS_BUCKET=<bucket> bash scripts/fetch_test_corpus.sh` (about 750 MB). Keep these files out of git.
+
 *(Tip: if `/tmp` is tight on disk space, export `TMPDIR` and `CARGO_TARGET_DIR` to a scratch directory with free space.)*
 
 ### Release the web app (audit.science)
