@@ -13,6 +13,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 import cv2 as cv
@@ -54,6 +55,10 @@ class Features:
     box: tuple[int, int, int, int]
     xy: np.ndarray
     desc: np.ndarray
+
+    @cached_property
+    def reflected(self):
+        return reflect(self.desc)
 
 
 def describe(image, path="", box=None):

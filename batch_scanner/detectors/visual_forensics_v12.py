@@ -27,6 +27,8 @@ from typing import Any
 import cv2 as cv
 import numpy as np
 from PIL import Image
+from tools.scanners.matching import ratio_matches
+from tools.scanners.pixels import channel_range, channel_spread
 
 MODULE = "visual_v12"
 V12_RULES = {
@@ -206,8 +208,7 @@ def _annotation_mask(image: np.ndarray, *, trim_frac: float = 0.045) -> np.ndarr
         bgr = cv.cvtColor(image, cv.COLOR_GRAY2BGR)
     else:
         bgr = image
-    lo = bgr.min(axis=2)
-    hi = bgr.max(axis=2)
+    lo, hi = channel_range(bgr)
     lum = _lightness(bgr)
     side = min(h, w)
     ksize = max(3, min(21, (side // 8) | 1))
@@ -260,8 +261,7 @@ def _split_by_gutters(
     x0, y0, w, h = box
     crop = image[y0 : y0 + h, x0 : x0 + w]
     if crop.ndim == 3:
-        min_ch = crop.min(axis=2)
-        max_ch = crop.max(axis=2)
+        min_ch, max_ch = channel_range(crop)
     else:
         min_ch = crop
         max_ch = crop
@@ -394,7 +394,7 @@ def _is_dark_fluorescence(crop: np.ndarray) -> bool:
     mean_gray = float(gray.mean())
     if mean_gray >= 110.0:
         return False
-    chroma = float(np.ptp(crop, axis=2).mean())
+    chroma = float(channel_spread(crop).mean())
     if chroma <= 3.5:
         return False
     return max(float(crop[:, :, c].std()) for c in range(3)) >= 6.0
@@ -644,7 +644,6 @@ def _prepare_fluorescence_panels(
 
 
 def _match_fluorescence_channel_pair(
-    matcher: cv.BFMatcher,
     pa: dict[str, Any],
     pb: dict[str, Any],
     ch_a: str,
@@ -676,13 +675,11 @@ def _match_fluorescence_channel_pair(
             continue
         mirror = mode == "hflip"
         xy_b, desc_b = fb[mode]
-        pairs = matcher.knnMatch(desc_b, desc_a, k=2)
-        good = [m for m, n in pairs if m.distance < 0.75 * n.distance]
-        if len(good) < min_inliers:
+        query, train = ratio_matches(desc_b, desc_a)
+        if len(query) < min_inliers:
             continue
 
-        src = np.float32([xy_b[m.queryIdx] for m in good])
-        dst = np.float32([xy_a[m.trainIdx] for m in good])
+        src, dst = xy_b[query], xy_a[train]
         mat, inlier_mask = cv.findHomography(src, dst, cv.RANSAC, 3.0)
         if mat is None or inlier_mask is None:
             continue
@@ -748,7 +745,6 @@ def _match_fluorescence_panels(prepared: list[dict[str, Any]]) -> list[dict[str,
     if len(prepared) < 2:
         return []
 
-    matcher = cv.BFMatcher(cv.NORM_L2)
     candidates: list[tuple[int, int, bool, dict[str, Any]]] = []
     same_fig_matches: dict[str, list[tuple[int, int]]] = {}
 
@@ -782,7 +778,6 @@ def _match_fluorescence_panels(prepared: list[dict[str, Any]]) -> list[dict[str,
         matched_hit: dict[str, Any] | None = None
         for ch_a, ch_b, cross_ch in channel_pairs:
             res = _match_fluorescence_channel_pair(
-                matcher,
                 pa,
                 pb,
                 ch_a,
@@ -1034,8 +1029,7 @@ def measure_scale_bar_px(crop: np.ndarray) -> float | None:
 
     for priority, roi in corners:
         roi_h, roi_w = roi.shape[:2]
-        lo = roi.min(axis=2)
-        hi = roi.max(axis=2)
+        lo, hi = channel_range(roi)
         mean_lum = float(cv.cvtColor(roi, cv.COLOR_BGR2GRAY).mean())
 
         masks = [(lo >= 210).astype(np.uint8)]
@@ -1395,7 +1389,6 @@ def _match_mirror_panels(prepared: list[dict[str, Any]]) -> list[dict[str, Any]]
     if len(prepared) < 2:
         return []
 
-    matcher = cv.BFMatcher(cv.NORM_L2)
     hits: list[dict[str, Any]] = []
 
     for pa, pb in combinations(prepared, 2):
@@ -1422,13 +1415,11 @@ def _match_mirror_panels(prepared: list[dict[str, Any]]) -> list[dict[str, Any]]
             if mode not in orient_b:
                 continue
             xy_b, desc_b = orient_b[mode]
-            pairs = matcher.knnMatch(desc_b, desc_a, k=2)
-            good = [m for m, n in pairs if m.distance < 0.75 * n.distance]
-            if len(good) < 16:
+            query, train = ratio_matches(desc_b, desc_a)
+            if len(query) < 16:
                 continue
 
-            src = np.float32([xy_b[m.queryIdx] for m in good])
-            dst = np.float32([xy_a[m.trainIdx] for m in good])
+            src, dst = xy_b[query], xy_a[train]
             mat, inlier_mask = cv.estimateAffine2D(
                 src, dst, method=cv.RANSAC, ransacReprojThreshold=3.0
             )

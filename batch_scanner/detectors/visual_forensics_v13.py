@@ -27,6 +27,8 @@ from typing import Any
 import cv2 as cv
 import numpy as np
 
+from tools.scanners.pixels import channel_spread
+
 from . import visual_forensics_v12 as v12
 from . import visual_sift_forensics as visual_sift
 
@@ -646,7 +648,7 @@ def _extract_blot_strips(
         if image.ndim == 3:
             crop_bgr = image[y : y + bh, x : x + bw]
             # Reject colourful microscopy/plots (blots and gels are low-saturation).
-            if float((np.ptp(crop_bgr, axis=2) > 28).mean()) > 0.12:
+            if float((channel_spread(crop_bgr) > 28).mean()) > 0.12:
                 continue
         else:
             crop_bgr = cv.cvtColor(crop_gray, cv.COLOR_GRAY2BGR)

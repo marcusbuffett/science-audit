@@ -4,14 +4,16 @@ from itertools import combinations
 
 import cv2 as cv
 import numpy as np
+from tools.scanners import pixels
 from tools.scanners import (
     multiscale_rotation_sift_microscopy_zoom_forensics_scanner as sift,
 )
+from tools.scanners.matching import ratio_matches
 
 
 def views(image):
     yield "lightness", image
-    chroma = float(np.ptp(image, axis=2).mean())
+    chroma = float(pixels.channel_spread(image).mean())
     if image.mean() < 110 and chroma > 3.5:
         clahe = None
         for name, plane in zip("BGR", cv.split(image)):
@@ -41,7 +43,7 @@ def overlay_mask(image):
     h, w = image.shape[:2]
     if image.ndim == 2:
         image = cv.cvtColor(image, cv.COLOR_GRAY2BGR)
-    lo, hi = image.min(axis=2), image.max(axis=2)
+    lo, hi = pixels.channel_range(image)
     lum = sift.plane(image)
     side = min(h, w)
     background = cv.medianBlur(lum, max(3, min(21, (side // 8) | 1)))
@@ -172,13 +174,10 @@ def compare(a, b, ia, ib, va=None, vb=None):
     if min(len(a.xy), len(b.xy)) < 18:
         return
     for flip in (False, True):
-        desc = sift.reflect(b.desc) if flip else b.desc
-        pairs = cv.BFMatcher().knnMatch(desc, a.desc, k=2)
-        good = [p for p, q in pairs if p.distance < 0.75 * q.distance]
-        if len(good) < 18:
+        query, train = ratio_matches(b.reflected if flip else b.desc, a.desc)
+        if len(query) < 18:
             continue
-        src = np.float32([b.xy[p.queryIdx] for p in good])
-        dst = np.float32([a.xy[p.trainIdx] for p in good])
+        src, dst = b.xy[query], a.xy[train]
         mat, ok = cv.findHomography(src, dst, cv.RANSAC, 2.0)
         if mat is None or ok.sum() < 18:
             continue

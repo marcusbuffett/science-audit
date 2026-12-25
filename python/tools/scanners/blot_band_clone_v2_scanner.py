@@ -18,6 +18,7 @@ import numpy as np
 from scipy.signal import find_peaks
 from threadpoolctl import threadpool_limits
 
+from tools.scanners.pixels import channel_spread
 from tools.scanners.western_blot_flow_forensics_scanner import crop, intersection
 
 H = 32
@@ -122,7 +123,7 @@ def extract(image, paper="", path=""):
         if any(intersection(box, r.box) > 0.75 * s * t for r in strips):
             continue
         a = crop(gray, box)
-        if image.ndim == 3 and (np.ptp(crop(image, box), axis=2) > 24).mean() > 0.08:
+        if image.ndim == 3 and (channel_spread(crop(image, box)) > 24).mean() > 0.08:
             continue
         # Use outer rows to choose the background, even on black film.
         inv = bool(np.median(a[[1, -2]]) < 128)
