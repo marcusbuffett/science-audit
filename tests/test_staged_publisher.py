@@ -126,14 +126,17 @@ def test_timeout_defers_and_continues(tmp_path, monkeypatch, clock):
     p2_res.fetchone.return_value = paper2
     empty_res = Mock()
     empty_res.fetchone.return_value = None
-    db.execute.side_effect = [lock_res, p1_res, p2_res, update_res, empty_res]
+    db.execute.side_effect = [lock_res, p1_res, update_res, p2_res, update_res, empty_res]
     args = options(tmp_path)
     args.limit = 2
     downloader.run(db, args, pacing.HostPacer())
     updates = [c for c in db.execute.call_args_list if c.args[0].lstrip().startswith("UPDATE")]
-    assert len(updates) == 1
-    assert updates[0].args[1][3] == "PMID2"
-    assert updates[0].args[1][1] is True  # zero files -> scanned_clean
+    assert len(updates) == 2
+    failure, terminal, _, _, pmcid = updates[0].args[1]
+    assert pmcid == "PMID1" and terminal is False
+    assert failure.obj["stage_failure"]["kind"] == "other"
+    assert updates[1].args[1][3] == "PMID2"
+    assert updates[1].args[1][1] is True  # zero files -> scanned_clean
 
 
 def test_zero_files_skips_storage_upload(tmp_path, monkeypatch, clock):
