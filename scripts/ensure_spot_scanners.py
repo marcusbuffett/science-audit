@@ -130,7 +130,9 @@ def queue_status() -> dict[str, int]:
                     count(*) FILTER (WHERE corpus_source='nih_author_manuscript' AND scan_status='pending') AS nihms_pending,
                     count(*) FILTER (WHERE corpus_source IN ('pmc_oa','nih_author_manuscript') AND scan_status='claimed') AS oa_claimed,
                     count(*) FILTER (WHERE corpus_source='pmc_oa' AND journal='PLoS One' AND scan_status='pending') AS plos_one_pending,
-                    count(*) FILTER (WHERE corpus_source='pmc_oa' AND journal='PLoS One' AND scan_status IN ('scanned_clean','flagged')) AS plos_one_done
+                    count(*) FILTER (WHERE corpus_source='pmc_oa' AND journal='PLoS One' AND scan_status IN ('scanned_clean','flagged')) AS plos_one_done,
+                    count(*) FILTER (WHERE scan_status IN ('scanned_clean','flagged') AND NOT (COALESCE(impact_signals, '{}'::jsonb) ? 'v16_done')) AS v16_rescan_pending,
+                    count(*) FILTER (WHERE COALESCE(impact_signals, '{}'::jsonb) ? 'v16_done') AS v16_rescan_done
                 FROM grade_s_candidates
                 """
             )
@@ -283,6 +285,7 @@ def launch_vm(
     zone: str,
     machine_type: str,
     workers: int,
+    scan_mode: str,
     corpus_filter: str,
     max_hours: int,
     max_papers: int,
@@ -296,7 +299,7 @@ def launch_vm(
             "SPOT_VM_NAME": vm_name,
             "SPOT_MACHINE_TYPE": machine_type,
             "SPOT_WORKERS": str(workers),
-            "BATCH_SCAN_MODE": "normal",
+            "BATCH_SCAN_MODE": scan_mode,
             "BATCH_CORPUS_FILTER": corpus_filter,
             "BATCH_MAX_PAPERS": str(max_papers),
             "BATCH_CLAIM_SIZE": "25",
@@ -313,7 +316,7 @@ def launch_vm(
         text=True,
     )
     if proc.returncode == 0:
-        print(f"LAUNCHED {vm_name} in {zone} ({machine_type}, {workers}w, filter={corpus_filter})", flush=True)
+        print(f"LAUNCHED {vm_name} in {zone} ({machine_type}, {workers}w, mode={scan_mode}, filter={corpus_filter})", flush=True)
         return True
     print(f"FAILED {vm_name} in {zone}: {proc.stderr.strip()[:400]}", flush=True)
     return False
@@ -322,6 +325,7 @@ def launch_vm(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", default="mbuffett-personal")
+    parser.add_argument("--scan-mode", default="normal", choices=("normal", "v16_rescan"))
     parser.add_argument("--target-vms", type=int, default=12)
     parser.add_argument("--auto-scale-to-quota", action="store_true")
     parser.add_argument("--machine-type", default="n2-highcpu-32")
@@ -341,7 +345,7 @@ def main() -> None:
     requeued = requeue_stale_oa_claims(75)
     status = queue_status()
 
-    if args.auto_refill and not args.dry_run:
+    if args.scan_mode == "normal" and args.auto_refill and not args.dry_run:
         if maybe_refill_queue(state, status["pmc_oa_pending"], args.refill_threshold):
             status = queue_status()
 
@@ -356,7 +360,12 @@ def main() -> None:
         zone_counts[z] += 1
         region_counts[z.rsplit("-", 1)[0]] += 1
 
-    pending_total = status["pmc_oa_pending"] + status["nihms_pending"]
+    if args.scan_mode == "v16_rescan":
+        pending_total = status["v16_rescan_pending"]
+        corpus_filter = "all"
+    else:
+        pending_total = status["pmc_oa_pending"] + status["nihms_pending"]
+        corpus_filter = "pmc_oa" if status["pmc_oa_pending"] > 0 else "nih_author_manuscript"
     free_vcpus = max(0, cpu_limit - cpu_usage)
     quota_max_vms = len(active) + (free_vcpus // vcpus_per_vm)
     cap_vms = min(args.target_vms, quota_max_vms) if args.auto_scale_to_quota else args.target_vms
@@ -365,6 +374,7 @@ def main() -> None:
         json.dumps(
             {
                 "ts": datetime.now(timezone.utc).isoformat(),
+                "scan_mode": args.scan_mode,
                 "requeued_stale": requeued,
                 "cpu_quota_limit": cpu_limit,
                 "cpu_quota_usage": cpu_usage,
@@ -378,10 +388,8 @@ def main() -> None:
     )
 
     if pending_total <= 0:
-        print("OA queue empty; no Spot VMs or Cloud Run needed.", flush=True)
+        print(f"Queue empty for mode={args.scan_mode}; no Spot VMs needed.", flush=True)
         return
-
-    corpus_filter = "pmc_oa" if status["pmc_oa_pending"] > 0 else "nih_author_manuscript"
 
     # 1. Keep GCE Spot VMs at target capacity (auto-scales the instant CPUS_ALL_REGIONS increases)
     desired = min(cap_vms, max(1, (pending_total + 4999) // 5000))
@@ -411,6 +419,7 @@ def main() -> None:
                     zone=zone,
                     machine_type=args.machine_type,
                     workers=args.workers,
+                    scan_mode=args.scan_mode,
                     corpus_filter=corpus_filter,
                     max_hours=args.max_hours,
                     max_papers=args.max_papers,
