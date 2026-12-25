@@ -11,12 +11,14 @@ All detectors return JSON-serializable hit dicts compatible with
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from functools import lru_cache
 from itertools import combinations
 from pathlib import Path
@@ -1068,6 +1070,7 @@ def detect_scale_bar_conflict(
     figure_name: str = "",
     figure_a: str = "",
     figure_b: str = "",
+    read_label: Callable[[np.ndarray], str | None] = _ocr_scale_label_from_crop,
 ) -> dict[str, Any] | None:
     """Detect magnification conflict between SIFT homography and printed scale bars.
 
@@ -1088,11 +1091,13 @@ def detect_scale_bar_conflict(
     if homography_scale <= 0 or not math.isfinite(homography_scale):
         return None
 
-    txt_a = label_a if label_a is not None else _ocr_scale_label_from_crop(crop_a)
-    txt_b = label_b if label_b is not None else _ocr_scale_label_from_crop(crop_b)
+    txt_a = label_a if label_a is not None else read_label(crop_a)
     parsed_a = parse_scale_label_um(txt_a)
+    if parsed_a is None:
+        return None
+    txt_b = label_b if label_b is not None else read_label(crop_b)
     parsed_b = parse_scale_label_um(txt_b)
-    if parsed_a is None or parsed_b is None:
+    if parsed_b is None:
         return None
 
     um_a, raw_label_a = parsed_a
@@ -1979,6 +1984,10 @@ def _lookup_image(
     return None
 
 
+def _pixel_key(image: np.ndarray) -> tuple[tuple[int, ...], bytes]:
+    return image.shape, hashlib.sha256(image.tobytes()).digest()
+
+
 def _run_scale_bar_checks(
     candidate_pairs: list[dict[str, Any]],
     images_by_name: dict[str, np.ndarray],
@@ -1989,6 +1998,13 @@ def _run_scale_bar_checks(
     """Run scale-bar conflict verification cropping box_a from fig_a and box_b from fig_b."""
     hits: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, tuple[int, ...], str, tuple[int, ...]]] = set()
+    labels: dict[tuple[tuple[int, ...], bytes], str | None] = {}
+
+    def read_label(crop: np.ndarray) -> str | None:
+        key = _pixel_key(crop)
+        if key not in labels:
+            labels[key] = _ocr_scale_label_from_crop(crop)
+        return labels[key]
 
     for pair in candidate_pairs:
         ev = pair.get("evidence_json", pair)
@@ -2046,6 +2062,7 @@ def _run_scale_bar_checks(
             figure_name=fig_a or default_fig_name,
             figure_a=fig_a,
             figure_b=fig_b,
+            read_label=read_label,
         )
         if sb_hit is not None:
             hits.append(sb_hit)
@@ -2193,13 +2210,17 @@ def scan_paper_v12(
     # 3. Cross-figure + within-figure blot densitometry number-strip duplicates
     dens_blocks: list[tuple[str, str, list[dict[str, Any]]]] = []
     ocr_map = ocr_lines_by_name or {}
+    read_figures: dict[tuple[tuple[int, ...], bytes], list[dict[str, Any]]] = {}
     for fig, img in loaded_images.items():
         if fig in ocr_map:
             lines = ocr_map[fig]
         elif Path(fig).stem in ocr_map:
             lines = ocr_map[Path(fig).stem]
         else:
-            lines = _extract_ocr_lines_from_image(img)
+            key = _pixel_key(img)
+            if key not in read_figures:
+                read_figures[key] = _extract_ocr_lines_from_image(img)
+            lines = read_figures[key]
         if not lines:
             continue
         for bid, rows in _parse_densitometry_blocks_for_figure(lines).items():
