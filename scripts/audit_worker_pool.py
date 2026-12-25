@@ -31,8 +31,9 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -204,6 +205,9 @@ RATE_LIMIT_PATTERNS = (
     "overloaded",
     "capacity",
 )
+MAX_QUOTA_COOLDOWN_SEC = 7200.0
+QUEUE_CLI_TIMEOUT_SEC = 30
+IDLE_CLAIM_BACKOFF_MAX_SEC = 60.0
 AUTH_ERROR_PATTERNS = (
     "authentication failed",
     "authentication interrupted",
@@ -211,6 +215,37 @@ AUTH_ERROR_PATTERNS = (
     "unauthorized",
     "invalid api key",
 )
+
+
+def quota_reset_seconds(text: str, now: datetime) -> float | None:
+    m = re.search(
+        r"(?:try again at|resets(?: at)?)\s+"
+        r"(?:(?P<mon>[A-Z][a-z]{2})[a-z]*\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?,?\s+(?:(?P<year>\d{4}),?\s+)?(?:at\s+)?)?"
+        r"(?P<hour>\d{1,2})(?::(?P<min>\d{2}))?\s*(?P<ap>[ap]m)\b(?P<utc>\s*\(UTC\))?",
+        text,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    base = now.astimezone(timezone.utc) if m["utc"] else now.astimezone()
+    try:
+        reset = base.replace(
+            hour=int(m["hour"]) % 12 + (12 if m["ap"].lower() == "pm" else 0),
+            minute=int(m["min"] or 0),
+            second=0,
+            microsecond=0,
+        )
+        if m["mon"]:
+            month = datetime.strptime(m["mon"].title(), "%b").month
+            reset = reset.replace(year=int(m["year"] or base.year), month=month, day=int(m["day"]))
+            if not m["year"] and reset < base - timedelta(days=180):
+                reset = reset.replace(year=base.year + 1)
+        elif reset <= base:
+            reset += timedelta(days=1)
+    except ValueError:
+        return None
+    seconds = (reset - base).total_seconds()
+    return seconds if seconds > 0 else None
 
 
 def utc_now() -> str:
@@ -252,14 +287,19 @@ def append_event(event: dict[str, Any]) -> None:
         fh.write(json.dumps(event, default=str) + "\n")
 
 
-def run_queue_cli(cli_args: list[str], timeout: int = 30) -> tuple[int, dict[str, Any]]:
-    proc = subprocess.run(
-        [PYTHON_BIN, QUEUE_CLI, *cli_args],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        timeout=timeout,
-    )
+def run_queue_cli(cli_args: list[str], timeout: int = QUEUE_CLI_TIMEOUT_SEC) -> tuple[int, dict[str, Any]]:
+    env = {**os.environ, "PGOPTIONS": f"-c statement_timeout={max(1, timeout - 5) * 1000}"}
+    try:
+        proc = subprocess.run(
+            [PYTHON_BIN, QUEUE_CLI, *cli_args],
+            capture_output=True,
+            text=True,
+            cwd=str(REPO_ROOT),
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, {"error": f"queue CLI timed out after {timeout}s"}
     out = (proc.stdout or "").strip()
     try:
         data = json.loads(out) if out else {}
@@ -584,6 +624,7 @@ class ActiveSlot:
 @dataclass
 class ProviderHealth:
     cooldown_until: float = 0.0
+    probing: bool = False
     consecutive_errors: int = 0
     last_error: str = ""
     completed: int = 0
@@ -601,6 +642,43 @@ class WorkerPoolSupervisor:
         self.total_failed = 0
         self.started_at = time.time()
         self._rr_idx: dict[str, int] = {"s1": 0, "s2": 0, "s4": 0, "s5": 0}
+        self._queue_calls = 0
+        self._idle_delay: dict[str, float] = {}
+        self._idle_until: dict[str, float] = {}
+
+    def _claim(self, cli_args: list[str]) -> tuple[int, dict[str, Any]]:
+        self._queue_calls += 1
+        return run_queue_cli(cli_args)
+
+    def _wake_stage(self, stage: str) -> None:
+        self._idle_delay.pop(stage, None)
+        self._idle_until.pop(stage, None)
+
+    def _fill_stage(self, stage: str, cfg: dict[str, Any], min_ram: float) -> None:
+        spawn = getattr(self, f"_spawn_{stage}")
+        while (
+            time.time() >= self._idle_until.get(stage, 0.0)
+            and self._active_by_stage(stage) < int(cfg.get(f"{stage}_target", 0))
+            and available_ram_gb() >= min_ram
+            and (self.max_tasks == 0 or (self.total_completed + self.total_failed + len(self.slots)) < self.max_tasks)
+        ):
+            calls_before = self._queue_calls
+            try:
+                spawned = spawn(cfg)
+            except Exception:
+                append_event({"event": "spawn_error", "stage": stage, "error": traceback.format_exc()[-1500:]})
+                traceback.print_exc()
+                for provider in cfg.get("providers") or {}:
+                    release_failed_worker_lease(stage, f"pool-{stage}-{provider}-{self.seq}")
+                spawned = False
+            if spawned:
+                self._wake_stage(stage)
+                continue
+            if self._queue_calls > calls_before:
+                delay = min(IDLE_CLAIM_BACKOFF_MAX_SEC, self._idle_delay.get(stage, 2.5) * 2)
+                self._idle_delay[stage] = delay
+                self._idle_until[stage] = time.time() + delay
+            break
 
     def _get_health(self, provider: str) -> ProviderHealth:
         if provider not in self.health:
@@ -630,7 +708,8 @@ class WorkerPoolSupervisor:
             h = self._get_health(pname)
             if h.cooldown_until > now:
                 continue
-            if self._active_by_provider(pname) >= int(pcfg.get("max_concurrency", 20)):
+            max_active = 1 if h.probing else int(pcfg.get("max_concurrency", 20))
+            if self._active_by_provider(pname) >= max_active:
                 continue
             self._rr_idx[stage] = (start + offset + 1) % n
             return pname, pcfg
@@ -648,7 +727,7 @@ class WorkerPoolSupervisor:
             cli_args.append("--prestigious-only")
         if int(cfg.get("s1_min_cites") or 0) > 0:
             cli_args.extend(["--min-cites", str(int(cfg["s1_min_cites"]))])
-        rc, data = run_queue_cli(cli_args)
+        rc, data = self._claim(cli_args)
         claimed = (data.get("claimed") or []) if rc == 0 else []
         if not claimed and cfg.get("s1_fallback_rules"):
             fb_rules = cfg["s1_fallback_rules"]
@@ -660,7 +739,7 @@ class WorkerPoolSupervisor:
                     fb_args.append("--prestigious-only")
                 if int(cfg.get("s1_min_cites") or 0) > 0:
                     fb_args.extend(["--min-cites", str(int(cfg["s1_min_cites"]))])
-                rc, data = run_queue_cli(fb_args)
+                rc, data = self._claim(fb_args)
                 claimed = (data.get("claimed") or []) if rc == 0 else []
         if not claimed:
             return False
@@ -723,7 +802,7 @@ class WorkerPoolSupervisor:
             tried.add(provider)
             self.seq += 1
             worker_id = f"pool-s2-{provider}-{self.seq}"
-            rc, data = run_queue_cli(["claim-s2", "--worker", worker_id, "--model", pcfg["model"]])
+            rc, data = self._claim(["claim-s2", "--worker", worker_id, "--model", pcfg["model"]])
             finding = data.get("claimed") if rc == 0 else None
             if not finding:
                 continue
@@ -778,7 +857,7 @@ class WorkerPoolSupervisor:
         provider, pcfg = picked
         self.seq += 1
         worker_id = f"pool-s4-{provider}-{self.seq}"
-        rc, data = run_queue_cli(["claim-explainer", "--worker", worker_id])
+        rc, data = self._claim(["claim-explainer", "--worker", worker_id])
         finding = data.get("claimed") if rc == 0 else None
         if not finding:
             return False
@@ -832,7 +911,7 @@ class WorkerPoolSupervisor:
         provider, pcfg = picked
         self.seq += 1
         worker_id = f"pool-s5-{provider}-{self.seq}"
-        rc, data = run_queue_cli(["claim-discovery", "--worker", worker_id])
+        rc, data = self._claim(["claim-discovery", "--worker", worker_id])
         paper = data.get("claimed") if rc == 0 else None
         if not paper:
             return False
@@ -954,6 +1033,10 @@ class WorkerPoolSupervisor:
             if (json_ok or rc == 0) and not is_auth_err and not is_rate_err:
                 h.consecutive_errors = 0
                 h.completed += 1
+                if slot.started_at >= h.cooldown_until:
+                    h.probing = False
+                for downstream in {"s1": ("s2",), "s5": ("s2",), "s2": ("s4",)}.get(slot.stage, ()):
+                    self._wake_stage(downstream)
                 self.total_completed += 1
                 status = "ok"
             else:
@@ -968,9 +1051,12 @@ class WorkerPoolSupervisor:
                 elif is_rate_err:
                     backoff = min(300.0, 20.0 * (2 ** min(h.consecutive_errors - 1, 4)))
                     reset_sec = parsed_json.get("reset_seconds") if isinstance(parsed_json, dict) else None
-                    if isinstance(reset_sec, (int, float)) and reset_sec > 0:
-                        backoff = min(7200.0, max(backoff, float(reset_sec) + 30.0))
-                    h.cooldown_until = now + backoff
+                    if not isinstance(reset_sec, (int, float)):
+                        reset_sec = quota_reset_seconds(tail, datetime.now(timezone.utc))
+                    if reset_sec and reset_sec > 0:
+                        backoff = min(MAX_QUOTA_COOLDOWN_SEC, max(backoff, float(reset_sec) + 30.0))
+                    h.cooldown_until = max(h.cooldown_until, now + backoff)
+                    h.probing = True
                     h.last_error = f"rate_limit_backoff_{int(backoff)}s"
                     status = "rate_limited"
                 elif timed_out:
@@ -1074,34 +1160,8 @@ class WorkerPoolSupervisor:
                     min_ram = float(cfg.get("min_free_ram_gb", 4.0))
                     if ram >= min_ram:
                         # Prioritize Stage-2 CMV confirmations first so findings go live promptly.
-                        while (
-                            self._active_by_stage("s2") < int(cfg.get("s2_target", 0))
-                            and available_ram_gb() >= min_ram
-                            and (self.max_tasks == 0 or (self.total_completed + self.total_failed + len(self.slots)) < self.max_tasks)
-                        ):
-                            if not self._spawn_s2(cfg):
-                                break
-                        while (
-                            self._active_by_stage("s4") < int(cfg.get("s4_target", 0))
-                            and available_ram_gb() >= min_ram
-                            and (self.max_tasks == 0 or (self.total_completed + self.total_failed + len(self.slots)) < self.max_tasks)
-                        ):
-                            if not self._spawn_s4(cfg):
-                                break
-                        while (
-                            self._active_by_stage("s5") < int(cfg.get("s5_target", 0))
-                            and available_ram_gb() >= min_ram
-                            and (self.max_tasks == 0 or (self.total_completed + self.total_failed + len(self.slots)) < self.max_tasks)
-                        ):
-                            if not self._spawn_s5(cfg):
-                                break
-                        while (
-                            self._active_by_stage("s1") < int(cfg.get("s1_target", 0))
-                            and available_ram_gb() >= min_ram
-                            and (self.max_tasks == 0 or (self.total_completed + self.total_failed + len(self.slots)) < self.max_tasks)
-                        ):
-                            if not self._spawn_s1(cfg):
-                                break
+                        for stage in ("s2", "s4", "s5", "s1"):
+                            self._fill_stage(stage, cfg, min_ram)
 
                 self._write_state(cfg)
                 time.sleep(float(cfg.get("poll_interval_sec", 3.0)))
