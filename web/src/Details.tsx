@@ -572,7 +572,11 @@ export function FindingDetail() {
           <div className="fd-related-head">
             <h2>Other findings on this paper</h2>
           </div>
-          <Related headline={siblings} diagnostics={[]} other={[]} />
+          <div className="fd-related-list">
+            {siblings.map((item) => (
+              <Card key={item.id} item={item} />
+            ))}
+          </div>
         </section>
       )}
 
@@ -594,9 +598,7 @@ export function FindingDetail() {
         {unseenRelated.length > 0 ? (
           <div className="fd-related-list">
             {unseenRelated.map((item) => (
-              <div key={item.id} className="fd-related-item">
-                <Card item={item} />
-              </div>
+              <Card key={item.id} item={item} />
             ))}
           </div>
         ) : relatedRes.isFetching ? (
