@@ -137,3 +137,15 @@ def test_dual_format(pid):
         assert min(x["residual"] for x in evidence["measurements"].values()) > 0.90
     else:
         assert evidence["pdf_text"] and evidence["xml_table"]["issues"]
+
+
+# Needs the whole sweep, which scripts/fetch_test_corpus.sh does not download.
+@pytest.mark.corpus("data/sweeps/contagion_portfolio_v8_w32/paired/measurements.json")
+def test_replay():
+    assert hunt.replay() == hunt.replay()
+    m = hunt.metrics()
+    assert len(m["pillars"]) == 8
+    assert m["pairs"] == m["siblings"] + m["sibling_pairs"]
+    assert not any(
+        "error" in r for r in hunt.read(hunt.ROOT / "paired/measurements.json")
+    )
