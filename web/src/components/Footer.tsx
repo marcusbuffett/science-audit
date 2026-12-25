@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { Check, Link2 } from 'lucide-react'
 import { useLocation } from 'react-router-dom'
+import { trackEvent } from '../analytics'
 import { subscribeNewsletter } from '../api'
 import { ExternalLink } from './ExternalLink'
 import { ForesightLink } from './ForesightLink'
@@ -28,6 +29,7 @@ export function Footer() {
     setErrorMsg('')
     try {
       await subscribeNewsletter(trimmed, pathname, website)
+      trackEvent('newsletter_signup', { source_page: pathname })
       setStatus('success')
       setEmail('')
       setWebsite('')
@@ -40,6 +42,7 @@ export function Footer() {
   async function copySiteLink() {
     try {
       await navigator.clipboard.writeText(SITE_SHARE_URL)
+      trackEvent('share_click', { target: 'copy_link', placement: 'footer' })
       setCopied(true)
       window.setTimeout(() => setCopied(false), 2000)
     } catch {
@@ -125,15 +128,30 @@ export function Footer() {
           <div className="footer-col-share">
             <p className="footer-col-head">Share</p>
             <div className="footer-col-list">
-              <a href={links.x} target="_blank" rel="noopener noreferrer">
+              <a
+                href={links.x}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => trackEvent('share_click', { target: 'x', placement: 'footer' })}
+              >
                 <XIcon />
                 <span>Post on X</span>
               </a>
-              <a href={links.bluesky} target="_blank" rel="noopener noreferrer">
+              <a
+                href={links.bluesky}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => trackEvent('share_click', { target: 'bluesky', placement: 'footer' })}
+              >
                 <BlueskyIcon />
                 <span>Bluesky</span>
               </a>
-              <a href={links.linkedin} target="_blank" rel="noopener noreferrer">
+              <a
+                href={links.linkedin}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => trackEvent('share_click', { target: 'linkedin', placement: 'footer' })}
+              >
                 <LinkedInIcon />
                 <span>LinkedIn</span>
               </a>

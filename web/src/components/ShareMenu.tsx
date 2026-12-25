@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Check, Download, Link2, Mail, Share } from 'lucide-react'
+import { trackEvent } from '../analytics'
 
 const CLIP_BASE_URL = 'https://storage.googleapis.com/mbuffett-science-audit-public/clips'
 const clipExistsCache = new Map<number, boolean>()
@@ -123,6 +124,11 @@ export function ShareMenu({
     ) {
       try {
         await navigator.share({ title, text, url })
+        trackEvent('share_click', {
+          target: 'native',
+          placement: 'finding',
+          ...(findingId !== undefined ? { finding_id: findingId } : {}),
+        })
         return
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return
@@ -134,6 +140,11 @@ export function ShareMenu({
   async function copyLink() {
     try {
       await navigator.clipboard.writeText(url)
+      trackEvent('share_click', {
+        target: 'copy_link',
+        placement: 'finding',
+        ...(findingId !== undefined ? { finding_id: findingId } : {}),
+      })
       setCopied(true)
       window.setTimeout(() => {
         setCopied(false)
@@ -168,7 +179,14 @@ export function ShareMenu({
             href={links.x}
             target="_blank"
             rel="noopener noreferrer"
-            onClick={() => setOpen(false)}
+            onClick={() => {
+              trackEvent('share_click', {
+                target: 'x',
+                placement: 'finding',
+                ...(findingId !== undefined ? { finding_id: findingId } : {}),
+              })
+              setOpen(false)
+            }}
           >
             <XIcon />
             <span>Post on X</span>
@@ -179,7 +197,14 @@ export function ShareMenu({
             href={links.bluesky}
             target="_blank"
             rel="noopener noreferrer"
-            onClick={() => setOpen(false)}
+            onClick={() => {
+              trackEvent('share_click', {
+                target: 'bluesky',
+                placement: 'finding',
+                ...(findingId !== undefined ? { finding_id: findingId } : {}),
+              })
+              setOpen(false)
+            }}
           >
             <BlueskyIcon />
             <span>Post on Bluesky</span>
@@ -190,12 +215,31 @@ export function ShareMenu({
             href={links.linkedin}
             target="_blank"
             rel="noopener noreferrer"
-            onClick={() => setOpen(false)}
+            onClick={() => {
+              trackEvent('share_click', {
+                target: 'linkedin',
+                placement: 'finding',
+                ...(findingId !== undefined ? { finding_id: findingId } : {}),
+              })
+              setOpen(false)
+            }}
           >
             <LinkedInIcon />
             <span>LinkedIn</span>
           </a>
-          <a className="share-item" role="menuitem" href={links.email} onClick={() => setOpen(false)}>
+          <a
+            className="share-item"
+            role="menuitem"
+            href={links.email}
+            onClick={() => {
+              trackEvent('share_click', {
+                target: 'email',
+                placement: 'finding',
+                ...(findingId !== undefined ? { finding_id: findingId } : {}),
+              })
+              setOpen(false)
+            }}
+          >
             <Mail size={14} aria-hidden="true" />
             <span>Email</span>
           </a>
@@ -212,7 +256,10 @@ export function ShareMenu({
                 role="menuitem"
                 href={clipUrlForFinding(findingId)}
                 download={`audit-science-finding-${findingId}.mp4`}
-                onClick={() => setOpen(false)}
+                onClick={() => {
+                  trackEvent('video_download', { finding_id: findingId })
+                  setOpen(false)
+                }}
               >
                 <Download size={14} aria-hidden="true" />
                 <span>Download video</span>
