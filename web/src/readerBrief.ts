@@ -1,5 +1,6 @@
 import type { AxisNotes } from './components/ImpactBadge'
 import type { StructuredVisualData } from './components/StructuredVisual'
+import type { CodeDiffData } from './components/CodeDiff'
 import type { ImageCompareData } from './components/ImageComparator'
 import type { RichRef } from './components/impactEvidence'
 
@@ -24,6 +25,7 @@ export interface ReaderBrief {
   what_we_found_title?: string
   what_we_found?: string
   image_compare?: ImageCompareData
+  code_diff?: CodeDiffData
   visual?: StructuredVisualData
   hide_static_proof?: boolean
   scope_verdict?: string

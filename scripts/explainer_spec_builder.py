@@ -25,9 +25,10 @@ import math
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable, Sequence
 
-KINDS = ("offsets", "averages", "streams", "paired_crops", "series", "volatile_formula")
+KINDS = ("offsets", "averages", "streams", "paired_crops", "series", "volatile_formula", "code_proof")
 AVERAGES_VARIANTS = ("midpoint", "imputed", "derived")
 SERIES_VARIANTS = ("curve_check", "recordings", "scaled", "overlay")
+CODE_PROOF_VARIANTS = ("value_shift", "split_leak")
 PARTITION_COLORS = ("teal", "tealMid", "tealLight")
 
 # Plot geometry (SVG units) shared with the renderer.
@@ -168,6 +169,8 @@ def validate_explainer_spec(spec: Any) -> list[str]:
         _series(c, root)
     elif kind == "volatile_formula":
         _volatile_formula(c, root)
+    elif kind == "code_proof":
+        _code_proof(c, root)
     else:
         c.err("spec.kind", f"must be one of {', '.join(KINDS)}")
     return c.errors
@@ -548,6 +551,70 @@ def _volatile_formula(c: _Checker, root: dict) -> None:
             c.err(f"{where}.recalcs", "recalcs must differ from saved value")
 
 
+def _code_proof(c: _Checker, root: dict) -> None:
+    path = "spec"
+    _header(c, root, path, 324)
+    variant = root.get("variant")
+    if variant not in CODE_PROOF_VARIANTS:
+        c.err(f"{path}.variant", f"must be one of {CODE_PROOF_VARIANTS}")
+        return
+    phase_w = 212 if variant == "value_shift" else 290
+    c.text(root, "beforeLabel", path, 11.5, phase_w, 600)
+    c.text(root, "afterLabel", path, 11.5, phase_w, 600)
+    c.text(root, "result", path, 14, 324, 700)
+    c.text(root, "detail", path, 12, 324)
+    if variant == "value_shift":
+        max_val = c.number(root.get("maxValue"), f"{path}.maxValue", 1e-9, 1e12)
+        rows = c.array(root.get("rows"), f"{path}.rows", 1, 4)
+        for i, row in enumerate(rows or []):
+            where = f"{path}.rows[{i}]"
+            r = c.obj(row, where)
+            if r is None:
+                continue
+            c.text(r, "label", where, 11.5, 88)
+            bt = c.text(r, "beforeText", where, 10.5, 48, 700, mono=True)
+            at = c.text(r, "afterText", where, 10.5, 48, 700, mono=True)
+            if bt and at and text_width(f"{bt}→{at}", 10.5, 700, mono=True) > 96:
+                c.err(where, f"combined '{bt}→{at}' too wide for value column")
+            if max_val is not None:
+                c.number(r.get("before"), f"{where}.before", 0, max_val * 1.01)
+                c.number(r.get("after"), f"{where}.after", 0, max_val * 1.01)
+        ref = root.get("reference")
+        if ref is not None:
+            ro = c.obj(ref, f"{path}.reference")
+            if ro is not None:
+                c.text(ro, "label", f"{path}.reference", 11.5, 88, 600)
+                c.text(ro, "text", f"{path}.reference", 10.5, 92, 700, mono=True)
+                if max_val is not None:
+                    c.number(ro.get("value"), f"{path}.reference.value", 0, max_val * 1.01)
+        win = root.get("window")
+        if win is not None:
+            wo = c.obj(win, f"{path}.window")
+            if wo is not None:
+                c.text(wo, "label", f"{path}.window", 10.5, 220, 600)
+                items = c.array(wo.get("items"), f"{path}.window.items", 2, 6)
+                for j, it in enumerate(items or []):
+                    c.text({"v": it}, "v", f"{path}.window.items[{j}]", 10.5, 48, 700, mono=True)
+                if items is not None:
+                    c.integer(wo.get("kept"), f"{path}.window.kept", 0, len(items))
+    elif variant == "split_leak":
+        c.text(root, "trainCode", path, 9.5, 24, 700, mono=True)
+        c.text(root, "testCode", path, 9.5, 24, 700, mono=True)
+        groups = c.array(root.get("groups"), f"{path}.groups", 3, 4)
+        for i, grp in enumerate(groups or []):
+            where = f"{path}.groups[{i}]"
+            g = c.obj(grp, where)
+            if g is None:
+                continue
+            c.text(g, "label", where, 11.5, 66, 600)
+            if g.get("claimed") not in ("train", "test"):
+                c.err(f"{where}.claimed", "must be 'train' or 'test'")
+            actual = c.array(g.get("actual"), f"{where}.actual", 6, 10)
+            for j, v in enumerate(actual or []):
+                if v not in (0, 1) or isinstance(v, bool):
+                    c.err(f"{where}.actual[{j}]", "must be 0 or 1")
+
+
 def _overlay(c: _Checker, d: dict) -> None:
     path = "spec.data"
     c.text(d, "title", path, 15, 320, 650)
@@ -804,6 +871,93 @@ def build_volatile_formula_spec(
     })
 
 
+def build_code_value_shift_spec(
+    title: str,
+    source: str,
+    before_label: str,
+    after_label: str,
+    max_value: float,
+    rows: Sequence[dict[str, Any]],
+    result: str,
+    detail: str,
+    *,
+    reference: dict[str, Any] | None = None,
+    window: dict[str, Any] | None = None,
+) -> dict:
+    """Animated plain-English metric shift explainer for code bugs (no raw code in animation)."""
+    out_rows = [
+        {
+            "label": str(r["label"]),
+            "before": float(r["before"]),
+            "after": float(r["after"]),
+            "beforeText": str(r["beforeText"]),
+            "afterText": str(r["afterText"]),
+        }
+        for r in rows
+    ]
+    spec: dict[str, Any] = {
+        "kind": "code_proof",
+        "variant": "value_shift",
+        "title": title,
+        "source": source,
+        "beforeLabel": before_label,
+        "afterLabel": after_label,
+        "maxValue": float(max_value),
+        "rows": out_rows,
+        "result": result,
+        "detail": detail,
+    }
+    if reference is not None:
+        spec["reference"] = {
+            "label": str(reference["label"]),
+            "value": float(reference["value"]),
+            "text": str(reference["text"]),
+        }
+    if window is not None:
+        spec["window"] = {
+            "label": str(window["label"]),
+            "items": [str(x) for x in window["items"]],
+            "kept": int(window["kept"]),
+        }
+    return _finish(spec)
+
+
+def build_code_split_leak_spec(
+    title: str,
+    source: str,
+    before_label: str,
+    after_label: str,
+    groups: Sequence[dict[str, Any]],
+    result: str,
+    detail: str,
+    *,
+    train_code: str = "TR",
+    test_code: str = "TE",
+) -> dict:
+    """Animated group-split leakage explainer (claimed disjoint groups -> mixed leaked rows)."""
+    out_groups = [
+        {
+            "label": str(g["label"]),
+            "claimed": str(g["claimed"]),
+            "actual": [int(v) for v in g["actual"]],
+        }
+        for g in groups
+    ]
+    return _finish({
+        "kind": "code_proof",
+        "variant": "split_leak",
+        "title": title,
+        "source": source,
+        "beforeLabel": before_label,
+        "afterLabel": after_label,
+        "trainCode": train_code,
+        "testCode": test_code,
+        "groups": out_groups,
+        "result": result,
+        "detail": detail,
+    })
+
+
 def build_paired_crops_spec(label_a: str, label_b: str, aligned_fade: bool = False) -> dict:
     """Panels come from ``reader_brief.image_compare``; this only names the two crops."""
     spec: dict[str, Any] = {"kind": "paired_crops", "labelA": label_a, "labelB": label_b}
@@ -1028,6 +1182,29 @@ def sample_specs() -> dict[str, dict]:
             1198, 1198, "2005 survey rows",
             "All 1,198 in 2005 use RANDBETWEEN",
             "Sheet 2 holds different fixed values for every row",
+        ),
+        "code_proof_value_shift": build_code_value_shift_spec(
+            "Validation R²", "Fig. 3B · Table S5",
+            "Published (measured vs. 0%)", "Fixed (measured vs. mean)", 1.0,
+            [
+                {"label": "Weighted fit", "before": 0.73, "after": 0.19, "beforeText": "0.73", "afterText": "0.19"},
+                {"label": "Unweighted", "before": 0.73, "after": 0.14, "beforeText": "0.73", "afterText": "0.14"},
+            ],
+            "True R² is 0.14–0.19, not 0.73",
+            "Even a flat constant guess scores 0.76 vs. 0%",
+            reference={"label": "Flat guess", "value": 0.76, "text": "0.76"},
+        ),
+        "code_proof_split_leak": build_code_split_leak_spec(
+            "DigestPath split", "62,713 patches",
+            "Claimed · slide-disjoint split", "Actual · random 70/30 patch shuffle",
+            [
+                {"label": "Slide A", "claimed": "train", "actual": [1, 1, 0, 1, 1, 0, 1, 1]},
+                {"label": "Slide B", "claimed": "train", "actual": [1, 0, 1, 1, 0, 1, 1, 0]},
+                {"label": "Slide C", "claimed": "train", "actual": [0, 1, 1, 0, 1, 1, 0, 1]},
+                {"label": "Slide D", "claimed": "test", "actual": [1, 1, 0, 1, 0, 1, 1, 0]},
+            ],
+            "Every slide leaks into train & test",
+            "Overlapping 2x–32x crops split 43,899 / 18,814",
         ),
     }
 

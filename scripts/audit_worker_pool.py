@@ -304,6 +304,7 @@ Your job is to perform a complete, primary-source forensic audit of ONE single c
    - For `.xlsx` Source Data: inspect BOTH `openpyxl(..., data_only=False)` (live formulas!) AND `data_only=True`.
    - Fast-dismiss genuine benign patterns (explicitly labeled Average/Mean/Median/CI/SE/Total columns even above blank rows; legitimate normalization/unit/baseline shifts `SD(X-c)=SD(X)`; `1/60` DMS/bin or `1/256` float32 quantization; `45°` `atan2` angles; shared controls replotted with identical means; minor single-sheet `STDEV`-includes-mean slips).
    - For live Excel `=RAND()`/`=RANDBETWEEN()` formulas: grade isolated 1–2 cell formulas with negligible impact on summary statistics or skipped by downstream calculations as `medium` (below retention bar — dismiss rather than promoting as `high`/`critical`). For genuine systemic or figure-impacting volatile formulas, ALWAYS build `explainer_spec` with `build_volatile_formula_spec` (`kind: "volatile_formula"`), never `averages/derived`.
+   - For analysis-code bugs (R/Python script errors, wrong regression formula, stale hardcoded parameters, filter/unit bugs, train/test split leakage): ALWAYS build `explainer_spec` with `build_code_value_shift_spec` or `build_code_split_leak_spec` (`kind: "code_proof"` — plain-English animated metric shift or split-leakage grid, NO raw code inside the animation!) AND include a static `reader_brief.code_diff` object (`file`, `commit`, `lines: [{line, kind: "context"|"removed"|"added", code}]`, `explanation`, `metrics: [{label, before, after, note}]`) so the finding detail page displays the exact code diff below the explainer.
    - For genuine anomalies: check whether sibling sheets/workbooks share the pattern, verify whether the published figure actually plots these exact numbers, recompute any affected p-values, and verify ZERO disclosure in Methods/legends.
 2. **Retention Bar:**
    - **Prestigious venue** (`is_prestigious_venue: true` — Nature*, Cell*, Science*, eLife, PLOS Biology, EMBO*, NAR, Genome Biol, PLOS Genet/Pathog, JCI, PNAS): promote **`critical` AND `high`** at ANY citation count.
@@ -361,6 +362,7 @@ Your job is to adversarially verify ONE single Stage-1 finding (`finding_id={fid
 3. **Copy & Explainer Spec Audit:**
    - Check `AGENTS.md` neutrality (zero accusations of fraud/fabrication/intent; zero internal detector jargon). Fix any inaccurate numbers, unverified claims, or broken `explainer_spec` via `finding_updates` in your commit payload.
    - For live Excel `=RAND()`/`=RANDBETWEEN()` findings: downgrade isolated 1–2 cell formulas with negligible summary/figure impact to `medium`, and require `kind: "volatile_formula"` (`build_volatile_formula_spec`) for any confirmed `critical`/`high` live-`RAND()` finding.
+   - For analysis-code / split-leakage findings: require `kind: "code_proof"` (`build_code_value_shift_spec` or `build_code_split_leak_spec`, plain English, no raw code in the animation) plus static `reader_brief.code_diff` (`file`, `commit`, `lines`, `explanation`, `metrics`) on the detail page.
 4. **Commit Atomically via `{QUEUE_CLI} commit-s2`:**
    Write JSON to `{payload_path}`:
    ```json
@@ -404,6 +406,7 @@ Your job is to build, primary-source verify, validate, and commit ONE `reader_br
 1. Read `{finding_file}` and inspect `scripts/explainer_spec_builder.py` to choose the exact builder matching `issue_type`:
    - `synthetic_or_prng_data` with PRNG seed/generator → `build_streams_spec` (verify the 4 replay values match JS `toFixed` display!).
    - Live Excel `=RAND()` / `=RANDBETWEEN()` → `build_volatile_formula_spec` (`kind: "volatile_formula"`).
+   - Analysis-code bugs (R/Python script errors, wrong formula, stale constants, filter/unit bugs) → `build_code_value_shift_spec` (`kind: "code_proof"`, `variant: "value_shift"`, plain English, no raw code in animation). Train/test split leakage → `build_code_split_leak_spec` (`kind: "code_proof"`, `variant: "split_leak"`). Also populate static `reader_brief.code_diff` when exact source lines are verified.
    - Exact midpoint / replicate-equals-mean → `build_averages_spec("midpoint", ...)`.
    - Integer/constant offset or fractional-tail carryover → `build_offsets_spec(...)` (never use shift of `0`!).
    - Cloned/scaled/shifted curves/traces/series → `build_series_*_spec(...)`.
@@ -449,7 +452,7 @@ This high-impact paper **ALREADY PASSED all existing deterministic scanners clea
    - **Subtle Data / File / Statistical Forensics:** hidden workbook sheets/pivot caches/formulas, anomalous noise floors or rounding/precision patterns, impossible sample-size conservation or undocumented exclusions, subtle cross-experiment data recycling, or code bugs (data leakage, seed shopping, hardcoded overrides) that invalidate a headline figure.
 3. **If you uncover a GENUINE `critical` or `high` anomaly:**
    - Run the mandatory live PubPeer gate (`POST https://pubpeer.com/v3/publications?devkey=PubPeerChrome` with `10.1038/s41419-019-1320-z` positive control >= 15) and 4-source notice check (Crossref, OpenAlex, Europe PMC, publisher HTML).
-   - Write a complete validated payload to `{promote_payload}` (with runnable `verification_script`, `reader_brief`, and `explainer_spec` built via `scripts/explainer_spec_builder.py`) and commit it to Stage-2 cross-model review via:
+   - Write a complete validated payload to `{promote_payload}` (with runnable `verification_script`, `reader_brief`, and `explainer_spec` built via `scripts/explainer_spec_builder.py`; for code/script/split-leakage bugs, use `build_code_value_shift_spec` or `build_code_split_leak_spec` and include static `reader_brief.code_diff`) and commit it to Stage-2 cross-model review via:
      ```bash
      {PYTHON_BIN} {QUEUE_CLI} promote-s1 --worker {worker_id} --model {model} --payload {promote_payload}
      ```

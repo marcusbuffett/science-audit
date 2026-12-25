@@ -61,6 +61,8 @@ const variants = {
   'series overlay': built.series_overlay,
   'series curve_check': built.series_curve_check,
   volatile_formula: built.volatile_formula,
+  'code_proof value_shift': built.code_proof_value_shift,
+  'code_proof split_leak': built.code_proof_split_leak,
   'handwritten offsets': handwritten.offsets,
   'handwritten midpoint': handwritten.midpoint,
 }
@@ -222,6 +224,21 @@ test('OffsetScene renders zero-shift rows with full-number highlight and "=" ins
   assert.doesNotMatch(svgMixed, /fill="#cb3916"[^>]*>0<\/text>/)
   assert.match(svgMixed, /fill="#007267">437\.664<\/text>/, 'zero-shift row highlights full number')
   assert.match(svgMixed, />508<tspan fill="#007267">\.792<\/tspan>/, 'shifted row keeps decimal-tail highlight')
+})
+
+test('CodeProof scenes animate value shifts and slide-split leakage cleanly', () => {
+  const v0 = render(built.code_proof_value_shift, 0.05)
+  const v1 = render(built.code_proof_value_shift, 0.90)
+  assert.match(v0, /Published \(measured vs\. 0%\)/)
+  assert.match(v1, /0\.73→0\.19/)
+  assert.match(v1, /Flat guess/)
+
+  const s0 = render(built.code_proof_split_leak, 0.05)
+  const s1 = render(built.code_proof_split_leak, 0.90)
+  assert.match(s0, />TRAIN<\/text>/)
+  assert.match(s0, />TEST<\/text>/)
+  assert.doesNotMatch(s0, />LEAKED<\/text>/)
+  assert.match(s1, />LEAKED<\/text>/)
 })
 
 test('VolatileFormula displays the full formula bar, animates recalculation steps, and shows true affected ratio', () => {

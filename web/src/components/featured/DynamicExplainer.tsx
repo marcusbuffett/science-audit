@@ -125,6 +125,51 @@ export interface VolatileFormulaSpec {
   detail: string
 }
 
+export interface CodeValueShiftRow {
+  label: string
+  before: number
+  after: number
+  beforeText: string
+  afterText: string
+}
+
+export interface CodeValueShiftSpec {
+  kind: 'code_proof'
+  variant: 'value_shift'
+  title: string
+  source: string
+  beforeLabel: string
+  afterLabel: string
+  maxValue: number
+  rows: CodeValueShiftRow[]
+  reference?: { label: string; value: number; text: string }
+  window?: { label: string; items: string[]; kept: number }
+  result: string
+  detail: string
+}
+
+export interface CodeSplitLeakGroup {
+  label: string
+  claimed: 'train' | 'test'
+  actual: (0 | 1)[]
+}
+
+export interface CodeSplitLeakSpec {
+  kind: 'code_proof'
+  variant: 'split_leak'
+  title: string
+  source: string
+  beforeLabel: string
+  afterLabel: string
+  trainCode: string
+  testCode: string
+  groups: CodeSplitLeakGroup[]
+  result: string
+  detail: string
+}
+
+export type CodeProofSpec = CodeValueShiftSpec | CodeSplitLeakSpec
+
 export type DynamicExplainerSpec =
   | OffsetsSpec
   | AveragesSpec
@@ -132,6 +177,7 @@ export type DynamicExplainerSpec =
   | PairedCropsSpec
   | SeriesSpec
   | VolatileFormulaSpec
+  | CodeProofSpec
 
 // ---------------------------------------------------------------------------
 // Runtime validation. Anything malformed becomes null; nothing here throws.
@@ -280,6 +326,39 @@ function parseVolatileFormula(s: Obj): VolatileFormulaSpec | null {
   return s as unknown as VolatileFormulaSpec
 }
 
+function parseCodeProof(s: Obj): CodeProofSpec | null {
+  if (!['title', 'source', 'beforeLabel', 'afterLabel', 'result', 'detail'].every(k => str(s[k]))) return null
+  if (s.variant === 'value_shift') {
+    if (!finite(s.maxValue) || s.maxValue <= 0) return null
+    if (!list(s.rows, 1, 4)) return null
+    for (const r of s.rows) {
+      if (!isObj(r) || !str(r.label) || !str(r.beforeText) || !str(r.afterText)) return null
+      if (!finite(r.before) || !finite(r.after) || r.before < 0 || r.after < 0) return null
+      if (r.before > s.maxValue * 1.01 || r.after > s.maxValue * 1.01) return null
+    }
+    if (s.reference !== undefined) {
+      const ref = s.reference
+      if (!isObj(ref) || !str(ref.label) || !str(ref.text) || !finite(ref.value) || ref.value < 0 || ref.value > s.maxValue * 1.01) return null
+    }
+    if (s.window !== undefined) {
+      const w = s.window
+      if (!isObj(w) || !str(w.label) || !list(w.items, 2, 6) || !w.items.every(x => str(x))) return null
+      if (!int(w.kept, 0, w.items.length)) return null
+    }
+    return s as unknown as CodeValueShiftSpec
+  }
+  if (s.variant === 'split_leak') {
+    if (!str(s.trainCode) || !str(s.testCode)) return null
+    if (!list(s.groups, 3, 4)) return null
+    for (const g of s.groups) {
+      if (!isObj(g) || !str(g.label) || (g.claimed !== 'train' && g.claimed !== 'test')) return null
+      if (!list(g.actual, 6, 10) || !g.actual.every(v => v === 0 || v === 1)) return null
+    }
+    return s as unknown as CodeSplitLeakSpec
+  }
+  return null
+}
+
 // Returns the spec when it is safe to render, otherwise null.
 export function parseExplainerSpec(raw: unknown): DynamicExplainerSpec | null {
   try {
@@ -291,6 +370,7 @@ export function parseExplainerSpec(raw: unknown): DynamicExplainerSpec | null {
       case 'paired_crops': return parsePairedCrops(raw)
       case 'series': return parseSeries(raw)
       case 'volatile_formula': return parseVolatileFormula(raw)
+      case 'code_proof': return parseCodeProof(raw)
       default: return null
     }
   } catch {
@@ -653,6 +733,217 @@ function VolatileFormula({ spec, progress }: { spec: VolatileFormulaSpec; progre
   )
 }
 
+function CodeValueShift({ spec, progress }: { spec: CodeValueShiftSpec; progress: number }) {
+  const intro = ease(progress, 0.0, 0.24)
+  const shift = ease(progress, 0.30, 0.68)
+  const done = ease(progress, 0.64, 0.86)
+  const crimson = '#cb3916'
+  const amber = '#c47a13'
+
+  const { title, source, beforeLabel, afterLabel, maxValue, rows, reference, window: win, result, detail } = spec
+  const barX = 108
+  const barW = 136
+  const valX = 342
+  const totalSlots = rows.length + (reference ? 1 : 0)
+  const rowStep = win ? (totalSlots <= 2 ? 28 : 22) : (totalSlots <= 2 ? 36 : totalSlots === 3 ? 30 : 25)
+  const startY = 66
+  const afterActive = shift > 0.35
+
+  const label = [
+    `${title}, ${source}.`,
+    `${beforeLabel} vs ${afterLabel}.`,
+    ...rows.map(r => `${r.label}: ${r.beforeText} changes to ${r.afterText}`),
+    ...(reference ? [`Reference ${reference.label}: ${reference.text}`] : []),
+    ...(win ? [`${win.label}: ${win.kept} of ${win.items.length} kept`] : []),
+    `${result}. ${detail}.`,
+  ].join(' ')
+
+  return (
+    <svg viewBox="0 0 360 240" width="100%" display="block" role="img" aria-label={label}
+      fontFamily="DM Sans, sans-serif" fontSize="14" fill="#21172a">
+      <text x="18" y="23" fontWeight="700" fontSize="14.5">{title}</text>
+      <text x="342" y="23" textAnchor="end" fill={muted} fontSize="12.5">{source}</text>
+      <path d="M18 33H342" stroke="#d4cdbc" />
+
+      {/* Phase status strip (plain English, smoothly transitions published -> fixed) */}
+      <g fontSize="11.5" fontWeight="600">
+        <rect x="18" y="39" width="324" height="19" rx="4" fill="#f5f1e8" stroke="#d4cdbc" />
+        <circle cx="28" cy="48.5" r="3.5" fill={afterActive ? teal : crimson} />
+        <text x="37" y="52.5" fill={crimson} opacity={Math.max(0, 1 - shift * 3.2)}>{beforeLabel}</text>
+        <text x="37" y="52.5" fill={teal} opacity={Math.max(0, Math.min(1, (shift - 0.35) * 3.2))}>{afterLabel}</text>
+        <text x="334" y="52.5" textAnchor="end" fontFamily="IBM Plex Mono, monospace" fontSize="10"
+          fill={muted}>{afterActive ? 'dashed = pub.' : 'published'}</text>
+      </g>
+
+      {/* Main animated metric bars */}
+      {rows.map((r, i) => {
+        const y = startY + i * rowStep
+        const bFrac = Math.min(1, r.before / maxValue)
+        const aFrac = Math.min(1, r.after / maxValue)
+        const curFrac = (bFrac + (aFrac - bFrac) * shift) * intro
+        const ghostX = barX + bFrac * barW
+        const barH = rowStep <= 24 ? 12 : 14
+        return (
+          <g key={r.label}>
+            <text x="18" y={y + barH - 2} fontSize="11.5" fill="#21172a">{r.label}</text>
+            <rect x={barX} y={y} width={barW} height={barH} rx="3" fill="#e6e1d7" />
+            {/* Ghost bar & dashed tick at published value */}
+            <rect x={barX} y={y} width={Math.max(0, bFrac * barW * intro)} height={barH} rx="3"
+              fill={crimson} opacity={0.18 * shift} />
+            <rect x={barX} y={y} width={Math.max(0, curFrac * barW)} height={barH} rx="3"
+              fill={afterActive ? teal : crimson} opacity={0.9} />
+            {shift > 0.05 && (
+              <line x1={ghostX} y1={y - 2} x2={ghostX} y2={y + barH + 2}
+                stroke={crimson} strokeWidth="1.5" strokeDasharray="2.5,2" opacity={0.85 * shift} />
+            )}
+            <text x={valX} y={y + barH - 2} textAnchor="end" fontFamily="IBM Plex Mono, monospace" fontSize="10.5"
+              fontWeight="700" fill={afterActive ? teal : crimson}>
+              {shift < 0.45 ? r.beforeText : `${r.beforeText}→${r.afterText}`}
+            </text>
+          </g>
+        )
+      })}
+
+      {/* Optional amber reference benchmark bar (e.g., Flat constant guess 0.76) */}
+      {reference && (() => {
+        const y = startY + rows.length * rowStep + 2
+        const rFrac = Math.min(1, reference.value / maxValue) * intro
+        const barH = rowStep <= 24 ? 12 : 14
+        return (
+          <g>
+            <text x="18" y={y + barH - 2} fontSize="11.5" fontWeight="600" fill={amber}>{reference.label}</text>
+            <rect x={barX} y={y} width={barW} height={barH} rx="3" fill="#e6e1d7" />
+            <rect x={barX} y={y} width={Math.max(0, rFrac * barW)} height={barH} rx="3" fill={amber} opacity={0.85} />
+            <text x={valX} y={y + barH - 2} textAnchor="end" fontFamily="IBM Plex Mono, monospace" fontSize="10.5"
+              fontWeight="700" fill={amber}>{reference.text}</text>
+          </g>
+        )
+      })()}
+
+      {/* Optional dropped-window strip (e.g., 5 pre-sampling years with yr2..yr5 dropped) */}
+      {win && (() => {
+        const wy = 160
+        const n = win.items.length
+        const gap = 5
+        const slotW = (324 - gap * (n - 1)) / n
+        return (
+          <g>
+            <text x="18" y={wy - 4} fontSize="10.5" fontWeight="600" fill={muted}>{win.label}</text>
+            <text x="342" y={wy - 4} textAnchor="end" fontFamily="IBM Plex Mono, monospace" fontSize="10.5"
+              fontWeight="700" fill={shift > 0.35 ? crimson : teal}>
+              {shift > 0.35 ? `${win.kept} / ${n} kept` : `${n} / ${n} intended`}
+            </text>
+            {win.items.map((item, idx) => {
+              const x = 18 + idx * (slotW + gap)
+              const dropped = idx >= win.kept && shift > 0.35
+              return (
+                <g key={`${item}-${idx}`}>
+                  <rect x={x} y={wy} width={slotW} height="18" rx="4"
+                    fill={dropped ? '#fbe8e3' : teal} stroke={dropped ? crimson : teal} strokeWidth="1"
+                    opacity={dropped ? 0.95 : 0.9} />
+                  <text x={x + slotW / 2} y={wy + 12.5} textAnchor="middle" fontFamily="IBM Plex Mono, monospace"
+                    fontSize="10.5" fontWeight="700" fill={dropped ? crimson : '#ffffff'}>
+                    {dropped ? `${item} ✗` : `${item} ✓`}
+                  </text>
+                </g>
+              )
+            })}
+          </g>
+        )
+      })()}
+
+      <g opacity={0.25 + 0.75 * done}>
+        <text x="18" y="206" fontWeight="700" fontSize="14" fill={teal}>{result}</text>
+        <text x="18" y="226" fill={muted} fontSize="12">{detail}</text>
+      </g>
+    </svg>
+  )
+}
+
+function CodeSplitLeak({ spec, progress }: { spec: CodeSplitLeakSpec; progress: number }) {
+  const mix = ease(progress, 0.28, 0.68)
+  const done = ease(progress, 0.64, 0.86)
+  const crimson = '#cb3916'
+  const amber = '#d48216'
+
+  const { title, source, beforeLabel, afterLabel, trainCode, testCode, groups, result, detail } = spec
+  const gridX = 86
+  const cols = groups[0].actual.length
+  const gap = 3
+  const cellW = Math.floor((198 - gap * (cols - 1)) / cols)
+  const rowStep = groups.length === 3 ? 34 : 26
+  const startY = 72
+  const leakedPhase = mix > 0.35
+
+  const label = [
+    `${title}, ${source}.`,
+    `${beforeLabel} becomes ${afterLabel}.`,
+    `${result}. ${detail}.`,
+  ].join(' ')
+
+  return (
+    <svg viewBox="0 0 360 240" width="100%" display="block" role="img" aria-label={label}
+      fontFamily="DM Sans, sans-serif" fontSize="14" fill="#21172a">
+      <text x="18" y="23" fontWeight="700" fontSize="14.5">{title}</text>
+      <text x="342" y="23" textAnchor="end" fill={muted} fontSize="12.5">{source}</text>
+      <path d="M18 33H342" stroke="#d4cdbc" />
+
+      {/* Phase header strip */}
+      <g fontSize="11.5" fontWeight="600">
+        <rect x="18" y="39" width="324" height="20" rx="4" fill={leakedPhase ? '#fbe8e3' : '#edf6f4'}
+          stroke={leakedPhase ? '#e8b4a6' : '#b7dad4'} />
+        <circle cx="28" cy="49" r="3.5" fill={leakedPhase ? crimson : teal} />
+        <text x="37" y="53" fill={teal} opacity={Math.max(0, 1 - mix * 3.2)}>{beforeLabel}</text>
+        <text x="37" y="53" fill={crimson} opacity={Math.max(0, Math.min(1, (mix - 0.35) * 3.2))}>{afterLabel}</text>
+      </g>
+
+      {/* Visual slide-by-patch matrix */}
+      {groups.map((g, rIdx) => {
+        const y = startY + rIdx * rowStep
+        const cellH = rowStep <= 28 ? 19 : 23
+        const claimedTrain = g.claimed === 'train'
+        const hasTrain = g.actual.includes(1)
+        const hasTest = g.actual.includes(0)
+        const isLeaked = leakedPhase && hasTrain && hasTest
+        const statusText = isLeaked ? 'LEAKED' : (claimedTrain ? 'TRAIN' : 'TEST')
+        const statusColor = isLeaked ? crimson : (claimedTrain ? teal : amber)
+
+        return (
+          <g key={g.label}>
+            <text x="18" y={y + cellH - 5} fontSize="11.5" fontWeight="600" fill="#21172a">{g.label}</text>
+            {g.actual.map((actVal, cIdx) => {
+              const x = gridX + cIdx * (cellW + gap)
+              const cellMix = ease(progress, 0.28 + cIdx * 0.03, 0.50 + cIdx * 0.03)
+              const showTrain = cellMix < 0.5 ? claimedTrain : actVal === 1
+              const fill = showTrain ? teal : amber
+              const code = showTrain ? trainCode : testCode
+              return (
+                <g key={cIdx}>
+                  <rect x={x} y={y} width={cellW} height={cellH} rx="3.5" fill={fill} opacity={0.9} />
+                  <text x={x + cellW / 2} y={y + cellH / 2 + 3.5} textAnchor="middle"
+                    fontFamily="IBM Plex Mono, monospace" fontSize="9.5" fontWeight="700" fill="#ffffff">
+                    {code}
+                  </text>
+                </g>
+              )
+            })}
+            <text x="342" y={y + cellH - 5} textAnchor="end" fontFamily="IBM Plex Mono, monospace"
+              fontSize="10.5" fontWeight="700" fill={statusColor}>
+              {statusText}
+            </text>
+          </g>
+        )
+      })}
+
+      {/* Compact legend & result footer */}
+      <g opacity={0.25 + 0.75 * done}>
+        <text x="18" y="206" fontWeight="700" fontSize="14" fill={crimson}>{result}</text>
+        <text x="18" y="226" fill={muted} fontSize="12">{detail}</text>
+      </g>
+    </svg>
+  )
+}
+
 export function DynamicExplainer({ spec: raw, item, progress, onError }: {
   spec: unknown
   item: Pick<Item, 'id' | 'image_compare'>
@@ -698,5 +989,9 @@ export function DynamicExplainer({ spec: raw, item, progress, onError }: {
       }
     case 'volatile_formula':
       return <VolatileFormula spec={spec} progress={p} />
+    case 'code_proof':
+      return spec.variant === 'split_leak'
+        ? <CodeSplitLeak spec={spec} progress={p} />
+        : <CodeValueShift spec={spec} progress={p} />
   }
 }

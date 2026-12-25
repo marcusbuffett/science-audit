@@ -1,5 +1,6 @@
 import { ImpactBadge, ImpactCard } from './components/ImpactBadge'
 import { AnnotatedText } from './components/AnnotatedText'
+import { CodeDiff } from './components/CodeDiff'
 import { StructuredVisual } from './components/StructuredVisual'
 import { ImageComparator } from './components/ImageComparator'
 import { ForesightLink } from './components/ForesightLink'
@@ -387,6 +388,8 @@ export function FindingDetail() {
         </p>
 
         {brief?.image_compare && <ImageComparator data={brief.image_compare} />}
+
+        {brief?.code_diff && <CodeDiff data={brief.code_diff} />}
 
         {brief?.visual && <StructuredVisual data={brief.visual} embedded />}
 
