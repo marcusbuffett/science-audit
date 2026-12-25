@@ -183,9 +183,11 @@ test('ListScene keeps the static catalog first and falls through to database spe
   assert.equal(planScene({ ...base, image_compare: undefined, explainer_spec: { kind: 'offsets' } }), null)
   assert.equal(planScene({ ...base, image_compare: undefined, explainer_spec: built.paired_crops }), null)
   for (const patch of [{ effective_verdict: 'under_review' }, { is_retracted: true },
-    { has_expression_of_concern: true }, { has_correction: true, correction_status: 'same_issue' }]) {
+    { has_expression_of_concern: true }]) {
     assert.equal(planScene({ ...base, ...patch, explainer_spec: built.offsets }), null)
   }
+  assert.equal(planScene({ ...base, has_correction: true,
+    explainer_spec: built.offsets }).source, 'spec')
   assert.equal(planScene({ ...base, has_correction: true, correction_status: 'separate_issue',
     explainer_spec: built.offsets }).source, 'spec')
   // A catalogued finding ignores any database spec, and a paper mismatch still falls back.

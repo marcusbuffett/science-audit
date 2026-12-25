@@ -75,8 +75,7 @@ export type ScenePlan =
 // Hand-built scenes win. Only findings without one fall through to database specs,
 // then to the crops themselves. Returns null when the plain fallback should show.
 export function planScene(item: Item): ScenePlan | null {
-  if (item.effective_verdict !== 'confirmed' || item.is_retracted || item.has_expression_of_concern ||
-      (item.has_correction && item.correction_status !== 'separate_issue')) return null
+  if (item.effective_verdict !== 'confirmed' || item.is_retracted || item.has_expression_of_concern) return null
   const pair = item.image_compare
   const hasCrops = Boolean(pair?.panel_a_url && pair.panel_b_url)
   const entry = catalog[item.id]

@@ -1577,10 +1577,6 @@ pub async fn pool_bytes(state: &AppState) -> Result<Bytes, ApiError> {
                          (
                              NOT p.is_retracted
                              AND NOT p.has_expression_of_concern
-                             AND (
-                                 NOT p.has_correction
-                                 OR COALESCE(f.evidence_json #>> '{{reader_brief,correction_status}}', '') = 'separate_issue'
-                             )
                          ) AS is_eligible_for_scene,
                          {IMPACT_SCORE} AS _rank_score
                      {JOIN}{IMPACT_JOIN}
