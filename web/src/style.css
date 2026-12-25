@@ -2512,8 +2512,13 @@ dialog p {
 }
 .fd-technical {
   margin-top: 0 !important;
+  border: 1px solid var(--line);
   border-radius: 7px;
   background: #fffefa;
+  padding: 18px 28px;
+}
+.fd-technical[open] {
+  padding: 20px 28px 24px;
 }
 
 @media (max-width: 720px) {
@@ -2521,6 +2526,10 @@ dialog p {
     padding: 20px 16px;
     min-width: 0;
     max-width: 100%;
+  }
+  .fd-technical,
+  .fd-technical[open] {
+    padding: 16px;
   }
   .fd-issue-strip {
     padding: 12px 13px;
