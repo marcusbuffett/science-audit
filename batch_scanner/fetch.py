@@ -1,6 +1,7 @@
 """Fetch one version of one article into bounded, ephemeral storage."""
 
 import html
+import io
 import os
 import re
 import shutil
@@ -29,6 +30,7 @@ BOOKS = {".xlsx", ".xls", ".csv", ".tsv"}
 ASSETS = FIGURES | XML | (BOOKS - {".xls"}) | {".pdf"}
 TABLE_ASSETS = ASSETS - FIGURES - {".pdf"}
 LIMIT = 512 << 20
+ZIP_TAIL = 256 << 10
 PUBLISHER_BOOK_MAX_FILES = 24
 PUBLISHER_BOOK_MAX_BYTES = int(os.getenv("PUBLISHER_BOOK_MAX_BYTES", str(60 << 20)))
 _PUBLISHER_LOCK = Lock()
@@ -133,6 +135,33 @@ class Package:
                     self.unpack(dest, depth + 1)
         path.unlink()
 
+    def holds_no_assets(self, url, size):
+        if size <= ZIP_TAIL:
+            return False
+        try:
+            with self.session.get(
+                url,
+                headers={"Range": f"bytes={size - ZIP_TAIL}-{size - 1}"},
+                stream=True,
+                timeout=(6, 30),
+            ) as r:
+                if r.status_code != 206:
+                    return False
+                tail = r.content
+            with zipfile.ZipFile(io.BytesIO(tail)) as archive:
+                names = archive.namelist()
+        except (requests.RequestException, zipfile.BadZipFile, OSError):
+            return False
+        suffixes = {Path(name).suffix.lower() for name in names}
+        if len(names) > 5000 or suffixes & (self.assets | {".zip"}):
+            return False
+        with self.lock:
+            self.remaining -= size
+            if self.remaining < 0:
+                raise ValueError("package limit")
+            self.skipped_pdf |= ".pdf" in suffixes
+        return True
+
     def s3(self, paper):
         pmc = paper["pmcid"]
         key = paper.get("s3_key") or ""
@@ -178,6 +207,12 @@ class Package:
         def get(pair):
             i, (k, n) = pair
             name = f"{i}-{Path(k).name[-150:]}"
+            if (
+                self.assets is TABLE_ASSETS
+                and k.lower().endswith(".zip")
+                and self.holds_no_assets(S3 + quote(k), n)
+            ):
+                return
             self.download(S3 + quote(k), name)
             if (self.root / name).stat().st_size != n:
                 raise ValueError("short object")
