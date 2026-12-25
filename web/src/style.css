@@ -4040,3 +4040,8 @@ footer.footer-colophon {
   background: #ebe6d9;
   margin: 4px 6px;
 }
+.share-hint {
+  margin-left: auto;
+  font: 500 10.5px/1 var(--font-mono);
+  color: var(--muted);
+}

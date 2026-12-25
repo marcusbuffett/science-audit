@@ -1,5 +1,32 @@
 import { useEffect, useRef, useState } from 'react'
-import { Check, Link2, Mail, Share } from 'lucide-react'
+import { Check, Download, Link2, Mail, Share } from 'lucide-react'
+
+const CLIP_BASE_URL = 'https://storage.googleapis.com/mbuffett-science-audit-public/clips'
+const clipExistsCache = new Map<number, boolean>()
+const clipChecksInflight = new Map<number, Promise<boolean>>()
+
+function clipUrlForFinding(id: number): string {
+  return `${CLIP_BASE_URL}/finding-${id}.mp4`
+}
+
+function checkClipAvailable(id: number): Promise<boolean> {
+  const cached = clipExistsCache.get(id)
+  if (cached !== undefined) return Promise.resolve(cached)
+  const inflight = clipChecksInflight.get(id)
+  if (inflight) return inflight
+  const p = fetch(clipUrlForFinding(id), { method: 'HEAD' })
+    .then((res) => {
+      const ok = res.ok
+      clipExistsCache.set(id, ok)
+      return ok
+    })
+    .catch(() => false)
+    .finally(() => {
+      clipChecksInflight.delete(id)
+    })
+  clipChecksInflight.set(id, p)
+  return p
+}
 
 export function XIcon() {
   return (
@@ -39,13 +66,39 @@ export function buildShareUrls(url: string, text: string) {
   }
 }
 
-export function ShareMenu({ url, text, title }: { url: string; text: string; title: string }) {
+export function ShareMenu({
+  url,
+  text,
+  title,
+  findingId,
+}: {
+  url: string
+  text: string
+  title: string
+  findingId?: number
+}) {
   const [open, setOpen] = useState(false)
   const [copied, setCopied] = useState(false)
+  const [hasClip, setHasClip] = useState(() =>
+    findingId !== undefined ? clipExistsCache.get(findingId) === true : false,
+  )
   const ref = useRef<HTMLDivElement>(null)
+
+  function warmClip() {
+    if (findingId === undefined || clipExistsCache.has(findingId)) return
+    void checkClipAvailable(findingId).then((ok) => {
+      if (ok) setHasClip(true)
+    })
+  }
+
+  useEffect(() => {
+    if (findingId === undefined) return
+    setHasClip(clipExistsCache.get(findingId) === true)
+  }, [findingId])
 
   useEffect(() => {
     if (!open) return
+    warmClip()
     const onPointer = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) {
         setOpen(false)
@@ -100,6 +153,8 @@ export function ShareMenu({ url, text, title }: { url: string; text: string; tit
         className={'fd-action-btn' + (open ? ' share-open' : '')}
         aria-haspopup="menu"
         aria-expanded={open}
+        onPointerEnter={warmClip}
+        onFocus={warmClip}
         onClick={onToggle}
       >
         <Share size={14} aria-hidden="true" />
@@ -149,6 +204,22 @@ export function ShareMenu({ url, text, title }: { url: string; text: string; tit
             {copied ? <Check size={14} aria-hidden="true" /> : <Link2 size={14} aria-hidden="true" />}
             <span>{copied ? 'Copied link' : 'Copy link'}</span>
           </button>
+          {hasClip && findingId !== undefined && (
+            <>
+              <div className="share-sep" role="separator" />
+              <a
+                className="share-item"
+                role="menuitem"
+                href={clipUrlForFinding(findingId)}
+                download={`audit-science-finding-${findingId}.mp4`}
+                onClick={() => setOpen(false)}
+              >
+                <Download size={14} aria-hidden="true" />
+                <span>Download video</span>
+                <span className="share-hint">MP4</span>
+              </a>
+            </>
+          )}
         </div>
       )}
     </div>

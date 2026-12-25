@@ -283,6 +283,7 @@ export function FindingDetail() {
           <ShareMenu
             url={`https://audit.science/finding/${f.id}`}
             title={title(f)}
+            findingId={f.id}
             text={`${title(f)}${
               paper.journal_canonical
                 ? ` (${paper.journal_canonical}${paper.year ? ` ${paper.year}` : ''})`
