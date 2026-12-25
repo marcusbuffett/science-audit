@@ -24,6 +24,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
@@ -60,6 +61,8 @@ from batch_scanner.detectors.preprint_registry_text_forensics import (  # noqa: 
 
 S3_BASE = "https://pmc-oa-opendata.s3.amazonaws.com/"
 USER_AGENT = "ScienceAudit/2.0 (https://audit.science)"
+FRONT_RANGE_BYTES = 64 * 1024
+_THREAD = threading.local()
 DEFAULT_CACHE_DIR = ROOT / "data_tmp" / "preprint_cache"
 
 EPMC_SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
@@ -652,6 +655,40 @@ def enrich_hit_with_epmc_fulltext(
 # ---------------------------------------------------------------------------
 
 
+def _thread_session() -> requests.Session:
+    session = getattr(_THREAD, "session", None)
+    if session is None:
+        session = _THREAD.session = requests.Session()
+        session.headers["User-Agent"] = USER_AGENT
+    return session
+
+
+def _fetch_xml(url: str) -> bytes:
+    r = _thread_session().get(url, timeout=(6, 15))
+    r.raise_for_status()
+    return r.content
+
+
+def _fetch_front_xml(url: str) -> bytes:
+    r = _thread_session().get(
+        url, timeout=(6, 15), headers={"Range": f"bytes=0-{FRONT_RANGE_BYTES - 1}"}
+    )
+    r.raise_for_status()
+    if r.status_code != 206 or len(r.content) < FRONT_RANGE_BYTES:
+        return r.content
+    end = r.content.find(b"</front>")
+    if end >= 0:
+        front = r.content[:end] + b"</front></article>"
+        root = _parse_jats(front)
+        if (
+            root is not None
+            and root.find("./front/article-meta/title-group/article-title") is not None
+            and root.find("./front/article-meta/abstract") is not None
+        ):
+            return front
+    return _fetch_xml(url)
+
+
 def _fetch_and_scan_pair(
     pair: dict[str, Any],
     row: dict[str, Any],
@@ -663,21 +700,24 @@ def _fetch_and_scan_pair(
         return []
     url = S3_BASE + quote(s3_key)
     try:
-        r = requests.get(
-            url,
-            timeout=(6, 15),
-            headers={"User-Agent": USER_AGENT},
-        )
-        r.raise_for_status()
-        xml_bytes = r.content
+        xml_bytes = _fetch_front_xml(url)
     except Exception:
         return []
     hits = scan_preprint_pair(pair, xml_bytes, file_name=f"{row['pmcid']}.xml")
+    published_xml = None
+    if hits and verify_fulltext:
+        try:
+            published_xml = _fetch_xml(url)
+        except requests.RequestException:
+            pass
     for h in hits:
         h["pmcid"] = row["pmcid"]
         h["grade"] = row.get("predicted_grade")
-        if verify_fulltext:
-            enrich_hit_with_epmc_fulltext(h, xml_bytes)
+        if published_xml is not None:
+            enrich_hit_with_epmc_fulltext(h, published_xml, session=_thread_session())
+        elif verify_fulltext:
+            h.setdefault("evidence", {})["fulltext_verification"] = {"status": "published_xml_fetch_error"}
+            h["fulltext_verified"] = False
     return hits
 
 
