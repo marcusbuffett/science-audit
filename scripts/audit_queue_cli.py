@@ -1673,9 +1673,9 @@ def cmd_claim_discovery(args: argparse.Namespace) -> int:
                     ORDER BY COALESCE(g.has_source_data, FALSE) DESC,
                              (g.journal = ANY(%s)) DESC,
                              (
-                                 COALESCE(g.fda_clearances, 0) > 0
-                                 OR COALESCE(g.guideline_pmids, 0) > 0
-                                 OR COALESCE(g.citing_ncts, 0) > 0
+                                 (jsonb_typeof(g.fda_clearances) = 'array' AND jsonb_array_length(g.fda_clearances) > 0)
+                                 OR (jsonb_typeof(g.guideline_pmids) = 'array' AND jsonb_array_length(g.guideline_pmids) > 0)
+                                 OR (jsonb_typeof(g.citing_ncts) = 'array' AND jsonb_array_length(g.citing_ncts) > 0)
                              ) DESC,
                              (COALESCE(g.year, 0) >= 2022) DESC,
                              COALESCE(g.citations, 0) DESC,
