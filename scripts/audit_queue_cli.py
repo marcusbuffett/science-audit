@@ -775,6 +775,26 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
             )
             paper_should_embargo = is_embargoed and not has_existing_public_confirmed
 
+            # Fall back to grade_s_candidates for any missing paper metadata so papers rows never land blank
+            cur.execute(
+                "SELECT doi, pmid, title, journal, year, citations FROM grade_s_candidates WHERE pmcid = %s",
+                (paper_id,),
+            )
+            gsc_row = cur.fetchone() or {}
+            paper = dict(paper)
+            if not (paper.get("title") or "").strip() and gsc_row.get("title"):
+                paper["title"] = gsc_row["title"]
+            if not (paper.get("journal_canonical") or paper.get("journal_raw") or "").strip() and gsc_row.get("journal"):
+                paper["journal_canonical"] = gsc_row["journal"]
+            if not paper.get("doi") and gsc_row.get("doi"):
+                paper["doi"] = gsc_row["doi"]
+            if not paper.get("pmid") and gsc_row.get("pmid"):
+                paper["pmid"] = gsc_row["pmid"]
+            if not paper.get("year") and gsc_row.get("year"):
+                paper["year"] = gsc_row["year"]
+            if not paper.get("citations") and gsc_row.get("citations"):
+                paper["citations"] = gsc_row["citations"]
+
             journal_canon = paper.get("journal_canonical") or paper.get("journal_raw") or ""
             venue_tier = normalize_venue_tier(paper.get("venue_tier"), journal_canon)
             authors_json = normalize_authors(paper.get("authors"))
