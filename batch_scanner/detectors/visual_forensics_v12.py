@@ -11,12 +11,14 @@ All detectors return JSON-serializable hit dicts compatible with
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from functools import lru_cache
 from itertools import combinations
 from pathlib import Path
@@ -104,13 +106,19 @@ def tesseract_available() -> bool:
 
 
 def _run_tesseract(
-    image: np.ndarray, *args: str, timeout: float
+    images: list[np.ndarray], *args: str, timeout: float
 ) -> subprocess.CompletedProcess[str] | None:
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmp:
-        cv.imwrite(tmp.name, image)
+    with tempfile.TemporaryDirectory() as folder:
+        names = [f"{folder}/{i}.png" for i in range(len(images))]
+        for name, image in zip(names, images):
+            cv.imwrite(name, image)
+        source = names[0]
+        if len(names) > 1:
+            source = f"{folder}/images.txt"
+            Path(source).write_text("\n".join(names) + "\n")
         try:
             return subprocess.run(
-                ["tesseract", tmp.name, "stdout", *args],
+                ["tesseract", source, "stdout", *args],
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -984,20 +992,25 @@ def _ocr_scale_label_from_crop(crop: np.ndarray) -> str | None:
         crop[0:rh, w - rw : w],        # top-right
         crop[0:rh, 0:rw],              # top-left
     ]
+    candidates = []
     for roi in corners:
         gray = cv.cvtColor(roi, cv.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
         up = cv.resize(gray, None, fx=3.0, fy=3.0, interpolation=cv.INTER_CUBIC)
         # Try both polarities (white text on dark, black text on bright).
-        candidates = [
+        candidates += [
             cv.threshold(up, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)[1],
             cv.threshold(255 - up, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)[1],
         ]
-        for proc in candidates:
-            res = _run_tesseract(proc, "--psm", "6", timeout=5)
-            if res is None:
-                return None
-            if res.returncode == 0 and parse_scale_label_um(res.stdout):
-                return res.stdout.strip()
+    res = _run_tesseract(candidates, "--psm", "6", timeout=5)
+    if res and res.returncode == 0 and res.stdout.count("\f") == len(candidates):
+        texts = res.stdout.split("\f")
+        return next((t.strip() for t in texts if parse_scale_label_um(t)), None)
+    for proc in candidates:
+        res = _run_tesseract([proc], "--psm", "6", timeout=5)
+        if res is None:
+            return None
+        if res.returncode == 0 and parse_scale_label_um(res.stdout):
+            return res.stdout.strip()
     return None
 
 
@@ -1068,6 +1081,7 @@ def detect_scale_bar_conflict(
     figure_name: str = "",
     figure_a: str = "",
     figure_b: str = "",
+    read_label: Callable[[np.ndarray], str | None] = _ocr_scale_label_from_crop,
 ) -> dict[str, Any] | None:
     """Detect magnification conflict between SIFT homography and printed scale bars.
 
@@ -1088,11 +1102,13 @@ def detect_scale_bar_conflict(
     if homography_scale <= 0 or not math.isfinite(homography_scale):
         return None
 
-    txt_a = label_a if label_a is not None else _ocr_scale_label_from_crop(crop_a)
-    txt_b = label_b if label_b is not None else _ocr_scale_label_from_crop(crop_b)
+    txt_a = label_a if label_a is not None else read_label(crop_a)
     parsed_a = parse_scale_label_um(txt_a)
+    if parsed_a is None:
+        return None
+    txt_b = label_b if label_b is not None else read_label(crop_b)
     parsed_b = parse_scale_label_um(txt_b)
-    if parsed_a is None or parsed_b is None:
+    if parsed_b is None:
         return None
 
     um_a, raw_label_a = parsed_a
@@ -1685,7 +1701,7 @@ def _extract_ocr_lines_from_image(image: np.ndarray) -> list[dict[str, Any]]:
     if not tesseract_available():
         return []
     gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY) if image.ndim == 3 else image
-    res = _run_tesseract(gray, "--psm", "11", "tsv", timeout=15)
+    res = _run_tesseract([gray], "--psm", "11", "tsv", timeout=15)
     if res is None or res.returncode != 0 or not res.stdout:
         return []
 
@@ -1979,6 +1995,10 @@ def _lookup_image(
     return None
 
 
+def _pixel_key(image: np.ndarray) -> tuple[tuple[int, ...], bytes]:
+    return image.shape, hashlib.sha256(image.tobytes()).digest()
+
+
 def _run_scale_bar_checks(
     candidate_pairs: list[dict[str, Any]],
     images_by_name: dict[str, np.ndarray],
@@ -1989,6 +2009,13 @@ def _run_scale_bar_checks(
     """Run scale-bar conflict verification cropping box_a from fig_a and box_b from fig_b."""
     hits: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, tuple[int, ...], str, tuple[int, ...]]] = set()
+    labels: dict[tuple[tuple[int, ...], bytes], str | None] = {}
+
+    def read_label(crop: np.ndarray) -> str | None:
+        key = _pixel_key(crop)
+        if key not in labels:
+            labels[key] = _ocr_scale_label_from_crop(crop)
+        return labels[key]
 
     for pair in candidate_pairs:
         ev = pair.get("evidence_json", pair)
@@ -2046,6 +2073,7 @@ def _run_scale_bar_checks(
             figure_name=fig_a or default_fig_name,
             figure_a=fig_a,
             figure_b=fig_b,
+            read_label=read_label,
         )
         if sb_hit is not None:
             hits.append(sb_hit)
@@ -2193,13 +2221,17 @@ def scan_paper_v12(
     # 3. Cross-figure + within-figure blot densitometry number-strip duplicates
     dens_blocks: list[tuple[str, str, list[dict[str, Any]]]] = []
     ocr_map = ocr_lines_by_name or {}
+    read_figures: dict[tuple[tuple[int, ...], bytes], list[dict[str, Any]]] = {}
     for fig, img in loaded_images.items():
         if fig in ocr_map:
             lines = ocr_map[fig]
         elif Path(fig).stem in ocr_map:
             lines = ocr_map[Path(fig).stem]
         else:
-            lines = _extract_ocr_lines_from_image(img)
+            key = _pixel_key(img)
+            if key not in read_figures:
+                read_figures[key] = _extract_ocr_lines_from_image(img)
+            lines = read_figures[key]
         if not lines:
             continue
         for bid, rows in _parse_densitometry_blocks_for_figure(lines).items():
