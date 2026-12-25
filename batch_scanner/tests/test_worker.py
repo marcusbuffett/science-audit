@@ -1,6 +1,5 @@
 """Queue integration is opt-in. Only temporary shadow tables receive writes."""
 
-import os
 import zipfile
 
 import pytest
@@ -84,11 +83,7 @@ def test_asset_update_payload_records_workbooks_and_respects_xml_only():
     assert worker._asset_update_payload(None) == (False, {})
 
 
-@pytest.mark.skipif(
-    not os.getenv("BATCH_TEST_SQL"),
-    reason="set BATCH_TEST_SQL=1 to exercise Postgres temp tables",
-)
-def test_roundtrip():
+def test_roundtrip(scratch_db):
     with worker.connect() as db:
         for table in ("grade_s_candidates", "scanner_hits"):
             db.execute(

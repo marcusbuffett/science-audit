@@ -1,0 +1,17 @@
+hgnc_id	symbol	name	locus_type	status	alias_symbol	prev_symbol	gene_group_id	ensembl_gene_id
+HGNC:132	ACTB	actin beta	gene with protein product	Approved			929|1604|1605|1606	ENSG00000075624
+HGNC:3430	ERBB2	erb-b2 receptor tyrosine kinase 2	gene with protein product	Approved	NEU|HER-2|CD340|HER2|c-ERB2|c-ERB-2|MLN-19|p185(erbB2)	NGL	471|870|1096|1691	ENSG00000141736
+HGNC:4141	GAPDH	glyceraldehyde-3-phosphate dehydrogenase	gene with protein product	Approved		GAPD	4084	ENSG00000111640
+HGNC:16769	GORASP1	golgi reassembly stacking protein 1	gene with protein product	Approved	GRASP65|P65|FLJ23443	GOLPH5	1220	ENSG00000114745
+HGNC:6407	KRAS	KRas proto-oncogene, GTPase	gene with protein product	Approved	KRAS1|K-Ras4B	KRAS2	389	ENSG00000133703
+HGNC:29665	MALAT1	metastasis associated lung adenocarcinoma transcript 1	RNA, long non-coding	Approved	miPEP-52|PRO1073|MALAT-1|NCRNA00047|HCN|NEAT2|LINC00047|mascRNA		1992	ENSG00000251562
+HGNC:31586	MIR21	microRNA 21	RNA, micro	Approved	hsa-mir-21|MIR-21	MIRN21	476	ENSG00000284190
+HGNC:959	BAX	BCL2 associated X, apoptosis regulator	gene with protein product	Approved	BCL2L4		1057	ENSG00000087088
+HGNC:9955	RELA	RELA proto-oncogene, NF-kB subunit	gene with protein product	Approved	p65	NFKB3	1254|1752	ENSG00000173039
+HGNC:11509	SYT1	synaptotagmin 1	gene with protein product	Approved	P65	SYT|SVP65	765|1691	ENSG00000067715
+HGNC:11998	TP53	tumor protein p53	gene with protein product	Approved	p53|LFS1		4068	ENSG00000141510
+HGNC:17635	CD274	CD274 molecule	gene with protein product	Approved	B7-H|B7H1|PD-L1|PDL1|B7-H1	PDCD1LG1	471|542|590|592|1824	ENSG00000120217
+HGNC:1748	CDH1	cadherin 1	gene with protein product	Approved	uvomorulin|CD324	UVO	471|1185	ENSG00000039068
+HGNC:3236	EGFR	epidermal growth factor receptor	gene with protein product	Approved	ERBB1|ERRP	ERBB	1096	ENSG00000146648
+HGNC:3821	FOXO3	forkhead box O3	gene with protein product	Approved	AF6q21|FOXO2	FKHRL1|FOXO3A	508	ENSG00000118689
+HGNC:3373	EP300	EP300 lysine acetyltransferase	gene with protein product	Approved	p300|KAT3B		91|486|1232	ENSG00000100393

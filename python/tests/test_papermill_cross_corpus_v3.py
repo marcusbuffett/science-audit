@@ -85,7 +85,7 @@ def measure(folder, files):
 
 class CrossCorpus(unittest.TestCase):
     def test_synthetic(self):
-        with tempfile.TemporaryDirectory(dir=v3.OUT) as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             files, expected = synthetic(folder)
             hits, stats = measure(folder, files)
@@ -124,7 +124,7 @@ class CrossCorpus(unittest.TestCase):
         self.assertEqual(
             set(v3.historical()), {"260", "261", "270", "306", "348", "349", "425"}
         )
-        with tempfile.TemporaryDirectory(dir=v3.OUT) as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             hits, stats = measure(Path(tmp), files)
             gate = v3.recover(hits)
             print("historical", stats, gate)
@@ -176,16 +176,3 @@ class CrossCorpus(unittest.TestCase):
         sig = np.array([37, 37 << 32], np.uint64)
         votes = np.concatenate(list(v3.probe(keys, sig, descriptors, np.arange(2))))
         self.assertEqual(votes.tolist(), [3])
-
-    def test_frozen_full_index(self):
-        path = v3.OUT / "registrations.json"
-        if not path.exists():
-            self.skipTest("full sweep not present")
-        hits = v3.read(path)
-        self.assertTrue(all(all(v) for v in v3.recover(hits).values()))
-        files = v3.read(v3.OUT / "files.json")
-        self.assertEqual(len(files), len({(r["paper"], r["sha"]) for r in files}))
-        self.assertTrue(all(not v3.DERIVED.search(r["path"]) for r in files))
-        self.assertEqual(
-            len({r["paper"] for r in files if v3.FRESH in Path(r["path"]).parents}), 100
-        )

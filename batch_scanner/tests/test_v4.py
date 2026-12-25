@@ -295,10 +295,7 @@ def test_xml_only_rescan(monkeypatch):
     assert {h["rule"] for h in hits} == {*worker.V4_CLINICAL, "statcheck_p"}
 
 
-@pytest.mark.skipif(
-    not os.getenv("BATCH_TEST_SQL"), reason="temporary PostgreSQL tables"
-)
-def test_rescan_queue(monkeypatch, tmp_path):
+def test_rescan_queue(monkeypatch, tmp_path, scratch_db):
     monkeypatch.setenv("BATCH_SCAN_MODE", "v4_xml_rescan")
     article(tmp_path, SEG + STAT)
     hits = worker.scan(tmp_path)

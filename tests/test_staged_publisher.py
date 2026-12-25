@@ -1,6 +1,5 @@
 import io
 import json
-import os
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -278,7 +277,7 @@ def test_worker_filters_and_rate_limited_defers_not_fails(monkeypatch):
     monkeypatch.setenv("CLOUD_RUN_TASK_INDEX", "1")
     monkeypatch.setattr(worker, "connect", lambda: nullcontext(db))
     monkeypatch.setattr(worker, "claim", lambda *a, **kw: [paper])
-    monkeypatch.setattr(worker, "process", lambda p: (_ for _ in ()).throw(pacing.RateLimited("HTTP 429")))
+    monkeypatch.setattr(worker, "process", lambda p, **kw: (_ for _ in ()).throw(pacing.RateLimited("HTTP 429")))
     monkeypatch.setattr(worker, "finish", lambda *a, **kw: pytest.fail("429 must never call finish/fail"))
     worker.main()
     sql, params = db.execute.call_args.args
@@ -286,8 +285,7 @@ def test_worker_filters_and_rate_limited_defers_not_fails(monkeypatch):
     assert params == ("PMID9", "job-1", "2026-12-17T00:00:00Z")
 
 
-@pytest.mark.skipif(not os.getenv("BATCH_TEST_SQL"), reason="temporary PostgreSQL tables")
-def test_queue_roundtrip(tmp_path, monkeypatch, clock):
+def test_queue_roundtrip(tmp_path, monkeypatch, clock, scratch_db):
     transport(monkeypatch, [(200, BOOK.encode(), None), (200, CSV, None), (200, b"<p>None</p>", None)])
     with worker.connect() as db, ThreadPoolExecutor(1) as pool:
         db.execute("CREATE TEMP TABLE grade_s_candidates (LIKE public.grade_s_candidates INCLUDING ALL)")

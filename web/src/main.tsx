@@ -7,7 +7,7 @@ import { Home } from './Home'
 import { Pipeline } from './Pipeline'
 import { Scorecard } from './Scorecard'
 import { FindingDetail, PaperDetail, Methodology } from './Details'
-import { ExternalLink } from './components/ExternalLink'
+import { Footer } from './components/Footer'
 import { ForesightLink, ForesightNavLink, initForesight } from './components/ForesightLink'
 import { Mark } from './components/Mark'
 import { SearchModal } from './components/SearchModal'
@@ -103,16 +103,7 @@ function App() {
           />
         </Routes>
       </main>
-      <footer className="wrap flex flex-col items-start gap-5 md:flex-row md:items-center md:justify-between">
-        <Brand />
-        <div className="flex flex-col gap-3 sm:flex-row sm:gap-6">
-          <ForesightLink to="/scorecard">Journal scorecard</ForesightLink>
-          <ForesightLink to="/methodology">How we verify findings ↗</ForesightLink>
-          <ExternalLink href="https://github.com/marcusbuffett/science-audit">
-            Open-source audit code on GitHub
-          </ExternalLink>
-        </div>
-      </footer>
+      <Footer />
     </>
   )
 }

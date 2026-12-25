@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from scripts.agy_acp_exec import detect_quota_in_text, normalize_model_id, parse_reset_seconds
 from scripts.audit_worker_pool import (
     DEFAULT_CONFIG,
@@ -12,6 +14,14 @@ from scripts.audit_worker_pool import (
     discover_agy_gemini_dirs,
     ensure_headless_codex_home,
 )
+
+
+@pytest.fixture(autouse=True)
+def isolated_state(tmp_path: Path, monkeypatch) -> None:
+    """ensure_headless_codex_home() writes files a running worker pool reads."""
+    monkeypatch.setattr(
+        "scripts.audit_worker_pool.CODEX_HEADLESS_HOME", tmp_path / "worker_pool" / "codex_home"
+    )
 
 
 def test_normalize_model_id() -> None:

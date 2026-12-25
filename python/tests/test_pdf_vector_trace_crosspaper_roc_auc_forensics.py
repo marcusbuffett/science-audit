@@ -295,9 +295,32 @@ def test_negative_plot(mode, spec, printed):
 @pytest.mark.parametrize(
     "pmc,kind,n",
     [
-        ("PMC6318225", "trace", 211),
-        ("PMC4403443", "bars", 4),
-        ("PMC6661302", "dots", 24),
+        pytest.param(
+            "PMC6318225",
+            "trace",
+            211,
+            marks=pytest.mark.corpus(
+                "data/papers/PMC6318225/mmc1.pdf",
+            ),
+        ),
+        pytest.param(
+            "PMC4403443",
+            "bars",
+            4,
+            marks=pytest.mark.corpus(
+                "data/sweeps/pdf_vector_chart_xobject_w35/PMC4403443.json",
+                "data/sweeps/pdf_vector_chart_xobject_w35/fresh/PMC4403443/PMC4403443.pdf",
+            ),
+        ),
+        pytest.param(
+            "PMC6661302",
+            "dots",
+            24,
+            marks=pytest.mark.corpus(
+                "data/sweeps/pdf_vector_chart_xobject_w35/PMC6661302.json",
+                "data/sweeps/oncology_visual_w42/PMC6661302.pdf",
+            ),
+        ),
     ],
 )
 def test_history(pmc, kind, n):

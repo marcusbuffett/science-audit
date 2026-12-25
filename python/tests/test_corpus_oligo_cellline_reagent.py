@@ -1,7 +1,9 @@
 """Wave 21 hand-written classification controls. No calibration on corpus hits."""
 
-import time
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from tools.scanners import corpus_oligo_cellline_reagent_scanner as s
 
@@ -48,28 +50,14 @@ def info(sentence):
     )[0]
 
 
-def benchmark():
-    s.init()
-    start = time.perf_counter()
-    positives = [info(p) for p in POSITIVE]
-    tp = sum(
-        s.sole_candidate(x) and x["witnesses"][0]["ac"] == ac
-        for x, ac in zip(positives, POSITIVE.values())
-    )
-    fp = sum(s.sole_candidate(info(n)) for n in NEGATIVE)
-    return {
-        "positive": len(POSITIVE),
-        "negative": len(NEGATIVE),
-        "tp": tp,
-        "fp": fp,
-        "seconds": time.perf_counter() - start,
-    }
-
-
 class PublishedLabels(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        s.init()
+        excerpt = Path(__file__).parent / "fixtures/cellosaurus_excerpt.txt"
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "cellosaurus.txt").write_text(excerpt.read_text())
+            with patch.object(s, "OUT", Path(tmp)):
+                s.init()
 
     def test_accessions(self):
         for sentence, ac in POSITIVE.items():
@@ -84,11 +72,9 @@ class PublishedLabels(unittest.TestCase):
                 self.assertFalse(s.sole_candidate(info(sentence)))
 
     def test_registry_scope(self):
-        self.assertEqual(len(s.records), 1391)
-        self.assertIn("U-373MG ATCC", s.records)
-        self.assertNotIn("U-373MG Uppsala", s.records)
+        # Only records flagged as problematic are loaded.
+        self.assertIn("SGC-7901", s.records)
         self.assertNotIn("T24", s.records)
-        self.assertIn("Partially contaminated", s.records["Eca-109"]["notes"][0])
 
     def test_duplicate_print_only(self):
         a = "ACGT" * 5

@@ -1,0 +1,13 @@
+# Everything the Python test suite imports.
+-r batch_scanner/requirements.txt
+-r scripts/requirements.txt
+pytest>=8
+pytest-xdist>=3.6
+duckdb
+odfpy
+pandas
+pyahocorasick
+python-calamine
+rapidfuzz
+usearch>=2.15,<3
+xlwt

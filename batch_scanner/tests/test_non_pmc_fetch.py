@@ -43,7 +43,13 @@ def http(monkeypatch):
         return response
 
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
-    monkeypatch.setattr("time.sleep", lambda _: None)
+    # HostPacer.wait() loops until monotonic() passes a deadline. Stubbing only
+    # sleep() makes it spin on the CPU for the whole real back-off.
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr("time.monotonic", lambda: clock.now)
+    monkeypatch.setattr(
+        "time.sleep", lambda delay: setattr(clock, "now", clock.now + delay)
+    )
     return routes, calls
 
 
