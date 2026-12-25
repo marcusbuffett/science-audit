@@ -24,6 +24,7 @@ from typing import Any
 import cv2 as cv
 import numpy as np
 from PIL import Image
+from tools.scanners.matching import ratio_matches
 from tools.scanners.pixels import channel_range, channel_spread
 
 MODULE = "visual_v12"
@@ -616,7 +617,6 @@ def _prepare_fluorescence_panels(
 
 
 def _match_fluorescence_channel_pair(
-    matcher: cv.BFMatcher,
     pa: dict[str, Any],
     pb: dict[str, Any],
     ch_a: str,
@@ -648,13 +648,11 @@ def _match_fluorescence_channel_pair(
             continue
         mirror = mode == "hflip"
         xy_b, desc_b = fb[mode]
-        pairs = matcher.knnMatch(desc_b, desc_a, k=2)
-        good = [m for m, n in pairs if m.distance < 0.75 * n.distance]
-        if len(good) < min_inliers:
+        query, train = ratio_matches(desc_b, desc_a)
+        if len(query) < min_inliers:
             continue
 
-        src = np.float32([xy_b[m.queryIdx] for m in good])
-        dst = np.float32([xy_a[m.trainIdx] for m in good])
+        src, dst = xy_b[query], xy_a[train]
         mat, inlier_mask = cv.findHomography(src, dst, cv.RANSAC, 3.0)
         if mat is None or inlier_mask is None:
             continue
@@ -720,7 +718,6 @@ def _match_fluorescence_panels(prepared: list[dict[str, Any]]) -> list[dict[str,
     if len(prepared) < 2:
         return []
 
-    matcher = cv.BFMatcher(cv.NORM_L2)
     candidates: list[tuple[int, int, bool, dict[str, Any]]] = []
     same_fig_matches: dict[str, list[tuple[int, int]]] = {}
 
@@ -754,7 +751,6 @@ def _match_fluorescence_panels(prepared: list[dict[str, Any]]) -> list[dict[str,
         matched_hit: dict[str, Any] | None = None
         for ch_a, ch_b, cross_ch in channel_pairs:
             res = _match_fluorescence_channel_pair(
-                matcher,
                 pa,
                 pb,
                 ch_a,
@@ -1367,7 +1363,6 @@ def _match_mirror_panels(prepared: list[dict[str, Any]]) -> list[dict[str, Any]]
     if len(prepared) < 2:
         return []
 
-    matcher = cv.BFMatcher(cv.NORM_L2)
     hits: list[dict[str, Any]] = []
 
     for pa, pb in combinations(prepared, 2):
@@ -1394,13 +1389,11 @@ def _match_mirror_panels(prepared: list[dict[str, Any]]) -> list[dict[str, Any]]
             if mode not in orient_b:
                 continue
             xy_b, desc_b = orient_b[mode]
-            pairs = matcher.knnMatch(desc_b, desc_a, k=2)
-            good = [m for m, n in pairs if m.distance < 0.75 * n.distance]
-            if len(good) < 16:
+            query, train = ratio_matches(desc_b, desc_a)
+            if len(query) < 16:
                 continue
 
-            src = np.float32([xy_b[m.queryIdx] for m in good])
-            dst = np.float32([xy_a[m.trainIdx] for m in good])
+            src, dst = xy_b[query], xy_a[train]
             mat, inlier_mask = cv.estimateAffine2D(
                 src, dst, method=cv.RANSAC, ransacReprojThreshold=3.0
             )

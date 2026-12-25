@@ -8,6 +8,7 @@ from tools.scanners import pixels
 from tools.scanners import (
     multiscale_rotation_sift_microscopy_zoom_forensics_scanner as sift,
 )
+from tools.scanners.matching import ratio_matches
 
 
 def views(image):
@@ -173,13 +174,10 @@ def compare(a, b, ia, ib, va=None, vb=None):
     if min(len(a.xy), len(b.xy)) < 18:
         return
     for flip in (False, True):
-        desc = sift.reflect(b.desc) if flip else b.desc
-        pairs = cv.BFMatcher().knnMatch(desc, a.desc, k=2)
-        good = [p for p, q in pairs if p.distance < 0.75 * q.distance]
-        if len(good) < 18:
+        query, train = ratio_matches(b.reflected if flip else b.desc, a.desc)
+        if len(query) < 18:
             continue
-        src = np.float32([b.xy[p.queryIdx] for p in good])
-        dst = np.float32([a.xy[p.trainIdx] for p in good])
+        src, dst = b.xy[query], a.xy[train]
         mat, ok = cv.findHomography(src, dst, cv.RANSAC, 2.0)
         if mat is None or ok.sum() < 18:
             continue
