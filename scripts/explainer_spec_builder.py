@@ -1191,8 +1191,7 @@ def sample_specs() -> dict[str, dict]:
                 {"label": "Unweighted", "before": 0.73, "after": 0.14, "beforeText": "0.73", "afterText": "0.14"},
             ],
             "True R² is 0.14–0.19, not 0.73",
-            "Even a flat constant guess scores 0.76 vs. 0%",
-            reference={"label": "Flat guess", "value": 0.76, "text": "0.76"},
+            "No-intercept fit compares against 0%, not the mean",
         ),
         "code_proof_split_leak": build_code_split_leak_spec(
             "DigestPath split", "62,713 patches",

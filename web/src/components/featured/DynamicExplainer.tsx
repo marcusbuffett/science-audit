@@ -734,9 +734,8 @@ function VolatileFormula({ spec, progress }: { spec: VolatileFormulaSpec; progre
 }
 
 function CodeValueShift({ spec, progress }: { spec: CodeValueShiftSpec; progress: number }) {
-  const intro = ease(progress, 0.0, 0.24)
-  const shift = ease(progress, 0.30, 0.68)
-  const done = ease(progress, 0.64, 0.86)
+  const shift = ease(progress, 0.24, 0.66)
+  const done = ease(progress, 0.60, 0.84)
   const crimson = '#cb3916'
   const amber = '#c47a13'
 
@@ -745,8 +744,8 @@ function CodeValueShift({ spec, progress }: { spec: CodeValueShiftSpec; progress
   const barW = 136
   const valX = 342
   const totalSlots = rows.length + (reference ? 1 : 0)
-  const rowStep = win ? (totalSlots <= 2 ? 28 : 22) : (totalSlots <= 2 ? 36 : totalSlots === 3 ? 30 : 25)
-  const startY = 66
+  const rowStep = win ? (totalSlots <= 2 ? 28 : 22) : (totalSlots <= 2 ? 40 : totalSlots === 3 ? 32 : 26)
+  const startY = !win && totalSlots <= 2 ? 78 : 68
   const afterActive = shift > 0.35
 
   const label = [
@@ -765,30 +764,30 @@ function CodeValueShift({ spec, progress }: { spec: CodeValueShiftSpec; progress
       <text x="342" y="23" textAnchor="end" fill={muted} fontSize="12.5">{source}</text>
       <path d="M18 33H342" stroke="#d4cdbc" />
 
-      {/* Phase status strip (plain English, smoothly transitions published -> fixed) */}
+      {/* Phase status strip (plain English, transitions published -> fixed) */}
       <g fontSize="11.5" fontWeight="600">
         <rect x="18" y="39" width="324" height="19" rx="4" fill="#f5f1e8" stroke="#d4cdbc" />
         <circle cx="28" cy="48.5" r="3.5" fill={afterActive ? teal : crimson} />
         <text x="37" y="52.5" fill={crimson} opacity={Math.max(0, 1 - shift * 3.2)}>{beforeLabel}</text>
         <text x="37" y="52.5" fill={teal} opacity={Math.max(0, Math.min(1, (shift - 0.35) * 3.2))}>{afterLabel}</text>
         <text x="334" y="52.5" textAnchor="end" fontFamily="IBM Plex Mono, monospace" fontSize="10"
-          fill={muted}>{afterActive ? 'dashed = pub.' : 'published'}</text>
+          fill={muted} opacity={Math.max(0, Math.min(1, (shift - 0.35) * 3.2))}>dashed = pub.</text>
       </g>
 
-      {/* Main animated metric bars */}
+      {/* Main animated metric bars (start at full published value — no pointless grow-in) */}
       {rows.map((r, i) => {
         const y = startY + i * rowStep
         const bFrac = Math.min(1, r.before / maxValue)
         const aFrac = Math.min(1, r.after / maxValue)
-        const curFrac = (bFrac + (aFrac - bFrac) * shift) * intro
+        const curFrac = bFrac + (aFrac - bFrac) * shift
         const ghostX = barX + bFrac * barW
-        const barH = rowStep <= 24 ? 12 : 14
+        const barH = rowStep <= 24 ? 12 : rowStep >= 38 ? 16 : 14
         return (
           <g key={r.label}>
-            <text x="18" y={y + barH - 2} fontSize="11.5" fill="#21172a">{r.label}</text>
+            <text x="18" y={y + barH - 3} fontSize="12" fill="#21172a">{r.label}</text>
             <rect x={barX} y={y} width={barW} height={barH} rx="3" fill="#e6e1d7" />
             {/* Ghost bar & dashed tick at published value */}
-            <rect x={barX} y={y} width={Math.max(0, bFrac * barW * intro)} height={barH} rx="3"
+            <rect x={barX} y={y} width={Math.max(0, bFrac * barW)} height={barH} rx="3"
               fill={crimson} opacity={0.18 * shift} />
             <rect x={barX} y={y} width={Math.max(0, curFrac * barW)} height={barH} rx="3"
               fill={afterActive ? teal : crimson} opacity={0.9} />
@@ -796,7 +795,7 @@ function CodeValueShift({ spec, progress }: { spec: CodeValueShiftSpec; progress
               <line x1={ghostX} y1={y - 2} x2={ghostX} y2={y + barH + 2}
                 stroke={crimson} strokeWidth="1.5" strokeDasharray="2.5,2" opacity={0.85 * shift} />
             )}
-            <text x={valX} y={y + barH - 2} textAnchor="end" fontFamily="IBM Plex Mono, monospace" fontSize="10.5"
+            <text x={valX} y={y + barH - 3} textAnchor="end" fontFamily="IBM Plex Mono, monospace" fontSize="10.5"
               fontWeight="700" fill={afterActive ? teal : crimson}>
               {shift < 0.45 ? r.beforeText : `${r.beforeText}→${r.afterText}`}
             </text>
@@ -804,17 +803,17 @@ function CodeValueShift({ spec, progress }: { spec: CodeValueShiftSpec; progress
         )
       })}
 
-      {/* Optional amber reference benchmark bar (e.g., Flat constant guess 0.76) */}
+      {/* Optional amber reference benchmark bar */}
       {reference && (() => {
         const y = startY + rows.length * rowStep + 2
-        const rFrac = Math.min(1, reference.value / maxValue) * intro
-        const barH = rowStep <= 24 ? 12 : 14
+        const rFrac = Math.min(1, reference.value / maxValue)
+        const barH = rowStep <= 24 ? 12 : rowStep >= 38 ? 16 : 14
         return (
           <g>
-            <text x="18" y={y + barH - 2} fontSize="11.5" fontWeight="600" fill={amber}>{reference.label}</text>
+            <text x="18" y={y + barH - 3} fontSize="12" fontWeight="600" fill={amber}>{reference.label}</text>
             <rect x={barX} y={y} width={barW} height={barH} rx="3" fill="#e6e1d7" />
             <rect x={barX} y={y} width={Math.max(0, rFrac * barW)} height={barH} rx="3" fill={amber} opacity={0.85} />
-            <text x={valX} y={y + barH - 2} textAnchor="end" fontFamily="IBM Plex Mono, monospace" fontSize="10.5"
+            <text x={valX} y={y + barH - 3} textAnchor="end" fontFamily="IBM Plex Mono, monospace" fontSize="10.5"
               fontWeight="700" fill={amber}>{reference.text}</text>
           </g>
         )

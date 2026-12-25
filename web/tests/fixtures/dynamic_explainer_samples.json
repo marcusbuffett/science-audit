@@ -2264,12 +2264,7 @@
             }
         ],
         "result": "True R\u00b2 is 0.14\u20130.19, not 0.73",
-        "detail": "Even a flat constant guess scores 0.76 vs. 0%",
-        "reference": {
-            "label": "Flat guess",
-            "value": 0.76,
-            "text": "0.76"
-        }
+        "detail": "No-intercept fit compares against 0%, not the mean"
     },
     "code_proof_split_leak": {
         "kind": "code_proof",
