@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import zipfile
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
 import numpy as np
 import openpyxl
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from scipy.ndimage import gaussian_filter1d
 
@@ -683,3 +687,210 @@ def test_cli_subcommands_end_to_end_with_dry_run_db(tmp_path: Path, capsys):
     assert out3["db_write"]["dry_run"] is True
     assert out3["db_write"]["would_insert"] == out3["verified_hits"]
     assert out3["db_write"]["inserted"] == 0
+
+
+def _two_papers(staged: Path, x: np.ndarray, y: np.ndarray) -> None:
+    for pid, vals, title, author in (
+        ("PMC96001", x, "Hepatic lipid turnover under fasting", "Aria Stone"),
+        ("PMC96002", y, "Cortical oscillations during sleep", "Ben Ortiz"),
+    ):
+        _make_staged_paper(
+            staged,
+            pid,
+            doi=f"10.1000/{pid}",
+            title=title,
+            authors=[author],
+            books={"data.xlsx": {"Fig1": {f"Signal_{pid[-1]}": vals}}},
+        )
+
+
+def _write_shingle_shards(root: Path, rows: list[tuple[int, int, str, str, int]], lengths: dict[str, int]) -> Path:
+    for name, table in {
+        "shingles": pa.table(
+            {
+                "shingle_hash": pa.array([r[0] for r in rows], pa.uint64()),
+                "kind": pa.array([r[1] for r in rows], pa.uint8()),
+                "col_id": [r[2] for r in rows],
+                "paper_id": [r[3] for r in rows],
+                "offset": pa.array([r[4] for r in rows], pa.int32()),
+            }
+        ),
+        "cols": pa.Table.from_pylist(
+            [{"col_id": c, "paper_id": f"P_{c}", "length": n} for c, n in lengths.items()],
+            schema=ni.get_cols_arrow_schema(),
+        ),
+    }.items():
+        (root / name).mkdir(parents=True, exist_ok=True)
+        pq.write_table(table, root / name / "s.parquet")
+    return root
+
+
+@pytest.mark.parametrize("curve", [False, True])
+def test_raw_vals_verify_after_workbooks_are_deleted(tmp_path: Path, curve: bool):
+    staged, work = tmp_path / "staged", tmp_path / "work"
+    x = _make_smooth_spectrum(960, 200) if curve else _make_measurement_series(960, 32)
+    y = np.interp(np.linspace(0, 1, 320), np.linspace(0, 1, 200), x) if curve else x
+    _two_papers(staged, x, np.round(1.37 * y - 4.2, 6))
+    cpni.extract_staged_corpus(staged, work / "shards")
+
+    raw = {r["col_id"]: r["vals_f64"] for r in ni.read_numeric_shards(work / "shards", "raw_vals").to_pylist()}
+    full = [c for c in ni.read_numeric_shards(work / "shards", "cols").to_pylist() if c["window_tag"] == "full"]
+    assert set(raw) == {c["col_id"] for c in full}
+    assert raw[next(c["col_id"] for c in full if c["paper_id"] == "PMC96001")] == x.tolist()
+
+    shutil.rmtree(staged)
+    idx = cpni.compact_and_index(work, force_numpy=True)
+    assert idx["n_candidate_raw_columns"] >= 2
+    res = cpni.query_and_verify(work, enrich_db=False)
+    assert res["rejected_counts"]["missing_raw_column"] == 0
+    assert res["hits_by_rule"] == {cpni.RULE_CURVE_REUSE if curve else cpni.RULE_COLUMN_AFFINE: 1}
+
+
+def test_raw_vals_half_window_is_cut_from_parent(tmp_path: Path):
+    staged, work = tmp_path / "staged", tmp_path / "work"
+    x = _make_smooth_spectrum(961, 160)
+    _two_papers(staged, x, x)
+    cpni.extract_staged_corpus(staged, work / "shards")
+    cpni.compact_and_index(work, force_numpy=True)
+    loader = cpni.LazyWorkbookColumnLoader(raw_vals_path=work / "index" / "raw_vals.parquet")
+    windows = [
+        c for c in ni.read_numeric_shards(work / "shards", "cols").to_pylist() if c["window_tag"] == "win1"
+    ]
+    assert len(windows) == 2
+    for w in windows:
+        np.testing.assert_array_equal(loader.load_column(w), x[40:120])
+
+
+def test_three_table_shards_with_partition_column_still_verify(tmp_path: Path):
+    staged, work = tmp_path / "staged", tmp_path / "work"
+    x = _make_measurement_series(962, 32)
+    _two_papers(staged, x, np.round(1.37 * x - 4.2, 5))
+    cpni.extract_staged_corpus(staged, work / "shards")
+    shutil.rmtree(work / "shards" / "raw_vals")
+    shard = next((work / "shards" / "shingles").glob("*.parquet"))
+    table = pq.read_table(shard)
+    assert "partition" not in table.column_names
+    hashes = table["shingle_hash"].to_numpy()
+    pq.write_table(table.append_column("partition", pa.array((hashes & np.uint64(255)).astype(np.uint8))), shard)
+
+    assert ni.read_numeric_shards(work / "shards", "raw_vals").num_rows == 0
+    assert cpni.compact_and_index(work, force_numpy=True)["n_candidate_raw_columns"] == 0
+    assert cpni.query_and_verify(work, staged, enrich_db=False)["verified_hits"] == 1
+
+
+def test_staggered_grids_count_one_position_once(tmp_path: Path):
+    g0, g1 = ni.SHINGLE_AFFINE_ANGLE_G0, ni.SHINGLE_AFFINE_ANGLE_G1
+    rows, lengths = [], {}
+
+    def pair(name: str, length: int, hits: list[tuple[int, int]]) -> None:
+        for side in "ab":
+            lengths[f"{name}_{side}"] = length
+            for kind, off in hits:
+                h = ni._blake2b_u64(f"{name}{kind}{off}".encode())
+                rows.append((h, kind, f"{name}_{side}", f"P_{name}_{side}", off))
+
+    pair("long_one_position", 200, [(g0, 9), (g1, 9)])
+    pair("long_two_positions", 200, [(g0, 9), (g1, 9), (g0, 30), (g1, 30)])
+    pair("long_two_positions_mixed", 200, [(g0, 9), (g1, 30)])
+    pair("short_one_position", 12, [(g0, 0), (g1, 0)])
+    pair("short_one_grid", 12, [(g0, 0)])
+    cpni.compact_and_index(tmp_path, shards_dir=_write_shingle_shards(tmp_path / "s", rows, lengths))
+    cands = pq.read_table(tmp_path / "index" / "shingle_candidates.parquet").to_pylist()
+    assert {c["col_a"]: c["n_affine_angle"] for c in cands} == {
+        "long_two_positions_a": 2,
+        "long_two_positions_mixed_a": 2,
+        "short_one_position_a": 1,
+    }
+
+
+def test_short_scaled_copy_with_a_single_anchor_is_found(tmp_path: Path):
+    staged, work = tmp_path / "staged", tmp_path / "work"
+    x = _make_measurement_series(963, 11)
+    _two_papers(staged, x, np.round(1.37 * x - 4.2, 5))
+    cpni.extract_staged_corpus(staged, work / "shards")
+    cpni.compact_and_index(work, force_numpy=True)
+    assert cpni.query_and_verify(work, enrich_db=False)["hits_by_rule"] == {cpni.RULE_COLUMN_AFFINE: 1}
+
+
+def test_shingle_frequency_per_partition_matches_global_count(tmp_path: Path):
+    rng = np.random.default_rng(5)
+    kind = ni.SHINGLE_EXACT_4SIG
+    rows = [
+        (h, kind, f"c{h}_{p}", f"P{p}", 0)
+        for h in rng.choice(2**40, 300, replace=False).tolist()
+        for p in range(int(rng.integers(1, 7)))
+    ]
+    df = Counter(r[0] for r in rows)
+    idx = cpni.compact_and_index(
+        tmp_path, shards_dir=_write_shingle_shards(tmp_path / "s", rows, {}), max_df=3
+    )
+    hubs = pq.read_table(tmp_path / "index" / "hub_shingles.parquet").to_pylist()
+    assert {r["shingle_hash"]: r["df"] for r in hubs} == {h: n for h, n in df.items() if n > 3}
+    assert idx["hub_shingles_stoplisted"] == len(hubs)
+    assert idx["n_shingle_candidate_pairs"] == sum(n * (n - 1) // 2 for n in df.values() if n <= 3)
+
+
+def test_query_loads_metadata_for_candidate_columns_only(tmp_path: Path, monkeypatch):
+    staged, work = tmp_path / "staged", tmp_path / "work"
+    x = _make_measurement_series(964, 32)
+    _two_papers(staged, x, np.round(1.37 * x - 4.2, 5))
+    _make_staged_paper(
+        staged, "PMC96003", doi="10.1000/x", title="Unrelated soil moisture survey", authors=["Cy Dunn"],
+        books={"o.xlsx": {"S": {f"Other_{i}": _make_measurement_series(970 + i, 32) for i in range(5)}}},
+    )
+    cpni.extract_staged_corpus(staged, work / "shards")
+    assert cpni.compact_and_index(work, force_numpy=True)["n_cols"] == 7
+
+    loaded: list[dict] = []
+    fetch = cpni._fetch_dicts
+    monkeypatch.setattr(cpni, "_fetch_dicts", lambda *a: loaded.extend(rows := fetch(*a)) or rows)
+    assert cpni.query_and_verify(work, enrich_db=False)["verified_hits"] == 1
+    cols = [r for r in loaded if "col_id" in r]
+    assert sorted(r["paper_id"] for r in cols) == ["PMC96001", "PMC96002"]
+    assert all("curve_vec_i8" not in r for r in cols)
+
+
+def test_brute_force_curve_search_is_refused_above_limit(monkeypatch):
+    monkeypatch.setattr(cpni, "_try_import_usearch", lambda: None)
+    vecs = np.random.default_rng(6).integers(-127, 128, (cpni.MAX_BRUTE_FORCE_CURVES + 1, 64), dtype=np.int8)
+    small, big = cpni.CurveAnnIndex(), cpni.CurveAnnIndex()
+    small.add(np.arange(100), vecs[:100])
+    assert small.search(vecs[:1], k=1)[0][0, 0] == 0
+    big.add(np.arange(len(vecs)), vecs)
+    with pytest.raises(RuntimeError, match="usearch"):
+        big.search(vecs[:1])
+
+
+def test_emitter_flushes_by_count_or_age_and_keeps_rows_on_failure(tmp_path: Path, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(ni.time, "monotonic", lambda: now[0])
+    book = _write_xlsx(tmp_path / "b.xlsx", {"S": {"Signal": _make_measurement_series(965, 30)}})
+    em = ni.NumericIndexEmitter(tmp_path / "out", worker_id="w")
+    assert (em.flush_every_papers, em.flush_interval_sec) == (40, 300.0)
+    assert not em.has_pending() and not em.should_flush()
+
+    em.add_paper({"paper_id": "PMC1"}, [book])
+    assert em.has_pending() and not em.should_flush()
+    now[0] = 300.0
+    assert em.should_flush()
+
+    write = em._write_table
+
+    def fail_on_shingles(name, records, seq):
+        if name == "shingles":
+            raise OSError("upload failed")
+        return write(name, records, seq)
+
+    monkeypatch.setattr(em, "_write_table", fail_on_shingles)
+    with pytest.raises(OSError, match="upload failed"):
+        em.add_paper({"paper_id": "PMC2"}, [book])
+    assert em.has_pending()
+    assert not any(em.written_shards.values())
+
+    monkeypatch.setattr(em, "_write_table", write)
+    em.flush()
+    assert not em.has_pending() and not em.should_flush()
+    assert all(len(v) == 1 for v in em.written_shards.values())
+    for table in ("meta", "cols", "shingles", "raw_vals"):
+        rows = ni.read_numeric_shards(tmp_path / "out", table).to_pylist()
+        assert {r["paper_id"] for r in rows} == {"PMC1", "PMC2"}

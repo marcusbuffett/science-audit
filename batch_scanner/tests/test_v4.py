@@ -281,7 +281,7 @@ def test_xml_only_rescan(monkeypatch):
         lambda row: pytest.fail("unexpected v3 clinical check"),
     )
 
-    def fetch(self, paper, *, xml_only):
+    def fetch(self, paper, *, xml_only, workbooks_and_xml_only=False):
         assert xml_only
         article(self.root, SEG + STAT + OLD)
         (self.root / "invalid.pdf").touch()

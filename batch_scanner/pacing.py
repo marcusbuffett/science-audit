@@ -1,5 +1,6 @@
 """Thread-safe per-host publisher pacing with shared Retry-After backoff."""
 import math
+import os
 import threading
 import time
 from collections import defaultdict
@@ -40,6 +41,39 @@ class Host:
     successes: int = 0
     _queue_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
     _state_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+
+class CircuitBreaker:
+    def __init__(self, threshold=None, cooldown=None):
+        self.threshold = max(1, int(threshold or os.getenv("PUBLISHER_BREAKER_THRESHOLD") or 3))
+        self.cooldown = float(cooldown or os.getenv("PUBLISHER_BREAKER_COOLDOWN_SEC") or 600)
+        self._lock = threading.Lock()
+        self._failures = defaultdict(int)
+        self._open_until = {}
+
+    def check(self, host):
+        with self._lock:
+            remaining = self._open_until.get(host, 0) - time.monotonic()
+        if remaining > 0:
+            raise RateLimited(f"publisher_direct circuit open on {host} ({remaining:.0f}s left)")
+
+    def record(self, host, status):
+        with self._lock:
+            if status in (429, 503):
+                self._failures[host] += 1
+                if self._failures[host] >= self.threshold:
+                    self._open_until[host] = time.monotonic() + self.cooldown
+            else:
+                self._failures.pop(host, None)
+                self._open_until.pop(host, None)
+
+    def reset(self):
+        with self._lock:
+            self._failures.clear()
+            self._open_until.clear()
+
+
+BREAKER = CircuitBreaker()
 
 
 class HostPacer:
@@ -106,13 +140,20 @@ class PublisherAdapter(HTTPAdapter):
 
     def send(self, request, **kwargs):
         host = (urlparse(request.url).hostname or "").lower()
+        breaker = None if self.staging else BREAKER
         for attempt in range(4):
+            if breaker:
+                breaker.check(host)
             self.pacer.wait(host)
             response = super().send(request, **kwargs)
             status = response.status_code
             self.pacer.record(host, status, response.headers.get("Retry-After"))
+            if breaker:
+                breaker.record(host, status)
             if status in (429, 503):
                 response.close()
+                if breaker:
+                    breaker.check(host)
                 if attempt == 3:
                     # Respect the last cooldown even if the caller exits immediately.
                     self.pacer.wait(host)

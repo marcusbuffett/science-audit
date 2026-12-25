@@ -7,6 +7,8 @@ import random
 import re
 import zipfile
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cache
 from itertools import islice
 from pathlib import Path
@@ -14,7 +16,7 @@ from pathlib import Path
 import numpy as np
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
-from openpyxl.worksheet.formula import ArrayFormula
+from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 from scipy.special import ndtri
 
 SUMMARY = re.compile(
@@ -924,6 +926,119 @@ def _xsheet_candidate(col, label, exprs):
     return x
 
 
+SHARED_XML_BYTES = 128 << 20
+_SHARED = ContextVar("shared_workbooks", default=None)
+
+
+class _Rows:
+    def __init__(self, source):
+        self.source = source
+        self.seen = []
+        self.error = None
+
+    def __iter__(self):
+        i = 0
+        while True:
+            if i == len(self.seen):
+                if self.error is not None:
+                    raise self.error
+                try:
+                    row = next(self.source)
+                except StopIteration:
+                    return
+                except Exception as exc:
+                    self.error = exc
+                    raise
+                self.seen.append(row)
+            yield self.seen[i]
+            i += 1
+
+
+class _SharedBooks:
+    def __init__(self):
+        self.books = {}
+        self.handles = []
+        self.budget = SHARED_XML_BYTES
+
+    def get(self, path):
+        key = str(path)
+        if key not in self.books:
+            with zipfile.ZipFile(path) as z:
+                size = sum(
+                    i.file_size
+                    for i in z.infolist()
+                    if i.filename.startswith(("xl/worksheets/", "xl/sharedStrings"))
+                )
+            if size > self.budget:
+                return None
+            books = _open_books(path)
+            self.handles += books
+            self.budget -= size
+            self.books[key] = [
+                (raw.title, _Rows(raw.values), _Rows(values.values))
+                for raw, values in zip(*books)
+            ]
+        return self.books[key]
+
+
+@contextmanager
+def shared_workbooks():
+    shared = _SharedBooks()
+    token = _SHARED.set(shared)
+    try:
+        yield
+    finally:
+        _SHARED.reset(token)
+        for book in shared.handles:
+            book.close()
+
+
+def _open_books(path):
+    return [
+        load_workbook(path, read_only=True, data_only=b, keep_links=False)
+        for b in (False, True)
+    ]
+
+
+def _xlsx_sheets(path):
+    shared = _SHARED.get()
+    if shared is not None and (cached := shared.get(path)) is not None:
+        for title, rows, values in cached:
+            yield title, iter(rows), iter(values)
+        return
+    books = _open_books(path)
+    try:
+        for raw, values in zip(*books):
+            yield raw.title, raw.values, values.values
+    finally:
+        for b in books:
+            b.close()
+
+
+def _is_formula(v):
+    return isinstance(v, (ArrayFormula, DataTableFormula)) or (
+        isinstance(v, str) and v.startswith("=")
+    )
+
+
+def _cached_rows(rows, values):
+    last, saved = 0, ()
+    for r, row in enumerate(rows, 1):
+        if any(map(_is_formula, row)):
+            saved = next(islice(values, r - last - 1, None), ())
+            last = r
+            row = tuple(
+                (saved[c] if c < len(saved) else None) if _is_formula(v) else v
+                for c, v in enumerate(row)
+            )
+        yield row
+
+
+def value_sheets(path):
+    for title, rows, values in _xlsx_sheets(path):
+        yield title, _cached_rows(rows, values)
+
+
 def sheets(path):
     if path.suffix.lower() in (".csv", ".tsv"):
         delim = "\t" if path.suffix.lower() == ".tsv" else ","
@@ -944,16 +1059,7 @@ def sheets(path):
         if sum(i.file_size for i in z.infolist() if i.filename in
                {"xl/sharedStrings.xml", "xl/styles.xml"}) > 24 << 20:
             raise ValueError("oversize workbook metadata")
-    books = [
-        load_workbook(path, read_only=True, data_only=b, keep_links=False)
-        for b in (False, True)
-    ]
-    try:
-        for raw, values in zip(*books):
-            yield raw.title, raw.values, values.values
-    finally:
-        for b in books:
-            b.close()
+    yield from _xlsx_sheets(path)
 
 
 def scan(path):

@@ -2,17 +2,19 @@
 
 CLI subcommands:
   - ``extract-staged``: Extract Stage-1 Parquet shards (``meta``, ``cols``,
-    ``shingles``) from a local staged publisher directory (e.g.
+    ``shingles``, ``raw_vals``) from a local staged publisher directory (e.g.
     ``~/.cache/staged_publisher/``) with multi-process parallelism.
   - ``compact-and-index``: Use DuckDB to compact shards, 256-way hash-partition
     ``shingles``, apply the hub-DF stoplist (``df > 15``), generate Track 1/3
-    shingle candidates, build the Track 2 64-D ``int8`` USearch HNSW (or
-    chunked numpy cosine fallback) curve index, and extract Track 4 OOXML
-    workbook genealogy candidates.
+    shingle candidates, build the Track 2 64-D ``int8`` USearch HNSW curve
+    index (chunked numpy cosine fallback up to 50,000 curves), extract Track 4
+    OOXML workbook genealogy candidates, and copy the raw values of every
+    candidate column into ``index/raw_vals.parquet``.
   - ``query-and-verify``: Run pre-verification FP gates (same-DOI / preprint
     title similarity ``>= 0.88``, public benchmark filter, hub quarantine,
     author-overlap stratification with optional DB/Crossref metadata enrichment),
-    lazily reload raw numeric columns, run all 4 exact Stage-3 mathematical
+    load raw numeric columns from ``index/raw_vals.parquet`` (falling back to
+    the original workbooks for shards without ``raw_vals``), run all 4 exact Stage-3 mathematical
     verification gates:
       1. ``batch_v16/cross_paper_column_affine``
       2. ``batch_v16/cross_paper_curve_reuse``
@@ -31,6 +33,7 @@ import math
 import multiprocessing
 import os
 import re
+import shutil
 import sys
 import time
 import unicodedata
@@ -39,13 +42,14 @@ from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 from urllib.parse import quote, unquote
 from urllib.request import Request, urlopen
 
 import duckdb
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from scipy.interpolate import CubicSpline
 from scipy.signal import savgol_filter
@@ -88,8 +92,14 @@ from batch_scanner.numeric_index import (
 
 DEFAULT_MAX_DF = 15
 DEFAULT_TOP_K = 12
-DEFAULT_MIN_CURVE_COS = 0.975
+DEFAULT_MIN_CURVE_COS = 0.990
 DEFAULT_TITLE_SIM_DEDUP = 0.88
+DEFAULT_DUCKDB_MEMORY = "8GB"
+
+MAX_BRUTE_FORCE_CURVES = 50_000
+CURVE_BLOCK = 65_536
+VERIFY_BATCH = 4096
+SHORT_OVERLAP_ROWS = 32
 
 # Stage-3 mathematical verification thresholds
 VERIFY_MIN_CORR_D2 = 0.985
@@ -320,6 +330,11 @@ class CurveAnnIndex:
             ).astype(np.float32)
             return r_keys, sims, r_counts
 
+        if n_idx > MAX_BRUTE_FORCE_CURVES:
+            raise RuntimeError(
+                f"Refusing brute-force search over {n_idx:,} curves (limit {MAX_BRUTE_FORCE_CURVES:,}). "
+                "Install usearch (pip install 'usearch>=2.15,<3') and do not force the numpy backend."
+            )
         assert self._np_keys is not None and self._np_unit is not None
         out_keys = np.empty((n_q, actual_k), dtype=np.uint64)
         out_sims = np.empty((n_q, actual_k), dtype=np.float32)
@@ -638,7 +653,7 @@ def extract_staged_corpus(
 
     shard_bytes: dict[str, int] = {}
     shard_counts: dict[str, int] = {}
-    for tbl in ("meta", "cols", "shingles"):
+    for tbl in ("meta", "cols", "shingles", "raw_vals"):
         tdir = out_root / tbl
         files = sorted(tdir.glob("*.parquet")) if tdir.is_dir() else []
         shard_counts[tbl] = len(files)
@@ -682,6 +697,376 @@ def _sql_quote(path: Path | str) -> str:
     return "'" + str(path).replace("'", "''") + "'"
 
 
+def _connect_duckdb(memory_limit: str = DEFAULT_DUCKDB_MEMORY, spill_dir: Path | None = None):
+    con = duckdb.connect(database=":memory:")
+    con.execute("PRAGMA threads=4")
+    con.execute(f"SET memory_limit={_sql_quote(memory_limit)}")
+    con.execute("SET preserve_insertion_order=false")
+    if spill_dir is not None:
+        con.execute(f"SET temp_directory={_sql_quote(spill_dir)}")
+    return con
+
+
+def _fetch_dicts(con, sql: str) -> list[dict[str, Any]]:
+    cur = con.execute(sql)
+    names = [d[0] for d in cur.description]
+    return [dict(zip(names, row)) for row in cur.fetchall()]
+
+
+def _count_rows(con, path: Path) -> int:
+    return int(con.execute(f"SELECT COUNT(*) FROM read_parquet({_sql_quote(path)})").fetchall()[0][0])
+
+
+def _compact_unique(con, src_glob: Path, out: Path, *, key: str, prefer: str) -> int:
+    src = f"read_parquet({_sql_quote(src_glob)}, filename=true, file_row_number=true)"
+    con.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE duplicate_rows AS
+        SELECT filename, file_row_number FROM (
+            SELECT filename, file_row_number,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY {key} ORDER BY {prefer} DESC, filename, file_row_number
+                   ) AS rn
+            FROM {src}
+        ) WHERE rn > 1
+        """
+    )
+    con.execute(
+        f"""
+        COPY (
+            SELECT s.* EXCLUDE (filename, file_row_number)
+            FROM {src} s ANTI JOIN duplicate_rows d USING (filename, file_row_number)
+        ) TO {_sql_quote(out)} (FORMAT PARQUET, COMPRESSION ZSTD)
+        """
+    )
+    return _count_rows(con, out)
+
+
+def _build_shingle_candidates(
+    con,
+    shingles_glob: Path,
+    cols_path: Path | None,
+    part_dir: Path,
+    hub_out: Path,
+    cands_out: Path,
+    *,
+    max_df: int,
+) -> dict[str, Any]:
+    if part_dir.exists():
+        shutil.rmtree(part_dir)
+    con.execute(
+        f"""
+        COPY (
+            SELECT shingle_hash, kind, col_id, paper_id, "offset",
+                   CAST(shingle_hash & 255 AS UTINYINT) AS partition
+            FROM read_parquet({_sql_quote(shingles_glob)})
+        ) TO {_sql_quote(part_dir)}
+          (FORMAT PARQUET, PARTITION_BY (partition), COMPRESSION ZSTD)
+        """
+    )
+    part_dirs = sorted(part_dir.glob("partition=*"))
+    n_shingles = _count_rows(con, part_dir / "partition=*" / "*.parquet")
+
+    con.execute("CREATE TEMP TABLE hub_shingles (kind UTINYINT, shingle_hash UBIGINT, df BIGINT)")
+    con.execute(
+        """
+        CREATE TEMP TABLE pair_hits (
+            paper_a VARCHAR, paper_b VARCHAR, col_a VARCHAR, col_b VARCHAR,
+            kind UTINYINT, off_a INTEGER, off_b INTEGER
+        )
+        """
+    )
+    for pdir in part_dirs:
+        src = f"read_parquet({_sql_quote(pdir / '*.parquet')}, hive_partitioning=false)"
+        con.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE shared AS
+            SELECT kind, shingle_hash, COUNT(DISTINCT paper_id) AS df
+            FROM {src}
+            GROUP BY kind, shingle_hash
+            HAVING COUNT(DISTINCT paper_id) >= 2
+            """
+        )
+        con.execute(f"INSERT INTO hub_shingles SELECT * FROM shared WHERE df > {int(max_df)}")
+        con.execute(
+            f"""
+            INSERT INTO pair_hits
+            WITH s AS MATERIALIZED (
+                SELECT kind, shingle_hash, col_id, paper_id, MIN("offset") AS "offset"
+                FROM {src}
+                SEMI JOIN (SELECT kind, shingle_hash FROM shared WHERE df <= {int(max_df)}) k
+                    USING (kind, shingle_hash)
+                GROUP BY kind, shingle_hash, col_id, paper_id
+            )
+            SELECT a.paper_id, b.paper_id, a.col_id, b.col_id, a.kind, a."offset", b."offset"
+            FROM s a
+            JOIN s b
+              ON a.kind = b.kind AND a.shingle_hash = b.shingle_hash AND a.paper_id < b.paper_id
+            """
+        )
+    con.execute(
+        f"""
+        COPY (SELECT * FROM hub_shingles ORDER BY df DESC)
+        TO {_sql_quote(hub_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
+        """
+    )
+    hubs_by_kind = {
+        str(int(kind)): int(cnt)
+        for kind, cnt in con.execute(
+            "SELECT kind, COUNT(*) FROM hub_shingles GROUP BY kind ORDER BY kind"
+        ).fetchall()
+    }
+
+    affine = f"kind IN ({SHINGLE_AFFINE_ANGLE_G0}, {SHINGLE_AFFINE_ANGLE_G1})"
+    d2 = f"kind IN ({SHINGLE_D2_ANGLE_G0}, {SHINGLE_D2_ANGLE_G1})"
+    minhash = f"kind IN ({SHINGLE_MINHASH_BAND}, {SHINGLE_TAIL_MINHASH})"
+    lengths = (
+        f"SELECT col_id, length FROM read_parquet({_sql_quote(cols_path)})"
+        if cols_path is not None
+        else "SELECT NULL::VARCHAR AS col_id, NULL::INTEGER AS length LIMIT 0"
+    )
+    con.execute(
+        f"""
+        CREATE TEMP TABLE pair_counts AS
+        SELECT
+            paper_a, paper_b, col_a, col_b,
+            LEAST(COUNT(DISTINCT off_a) FILTER ({affine}),
+                  COUNT(DISTINCT off_b) FILTER ({affine})) AS n_affine_angle,
+            LEAST(COUNT(DISTINCT off_a) FILTER ({d2}),
+                  COUNT(DISTINCT off_b) FILTER ({d2})) AS n_d2_angle,
+            COUNT(*) FILTER (kind = {SHINGLE_EXACT_4SIG}) AS n_exact_4sig,
+            COUNT(*) FILTER (kind = {SHINGLE_MINHASH_BAND}) AS n_minhash,
+            COUNT(*) FILTER (kind = {SHINGLE_TAIL_TUPLE}) AS n_tail_tuple,
+            COUNT(*) FILTER (kind = {SHINGLE_TAIL_MINHASH}) AS n_tail_minhash,
+            COUNT(*) FILTER (kind = {SHINGLE_DX_4GRAM}) AS n_dx_4gram,
+            CAST(ROUND(MEDIAN(off_b - off_a) FILTER (NOT {minhash})) AS INTEGER) AS lag_est,
+            GREATEST(COUNT(DISTINCT kind) FILTER ({affine}),
+                     COUNT(DISTINCT kind) FILTER ({d2})) = 2 AS both_grids
+        FROM pair_hits
+        GROUP BY paper_a, paper_b, col_a, col_b
+        """
+    )
+    con.execute("DROP TABLE pair_hits")
+    con.execute(
+        f"""
+        COPY (
+            WITH lengths AS ({lengths})
+            SELECT
+                p.paper_a, p.paper_b, p.col_a, p.col_b,
+                p.n_affine_angle, p.n_d2_angle, p.n_exact_4sig, p.n_minhash,
+                p.n_tail_tuple, p.n_tail_minhash, p.n_dx_4gram,
+                p.n_affine_angle + p.n_d2_angle + p.n_exact_4sig + p.n_minhash
+                    + p.n_tail_tuple + p.n_tail_minhash + p.n_dx_4gram AS n_total_shingles,
+                p.lag_est
+            FROM pair_counts p
+            LEFT JOIN lengths la ON la.col_id = p.col_a
+            LEFT JOIN lengths lb ON lb.col_id = p.col_b
+            WHERE p.n_exact_4sig >= 1
+               OR p.n_minhash >= 2
+               OR p.n_tail_minhash >= 2
+               OR p.n_tail_tuple >= 2
+               OR p.n_dx_4gram >= 2
+               OR p.n_affine_angle >= 2
+               OR p.n_d2_angle >= 2
+               OR (p.both_grids AND COALESCE(
+                       LEAST(la.length + LEAST(p.lag_est, 0), lb.length - GREATEST(p.lag_est, 0)), 0
+                   ) < {SHORT_OVERLAP_ROWS})
+            ORDER BY n_total_shingles DESC, p.col_a, p.col_b
+        ) TO {_sql_quote(cands_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
+        """
+    )
+    con.execute("DROP TABLE pair_counts")
+    return {
+        "n_shingles": n_shingles,
+        "n_partitions": len(part_dirs),
+        "hubs_by_kind": hubs_by_kind,
+        "n_candidates": _count_rows(con, cands_out),
+    }
+
+
+def _load_curves(
+    cols_path: Path, keys_path: Path
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
+    vecs: list[np.ndarray] = [np.empty((0, CURVE_VEC_DIM), dtype=np.int8)]
+    lens: list[np.ndarray] = [np.empty(0, dtype=np.int32)]
+    codes: list[np.ndarray] = [np.empty(0, dtype=np.int32)]
+    code_of: dict[str, int] = {}
+    n = 0
+    schema = pa.schema(
+        [("ann_key", pa.uint64()), ("col_id", pa.string()), ("paper_id", pa.string())]
+    )
+    with pq.ParquetWriter(str(keys_path), schema, compression="zstd") as keys:
+        for batch in pq.ParquetFile(str(cols_path)).iter_batches(
+            batch_size=CURVE_BLOCK,
+            columns=["col_id", "paper_id", "length", "roughness", "public_benchmark_tag", "curve_vec_i8"],
+        ):
+            has_vec = pc.equal(pc.list_value_length(batch["curve_vec_i8"]), CURVE_VEC_DIM)
+            untagged = pc.equal(pc.fill_null(batch["public_benchmark_tag"], ""), "")
+            rough = pc.greater_equal(
+                pc.fill_null(pc.cast(batch["roughness"], pa.float64()), 1.0), 0.015
+            )
+            batch = batch.filter(
+                pc.and_(pc.and_(pc.fill_null(has_vec, False), untagged), rough)
+            )
+            if batch.num_rows == 0:
+                continue
+            flat = batch["curve_vec_i8"].flatten().to_numpy(zero_copy_only=False)
+            vecs.append(flat.astype(np.int8).reshape(-1, CURVE_VEC_DIM))
+            lens.append(pc.fill_null(batch["length"], 0).to_numpy(zero_copy_only=False).astype(np.int32))
+            papers = batch["paper_id"].dictionary_encode()
+            batch_codes = np.array(
+                [code_of.setdefault(p, len(code_of)) for p in papers.dictionary.to_pylist()],
+                dtype=np.int32,
+            )
+            codes.append(batch_codes[papers.indices.to_numpy(zero_copy_only=False)])
+            keys.write_table(
+                pa.table(
+                    [
+                        pa.array(np.arange(n, n + batch.num_rows, dtype=np.uint64)),
+                        pc.cast(batch["col_id"], pa.string()),
+                        pc.cast(batch["paper_id"], pa.string()),
+                    ],
+                    schema=schema,
+                )
+            )
+            n += batch.num_rows
+    return np.concatenate(vecs), np.concatenate(lens), np.concatenate(codes), list(code_of)
+
+
+def _build_curve_candidates(
+    con,
+    cols_path: Path,
+    idx_dir: Path,
+    cands_out: Path,
+    *,
+    top_k: int,
+    min_curve_cos: float,
+    max_df: int,
+    force_numpy: bool,
+) -> dict[str, Any]:
+    keys_path = idx_dir / "curves_keys.parquet"
+    mat, lens, codes, paper_names = _load_curves(cols_path, keys_path)
+    n = len(mat)
+    if n == 0:
+        return {"backend": "none", "n_indexed": 0, "n_hub_cols": 0, "n_candidates": 0}
+    ann = CurveAnnIndex(CURVE_VEC_DIM, force_numpy=force_numpy)
+    ann.add(np.arange(n, dtype=np.uint64), mat)
+
+    rank = np.empty(len(paper_names), dtype=np.int32)
+    rank[np.argsort(np.array(paper_names))] = np.arange(len(paper_names), dtype=np.int32)
+    paper = rank[codes]
+    k = min(int(top_k) + 8, n)
+    pair_keys: list[np.ndarray] = [np.empty(0, dtype=np.uint64)]
+    pair_sims: list[np.ndarray] = [np.empty(0, dtype=np.float32)]
+    for start in range(0, n, CURVE_BLOCK):
+        found, sims, counts = ann.search(mat[start : start + CURVE_BLOCK], k=k)
+        keep = (sims >= float(min_curve_cos)) & (np.arange(sims.shape[1]) < counts[:, None])
+        row, col = np.nonzero(keep)
+        q = (row + start).astype(np.uint64)
+        hit = found[row, col].astype(np.uint64)
+        sim = sims[row, col]
+        len_q, len_t = lens[q], lens[hit]
+        ok = (paper[q] != paper[hit]) & (
+            np.minimum(len_q, len_t).astype(np.int64) * 3 >= np.maximum(len_q, len_t)
+        )
+        q, hit, sim = q[ok], hit[ok], sim[ok]
+        q_first = paper[q] < paper[hit]
+        a, b = np.where(q_first, q, hit), np.where(q_first, hit, q)
+        pair_keys.append((a << np.uint64(32)) | b)
+        pair_sims.append(sim)
+    ann.save(idx_dir / "curves_i8.usearch")
+
+    keys, sims = np.concatenate(pair_keys), np.concatenate(pair_sims)
+    order = np.lexsort((-sims, keys))
+    keys, first = np.unique(keys[order], return_index=True)
+    sims = sims[order][first]
+    a, b = keys >> np.uint64(32), keys & np.uint64(0xFFFFFFFF)
+
+    neighbors = np.unique(
+        np.concatenate(
+            [
+                (a << np.uint64(32)) | paper[b].astype(np.uint64),
+                (b << np.uint64(32)) | paper[a].astype(np.uint64),
+            ]
+        )
+    )
+    cols, n_papers = np.unique(neighbors >> np.uint64(32), return_counts=True)
+    hubs = cols[n_papers > int(max_df)]
+    keep = ~(np.isin(a, hubs) | np.isin(b, hubs))
+    n_cands = int(keep.sum())
+    if n_cands:
+        con.register(
+            "curve_pairs",
+            pa.table(
+                {
+                    "a": a[keep],
+                    "b": b[keep],
+                    "curve_cos": np.round(sims[keep].astype(np.float64), 5),
+                }
+            ),
+        )
+        con.execute(
+            f"""
+            COPY (
+                SELECT ka.paper_id AS paper_a, kb.paper_id AS paper_b,
+                       ka.col_id AS col_a, kb.col_id AS col_b, p.curve_cos
+                FROM curve_pairs p
+                JOIN read_parquet({_sql_quote(keys_path)}) ka ON ka.ann_key = p.a
+                JOIN read_parquet({_sql_quote(keys_path)}) kb ON kb.ann_key = p.b
+                ORDER BY p.curve_cos DESC, col_a, col_b
+            ) TO {_sql_quote(cands_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
+            """
+        )
+        con.unregister("curve_pairs")
+    return {
+        "backend": ann.backend,
+        "n_indexed": n,
+        "n_hub_cols": len(hubs),
+        "n_candidates": n_cands,
+    }
+
+
+def _collect_candidate_raw_values(
+    con, raw_glob: Path, cols_path: Path, cand_paths: Sequence[Path], out: Path
+) -> int:
+    cands = ", ".join(_sql_quote(p) for p in cand_paths)
+    con.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE wanted AS
+        WITH ids AS (
+            SELECT DISTINCT UNNEST([col_a, col_b]) AS col_id
+            FROM read_parquet([{cands}], union_by_name=true)
+        ),
+        c AS (
+            SELECT col_id, book_id, sheet, col_idx, start_row, end_row, window_tag
+            FROM read_parquet({_sql_quote(cols_path)}) SEMI JOIN ids USING (col_id)
+        )
+        SELECT col_id, col_id AS raw_col_id, 1 AS lo, end_row - start_row + 1 AS hi
+        FROM c WHERE window_tag = 'full'
+        UNION ALL
+        SELECT c.col_id, f.col_id, c.start_row - f.start_row + 1, c.end_row - f.start_row + 1
+        FROM c
+        JOIN read_parquet({_sql_quote(cols_path)}) f
+          ON f.book_id = c.book_id AND f.sheet = c.sheet AND f.col_idx = c.col_idx
+         AND f.start_row <= c.start_row AND f.end_row >= c.end_row
+        WHERE c.window_tag != 'full' AND f.window_tag = 'full'
+        """
+    )
+    con.execute(
+        f"""
+        COPY (
+            SELECT w.col_id, ANY_VALUE(r.paper_id) AS paper_id,
+                   ANY_VALUE(r.vals_f64[w.lo:w.hi]) AS vals_f64
+            FROM read_parquet({_sql_quote(raw_glob)}) r
+            JOIN wanted w ON w.raw_col_id = r.col_id
+            GROUP BY w.col_id
+            ORDER BY w.col_id
+        ) TO {_sql_quote(out)} (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 4096)
+        """
+    )
+    return _count_rows(con, out)
+
+
 def compact_and_index(
     work_dir: str | Path,
     *,
@@ -690,6 +1075,7 @@ def compact_and_index(
     top_k: int = DEFAULT_TOP_K,
     min_curve_cos: float = DEFAULT_MIN_CURVE_COS,
     force_numpy: bool = False,
+    duckdb_memory: str = DEFAULT_DUCKDB_MEMORY,
 ) -> dict[str, Any]:
     """Compact Stage-1 shards, 256-way partition shingles, build hub stoplist & Track 2/4 indices."""
     t0 = time.monotonic()
@@ -701,6 +1087,7 @@ def compact_and_index(
     meta_glob = sdir / "meta" / "*.parquet"
     cols_glob = sdir / "cols" / "*.parquet"
     shingles_glob = sdir / "shingles" / "*.parquet"
+    raw_glob = sdir / "raw_vals" / "*.parquet"
 
     has_meta = bool(list((sdir / "meta").glob("*.parquet"))) if (sdir / "meta").is_dir() else False
     has_cols = bool(list((sdir / "cols").glob("*.parquet"))) if (sdir / "cols").is_dir() else False
@@ -709,9 +1096,9 @@ def compact_and_index(
         if (sdir / "shingles").is_dir()
         else False
     )
+    has_raw = any((sdir / "raw_vals").glob("*.parquet"))
 
-    con = duckdb.connect(database=":memory:")
-    con.execute("PRAGMA threads=4")
+    con = _connect_duckdb(duckdb_memory, idx_dir / "duckdb_tmp")
 
     meta_out = idx_dir / "meta.parquet"
     cols_out = idx_dir / "cols.parquet"
@@ -720,6 +1107,12 @@ def compact_and_index(
     shingle_cands_out = idx_dir / "shingle_candidates.parquet"
     curve_cands_out = idx_dir / "curve_candidates.parquet"
     genealogy_cands_out = idx_dir / "genealogy_candidates.parquet"
+    raw_out = idx_dir / "raw_vals.parquet"
+    for stale in (
+        meta_out, cols_out, hub_shingles_out, shingle_cands_out,
+        curve_cands_out, genealogy_cands_out, raw_out,
+    ):
+        stale.unlink(missing_ok=True)
 
     n_meta = 0
     n_cols = 0
@@ -729,304 +1122,55 @@ def compact_and_index(
     total_hub_shingles = 0
     n_shingle_cands = 0
 
-    # 1. Compact meta
+    # 1. Compact meta and cols
     if has_meta:
-        con.execute(
-            f"""
-            COPY (
-                SELECT * EXCLUDE (_rn) FROM (
-                    SELECT *, ROW_NUMBER() OVER (PARTITION BY book_id ORDER BY n_cols_indexed DESC) AS _rn
-                    FROM read_parquet({_sql_quote(meta_glob)})
-                ) WHERE _rn = 1
-            ) TO {_sql_quote(meta_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
-            """
-        )
-        n_meta = int(con.execute(f"SELECT COUNT(*) FROM read_parquet({_sql_quote(meta_out)})").fetchone()[0])
-
-    # 2. Compact cols
+        n_meta = _compact_unique(con, meta_glob, meta_out, key="book_id", prefer="n_cols_indexed")
     if has_cols:
-        con.execute(
-            f"""
-            COPY (
-                SELECT * EXCLUDE (_rn) FROM (
-                    SELECT *, ROW_NUMBER() OVER (PARTITION BY col_id ORDER BY length DESC) AS _rn
-                    FROM read_parquet({_sql_quote(cols_glob)})
-                ) WHERE _rn = 1
-            ) TO {_sql_quote(cols_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
-            """
-        )
-        n_cols = int(con.execute(f"SELECT COUNT(*) FROM read_parquet({_sql_quote(cols_out)})").fetchone()[0])
+        n_cols = _compact_unique(con, cols_glob, cols_out, key="col_id", prefer="length")
 
-    # 3. 256-way hash-partition shingles + Hub DF stoplist (df > max_df) + Cross-paper candidate join
-    if has_shingles:
-        if shingles_part_dir.exists():
-            import shutil
-
-            shutil.rmtree(shingles_part_dir)
-        shingles_part_dir.mkdir(parents=True, exist_ok=True)
-
-        con.execute(
-            f"""
-            COPY (
-                SELECT shingle_hash, kind, col_id, paper_id, "offset",
-                       CAST(shingle_hash & 255 AS UTINYINT) AS partition,
-                       extractor_version
-                FROM read_parquet({_sql_quote(shingles_glob)})
-            ) TO {_sql_quote(shingles_part_dir)}
-              (FORMAT PARQUET, PARTITION_BY (partition), COMPRESSION ZSTD)
-            """
-        )
-        part_dirs = sorted(shingles_part_dir.glob("partition=*"))
-        n_partitions_written = len(part_dirs)
-        n_shingles = int(
-            con.execute(
-                f"SELECT COUNT(*) FROM read_parquet({_sql_quote(shingles_part_dir / 'partition=*' / '*.parquet')}, hive_partitioning=true)"
-            ).fetchone()[0]
-        )
-
-        # Compute DF per (kind, shingle_hash) across all partitions and write hub stoplist
-        con.execute(
-            f"""
-            CREATE TEMP TABLE shingle_df AS
-            SELECT kind, shingle_hash, COUNT(DISTINCT paper_id) AS df
-            FROM read_parquet({_sql_quote(shingles_part_dir / 'partition=*' / '*.parquet')}, hive_partitioning=true)
-            GROUP BY kind, shingle_hash
-            """
-        )
-        con.execute(
-            f"""
-            COPY (
-                SELECT kind, shingle_hash, df
-                FROM shingle_df
-                WHERE df > {int(max_df)}
-                ORDER BY df DESC
-            ) TO {_sql_quote(hub_shingles_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
-            """
-        )
-        for kind_val, cnt in con.execute(
-            f"SELECT kind, COUNT(*) FROM shingle_df WHERE df > {int(max_df)} GROUP BY kind ORDER BY kind"
-        ).fetchall():
-            hub_shingles_by_kind[str(int(kind_val))] = int(cnt)
-            total_hub_shingles += int(cnt)
-
-        # Partition-by-partition self-join over non-hub shingles (2 <= df <= max_df)
-        con.execute(
-            """
-            CREATE TEMP TABLE pair_agg (
-                paper_a VARCHAR,
-                paper_b VARCHAR,
-                col_a VARCHAR,
-                col_b VARCHAR,
-                n_affine_angle BIGINT,
-                n_d2_angle BIGINT,
-                n_exact_4sig BIGINT,
-                n_minhash BIGINT,
-                n_tail_tuple BIGINT,
-                n_tail_minhash BIGINT,
-                n_dx_4gram BIGINT,
-                n_total_shingles BIGINT,
-                lag_median DOUBLE
-            )
-            """
-        )
-        for pdir in part_dirs:
-            pfiles = pdir / "*.parquet"
-            con.execute(
-                f"""
-                INSERT INTO pair_agg
-                WITH raw_p AS (
-                    SELECT s.kind, s.shingle_hash, s.col_id, s.paper_id, MIN(s."offset") AS "offset"
-                    FROM read_parquet({_sql_quote(pfiles)}) s
-                    JOIN shingle_df d
-                      ON d.kind = s.kind AND d.shingle_hash = s.shingle_hash
-                    WHERE d.df BETWEEN 2 AND {int(max_df)}
-                    GROUP BY s.kind, s.shingle_hash, s.col_id, s.paper_id
-                ),
-                pairs AS (
-                    SELECT
-                        a.paper_id AS paper_a,
-                        b.paper_id AS paper_b,
-                        a.col_id AS col_a,
-                        b.col_id AS col_b,
-                        a.kind,
-                        CASE
-                            WHEN a.kind IN ({SHINGLE_MINHASH_BAND}, {SHINGLE_TAIL_MINHASH}) THEN NULL
-                            ELSE CAST(b."offset" - a."offset" AS DOUBLE)
-                        END AS lag
-                    FROM raw_p a
-                    JOIN raw_p b
-                      ON a.kind = b.kind
-                     AND a.shingle_hash = b.shingle_hash
-                     AND a.paper_id < b.paper_id
-                )
-                SELECT
-                    paper_a, paper_b, col_a, col_b,
-                    SUM(CASE WHEN kind IN ({SHINGLE_AFFINE_ANGLE_G0}, {SHINGLE_AFFINE_ANGLE_G1}) THEN 1 ELSE 0 END) AS n_affine_angle,
-                    SUM(CASE WHEN kind IN ({SHINGLE_D2_ANGLE_G0}, {SHINGLE_D2_ANGLE_G1}) THEN 1 ELSE 0 END) AS n_d2_angle,
-                    SUM(CASE WHEN kind = {SHINGLE_EXACT_4SIG} THEN 1 ELSE 0 END) AS n_exact_4sig,
-                    SUM(CASE WHEN kind = {SHINGLE_MINHASH_BAND} THEN 1 ELSE 0 END) AS n_minhash,
-                    SUM(CASE WHEN kind = {SHINGLE_TAIL_TUPLE} THEN 1 ELSE 0 END) AS n_tail_tuple,
-                    SUM(CASE WHEN kind = {SHINGLE_TAIL_MINHASH} THEN 1 ELSE 0 END) AS n_tail_minhash,
-                    SUM(CASE WHEN kind = {SHINGLE_DX_4GRAM} THEN 1 ELSE 0 END) AS n_dx_4gram,
-                    COUNT(*) AS n_total_shingles,
-                    MEDIAN(lag) AS lag_median
-                FROM pairs
-                GROUP BY paper_a, paper_b, col_a, col_b
-                """
-            )
-
-        # Merge across all 256 partitions per (col_a, col_b) with strict multi-hit
-        # candidate gates so 1-band MinHash / 1-tuple random collisions never explode.
-        con.execute(
-            f"""
-            COPY (
-                SELECT * FROM (
-                    SELECT
-                        paper_a,
-                        paper_b,
-                        col_a,
-                        col_b,
-                        SUM(n_affine_angle) AS n_affine_angle,
-                        SUM(n_d2_angle) AS n_d2_angle,
-                        SUM(n_exact_4sig) AS n_exact_4sig,
-                        SUM(n_minhash) AS n_minhash,
-                        SUM(n_tail_tuple) AS n_tail_tuple,
-                        SUM(n_tail_minhash) AS n_tail_minhash,
-                        SUM(n_dx_4gram) AS n_dx_4gram,
-                        SUM(n_total_shingles) AS n_total_shingles,
-                        CAST(ROUND(MEDIAN(lag_median)) AS INTEGER) AS lag_est
-                    FROM pair_agg
-                    GROUP BY paper_a, paper_b, col_a, col_b
-                )
-                WHERE n_exact_4sig >= 1
-                   OR n_minhash >= 2
-                   OR n_tail_minhash >= 2
-                   OR n_tail_tuple >= 2
-                   OR n_dx_4gram >= 2
-                   OR n_affine_angle >= 2
-                   OR n_d2_angle >= 2
-                ORDER BY n_total_shingles DESC
-            ) TO {_sql_quote(shingle_cands_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
-            """
-        )
-        n_shingle_cands = int(
-            con.execute(f"SELECT COUNT(*) FROM read_parquet({_sql_quote(shingle_cands_out)})").fetchone()[0]
-        )
-
-    # 4. Track 2: 64-D Curve ANN Index (USearch HNSW i8 or chunked numpy fallback)
+    # 2. Track 2: 64-D curve ANN index
     curve_backend = "none"
     n_curve_indexed = 0
     n_curve_cands = 0
     n_curve_hub_cols = 0
     if has_cols and n_cols > 0:
-        cols_tbl = pq.read_table(
-            str(cols_out),
-            columns=["col_id", "paper_id", "length", "roughness", "public_benchmark_tag", "curve_vec_i8"],
+        curves = _build_curve_candidates(
+            con,
+            cols_out,
+            idx_dir,
+            curve_cands_out,
+            top_k=top_k,
+            min_curve_cos=min_curve_cos,
+            max_df=max_df,
+            force_numpy=force_numpy,
         )
-        cids_raw = cols_tbl.column("col_id").to_pylist()
-        pids_raw = cols_tbl.column("paper_id").to_pylist()
-        lens_raw = cols_tbl.column("length").to_pylist()
-        roughs_raw = cols_tbl.column("roughness").to_pylist()
-        tags_raw = cols_tbl.column("public_benchmark_tag").to_pylist()
-        vecs_raw = cols_tbl.column("curve_vec_i8").to_pylist()
+        curve_backend = curves["backend"]
+        n_curve_indexed = curves["n_indexed"]
+        n_curve_hub_cols = curves["n_hub_cols"]
+        n_curve_cands = curves["n_candidates"]
 
-        curve_col_ids: list[str] = []
-        curve_paper_ids: list[str] = []
-        curve_lens: list[int] = []
-        curve_vecs: list[list[int]] = []
-        for cid, pid, ln, rg, tag, vec in zip(
-            cids_raw, pids_raw, lens_raw, roughs_raw, tags_raw, vecs_raw
-        ):
-            if tag:
-                continue
-            if rg is not None and float(rg) < 0.015:
-                continue
-            if vec is not None and len(vec) == CURVE_VEC_DIM:
-                curve_col_ids.append(str(cid))
-                curve_paper_ids.append(str(pid))
-                curve_lens.append(int(ln or 0))
-                curve_vecs.append(vec)
+    # 3. 256-way hash-partitioned shingle join with per-partition hub stoplist (df > max_df)
+    if has_shingles:
+        shingles = _build_shingle_candidates(
+            con,
+            shingles_glob,
+            cols_out if has_cols else None,
+            shingles_part_dir,
+            hub_shingles_out,
+            shingle_cands_out,
+            max_df=max_df,
+        )
+        n_shingles = shingles["n_shingles"]
+        n_partitions_written = shingles["n_partitions"]
+        hub_shingles_by_kind = shingles["hubs_by_kind"]
+        total_hub_shingles = sum(hub_shingles_by_kind.values())
+        n_shingle_cands = shingles["n_candidates"]
 
-        if curve_vecs:
-            mat = np.asarray(curve_vecs, dtype=np.int8)
-            keys_arr = np.arange(len(curve_col_ids), dtype=np.uint64)
-            ann = CurveAnnIndex(CURVE_VEC_DIM, force_numpy=force_numpy)
-            ann.add(keys_arr, mat)
-            curve_backend = ann.backend
-            n_curve_indexed = len(ann)
-            ann.save(idx_dir / "curves_i8.usearch")
-            pq.write_table(
-                pa.table(
-                    {
-                        "ann_key": pa.array(keys_arr, type=pa.uint64()),
-                        "col_id": pa.array(curve_col_ids, type=pa.string()),
-                        "paper_id": pa.array(curve_paper_ids, type=pa.string()),
-                    }
-                ),
-                str(idx_dir / "curves_keys.parquet"),
-                compression="zstd",
-            )
-
-            # Query all indexed curves against themselves for cross-paper neighbors.
-            k_search = min(int(top_k) + 8, n_curve_indexed)
-            r_keys, r_sims, r_counts = ann.search(mat, k=k_search)
-            raw_curve_pairs: dict[tuple[str, str], tuple[str, str, float]] = {}
-            neighbors_by_col: dict[str, set[str]] = defaultdict(set)
-
-            for qi in range(n_curve_indexed):
-                pid_q = curve_paper_ids[qi]
-                cid_q = curve_col_ids[qi]
-                cnt = int(r_counts[qi])
-                for r in range(cnt):
-                    sim = float(r_sims[qi, r])
-                    if sim < float(min_curve_cos):
-                        break
-                    ti = int(r_keys[qi, r])
-                    if ti < 0 or ti >= n_curve_indexed:
-                        continue
-                    pid_t = curve_paper_ids[ti]
-                    if pid_t == pid_q:
-                        continue
-                    len_q = curve_lens[qi]
-                    len_t = curve_lens[ti]
-                    if min(len_q, len_t) * 3 < max(len_q, len_t):
-                        continue
-                    cid_t = curve_col_ids[ti]
-                    neighbors_by_col[cid_q].add(pid_t)
-                    neighbors_by_col[cid_t].add(pid_q)
-                    if (pid_q, cid_q) < (pid_t, cid_t):
-                        pk = (cid_q, cid_t)
-                        val = (pid_q, pid_t, sim)
-                    else:
-                        pk = (cid_t, cid_q)
-                        val = (pid_t, pid_q, sim)
-                    prev = raw_curve_pairs.get(pk)
-                    if prev is None or val[2] > prev[2]:
-                        raw_curve_pairs[pk] = val
-
-            hub_curve_cols = {
-                cid for cid, papers in neighbors_by_col.items() if len(papers) > int(max_df)
-            }
-            n_curve_hub_cols = len(hub_curve_cols)
-            curve_rows = [
-                {
-                    "paper_a": pid_a,
-                    "paper_b": pid_b,
-                    "col_a": cid_a,
-                    "col_b": cid_b,
-                    "curve_cos": round(float(sim), 5),
-                }
-                for (cid_a, cid_b), (pid_a, pid_b, sim) in raw_curve_pairs.items()
-                if cid_a not in hub_curve_cols and cid_b not in hub_curve_cols
-            ]
-            curve_rows.sort(key=lambda r: -r["curve_cos"])
-            n_curve_cands = len(curve_rows)
-            if curve_rows:
-                pq.write_table(
-                    pa.Table.from_pylist(curve_rows),
-                    str(curve_cands_out),
-                    compression="zstd",
-                )
+    # 4. Candidate raw values
+    n_raw_cols = 0
+    cand_paths = [p for p in (shingle_cands_out, curve_cands_out) if p.is_file()]
+    if has_raw and has_cols and cand_paths:
+        n_raw_cols = _collect_candidate_raw_values(con, raw_glob, cols_out, cand_paths, raw_out)
 
     # 5. Track 4: OOXML Workbook Genealogy candidates (with hub-DF stoplist)
     n_genealogy_cands = 0
@@ -1160,6 +1304,7 @@ def compact_and_index(
                 )
 
     con.close()
+    shutil.rmtree(idx_dir / "duckdb_tmp", ignore_errors=True)
 
     manifest = {
         "schema_version": SCHEMA_VERSION,
@@ -1178,6 +1323,8 @@ def compact_and_index(
         "n_curve_indexed": n_curve_indexed,
         "n_curve_hub_cols": n_curve_hub_cols,
         "n_curve_candidate_pairs": n_curve_cands,
+        "min_curve_cos": float(min_curve_cos),
+        "n_candidate_raw_columns": n_raw_cols,
         "genealogy_hub_counts": genealogy_hub_counts,
         "n_genealogy_candidate_pairs": n_genealogy_cands,
         "elapsed_sec": round(time.monotonic() - t0, 3),
@@ -1192,17 +1339,42 @@ def compact_and_index(
 
 
 class LazyWorkbookColumnLoader:
-    """Bounded LRU workbook cache reloading raw numeric slices from staged/local files."""
+    """Raw column values from ``raw_vals_path``, falling back to an LRU cache of source workbooks."""
 
     def __init__(
         self,
         staged_dir: str | Path | None = None,
         *,
+        raw_vals_path: str | Path | None = None,
         max_cached_books: int = 128,
     ):
         self.staged_dir = Path(staged_dir) if staged_dir is not None else None
         self.max_cached_books = max(8, int(max_cached_books))
         self._cache: OrderedDict[str, dict[str, v10.Sheet]] = OrderedDict()
+        self._raw_path = Path(raw_vals_path) if raw_vals_path is not None else None
+        self._raw: dict[str, np.ndarray | None] = {}
+        self._con = _connect_duckdb() if self._raw_path is not None else None
+
+    def _read_raw(self, col_ids: Iterable[str]) -> dict[str, np.ndarray | None]:
+        found: dict[str, np.ndarray | None] = dict.fromkeys(col_ids)
+        if self._con is None or not found:
+            return found
+        self._con.register("ids", pa.table({"col_id": pa.array(list(found), type=pa.string())}))
+        table = self._con.sql(
+            f"SELECT col_id, vals_f64 FROM read_parquet({_sql_quote(self._raw_path)}) SEMI JOIN ids USING (col_id)"
+        ).to_arrow_table()
+        for batch in table.to_batches():
+            offsets = batch["vals_f64"].offsets.to_numpy()
+            values = batch["vals_f64"].values.to_numpy(zero_copy_only=False)
+            for i, col_id in enumerate(batch["col_id"].to_pylist()):
+                found[col_id] = values[offsets[i] : offsets[i + 1]].copy()
+        return found
+
+    def prefetched(self, chunk: Sequence[tuple]) -> Iterator[tuple]:
+        for start in range(0, len(chunk), VERIFY_BATCH):
+            batch = chunk[start : start + VERIFY_BATCH]
+            self._raw = self._read_raw(str(m["col_id"]) for item in batch for m in item[1:3])
+            yield from batch
 
     def _resolve_path(self, row: dict[str, Any]) -> Path | None:
         src = str(row.get("source_path") or "")
@@ -1240,6 +1412,12 @@ class LazyWorkbookColumnLoader:
         return sheets_map
 
     def load_column(self, col_meta: dict[str, Any]) -> np.ndarray | None:
+        col_id = str(col_meta.get("col_id") or "")
+        if col_id not in self._raw:
+            self._raw.update(self._read_raw([col_id]))
+        raw = self._raw[col_id]
+        if raw is not None:
+            return raw
         path = self._resolve_path(col_meta)
         if path is None:
             return None
@@ -2299,10 +2477,13 @@ def _verify_column_chunk(
     shingle_chunk: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]],
     curve_chunk: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]],
     staged_dir: str | None,
+    raw_vals_path: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Worker-side Stage-3 lazy reload & exact mathematical verification over a partition of pairs."""
+    """Worker-side Stage-3 column load & exact mathematical verification over a partition of pairs."""
     warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
-    loader = LazyWorkbookColumnLoader(staged_dir=staged_dir, max_cached_books=256)
+    loader = LazyWorkbookColumnLoader(
+        staged_dir=staged_dir, raw_vals_path=raw_vals_path, max_cached_books=256
+    )
     local_hits: list[dict[str, Any]] = []
     local_rej = {"missing_raw_column": 0, "failed_stage3_math": 0}
     verified_col_pairs: set[tuple[str, str]] = set()
@@ -2321,7 +2502,7 @@ def _verify_column_chunk(
             rule,
         )
 
-    for cand, ma, mb, auth_info in shingle_chunk:
+    for cand, ma, mb, auth_info in loader.prefetched(shingle_chunk):
         ca, cb = str(cand["col_a"]), str(cand["col_b"])
         x_a = loader.load_column(ma)
         x_b = loader.load_column(mb)
@@ -2394,7 +2575,7 @@ def _verify_column_chunk(
             )
         )
 
-    for cand, ma, mb, auth_info in curve_chunk:
+    for cand, ma, mb, auth_info in loader.prefetched(curve_chunk):
         ca, cb = str(cand["col_a"]), str(cand["col_b"])
         if (ca, cb) in verified_col_pairs:
             continue
@@ -2455,18 +2636,6 @@ def query_and_verify(
     if not (idx_dir / "manifest.json").is_file():
         raise FileNotFoundError(f"Index manifest not found in {idx_dir}; run compact-and-index first.")
 
-    meta_by_book: dict[str, dict[str, Any]] = {}
-    if (idx_dir / "meta.parquet").is_file():
-        for r in pq.read_table(str(idx_dir / "meta.parquet")).to_pylist():
-            meta_by_book[str(r["book_id"])] = r
-
-    col_by_id: dict[str, dict[str, Any]] = {}
-    if (idx_dir / "cols.parquet").is_file():
-        tbl_cols = pq.read_table(str(idx_dir / "cols.parquet"))
-        non_vec = [c for c in tbl_cols.column_names if c != "curve_vec_i8"]
-        for r in tbl_cols.select(non_vec).to_pylist():
-            col_by_id[str(r["col_id"])] = r
-
     shingle_cands = (
         pq.read_table(str(idx_dir / "shingle_candidates.parquet")).to_pylist()
         if (idx_dir / "shingle_candidates.parquet").is_file()
@@ -2482,6 +2651,29 @@ def query_and_verify(
         if (idx_dir / "genealogy_candidates.parquet").is_file()
         else []
     )
+
+    con = _connect_duckdb()
+
+    def _load_rows(table: str, key: str, ids: set[str]) -> dict[str, dict[str, Any]]:
+        path = idx_dir / f"{table}.parquet"
+        if not ids or not path.is_file():
+            return {}
+        con.register("ids", pa.table({key: pa.array(sorted(ids), type=pa.string())}))
+        select = "* EXCLUDE (curve_vec_i8)" if table == "cols" else "*"
+        rows = _fetch_dicts(
+            con, f"SELECT {select} FROM read_parquet({_sql_quote(path)}) SEMI JOIN ids USING ({key})"
+        )
+        return {str(r[key]): r for r in rows}
+
+    col_by_id = _load_rows(
+        "cols",
+        "col_id",
+        {str(row[c]) for row in (*shingle_cands, *curve_cands) for c in ("col_a", "col_b")},
+    )
+    meta_by_book = _load_rows(
+        "meta", "book_id", {str(row[b]) for row in genealogy_cands for b in ("book_a", "book_b")}
+    )
+    con.close()
 
     # Collect candidate paper_ids for optional read-only DB enrichment
     cand_paper_ids: set[str] = set()
@@ -2584,8 +2776,10 @@ def query_and_verify(
     n_ver_workers = max(1, int(workers))
     total_col_cands = len(gated_shingles) + len(gated_curves)
     staged_str = str(staged_dir) if staged_dir is not None else None
+    raw_path = idx_dir / "raw_vals.parquet"
+    raw_str = str(raw_path) if raw_path.is_file() else None
     if n_ver_workers == 1 or total_col_cands < 64:
-        col_hits, col_rej = _verify_column_chunk(gated_shingles, gated_curves, staged_str)
+        col_hits, col_rej = _verify_column_chunk(gated_shingles, gated_curves, staged_str, raw_str)
         hits.extend(col_hits)
         rejected["missing_raw_column"] += col_rej["missing_raw_column"]
         rejected["failed_stage3_math"] += col_rej["failed_stage3_math"]
@@ -2601,7 +2795,7 @@ def query_and_verify(
         mp_ctx = multiprocessing.get_context("spawn")
         with ProcessPoolExecutor(max_workers=n_ver_workers, mp_context=mp_ctx) as pool:
             futs = [
-                pool.submit(_verify_column_chunk, sh_buckets[i], cv_buckets[i], staged_str)
+                pool.submit(_verify_column_chunk, sh_buckets[i], cv_buckets[i], staged_str, raw_str)
                 for i in range(n_ver_workers)
                 if sh_buckets[i] or cv_buckets[i]
             ]
@@ -2705,6 +2899,7 @@ def _cmd_compact_and_index(args: argparse.Namespace) -> int:
         top_k=args.top_k,
         min_curve_cos=args.min_curve_cos,
         force_numpy=args.force_numpy,
+        duckdb_memory=args.duckdb_memory,
     )
     print(json.dumps(manifest, indent=2))
     return 0
@@ -2738,7 +2933,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Extract Stage-1 Parquet shards from a local staged publisher directory",
     )
     p_ext.add_argument("--input-dir", required=True, help="Directory of staged paper folders")
-    p_ext.add_argument("--output-dir", required=True, help="Output directory for meta/cols/shingles shards")
+    p_ext.add_argument("--output-dir", required=True, help="Output directory for meta/cols/shingles/raw_vals shards")
     p_ext.add_argument("--workers", type=int, default=max(1, min(8, os.cpu_count() or 1)))
     p_ext.add_argument("--limit", type=int, default=None, help="Optional cap on number of paper directories")
     p_ext.add_argument("--flush-every", type=int, default=500, help="Papers per Parquet shard flush")
@@ -2752,8 +2947,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_idx.add_argument("--shards-dir", default=None, help="Optional explicit shards directory")
     p_idx.add_argument("--max-df", type=int, default=DEFAULT_MAX_DF, help="Hub DF stoplist threshold")
     p_idx.add_argument("--top-k", type=int, default=DEFAULT_TOP_K, help="Top-K neighbors per curve vector")
-    p_idx.add_argument("--min-curve-cos", type=float, default=DEFAULT_MIN_CURVE_COS)
-    p_idx.add_argument("--force-numpy", action="store_true", help="Force exact numpy cosine fallback")
+    p_idx.add_argument(
+        "--min-curve-cos", type=float, default=DEFAULT_MIN_CURVE_COS, help="Minimum curve cosine similarity"
+    )
+    p_idx.add_argument(
+        "--force-numpy", action="store_true", help="Force exact numpy cosine search (max 50,000 curves)"
+    )
+    p_idx.add_argument(
+        "--duckdb-memory", default=DEFAULT_DUCKDB_MEMORY, help="DuckDB memory limit before spilling to disk"
+    )
     p_idx.set_defaults(func=_cmd_compact_and_index)
 
     p_qv = sub.add_parser(
@@ -2761,7 +2963,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Filter candidates, lazily reload raw columns, and run all 4 Stage-3 verification gates",
     )
     p_qv.add_argument("--work-dir", required=True, help="Working directory containing index/")
-    p_qv.add_argument("--staged-dir", required=True, help="Staged publisher directory for lazy column reload")
+    p_qv.add_argument(
+        "--staged-dir", default=None, help="Staged publisher directory, for shards without raw_vals"
+    )
     p_qv.add_argument("--out", default=None, help="Output JSONL path for verified scanner_hits")
     p_qv.add_argument("--max-df", type=int, default=DEFAULT_MAX_DF)
     p_qv.add_argument("--title-sim-dedup", type=float, default=DEFAULT_TITLE_SIM_DEDUP)

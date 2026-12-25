@@ -7,6 +7,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -164,6 +165,75 @@ def connect():
             if attempt == 7:
                 raise
             time.sleep(random.uniform(0.1, min(5, 0.25 * 2**attempt)))
+
+
+RETRY_DELAYS = (2, 4, 8, 16, 32)
+
+
+def retrying(work, errors):
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            return work()
+        except errors as exc:
+            if delay is None:
+                raise
+            print(json.dumps({"retry": type(exc).__name__, "sleep": delay}), flush=True)
+            time.sleep(delay)
+
+
+def with_db(work):
+    def attempt():
+        with connect() as db:
+            return work(db)
+
+    return retrying(attempt, (psycopg.OperationalError, psycopg.InterfaceError))
+
+
+class Interrupted(BaseException):
+    pass
+
+
+class Shutdown:
+    requested = False
+    interruptible = False
+
+    def __call__(self, signum, frame):
+        self.requested = True
+        if self.interruptible:
+            self.interruptible = False
+            raise Interrupted
+
+
+class LostClaim(RuntimeError):
+    pass
+
+
+def _not_deferred(kind):
+    return f"COALESCE((impact_signals->>'{kind}_deferred_until')::timestamptz <= now(), true)"
+
+
+def defer(db, paper):
+    rescan = "lease" in paper
+    kind = paper.get("rescan_kind", "v4_xml") if rescan else "scan"
+    deferrals = f"COALESCE((impact_signals->>'{kind}_deferrals')::int, 0)"
+    patch = f"""jsonb_build_object(
+        '{kind}_deferrals', {deferrals} + 1,
+        '{kind}_deferred_until', now() + interval '6 hours' * least(4, power(2, {deferrals})))"""
+    if rescan:
+        db.execute(
+            f"""UPDATE grade_s_candidates SET
+                impact_signals = (impact_signals - '{kind}_claimed') || {patch}, updated_at=now()
+            WHERE pmcid=%s AND impact_signals->>'{kind}_claimed'=%s""",
+            (paper["pmcid"], paper["lease"]),
+        )
+    else:
+        db.execute(
+            f"""UPDATE grade_s_candidates SET scan_status='pending',
+                batch_job_id=NULL,claimed_at=NULL,error_message=NULL,
+                impact_signals = COALESCE(impact_signals, '{{}}'::jsonb) || {patch}, updated_at=now()
+            WHERE pmcid=%s AND scan_status='claimed' AND batch_job_id=%s AND claimed_at=%s""",
+            (paper["pmcid"], paper["batch_job_id"], paper["claimed_at"]),
+        )
 
 
 def rescan_mode():
@@ -341,6 +411,7 @@ def claim_rescan(db, job, count):
                     SELECT pmcid FROM grade_s_candidates
                     WHERE {filt} AND scan_status IN ('scanned_clean','flagged')
                     AND NOT (impact_signals ? '{kind}_done')
+                    AND {_not_deferred(kind)}
                     AND (NOT (impact_signals ? '{kind}_claimed')
                          OR (impact_signals->>'{kind}_claimed')::timestamptz < now()-interval '65 minutes')
                     ORDER BY priority_score DESC,citations DESC,pmcid
@@ -363,6 +434,7 @@ def claim_rescan(db, job, count):
                     SELECT pmcid FROM grade_s_candidates
                     WHERE {grade_clause} AND NOT is_private AND scan_status IN ('scanned_clean','flagged')
                     AND NOT (impact_signals ? 'v5_done')
+                    AND {_not_deferred("v5")}
                     AND (NOT (impact_signals ? 'v5_claimed')
                          OR (impact_signals->>'v5_claimed')::timestamptz < now()-interval '65 minutes')
                     ORDER BY priority_score DESC,citations DESC,pmcid
@@ -372,12 +444,13 @@ def claim_rescan(db, job, count):
             ).fetchall()
     with db.transaction():
         return db.execute(
-            """UPDATE grade_s_candidates SET impact_signals = impact_signals ||
+            f"""UPDATE grade_s_candidates SET impact_signals = impact_signals ||
                 jsonb_build_object('v4_xml_claimed', now()), updated_at=now()
             WHERE pmcid IN (
                 SELECT pmcid FROM grade_s_candidates
                 WHERE predicted_grade='S' AND NOT is_private AND scan_status IN ('scanned_clean','flagged')
                 AND NOT (impact_signals ? 'v4_xml_done')
+                AND {_not_deferred("v4_xml")}
                 AND (NOT (impact_signals ? 'v4_xml_claimed')
                      OR (impact_signals->>'v4_xml_claimed')::timestamptz < now()-interval '65 minutes')
                 ORDER BY priority_score DESC,citations DESC,pmcid
@@ -395,7 +468,7 @@ def claim(db, job, count, corpus):
             f"""
         UPDATE grade_s_candidates SET scan_status='claimed',batch_job_id=%s,claimed_at=now(),updated_at=now()
         WHERE pmcid IN (SELECT pmcid FROM grade_s_candidates WHERE scan_status='pending'
-        AND {FILTERS[corpus]} ORDER BY priority_score DESC,citations DESC,pmcid
+        AND {FILTERS[corpus]} AND {_not_deferred("scan")} ORDER BY priority_score DESC,citations DESC,pmcid
         FOR UPDATE SKIP LOCKED LIMIT %s)
         RETURNING *""",
             (job, count),
@@ -427,6 +500,8 @@ def _asset_update_payload(assets, *, xml_only=False):
     wb_n = int(assets.get("workbooks") or 0)
     if xml_only:
         return False, {}
+    if "pdf" not in assets:
+        return wb_n > 0, {}
     return wb_n > 0, {
         "assets": {
             "xml": xml_n,
@@ -513,7 +588,7 @@ def finish(db, paper, hits, error, *, assets=None):
                 ),
             )
         if result.rowcount != 1:
-            raise RuntimeError("lost claim")
+            raise LostClaim("lost claim")
         if hits:
             db.execute("SELECT pg_advisory_xact_lock(99001)")
             next_id = db.execute(
@@ -717,6 +792,7 @@ def reserved_leads(hits, labels):
     return grouped[:256]
 
 
+@source_data_forensics.shared_workbooks()
 def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
     rescan = rescan_mode()
     v5_only = v5_rescan_mode()
@@ -1111,8 +1187,10 @@ def process(paper, *, panel_emitter=None, numeric_emitter=None):
     root = work_dir / pmc
     root.mkdir(parents=True, exist_ok=False)
     try:
+        tables_only = v16_rescan_mode() or v16_numeric_index_mode()
         provider = Package(root).fetch(
             paper,
+            workbooks_and_xml_only=tables_only,
             xml_only=fast_mode()
             and not v5_rescan_mode()
             and not v6_rescan_mode()
@@ -1127,10 +1205,11 @@ def process(paper, *, panel_emitter=None, numeric_emitter=None):
         extensions = [f.suffix.lower() for f in root.iterdir()]
         assets = {
             "xml": sum(x in XML for x in extensions),
-            "pdf": extensions.count(".pdf"),
-            "figures": sum(x in FIGURES for x in extensions),
             "workbooks": sum(x in BOOKS for x in extensions),
         }
+        if not tables_only:
+            assets["pdf"] = extensions.count(".pdf")
+            assets["figures"] = sum(x in FIGURES for x in extensions)
         paper_meta = (
             {
                 "paper_id": pmc,
@@ -1190,47 +1269,77 @@ def main():
 
         numeric_emitter = NumericIndexEmitter(
             numeric_index_target,
-            flush_every_papers=int(env.get("BATCH_NUMERIC_INDEX_FLUSH_PAPERS", 500)),
+            flush_every_papers=int(env.get("BATCH_NUMERIC_INDEX_FLUSH_PAPERS", 40)),
+            flush_interval_sec=float(env.get("BATCH_NUMERIC_INDEX_FLUSH_SEC", 300)),
             worker_id=f"{job}_{index}",
         )
 
-    # Requeue leases beyond the job's one-hour task deadline. The timestamp
-    # fence in finish() prevents late results overwriting a new claim.
-    if index == 0 and not rescan_mode():
-        with connect() as db:
-            db.execute("""UPDATE grade_s_candidates SET scan_status='pending',
-                batch_job_id=NULL,claimed_at=NULL,updated_at=now()
-                WHERE scan_status='claimed' AND claimed_at < now()-interval '65 minutes'""")
+    held = []
+
+    def commit(paper, hits, error, assets, report):
+        try:
+            state, ids = with_db(
+                lambda db: finish(db, paper, hits, error, assets=assets)
+            )
+        except LostClaim:
+            log(pmcid=paper["pmcid"], lost_claim=True)
+            return
+        log(pmcid=paper["pmcid"], state=state, ids=ids, assets=assets, **report)
+
+    def settle(force=False):
+        if not held:
+            return
+        if numeric_emitter.has_pending():
+            if not (force or numeric_emitter.should_flush()):
+                return
+            retrying(numeric_emitter.flush, Exception)
+        while held:
+            commit(*held[0])
+            held.pop(0)
+
+    stop = Shutdown()
+    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
     try:
-        while count < limit:
+        # Requeue leases beyond the job's one-hour task deadline. The timestamp
+        # fence in finish() prevents late results overwriting a new claim.
+        if index == 0 and not rescan_mode():
+            with_db(lambda db: db.execute("""UPDATE grade_s_candidates SET scan_status='pending',
+                batch_job_id=NULL,claimed_at=NULL,updated_at=now()
+                WHERE scan_status='claimed' AND claimed_at < now()-interval '65 minutes'"""))
+        while count < limit and not stop.requested:
             if soft_deadline > 0 and (time.monotonic() - start) >= soft_deadline:
                 log(soft_deadline_reached=True, elapsed=round(time.monotonic() - start, 1))
                 break
-            with connect() as db:
-                batch = claim(db, job, min(claim_size, limit - count), corpus)
+            batch = with_db(
+                lambda db: claim(db, job, min(claim_size, limit - count), corpus)
+            )
             if not batch:
                 break
             for paper in batch:
+                if stop.requested:
+                    break
                 if soft_deadline > 0 and (time.monotonic() - start) >= soft_deadline:
                     break
                 t = time.monotonic()
                 error = provider = assets = None
                 hits = []
                 try:
-                    hits, provider, assets = process(
-                        paper,
-                        panel_emitter=panel_emitter,
-                        numeric_emitter=numeric_emitter,
-                    )
+                    stop.interruptible = True
+                    try:
+                        hits, provider, assets = process(
+                            paper,
+                            panel_emitter=panel_emitter,
+                            numeric_emitter=numeric_emitter,
+                        )
+                    finally:
+                        stop.interruptible = False
+                except Interrupted:
+                    break
                 except RateLimited as exc:
-                    with connect() as db:
-                        if "lease" not in paper:
-                            db.execute("""UPDATE grade_s_candidates SET scan_status='pending',
-                                batch_job_id=NULL,claimed_at=NULL,error_message=NULL,updated_at=now()
-                                WHERE pmcid=%s AND scan_status='claimed' AND batch_job_id=%s AND claimed_at=%s""",
-                                (paper["pmcid"], paper["batch_job_id"], paper["claimed_at"]))
+                    with_db(lambda db: defer(db, paper))
                     log(pmcid=paper["pmcid"], deferred=str(exc))
                     count += 1
+                    settle()
                     continue
                 except Exception as exc:  # noqa: BLE001 -- isolate malformed public inputs
                     failed += 1
@@ -1247,23 +1356,28 @@ def main():
                         error = "Rust PDF page operation limit"
                     if isinstance(exc, FetchError):
                         error += " " + str(exc)
-                with connect() as db:
-                    state, ids = finish(db, paper, hits, error, assets=assets)
-                count += 1
-                log(
-                    pmcid=paper["pmcid"],
-                    state=state,
-                    ids=ids,
-                    error=error,
-                    source=provider,
-                    assets=assets,
-                    seconds=round(time.monotonic() - t, 3),
+                report = dict(
+                    error=error, source=provider, seconds=round(time.monotonic() - t, 3)
                 )
+                done = (paper, hits, error, assets, report)
+                if numeric_emitter is not None and (assets or {}).get("workbooks"):
+                    held.append(done)
+                else:
+                    commit(*done)
+                count += 1
+                settle()
     finally:
-        if panel_emitter is not None:
-            panel_emitter.close()
-        if numeric_emitter is not None:
-            numeric_emitter.close()
+        try:
+            settle(force=True)
+            if numeric_emitter is not None:
+                numeric_emitter.close()
+        finally:
+            if panel_emitter is not None:
+                panel_emitter.close()
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+    if stop.requested:
+        log(stopped_by_signal=True)
     log(done=count, failed=failed, seconds=round(time.monotonic() - start, 3))
     if count and failed == count:
         raise SystemExit(1)

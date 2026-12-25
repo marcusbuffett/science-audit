@@ -2,7 +2,7 @@
 
 Extracts multi-track forensic fingerprints from supplementary spreadsheets and
 source-data workbooks, emitting zstd-compressed Parquet shards (``meta``,
-``cols``, ``shingles`` tables) to local disk or ``gs://`` prefixes:
+``cols``, ``shingles``, ``raw_vals`` tables) to local disk or ``gs://`` prefixes:
 
 - **Track 1 (Shazam Affine/Shift/Crop/Shuffle Shingles):**
   - Local curvature anchors (``|d2 x|`` local maxima, separation >= 4) + index 0;
@@ -40,6 +40,7 @@ import math
 import os
 import re
 import tempfile
+import time
 import uuid
 import zipfile
 from dataclasses import dataclass, field
@@ -1138,7 +1139,6 @@ class ShingleRecord:
     col_id: str
     paper_id: str
     offset: int
-    partition: int
     extractor_version: str = EXTRACTOR_VERSION
 
     def to_dict(self) -> dict[str, Any]:
@@ -1148,9 +1148,15 @@ class ShingleRecord:
             "col_id": self.col_id,
             "paper_id": self.paper_id,
             "offset": int(self.offset),
-            "partition": int(self.partition),
             "extractor_version": self.extractor_version,
         }
+
+
+@dataclass
+class RawValuesRecord:
+    col_id: str
+    paper_id: str
+    vals: np.ndarray
 
 
 @dataclass
@@ -1158,6 +1164,7 @@ class ExtractedPaperNumericRecords:
     meta: list[WorkbookMetaRecord] = field(default_factory=list)
     cols: list[ColumnRecord] = field(default_factory=list)
     shingles: list[ShingleRecord] = field(default_factory=list)
+    raw_vals: list[RawValuesRecord] = field(default_factory=list)
     rejected_columns: dict[str, int] = field(default_factory=dict)
 
 
@@ -1364,6 +1371,7 @@ def extract_paper_numeric_records(
                         curve_vec_i8=curve_vec,
                     )
                 )
+                result.raw_vals.append(RawValuesRecord(col_id=col_id, paper_id=paper_id, vals=x))
                 n_cols_book += 1
 
                 # Deduplicate by (kind, shingle_hash) per column (keeping earliest offset)
@@ -1381,7 +1389,6 @@ def extract_paper_numeric_records(
                             col_id=col_id,
                             paper_id=paper_id,
                             offset=int(offset),
-                            partition=int(sh_hash & 0xFF),
                         )
                     )
 
@@ -1573,25 +1580,44 @@ def get_shingles_arrow_schema():
             pa.field("col_id", pa.string()),
             pa.field("paper_id", pa.string()),
             pa.field("offset", pa.int32()),
-            pa.field("partition", pa.uint8()),
             pa.field("extractor_version", pa.string()),
         ]
     )
 
 
+def get_raw_vals_arrow_schema():
+    pa, _ = _require_pyarrow()
+    return pa.schema(
+        [
+            pa.field("col_id", pa.string()),
+            pa.field("paper_id", pa.string()),
+            pa.field("vals_f64", pa.list_(pa.float64())),
+        ]
+    )
+
+
 _SCHEMA_GETTERS = {
+    "raw_vals": get_raw_vals_arrow_schema,
     "meta": get_meta_arrow_schema,
     "cols": get_cols_arrow_schema,
     "shingles": get_shingles_arrow_schema,
 }
 
+_PARQUET_WRITE_OPTIONS: dict[str, dict[str, Any]] = {
+    "raw_vals": {
+        "use_dictionary": ["paper_id"],
+        "compression_level": 9,
+        "row_group_size": 4096,
+    },
+}
+
 
 class NumericIndexEmitter:
-    """Batched zstd-Parquet shard writer for ``meta``, ``cols``, and ``shingles`` tables.
+    """Batched zstd-Parquet shard writer for ``meta``, ``cols``, ``shingles``, and ``raw_vals`` tables.
 
     Mirrors ``PanelIndexEmitter`` for seamless worker integration::
 
-        with NumericIndexEmitter(output_uri_or_dir, flush_every_papers=500) as emitter:
+        with NumericIndexEmitter(output_uri_or_dir) as emitter:
             emitter.add_paper(paper_meta, books, loaded_sheets=sheets, xml_paths=xmls)
     """
 
@@ -1599,31 +1625,31 @@ class NumericIndexEmitter:
         self,
         output_uri_or_dir: str | Path,
         *,
-        flush_every_papers: int = 500,
+        flush_every_papers: int = 40,
+        flush_interval_sec: float = 300.0,
         worker_id: str | None = None,
         max_book_bytes: int = MAX_BOOK_BYTES,
     ):
         self.output = str(output_uri_or_dir)
         self.is_gcs = self.output.startswith("gs://")
         self.flush_every_papers = max(1, int(flush_every_papers))
+        self.flush_interval_sec = float(flush_interval_sec)
         self.worker_id = worker_id or uuid.uuid4().hex[:8]
         self.max_book_bytes = int(max_book_bytes)
 
         self._meta_buf: list[WorkbookMetaRecord] = []
         self._cols_buf: list[ColumnRecord] = []
         self._shingles_buf: list[ShingleRecord] = []
+        self._raw_vals_buf: list[RawValuesRecord] = []
         self._papers_in_buffer: int = 0
         self._shard_seq: int = 0
+        self._last_flush_at: float = time.monotonic()
 
         self.total_papers: int = 0
         self.total_books: int = 0
         self.total_cols: int = 0
         self.total_shingles: int = 0
-        self.written_shards: dict[str, list[str]] = {
-            "meta": [],
-            "cols": [],
-            "shingles": [],
-        }
+        self.written_shards: dict[str, list[str]] = {name: [] for name in _SCHEMA_GETTERS}
         self._gcs_bucket = None
 
     def _get_gcs_bucket(self):
@@ -1640,11 +1666,21 @@ class NumericIndexEmitter:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
+    def has_pending(self) -> bool:
+        return self._papers_in_buffer > 0
+
+    def should_flush(self) -> bool:
+        return self.has_pending() and (
+            self._papers_in_buffer >= self.flush_every_papers
+            or time.monotonic() - self._last_flush_at >= self.flush_interval_sec
+        )
+
     def add_records(self, extracted: ExtractedPaperNumericRecords) -> dict[str, int]:
-        """Buffer already-extracted paper records and auto-flush on paper threshold."""
+        """Buffer already-extracted paper records and auto-flush on paper count or age."""
         self._meta_buf.extend(extracted.meta)
         self._cols_buf.extend(extracted.cols)
         self._shingles_buf.extend(extracted.shingles)
+        self._raw_vals_buf.extend(extracted.raw_vals)
         self._papers_in_buffer += 1
         self.total_papers += 1
         self.total_books += len(extracted.meta)
@@ -1656,7 +1692,7 @@ class NumericIndexEmitter:
             "cols": len(extracted.cols),
             "shingles": len(extracted.shingles),
         }
-        if self._papers_in_buffer >= self.flush_every_papers:
+        if self.should_flush():
             self.flush()
         return counts
 
@@ -1678,8 +1714,8 @@ class NumericIndexEmitter:
         )
         return self.add_records(extracted)
 
-    def _write_table(self, table_name: str, rows: list[dict[str, Any]], seq: int) -> str | None:
-        if not rows:
+    def _write_table(self, table_name: str, records: Sequence[Any], seq: int) -> str | None:
+        if not records:
             return None
         pa, pq = _require_pyarrow()
         base_schema = _SCHEMA_GETTERS[table_name]()
@@ -1689,7 +1725,22 @@ class NumericIndexEmitter:
                 b"extractor_version": EXTRACTOR_VERSION.encode("utf-8"),
             }
         )
-        table = pa.Table.from_pylist(rows, schema=schema)
+        if table_name == "raw_vals":
+            ends = np.cumsum([r.vals.size for r in records], dtype=np.int32)
+            table = pa.Table.from_arrays(
+                [
+                    pa.array([r.col_id for r in records], type=pa.string()),
+                    pa.array([r.paper_id for r in records], type=pa.string()),
+                    pa.ListArray.from_arrays(
+                        pa.array(np.concatenate([[0], ends]).astype(np.int32)),
+                        pa.array(np.concatenate([r.vals for r in records]), type=pa.float64()),
+                    ),
+                ],
+                schema=schema,
+            )
+        else:
+            table = pa.Table.from_pylist([r.to_dict() for r in records], schema=schema)
+        write_options = {"compression": "zstd", **_PARQUET_WRITE_OPTIONS.get(table_name, {})}
         shard_name = f"{table_name}_{self.worker_id}_{seq:05d}.parquet"
 
         if self.is_gcs:
@@ -1701,7 +1752,7 @@ class NumericIndexEmitter:
                 else f"{table_name}/{shard_name}"
             )
             buf = io.BytesIO()
-            pq.write_table(table, buf, compression="zstd")
+            pq.write_table(table, buf, **write_options)
             bucket.blob(blob_path).upload_from_string(
                 buf.getvalue(), content_type="application/octet-stream"
             )
@@ -1715,35 +1766,35 @@ class NumericIndexEmitter:
             ) as tmp:
                 tmp_path = Path(tmp.name)
             try:
-                pq.write_table(table, str(tmp_path), compression="zstd")
+                pq.write_table(table, str(tmp_path), **write_options)
                 os.replace(tmp_path, dest_path)
             finally:
                 tmp_path.unlink(missing_ok=True)
             dest = str(dest_path)
 
-        self.written_shards[table_name].append(dest)
         return dest
 
     def flush(self) -> dict[str, str | None]:
-        """Write buffered ``meta``, ``cols``, and ``shingles`` shards."""
-        if not (self._meta_buf or self._cols_buf or self._shingles_buf):
-            self._papers_in_buffer = 0
-            return {"meta": None, "cols": None, "shingles": None}
-
-        seq = self._shard_seq
-        self._shard_seq += 1
-
-        written = {
-            "meta": self._write_table("meta", [r.to_dict() for r in self._meta_buf], seq),
-            "cols": self._write_table("cols", [r.to_dict() for r in self._cols_buf], seq),
-            "shingles": self._write_table(
-                "shingles", [r.to_dict() for r in self._shingles_buf], seq
-            ),
+        """Write buffered ``raw_vals``, ``meta``, ``cols``, and ``shingles`` shards."""
+        buffers: dict[str, list[Any]] = {
+            "raw_vals": self._raw_vals_buf,
+            "meta": self._meta_buf,
+            "cols": self._cols_buf,
+            "shingles": self._shingles_buf,
         }
-        self._meta_buf.clear()
-        self._cols_buf.clear()
-        self._shingles_buf.clear()
+        written = {
+            name: self._write_table(name, records, self._shard_seq)
+            for name, records in buffers.items()
+        }
+        for name, dest in written.items():
+            if dest is not None:
+                self.written_shards[name].append(dest)
+        if any(buffers.values()):
+            self._shard_seq += 1
+        for records in buffers.values():
+            records.clear()
         self._papers_in_buffer = 0
+        self._last_flush_at = time.monotonic()
         return written
 
     def close(self) -> dict[str, list[str]]:
@@ -1758,7 +1809,7 @@ def read_numeric_shards(
     *,
     expected_extractor_version: str | None = EXTRACTOR_VERSION,
 ):
-    """Read one of ``meta``, ``cols``, or ``shingles`` Parquet shard sets with version validation."""
+    """Read one ``meta``, ``cols``, ``shingles``, or ``raw_vals`` Parquet shard set with version validation."""
     if table_name not in _SCHEMA_GETTERS:
         raise ValueError(f"Unknown table_name {table_name!r}; expected one of {sorted(_SCHEMA_GETTERS)}")
     pa, pq = _require_pyarrow()
@@ -1806,6 +1857,8 @@ def read_numeric_shards(
                 _collect(pq.read_table(str(p)))
             elif p.is_dir():
                 sub = p / table_name
+                if not sub.is_dir() and any((p / name).is_dir() for name in _SCHEMA_GETTERS):
+                    continue
                 search_dir = sub if sub.is_dir() else p
                 for shard in sorted(search_dir.rglob("*.parquet")):
                     _collect(pq.read_table(str(shard)))

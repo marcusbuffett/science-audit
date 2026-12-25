@@ -8,7 +8,9 @@ Designed to be invoked every 5 minutes by science-audit-spot-keeper.timer:
   1. Requeues stale OA claims older than 75 minutes.
   2. Auto-refills grade_s_candidates with the next full-corpus PMC OA tier from
      pmc.duckdb whenever pmc_oa_pending drops below --refill-threshold.
-  3. Reads live CPUS_ALL_REGIONS quota and active `science-audit-spot-oa-*` VMs.
+  3. Reads live CPUS_ALL_REGIONS quota and active `science-audit-spot-oa-*` VMs,
+     asks each RUNNING one over SSH how many scanner containers are alive, and
+     deletes a VM seen below half strength on two cycles so step 4 replaces it.
   4. Launches Spot VMs across us-central1 and us-east1 (up to --target-vms or
      live CPUS_ALL_REGIONS quota).
   5. While CPUS_ALL_REGIONS <= 32 AND Cloud Run spend < --cloud-run-max-usd,
@@ -25,6 +27,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -54,6 +57,14 @@ REFILL_ORDER = (
     "frontiers_all",
     "mdpi_all",
     "hindawi_dove_spandidos",
+)
+BOOT_GRACE_MINUTES = 15
+DEGRADED_STRIKES = 2
+WORKER_PROBE = (
+    "live=0; if command -v docker >/dev/null; then "
+    "ids=$(sudo -n docker ps -q --filter name=^scanner-) || exit 1; "
+    "live=$(echo $ids | wc -w); fi; "
+    'echo "$live $(ls /var/log/workers/worker-*.log 2>/dev/null | wc -l)"'
 )
 # Cloud Run Gen2 1 vCPU + 2 GiB ≈ $0.1044/task-hr
 USD_PER_CR_TASK_HOUR = 0.1044
@@ -126,12 +137,15 @@ def queue_status() -> dict[str, int]:
             cur.execute(
                 """
                 SELECT
-                    count(*) FILTER (WHERE corpus_source='pmc_oa' AND scan_status='pending') AS pmc_oa_pending,
-                    count(*) FILTER (WHERE corpus_source='nih_author_manuscript' AND scan_status='pending') AS nihms_pending,
+                    count(*) FILTER (WHERE corpus_source='pmc_oa' AND scan_status='pending'
+                        AND COALESCE((impact_signals->>'scan_deferred_until')::timestamptz <= now(), true)) AS pmc_oa_pending,
+                    count(*) FILTER (WHERE corpus_source='nih_author_manuscript' AND scan_status='pending'
+                        AND COALESCE((impact_signals->>'scan_deferred_until')::timestamptz <= now(), true)) AS nihms_pending,
                     count(*) FILTER (WHERE corpus_source IN ('pmc_oa','nih_author_manuscript') AND scan_status='claimed') AS oa_claimed,
                     count(*) FILTER (WHERE corpus_source='pmc_oa' AND journal='PLoS One' AND scan_status='pending') AS plos_one_pending,
                     count(*) FILTER (WHERE corpus_source='pmc_oa' AND journal='PLoS One' AND scan_status IN ('scanned_clean','flagged')) AS plos_one_done,
-                    count(*) FILTER (WHERE scan_status IN ('scanned_clean','flagged') AND NOT (COALESCE(impact_signals, '{}'::jsonb) ? 'v16_done')) AS v16_rescan_pending,
+                    count(*) FILTER (WHERE scan_status IN ('scanned_clean','flagged') AND NOT (COALESCE(impact_signals, '{}'::jsonb) ? 'v16_done')
+                        AND COALESCE((impact_signals->>'v16_deferred_until')::timestamptz <= now(), true)) AS v16_rescan_pending,
                     count(*) FILTER (WHERE COALESCE(impact_signals, '{}'::jsonb) ? 'v16_done') AS v16_rescan_done
                 FROM grade_s_candidates
                 """
@@ -165,11 +179,103 @@ def list_active_spot_vms(project: str) -> list[dict]:
             "--project",
             project,
             f"--filter=name~'^{VM_PREFIX}' AND status:(PROVISIONING,STAGING,RUNNING)",
-            "--format=json(name,zone,status,machineType)",
+            "--format=json(name,zone,status,machineType,creationTimestamp)",
         ],
         text=True,
     )
     return json.loads(out or "[]")
+
+
+def probe_workers(project: str, vm: dict) -> tuple[int, int] | None:
+    try:
+        proc = subprocess.run(
+            [
+                "gcloud",
+                "compute",
+                "ssh",
+                vm["name"],
+                "--project",
+                project,
+                "--zone",
+                vm["zone"].rsplit("/", 1)[-1],
+                "--quiet",
+                "--ssh-flag=-oConnectTimeout=10",
+                "--ssh-flag=-oBatchMode=yes",
+                "--command",
+                WORKER_PROBE,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        if proc.returncode != 0:
+            return None
+        live, launched = proc.stdout.split()[-2:]
+        return int(live), int(launched)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return None
+
+
+def replace_degraded_vms(
+    project: str, active: list[dict], workers: int, state: dict, *, dry_run: bool
+) -> list[dict]:
+    now = datetime.now(timezone.utc)
+    booted = [
+        vm
+        for vm in active
+        if vm.get("status") == "RUNNING"
+        and vm.get("creationTimestamp")
+        and (now - datetime.fromisoformat(vm["creationTimestamp"])).total_seconds()
+        >= BOOT_GRACE_MINUTES * 60
+    ]
+    with ThreadPoolExecutor(8) as pool:
+        probes = list(pool.map(lambda vm: probe_workers(project, vm), booted))
+    previous = state.get("degraded_vms", {})
+    strikes = {vm["name"]: previous[vm["name"]] for vm in active if vm["name"] in previous}
+    deleted = set()
+    for vm, probe in zip(booted, probes):
+        name = vm["name"]
+        if probe is None:
+            print(f"Worker probe failed on {name}; leaving it alone.", flush=True)
+            continue
+        live, launched = probe
+        expected = launched or workers
+        if 2 * live >= expected:
+            strikes.pop(name, None)
+            continue
+        strikes[name] = strikes.get(name, 0) + 1
+        print(f"DEGRADED {name}: {live}/{expected} workers alive (strike {strikes[name]})", flush=True)
+        if strikes[name] < DEGRADED_STRIKES:
+            continue
+        if dry_run:
+            print(f"[dry-run] would delete {name}", flush=True)
+            continue
+        proc = subprocess.run(
+            [
+                "gcloud",
+                "compute",
+                "instances",
+                "delete",
+                name,
+                "--project",
+                project,
+                "--zone",
+                vm["zone"].rsplit("/", 1)[-1],
+                "--quiet",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            print(f"DELETED degraded {name}", flush=True)
+            deleted.add(name)
+            strikes.pop(name)
+        else:
+            print(f"FAILED delete {name}: {proc.stderr.strip()[:300]}", flush=True)
+    if not dry_run:
+        state["degraded_vms"] = strikes
+        save_state(state)
+    return [vm for vm in active if vm["name"] not in deleted]
 
 
 def list_running_cloud_run_executions(project: str) -> list[str]:
@@ -350,6 +456,11 @@ def main() -> None:
             status = queue_status()
 
     active = list_active_spot_vms(args.project)
+    pending_key = ("v16_rescan_pending",) if args.scan_mode == "v16_rescan" else ("pmc_oa_pending", "nihms_pending")
+    if sum(status[k] for k in pending_key) > 0:
+        active = replace_degraded_vms(
+            args.project, active, args.workers, state, dry_run=args.dry_run
+        )
     vcpus_per_vm = vcpus_for_machine(args.machine_type)
     cpu_limit, cpu_usage = global_cpu_quota(args.project)
 

@@ -43,14 +43,15 @@ import math
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
 from defusedxml import ElementTree as ET
-from openpyxl import load_workbook
 from scipy import stats as scipy_stats
 
 from .cross_modal_closure import _fingerprint, _norm_text
+from .source_data_forensics import value_sheets
 
 MODULE = "genetics_pk_forensics"
 RULE = "genetics_hwe_and_pk_nca_table_closure"
@@ -462,16 +463,9 @@ def extract_tabular_tables(path: Path) -> list[ParsedTable]:
 
     if ext == ".xlsx":
         try:
-            wb = load_workbook(path, read_only=True, data_only=True)
-        except Exception:
-            return []
-        try:
-            for sheet_name in wb.sheetnames:
-                ws = wb[sheet_name]
+            for sheet_name, rows in value_sheets(path):
                 raw_rows: list[list[str]] = []
-                for r_idx, row in enumerate(ws.iter_rows(values_only=True)):
-                    if r_idx >= MAX_SHEET_ROWS:
-                        break
+                for row in islice(rows, MAX_SHEET_ROWS):
                     cells = [_clean(v) for v in row[:MAX_SHEET_COLS]]
                     if any(cells):
                         raw_rows.append(cells)
@@ -492,8 +486,8 @@ def extract_tabular_tables(path: Path) -> list[ParsedTable]:
                         is_xml=False,
                     )
                 )
-        finally:
-            wb.close()
+        except Exception:
+            return []
     elif ext in (".csv", ".tsv"):
         try:
             raw_text = path.read_text(encoding="utf-8", errors="replace")

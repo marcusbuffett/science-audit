@@ -19,7 +19,7 @@ from lxml import html as markup
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from .pacing import FetchError, HostPacer, PublisherAdapter, RateLimited
+from .pacing import BREAKER, FetchError, HostPacer, PublisherAdapter, RateLimited
 
 S3 = "https://pmc-oa-opendata.s3.amazonaws.com/"
 EU = "https://www.ebi.ac.uk/europepmc/webservices/rest/"
@@ -27,6 +27,7 @@ FIGURES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 XML = {".xml", ".nxml"}
 BOOKS = {".xlsx", ".xls", ".csv", ".tsv"}
 ASSETS = FIGURES | XML | (BOOKS - {".xls"}) | {".pdf"}
+TABLE_ASSETS = ASSETS - FIGURES - {".pdf"}
 LIMIT = 512 << 20
 PUBLISHER_BOOK_MAX_FILES = 24
 PUBLISHER_BOOK_MAX_BYTES = int(os.getenv("PUBLISHER_BOOK_MAX_BYTES", str(60 << 20)))
@@ -77,6 +78,8 @@ class Package:
         self.root = root
         self.remaining = LIMIT
         self.staged_urls = None
+        self.assets = ASSETS
+        self.skipped_pdf = False
         self.lock = Lock()
         self.session = requests.Session()
         paced = float(os.getenv("PUBLISHER_MIN_INTERVAL_SEC", "0") or 0) > 0
@@ -120,7 +123,8 @@ class Package:
                     continue
                 file = Path(item.filename if iszip else item.name)
                 ext = file.suffix.lower()
-                if ext not in ASSETS | {".zip"}:
+                if ext not in self.assets | {".zip"}:
+                    self.skipped_pdf |= ext == ".pdf"
                     continue
                 dest = f"{path.stem[:35]}-{i}-{file.name[-130:]}"
                 with archive.open(item) if iszip else archive.extractfile(item) as src:
@@ -161,6 +165,13 @@ class Package:
                 break
             params["continuation-token"] = token
         objects = versions[max(versions)]
+        wanted = [
+            (k, n) for k, n in objects if Path(k).suffix.lower() in self.assets | {".zip"}
+        ]
+        self.skipped_pdf |= any(
+            k.lower().endswith(".pdf") for k, n in objects if (k, n) not in wanted
+        )
+        objects = wanted
         if sum(n for k, n in objects) > LIMIT:
             raise ValueError("package limit")
 
@@ -308,8 +319,11 @@ class Package:
             article_url = None
 
         if article_url:
+            host = urlparse(article_url).hostname
             try:
-                if not isinstance(self.session.get_adapter(article_url), PublisherAdapter):
+                direct = isinstance(self.session.get_adapter(article_url), PublisherAdapter)
+                if not direct:
+                    BREAKER.check(host)
                     _pace_publisher()
                 r = self.session.get(
                     article_url,
@@ -318,13 +332,19 @@ class Package:
                         "User-Agent": "Mozilla/5.0 (compatible; ScienceAudit/2.0; +https://audit.science)"
                     },
                 )
+                if not direct:
+                    BREAKER.record(host, r.status_code)
                 r.raise_for_status()
                 if len(r.content) > 4_000_000:
                     raise ValueError("article HTML too large")
                 discover(r.text, pattern)
                 if on_article:
                     on_article(r.text)
-            except Exception:
+            except Exception as exc:
+                if isinstance(exc, requests.exceptions.RetryError) and re.search(
+                    r"too many (429|503) error", str(exc)
+                ):
+                    BREAKER.record(host, 503)
                 if strict:
                     raise
 
@@ -517,7 +537,11 @@ class Package:
             self.remaining = client.package.remaining
             client.close()
 
-    def fetch(self, paper, *, xml_only=False, fetch_publisher_books=True):
+    def fetch(
+        self, paper, *, xml_only=False, workbooks_and_xml_only=False, fetch_publisher_books=True
+    ):
+        if workbooks_and_xml_only:
+            self.assets = TABLE_ASSETS
         errors = []
         try:
             if (paper.get("impact_signals") or {}).get("staged_gcs_prefix"):
@@ -540,7 +564,7 @@ class Package:
             for provider in providers:
                 try:
                     provider(paper)
-                    if not any(
+                    if not self.skipped_pdf and not any(
                         p.suffix.lower() in XML
                         or (not xml_only and p.suffix.lower() == ".pdf")
                         for p in self.root.iterdir()
@@ -554,6 +578,7 @@ class Package:
                     shutil.rmtree(self.root)
                     self.root.mkdir()
                     self.remaining = LIMIT
+                    self.skipped_pdf = False
             raise FetchError(",".join(errors))
         finally:
             self.session.close()
