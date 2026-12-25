@@ -29,8 +29,6 @@ from typing import Any
 import httpx
 
 CACHE_DIR = Path.home() / ".cache" / "notice_cache"
-LOCK_FILE = CACHE_DIR / ".rate_limit.lock"
-STATE_FILE = CACHE_DIR / ".rate_limit_state.json"
 CACHE_TTL_SECONDS = 12 * 3600
 
 UA = "AuditScienceNoticeCheck/1.0 (mailto:audit@audit.science)"
@@ -38,24 +36,20 @@ UA = "AuditScienceNoticeCheck/1.0 (mailto:audit@audit.science)"
 
 def _throttle(bucket: str, min_interval: float) -> None:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    with open(LOCK_FILE, "a+") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    with open(CACHE_DIR / f".next_slot.{bucket}", "a+") as slot:
+        fcntl.flock(slot.fileno(), fcntl.LOCK_EX)
+        slot.seek(0)
         try:
-            state: dict[str, float] = {}
-            if STATE_FILE.exists():
-                try:
-                    state = json.loads(STATE_FILE.read_text())
-                except Exception:
-                    state = {}
-            now = time.time()
-            last = float(state.get(bucket, 0.0))
-            wait = min_interval - (now - last)
-            if wait > 0:
-                time.sleep(wait)
-            state[bucket] = time.time()
-            STATE_FILE.write_text(json.dumps(state))
-        finally:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            last = float(slot.read())
+        except ValueError:
+            last = 0.0
+        now = time.time()
+        start = max(now, last + min_interval)
+        slot.seek(0)
+        slot.truncate()
+        slot.write(repr(start))
+        slot.flush()
+    time.sleep(max(0.0, start - now))
 
 
 def _cache_path(kind: str, key: str) -> Path:
