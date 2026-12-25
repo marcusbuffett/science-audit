@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 import numpy as np
-from defusedxml import ElementTree as ET
+from .. import safe_etree as ET
 from defusedxml.common import DefusedXmlException
 from openpyxl.utils import get_column_letter
 

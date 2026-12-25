@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 import pymupdf
-from defusedxml import ElementTree as ET
+from .. import safe_etree as ET
 
 from ._pdf_safe import MAX_PDF_PAGES, disable_struct_tree, page_stream_safe, shrink_store
 from .cross_modal_closure import (

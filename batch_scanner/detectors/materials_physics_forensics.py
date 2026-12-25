@@ -67,7 +67,7 @@ from typing import Iterable
 
 import numpy as np
 import pymupdf
-from defusedxml import ElementTree as ET
+from .. import safe_etree as ET
 from scipy.stats import fisher_exact, spearmanr
 
 from ._pdf_safe import disable_struct_tree, shrink_store

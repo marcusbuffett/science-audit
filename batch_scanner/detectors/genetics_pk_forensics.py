@@ -47,7 +47,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
-from defusedxml import ElementTree as ET
+from .. import safe_etree as ET
 from scipy import stats as scipy_stats
 
 from .cross_modal_closure import _fingerprint, _norm_text
