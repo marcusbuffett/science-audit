@@ -2,11 +2,13 @@
 import argparse
 import json
 import os
+import re
 import signal
 import sys
 import tempfile
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from psycopg.types.json import Jsonb
@@ -24,6 +26,28 @@ from scripts.audit_db import connect, get_env
 CORPORA = {key: worker.FILTERS[key] for key in (
     "springer_nature", "blast_radius_springer", "blast_radius_non_pmc", "non_pmc", "datacite_repo")}
 CORPORA["springer_all"] = "corpus_source IN ('blast_radius_springer','springer_nature')"
+
+RETRY_BASE = timedelta(hours=1)
+RETRY_CAP = timedelta(hours=72)
+TERMINAL_AFTER = {"gone": 5, "denied": 8}
+GAVE_UP = "publisher staging gave up"
+
+
+def _failure_kind(error):
+    match = re.search(r"\bHTTP (\d{3})\b", error)
+    return {"404": "gone", "410": "gone", "401": "denied", "403": "denied"}.get(
+        match and match[1], "other")
+
+
+def next_failure(previous, error, now):
+    previous = previous or {}
+    kind = _failure_kind(error)
+    attempts = int(previous.get("attempts") or 0) + 1
+    streak = int(previous.get("streak") or 0) + 1 if previous.get("kind") == kind else 1
+    delay = min(RETRY_CAP, RETRY_BASE * 4 ** min(attempts - 1, 8))
+    record = dict(kind=kind, error=error[:200], attempts=attempts, streak=streak,
+                  failed_at=now.isoformat(), retry_at=(now + delay).isoformat())
+    return record, streak >= TERMINAL_AFTER.get(kind, float("inf"))
 
 
 def stage(paper, pacer, local_dir, bucket_name):
@@ -69,7 +93,8 @@ def _restore_signal_handlers(previous):
 def _fetch_candidates(db, corpus, doi_clause, doi_params, excluded, count):
     where = (
         f"{corpus} AND scan_status='pending' AND NOT (impact_signals ? 'staged_at') "
-        "AND NOT (pmcid = ANY(%s::text[]))"
+        "AND NOT (pmcid = ANY(%s::text[])) "
+        "AND COALESCE((impact_signals->'stage_failure'->>'retry_at')::timestamptz <= now(), TRUE)"
     )
     params = [list(excluded)]
     if doi_clause:
@@ -83,20 +108,20 @@ def _fetch_candidates(db, corpus, doi_clause, doi_params, excluded, count):
     )
     if count == 1:
         row = db.execute(
-            f"SELECT pmcid,doi,source_urls FROM grade_s_candidates WHERE {where} {order} LIMIT 1",
+            f"SELECT pmcid,doi,source_urls,impact_signals->'stage_failure' AS stage_failure FROM grade_s_candidates WHERE {where} {order} LIMIT 1",
             tuple(params),
         ).fetchone()
         return [row] if row else []
     params.append(count)
     return db.execute(
-        f"SELECT pmcid,doi,source_urls FROM grade_s_candidates WHERE {where} {order} LIMIT %s",
+        f"SELECT pmcid,doi,source_urls,impact_signals->'stage_failure' AS stage_failure FROM grade_s_candidates WHERE {where} {order} LIMIT %s",
         tuple(params),
     ).fetchall()
 
 
 def _record_staged(db, pmcid, signals):
     count = signals["staged_files"]
-    result = db.execute("""UPDATE grade_s_candidates SET impact_signals=impact_signals || %s,
+    result = db.execute("""UPDATE grade_s_candidates SET impact_signals=(impact_signals - 'stage_failure') || %s,
         scan_status=CASE WHEN %s THEN 'scanned_clean' ELSE scan_status END,
         scanned_at=CASE WHEN %s THEN now() ELSE scanned_at END, updated_at=now()
         WHERE pmcid=%s AND scan_status='pending' AND NOT (impact_signals ? 'staged_at')""",
@@ -104,6 +129,17 @@ def _record_staged(db, pmcid, signals):
     if result.rowcount != 1:
         raise RuntimeError("candidate claimed concurrently")
     return count
+
+
+def _record_failure(db, paper, error):
+    record, terminal = next_failure(paper.get("stage_failure"), error, datetime.now(timezone.utc))
+    message = f"{GAVE_UP} after {record['attempts']} attempts: {record['error']}"
+    db.execute("""UPDATE grade_s_candidates SET impact_signals=impact_signals || %s,
+        scan_status=CASE WHEN %s THEN 'failed' ELSE scan_status END,
+        error_message=CASE WHEN %s THEN %s ELSE error_message END, updated_at=now()
+        WHERE pmcid=%s AND scan_status='pending' AND NOT (impact_signals ? 'staged_at')""",
+        (Jsonb({"stage_failure": record}), terminal, terminal, message, paper["pmcid"]))
+    print(paper["pmcid"], "failed" if terminal else "pending", error, flush=True)
 
 
 def run(db, args, pacer, *, stop_event=None):
@@ -128,6 +164,19 @@ def run(db, args, pacer, *, stop_event=None):
             WHERE {reset_where}""",
             tuple(reset_params))
         print("requeued", result.rowcount, flush=True)
+    if getattr(args, "retry_failures", False):
+        retry_where = (
+            f"{corpus} AND impact_signals ? 'stage_failure' AND "
+            "(scan_status='pending' OR (scan_status='failed' AND error_message LIKE %s))"
+        )
+        retry_params = [f"{GAVE_UP}%"]
+        if doi_clause:
+            retry_where += f" AND {doi_clause}"
+            retry_params.extend(doi_params)
+        result = db.execute(f"""UPDATE grade_s_candidates SET scan_status='pending',
+            error_message=NULL,impact_signals=impact_signals - 'stage_failure',updated_at=now()
+            WHERE {retry_where}""", tuple(retry_params))
+        print("retrying failures", result.rowcount, flush=True)
     if stop_event is None:
         stop_event = threading.Event()
     previous_handlers = _install_signal_handlers(stop_event)
@@ -158,7 +207,7 @@ def run(db, args, pacer, *, stop_event=None):
                         break
                     except FetchError as exc:
                         deferred.append(paper["pmcid"])
-                        print(paper["pmcid"], "pending", str(exc), flush=True)
+                        _record_failure(db, paper, str(exc))
                         continue
                     count = _record_staged(db, paper["pmcid"], signals)
                     staged += 1
@@ -201,7 +250,7 @@ def run(db, args, pacer, *, stop_event=None):
                                     continue
                                 except FetchError as exc:
                                     deferred.append(paper["pmcid"])
-                                    print(paper["pmcid"], "pending", str(exc), flush=True)
+                                    _record_failure(db, paper, str(exc))
                                     continue
                                 count = _record_staged(db, paper["pmcid"], signals)
                                 staged += 1
@@ -270,6 +319,9 @@ def parse_args(argv=None):
     parser.add_argument("--gcs-bucket", default=get_env("GCS_CORPUS_BUCKET"))
     parser.add_argument("--no-gcs", action="store_true")
     parser.add_argument("--reset-429", action="store_true")
+    parser.add_argument("--retry-failures", action="store_true",
+                        help="Forget stored download failures, including given-up papers, and retry them now "
+                             "(use once after a parser fix)")
     parser.add_argument("--continuous", action="store_true",
                         help="Keep running across rate-limit cooldowns and idle periods (for systemd service)")
     parser.add_argument("--cooldown-sec", type=float, default=300.0,
