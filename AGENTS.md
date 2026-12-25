@@ -165,7 +165,7 @@ Every confirmed finding's `evidence_json.reader_brief` MUST strictly match `Read
 # Rust workspace (API + core + scanners)
 cargo test --workspace
 
-# Python (all of it, about a minute). The batch worker uses a patched scanner binary.
+# Python, all of it (about 5 CPU minutes, 2 on the clock at -n 8). The batch worker uses a patched scanner binary.
 stage=$(mktemp -d)
 bash infra/stage_batch_scanner.sh "$stage"
 cargo build --manifest-path "$stage/Cargo.toml"
