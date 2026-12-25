@@ -17,10 +17,11 @@ Usage:
 import argparse
 import json
 import os
-import subprocess
 import sys
 import urllib.request
 from pathlib import Path
+
+import psycopg
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from explainer_spec_builder import validate_explainer_spec  # noqa: E402
@@ -41,19 +42,11 @@ def load_database_url() -> str:
     raise RuntimeError("DATABASE_URL not found in environment or .env.local")
 
 
-def query_json(db_url: str, sql: str) -> list[dict]:
-    wrapped = f"SELECT COALESCE(json_agg(t), '[]'::json) FROM ({sql}) t;"
-    proc = subprocess.run(
-        ["psql", db_url, "-t", "-A", "-c", wrapped],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    raw = proc.stdout.strip()
-    return json.loads(raw) if raw else []
+def query_json(conn: psycopg.Connection, sql: str) -> list[dict]:
+    return conn.execute(f"SELECT COALESCE(json_agg(t), '[]'::json) FROM ({sql}) t").fetchone()[0]
 
 
-def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dict], list[dict]]:
+def check_invariants(conn: psycopg.Connection, check_proof_sample: int = 0) -> tuple[list[dict], list[dict]]:
     errors: list[dict] = []
     warnings: list[dict] = []
 
@@ -65,7 +58,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
 
     # 1. Confirmed Critical/High findings must have at least one independent review
     rows = query_json(
-        db_url,
+        conn,
         """
         SELECT f.id, f.paper_id, f.effective_severity
         FROM findings f
@@ -82,7 +75,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
 
     # 2. Confirmed Critical/High findings must have non-empty plain-English copy
     rows = query_json(
-        db_url,
+        conn,
         """
         SELECT id, paper_id, effective_severity
         FROM findings
@@ -100,7 +93,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
 
     # 3. Every visual_proofs URL must be a clean HTTPS URL
     rows = query_json(
-        db_url,
+        conn,
         """
         SELECT f.id, p->>'url' AS url
         FROM findings f, jsonb_array_elements(f.visual_proofs) p
@@ -114,7 +107,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
 
     # 4. No duplicate (paper_id, normalized title) confirmed findings
     rows = query_json(
-        db_url,
+        conn,
         """
         SELECT paper_id, LOWER(TRIM(title)) AS norm_title, COUNT(*) AS cnt,
                array_agg(id ORDER BY id) AS ids
@@ -132,7 +125,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
     #    - Critical findings cannot be tagged amber/teal (non-central)
     #    - High findings cannot be tagged teal (purely minor/intact)
     rows = query_json(
-        db_url,
+        conn,
         """
         SELECT id, paper_id, effective_severity,
                evidence_json->'reader_brief'->>'scope_tone' AS scope_tone,
@@ -152,7 +145,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
 
     # 6. No Critical finding should be labeled minor_reporting_error or unknown
     rows = query_json(
-        db_url,
+        conn,
         """
         SELECT id, paper_id, conclusion_impact
         FROM findings
@@ -167,7 +160,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
 
     # 7. Grade S papers should have plausible impact_score (>= 45) or verified clinical signal
     rows = query_json(
-        db_url,
+        conn,
         """
         SELECT pmcid, impact_grade, impact_score, impact_clinical
         FROM papers
@@ -182,7 +175,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
 
     # 8. No stale claimed rows older than 3 hours in grade_s_candidates
     rows = query_json(
-        db_url,
+        conn,
         """
         SELECT pmcid, batch_job_id, claimed_at
         FROM grade_s_candidates
@@ -196,7 +189,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
 
     # 9. The primary paper trigger must cover every finding, including older rows.
     rows = query_json(
-        db_url,
+        conn,
         """
         SELECT f.id, f.paper_id
         FROM findings f
@@ -213,7 +206,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
     # 10. Data-driven Stage-4 explainers must pass the same schema and geometry
     #     checks the web renderer relies on, and paired crops need both crops.
     rows = query_json(
-        db_url,
+        conn,
         """
         SELECT f.id, f.evidence_json #> '{reader_brief,explainer_spec}' AS spec,
                f.evidence_json #>> '{reader_brief,image_compare,panel_a_url}' AS panel_a_url,
@@ -239,7 +232,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
     # 10b. image_compare.align (optional color_match included) must match the schema the web
     #      stepper, animated explainer and link previews parse.
     rows = query_json(
-        db_url,
+        conn,
         """
         SELECT f.id, f.evidence_json #> '{reader_brief,image_compare,align}' AS align
         FROM findings f
@@ -258,7 +251,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
 
     # 10c. Embargoed papers must not have non-embargoed confirmed findings
     rows = query_json(
-        db_url,
+        conn,
         """
         SELECT f.id, f.paper_id
         FROM findings f
@@ -274,7 +267,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
 
     # 10d. Embargoed findings or papers should carry a non-empty embargo_reason
     rows = query_json(
-        db_url,
+        conn,
         """
         SELECT 'finding' AS kind, id::text AS key
         FROM findings
@@ -290,7 +283,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
 
     # 10e. Private candidates / hits / biotech claims must NEVER link to non-embargoed findings
     rows = query_json(
-        db_url,
+        conn,
         """
         SELECT f.id, f.paper_id, g.private_scope
         FROM findings f
@@ -304,7 +297,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
         fail("private_candidate_has_public_finding", len(rows), rows)
 
     rows = query_json(
-        db_url,
+        conn,
         """
         SELECT f.id, f.paper_id, sh.id AS hit_id, sh.private_scope
         FROM findings f
@@ -318,7 +311,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
         fail("private_hit_has_public_finding", len(rows), rows)
 
     rows = query_json(
-        db_url,
+        conn,
         """
         SELECT c.id AS claim_id, c.ticker, c.linked_finding_id AS finding_id
         FROM issuer_clinical_claims c
@@ -333,7 +326,7 @@ def check_invariants(db_url: str, check_proof_sample: int = 0) -> tuple[list[dic
     # 11. Check sample of public proof PNGs return HTTP 200
     if check_proof_sample > 0:
         sample_rows = query_json(
-            db_url,
+            conn,
             f"""
             SELECT f.id, p->>'url' AS url
             FROM findings f, jsonb_array_elements(f.visual_proofs) p
@@ -370,8 +363,9 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    db_url = load_database_url()
-    errors, warnings = check_invariants(db_url, check_proof_sample=args.check_proof_urls)
+    with psycopg.connect(load_database_url(), autocommit=True, connect_timeout=15) as conn:
+        conn.read_only = True
+        errors, warnings = check_invariants(conn, check_proof_sample=args.check_proof_urls)
 
     print(json.dumps({"errors": errors, "warnings": warnings}, indent=2))
     if errors or (args.strict and warnings):
