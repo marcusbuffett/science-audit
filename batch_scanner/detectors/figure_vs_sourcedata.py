@@ -1082,6 +1082,89 @@ def _merge_vertical_segments(v_segs: list[_Segment], x_tol: float = 0.8, y_gap: 
     return merged
 
 
+def _find_bracket_horizontal_bridges(
+    panel_h_segs: list[_Segment],
+    groups: list[PDFBarGroup],
+    plot_x0: float,
+    plot_w: float,
+    y_zero: float,
+    axis_bottom_y: float,
+    min_dx: float,
+) -> list[_Segment]:
+    """Identify horizontal segments acting as significance-bracket bridges across two distinct bars."""
+    if len(groups) < 2:
+        return []
+    tol_x = max(5.0, 0.52 * min_dx)
+    min_w = max(5.0, 0.45 * min_dx)
+    bridges: list[_Segment] = []
+    for hs in panel_h_segs:
+        w = hs.x1 - hs.x0
+        if hs.y0 >= y_zero - 3.0 or abs(hs.y0 - axis_bottom_y) <= 3.0:
+            continue
+        # Exclude full-width gridlines / frame borders anchored on the y-axis spine
+        if hs.x0 <= plot_x0 + 1.5 or w > 0.92 * plot_w or w < min_w:
+            continue
+        ga = min(groups, key=lambda g: abs(g.cx - hs.x0))
+        gb = min(groups, key=lambda g: abs(g.cx - hs.x1))
+        if ga.index != gb.index and abs(ga.cx - hs.x0) <= tol_x and abs(gb.cx - hs.x1) <= tol_x:
+            bridges.append(hs)
+    return bridges
+
+
+def _is_significance_bracket_leg(
+    seg: _Segment,
+    bracket_bridges: list[_Segment],
+    panel_h_segs: list[_Segment],
+    groups: list[PDFBarGroup],
+    plot_x0: float,
+    plot_w: float,
+    y_zero: float,
+    axis_bottom_y: float,
+    min_dx: float,
+) -> bool:
+    """Return True if a vertical segment is a downward leg attached to a significance bracket.
+
+    Significance brackets place a horizontal bridge across two distinct bars with
+    downward vertical legs whose top endpoint ``seg.y0`` meets the bridge. Filtering
+    them before vertical-segment merging prevents bracket legs directly above an error
+    bar (e.g. PMC9834297 Fig. 6e/6j) from fusing with or replacing the error bar.
+    """
+    if seg.y1 <= seg.y0 + 0.5 or not groups:
+        return False
+
+    nearest_g = min(groups, key=lambda g: abs(g.cx - seg.x0))
+    # 1) Downward leg attached to a horizontal bracket bridge spanning two distinct bars
+    for br in bracket_bridges:
+        if abs(seg.y0 - br.y0) > 2.0:
+            continue
+        # Left or right endpoint leg of the horizontal bracket bridge
+        if abs(seg.x0 - br.x0) <= 2.5 or abs(seg.x0 - br.x1) <= 2.5:
+            return True
+        # Intermediate downward tick on a multi-bar comb bracket (strictly above bar top)
+        if (br.x0 - 2.5 <= seg.x0 <= br.x1 + 2.5) and (
+            nearest_g.bar_value is None or seg.y1 < nearest_g.y_tip - 1.0
+        ):
+            return True
+
+    # 2) Downward leg attached to a split/broken horizontal bracket half-bridge (strictly
+    #    one-sided L-corner extending toward another bar above the bar top, never a symmetric T-cap)
+    if nearest_g.bar_value is not None and seg.y0 < nearest_g.y_tip - 1.5:
+        min_arm = max(6.0, 0.35 * min_dx)
+        for hs in panel_h_segs:
+            if hs.y0 >= y_zero - 3.0 or abs(hs.y0 - axis_bottom_y) <= 3.0:
+                continue
+            if hs.x0 <= plot_x0 + 1.5 or (hs.x1 - hs.x0) > 0.92 * plot_w:
+                continue
+            if abs(seg.y0 - hs.y0) > 2.0:
+                continue
+            is_left_corner = abs(seg.x0 - hs.x0) <= 1.8 and (hs.x1 - seg.x0) >= min_arm
+            is_right_corner = abs(seg.x0 - hs.x1) <= 1.8 and (seg.x0 - hs.x0) >= min_arm
+            if is_left_corner or is_right_corner:
+                return True
+
+    return False
+
+
 def _parse_significance_token(tok: TextToken) -> PDFSignificance | None:
     txt = tok.text.strip()
     if not txt or len(txt) > 35:
@@ -1407,14 +1490,10 @@ def extract_pdf_panels(pdf_path: Path) -> list[PDFPanel]:
                     continue
 
                 # --- Extract Error Bars aligned to bars ---
-                panel_v_segs = _merge_vertical_segments(
-                    [
-                        s
-                        for s in v_segs
-                        if plot_x0 + 1.5 <= s.x0 <= plot_x1
-                        and plot_y0 - 10.0 <= s.y1
-                        and s.y0 <= max(ax.bottom_y, y_zero) + 5.0
-                    ]
+                min_dx = (
+                    min(groups[i + 1].cx - groups[i].cx for i in range(len(groups) - 1))
+                    if len(groups) >= 2
+                    else plot_w
                 )
                 panel_h_segs = [
                     s
@@ -1423,6 +1502,34 @@ def extract_pdf_panels(pdf_path: Path) -> list[PDFPanel]:
                     and s.x1 <= plot_x1 + 2.0
                     and plot_y0 - 10.0 <= s.y0 <= max(ax.bottom_y, y_zero) + 5.0
                 ]
+                bracket_bridges = _find_bracket_horizontal_bridges(
+                    panel_h_segs,
+                    groups,
+                    plot_x0,
+                    plot_w,
+                    y_zero,
+                    ax.bottom_y,
+                    min_dx,
+                )
+                raw_panel_v_segs = [
+                    s
+                    for s in v_segs
+                    if plot_x0 + 1.5 <= s.x0 <= plot_x1
+                    and plot_y0 - 10.0 <= s.y1
+                    and s.y0 <= max(ax.bottom_y, y_zero) + 5.0
+                    and not _is_significance_bracket_leg(
+                        s,
+                        bracket_bridges,
+                        panel_h_segs,
+                        groups,
+                        plot_x0,
+                        plot_w,
+                        y_zero,
+                        ax.bottom_y,
+                        min_dx,
+                    )
+                ]
+                panel_v_segs = _merge_vertical_segments(raw_panel_v_segs)
 
                 for g in groups:
                     if g.bar_value is None:
@@ -1498,11 +1605,6 @@ def extract_pdf_panels(pdf_path: Path) -> list[PDFPanel]:
                     and max(ax.bottom_y, y_zero) - 1.5 <= t.y0 <= plot_y1
                     and t.size <= 10.5
                 ]
-                min_dx = (
-                    min(groups[i + 1].cx - groups[i].cx for i in range(len(groups) - 1))
-                    if len(groups) >= 2
-                    else plot_w
-                )
                 group_toks: dict[int, list[TextToken]] = defaultdict(list)
                 for xt in x_label_toks:
                     best_g = min(groups, key=lambda g: abs(xt.cx - g.cx))
@@ -1601,6 +1703,20 @@ def extract_pdf_panels(pdf_path: Path) -> list[PDFPanel]:
 # ---------------------------------------------------------------------------
 # Component 2: Source Data .xlsx Parser
 # ---------------------------------------------------------------------------
+
+
+_MISSING_CELL_RX = re.compile(
+    r"^(?:n/?a|nd|n\.?d\.?|nan|null|none|nil|missing|blank|bdl|lod|lloq|uloq|"
+    r"[-–—]+|\*+|ns|n\.?s\.?)$",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_PANEL_TITLE_RX = re.compile(
+    r"^(?:extended\s*data\s*fig(?:ure)?s?\.?|ext\.?\s*data\s*fig(?:ure)?\.?|"
+    r"ed\s*fig(?:ure)?\.?|edf|supp(?:lementary|l)?\.?\s*fig(?:ure)?s?\.?|"
+    r"s\s*fig(?:ure)?\.?|fig(?:ure)?s?\.?|panel)\s*",
+    re.IGNORECASE,
+)
 
 
 def _cell_float(v: Any) -> float | None:
@@ -1730,6 +1846,7 @@ def _extract_block_tables(
                     merged_subcol_groups += 1
 
         if not looks_row_oriented and merged_subcol_groups < 2:
+            embedded_breaks: list[int] = []
             for c in range(n_cols):
                 lbl = str(get_v(header_row_idx, c) or "").strip()
                 if not lbl:
@@ -1741,8 +1858,20 @@ def _extract_block_tables(
                 has_fml = False
                 rep_mean = rep_sd = rep_sem = None
                 for r in range(header_row_idx + 1, n_rows):
-                    fv = _cell_float(get_v(r, c))
+                    raw_cell = get_v(r, c)
+                    fv = _cell_float(raw_cell)
                     if fv is None:
+                        if vals and r not in summary_rows and isinstance(raw_cell, str):
+                            cell_txt = raw_cell.strip()
+                            if (
+                                cell_txt
+                                and not _MISSING_CELL_RX.match(cell_txt)
+                                and _is_summary_header(cell_txt) is None
+                            ):
+                                # Embedded text sub-header / panel title mid-column: stop
+                                # collecting so stacked sub-panels are never concatenated.
+                                embedded_breaks.append(r)
+                                break
                         continue
                     if r in summary_rows:
                         sk = summary_rows[r]
@@ -1785,6 +1914,19 @@ def _extract_block_tables(
                         groups=col_groups,
                     )
                 )
+            if len(embedded_breaks) >= 2:
+                next_r = min(embedded_breaks)
+                if next_r > header_row_idx + 1 and n_rows - next_r >= 2:
+                    sub_tables = _extract_block_tables(
+                        workbook_name,
+                        sheet_name,
+                        panel_id,
+                        raw_header,
+                        val_grid[next_r:],
+                        fml_grid[next_r:] if fml_grid else [],
+                        row_offset=row_offset + next_r,
+                    )
+                    tables.extend(sub_tables)
 
     # --- Try Row-Oriented Parse ---
     # Each row has group label in col 0 (or first non-empty text col) and replicates across cols
@@ -1880,6 +2022,132 @@ def _extract_block_tables(
     return tables
 
 
+def _split_sheet_into_blocks(
+    val_rows: list[list[Any]],
+    fml_rows: list[list[Any]],
+    sheet_name: str,
+    sheet_pid: tuple[str, int, str] | None,
+    sheet_default_fig: tuple[str, int] | None,
+) -> list[tuple[tuple[str, int, str] | None, str, int, int]]:
+    """Split a worksheet vertically into separate sub-panel blocks.
+
+    Triggers a new block whenever a row is:
+    1. An explicit panel-ID title row (e.g. "Fig. 2a", "Figure 2b", single-cell "b"),
+    2. After numeric data has appeared: blank row(s) followed by non-summary content,
+    3. After numeric data has appeared: an embedded pure-text sub-header/title row
+       (e.g. "AF", "CD81", "293T", or repeated column headers "Sal" / "CQ"), or
+    4. After numeric data has appeared: a row repeating >= 2 column-header labels
+       from the current block in the same columns.
+    """
+    blocks: list[tuple[tuple[str, int, str] | None, str, int, int]] = []
+    cur_pid = sheet_pid
+    cur_hdr = sheet_name
+    cur_start = 0
+    seen_numeric = False
+    blank_streak = 0
+    first_blank_row: int | None = None
+    block_hdr_map: dict[int, str] = {}
+
+    for r_i, row in enumerate(val_rows):
+        fml_row = fml_rows[r_i] if r_i < len(fml_rows) else []
+        non_empty = [
+            (c_i, v)
+            for c_i, v in enumerate(row)
+            if v is not None and str(v).strip() != ""
+        ]
+        if not non_empty:
+            if seen_numeric:
+                if blank_streak == 0:
+                    first_blank_row = r_i
+                blank_streak += 1
+            continue
+
+        num_cols = {c_i for c_i, v in non_empty if _cell_float(v) is not None}
+        text_items: list[tuple[int, str]] = []
+        for c_i, v in non_empty:
+            if isinstance(v, str):
+                s = v.strip()
+                if s and _cell_float(s) is None and not _MISSING_CELL_RX.match(s):
+                    text_items.append((c_i, s))
+
+        first_txt = text_items[0][1] if text_items else ""
+        has_summary_formula = any(
+            isinstance(fv, str) and bool(SUMMARY_FORMULA_RX.match(fv.strip()))
+            for fv in fml_row
+        )
+        is_summary_row = (
+            bool(first_txt and _is_summary_header(first_txt) is not None)
+            or has_summary_formula
+        )
+
+        # 1) Explicit panel-ID title row (single string OR 0-numeric row starting with "Fig. 2a" / "Panel b")
+        explicit_pid: tuple[str, int, str] | None = None
+        explicit_txt = ""
+        if len(non_empty) == 1 and isinstance(non_empty[0][1], str):
+            txt = non_empty[0][1].strip()
+            cand_pid = parse_panel_id(txt, default_fig=sheet_default_fig)
+            if cand_pid is not None and cand_pid[2]:
+                explicit_pid = cand_pid
+                explicit_txt = txt
+        elif not num_cols and text_items and _EXPLICIT_PANEL_TITLE_RX.match(first_txt):
+            cand_pid = parse_panel_id(first_txt, default_fig=sheet_default_fig)
+            if cand_pid is not None and cand_pid[2]:
+                explicit_pid = cand_pid
+                explicit_txt = first_txt
+
+        if explicit_pid is not None:
+            end_r = first_blank_row if (blank_streak > 0 and first_blank_row is not None) else r_i
+            if end_r > cur_start:
+                blocks.append((cur_pid, cur_hdr, cur_start, end_r))
+            cur_pid = explicit_pid
+            cur_hdr = explicit_txt
+            cur_start = r_i + 1
+            seen_numeric = False
+            blank_streak = 0
+            first_blank_row = None
+            block_hdr_map = {}
+            continue
+
+        # 2) Stacked sub-panel separators after numeric data has been seen
+        if seen_numeric and not is_summary_row:
+            repeated_hdr_hits = sum(
+                1
+                for c_i, s in text_items
+                if c_i in block_hdr_map and norm_label(s) == block_hdr_map[c_i] and block_hdr_map[c_i]
+            )
+            is_blank_break = blank_streak >= 1
+            is_pure_text_break = (len(num_cols) == 0) and (len(text_items) >= 1)
+            is_repeated_hdr_break = len(block_hdr_map) >= 2 and repeated_hdr_hits >= 2
+
+            if is_blank_break or is_pure_text_break or is_repeated_hdr_break:
+                end_r = first_blank_row if (blank_streak > 0 and first_blank_row is not None) else r_i
+                if end_r > cur_start:
+                    blocks.append((cur_pid, cur_hdr, cur_start, end_r))
+                if len(num_cols) == 0 and len(text_items) == 1:
+                    sub_txt = text_items[0][1]
+                    sub_pid = parse_panel_id(sub_txt, default_fig=sheet_default_fig)
+                    cur_pid = sub_pid if (sub_pid is not None and sub_pid[2]) else sheet_pid
+                    cur_hdr = sub_txt
+                else:
+                    cur_hdr = sheet_name
+                cur_start = r_i
+                seen_numeric = False
+                blank_streak = 0
+                first_blank_row = None
+                block_hdr_map = {}
+
+        blank_streak = 0
+        first_blank_row = None
+        if len(num_cols) >= 1 and not is_summary_row:
+            seen_numeric = True
+        elif not seen_numeric and len(text_items) >= 2 and not is_summary_row:
+            block_hdr_map = {c_i: norm_label(s) for c_i, s in text_items}
+
+    if cur_start < len(val_rows):
+        blocks.append((cur_pid, cur_hdr, cur_start, len(val_rows)))
+    return blocks
+
+
 def parse_source_data_workbook(xlsx_path: Path) -> list[SDPanelTable]:
     """Load an Excel Source Data workbook (both values and formulas) and extract panel tables."""
     tables: list[SDPanelTable] = []
@@ -1934,25 +2202,12 @@ def parse_source_data_workbook(xlsx_path: Path) -> list[SDPanelTable]:
                 (sheet_pid[0], sheet_pid[1]) if sheet_pid is not None else file_default_fig
             )
 
-            # Split sheet into sub-panel blocks whenever a row is a single panel title (e.g. "Figure 1b")
-            blocks: list[tuple[tuple[str, int, str] | None, str, int, int]] = []
-            cur_pid = sheet_pid
-            cur_hdr = sheet_name
-            cur_start = 0
+            blocks = _split_sheet_into_blocks(
+                val_rows, fml_rows, sheet_name, sheet_pid, sheet_default_fig
+            )
 
-            for r_i, row in enumerate(val_rows):
-                non_empty = [v for v in row if v is not None and str(v).strip() != ""]
-                if len(non_empty) == 1 and isinstance(non_empty[0], str):
-                    txt = non_empty[0].strip()
-                    sub_pid = parse_panel_id(txt, default_fig=sheet_default_fig)
-                    if sub_pid is not None and sub_pid[2]:
-                        if r_i > cur_start:
-                            blocks.append((cur_pid, cur_hdr, cur_start, r_i))
-                        cur_pid = sub_pid
-                        cur_hdr = txt
-                        cur_start = r_i + 1
-            if cur_start < len(val_rows):
-                blocks.append((cur_pid, cur_hdr, cur_start, len(val_rows)))
+            prev_col_hdr_row: list[Any] | None = None
+            prev_min_c: int | None = None
 
             for b_pid, b_hdr, r0, r1 in blocks:
                 # Trim leading/trailing empty rows
@@ -1986,6 +2241,44 @@ def parse_source_data_workbook(xlsx_path: Path) -> list[SDPanelTable]:
                     sub_fml,
                     row_offset=r0 + 1,
                 )
+                # If a stacked numeric sub-block has no header row of its own (e.g. separated
+                # only by blank row(s) from the preceding sub-panel), inherit column headers
+                # from the preceding column-oriented block when columns align.
+                if (
+                    not extracted
+                    and prev_col_hdr_row is not None
+                    and prev_min_c == min_c
+                    and sum(1 for v in sub_val[0] if _cell_float(v) is not None) >= 2
+                ):
+                    extracted = _extract_block_tables(
+                        xlsx_path.name,
+                        sheet_name,
+                        b_pid,
+                        b_hdr,
+                        [prev_col_hdr_row] + sub_val,
+                        ([[None] * len(prev_col_hdr_row)] + sub_fml) if sub_fml else [],
+                        row_offset=r0,
+                    )
+                else:
+                    if any(t.orientation == "col" for t in extracted):
+                        # Capture the column header row for potential headerless stacked blocks below
+                        hdr_cand = None
+                        for rr in range(min(len(sub_val) - 1, 6)):
+                            n_str = sum(
+                                1
+                                for v in sub_val[rr]
+                                if isinstance(v, str) and v.strip() and _cell_float(v) is None
+                            )
+                            n_num = sum(1 for v in sub_val[rr] if _cell_float(v) is not None)
+                            if n_str >= 2 and n_num == 0:
+                                hdr_cand = sub_val[rr]
+                        if hdr_cand is not None:
+                            prev_col_hdr_row = hdr_cand
+                            prev_min_c = min_c
+                    elif any(t.orientation == "row" for t in extracted):
+                        prev_col_hdr_row = None
+                        prev_min_c = None
+
                 tables.extend(extracted)
     finally:
         wb_val.close()

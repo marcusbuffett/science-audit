@@ -37,12 +37,13 @@ from collections import defaultdict
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 import numpy as np
 import requests
 from lxml import etree
-from scipy.special import fdtr, fdtrc, ndtr, ndtri
+from scipy.special import chdtrc, fdtr, fdtrc, ndtr, ndtri
+from scipy.stats import chi2, hypergeom
 
 LOG = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ MODULE_NAME = "clinical_omics_v11"
 V11_RULES = {
     "registry_ctgov_outcome_or_enrollment_mismatch",
     "rct_carlisle_stouffer_randomization",
+    "rct_bolland_categorical_and_variance_balance",
     "registry_geo_sample_mismatch",
 }
 
@@ -70,11 +72,21 @@ CARLISLE_ALPHA = 1e-4
 # Shared numeric regexes
 NUM_RX = r"(?:\d+(?:\.\d+)?|\.\d+)"
 SIGNED_NUM_RX = r"-?\d+(?:\.\d+)?"
-COUNT_RX = r"(\d{1,3}(?:,\d{3})+|\d+)"
+COUNT_RX = r"(?<!\d)(\d{1,3}(?:,\d{3})+|\d{1,3}(?:[ \u00a0\u2009]\d{3})+|\d+)(?!\d)"
 NCT_RX = re.compile(r"(?<![A-Za-z0-9])NCT[\s:#–-]*(\d{8})(?!\d)", re.IGNORECASE)
 GSE_RX = re.compile(r"(?<![A-Za-z0-9])(GSE\d{3,8})(?!\d)", re.IGNORECASE)
+_SPACE_THOUSANDS_BAD_PREFIX_RX = re.compile(
+    r"\b(?:group|arm|cohort|phase|stage|table|figure|fig\.?|part|study|trial|"
+    r"site|center|centre|day|week|month|year|model|step|tier|level|grade)\s+$",
+    re.IGNORECASE,
+)
 
 DASHES = str.maketrans({c: "-" for c in "−–—‐"})
+
+
+def parse_int_count(raw: str) -> int:
+    """Parse an integer count supporting comma and thin/space thousands separators."""
+    return int(re.sub(r"[\s,\u00a0\u2009]+", "", raw))
 
 
 def _normalize_text(text: str) -> str:
@@ -808,7 +820,10 @@ def _check_ctgov_enrollment(article: dict, study: dict) -> dict | None:
                 re.IGNORECASE,
             ) and not re.search(r"\bn\s*=", sent, re.IGNORECASE):
                 continue
-            n_val = int(m.group(1).replace(",", ""))
+            raw_n = m.group(1)
+            if " " in raw_n and _SPACE_THOUSANDS_BAD_PREFIX_RX.search(sent[: m.start(1)]):
+                continue
+            n_val = parse_int_count(raw_n)
             if n_val >= 10:
                 candidates.append((n_val, sent[:400]))
                 break
@@ -1043,8 +1058,8 @@ def _check_ctgov_posted_outcomes(article: dict, study: dict) -> dict | None:
                 else:
                     all_posted_counts.add(round(float(val_d)))
             for em in event_rx.finditer(sent):
-                k = int(em.group(1).replace(",", ""))
-                n = int(em.group(2).replace(",", ""))
+                k = parse_int_count(em.group(1))
+                n = parse_int_count(em.group(2))
                 if n not in events or k > n:
                     continue
                 posted_str, is_pct, gid = events[n]
@@ -1456,9 +1471,82 @@ def _parse_continuous_cell(cell: str) -> tuple[str, str, str] | None:
         return None
     if (op == "(") != bool(close):
         return None
+    # Reject truncated/OCR-split leading zeros such as "02.6" or "-02.6"
+    if re.match(r"^-?0\d", mean_s) or re.match(r"^0\d", sd_s):
+        return None
     if op == "(":
         return ("paren", mean_s, sd_s)
     return ("pm", mean_s, sd_s)
+
+
+_SPLIT_PREV_CELL_RX = re.compile(
+    r"^(.+(?:\)|(?:±|\+/-|\+-)\s*\d+(?:\.\d+)?))\s+(\d{1,2})$"
+)
+_SPLIT_NEXT_CELL_RX = re.compile(r"^(\d+(?:\.\d+)?)(.*)$")
+
+
+def _repair_column_split_row(cells: list[str], arm_cols: list[int]) -> tuple[list[str], set[int]]:
+    """Repair PDF-to-JATS column-split leading-digit spills across adjacent cells.
+
+    Handles artifacts like ``['95.5 (29.4) 1', '02.6 (25.8)']`` (LDL 102.6) and
+    ``['126.2 (13.1) 1', '27.1 (13.9)']`` (SBP 127.1) where the leading digit of
+    a cell spilled onto the end of the preceding ``<td>``. Returns
+    ``(repaired_cells, corrupted_arm_cols)``.
+    """
+    repaired = list(cells)
+    corrupted: set[int] = set()
+    if len(repaired) < 2:
+        return repaired, corrupted
+
+    # Pre-collect clean sibling arm means/SDs for outlier-vs-repaired comparison
+    clean_arm_stats: dict[int, tuple[float, float]] = {}
+    for c in arm_cols:
+        if 0 <= c < len(repaired):
+            p = _parse_continuous_cell(repaired[c])
+            if p is not None:
+                clean_arm_stats[c] = (float(p[1]), float(p[2]))
+
+    for c in range(1, len(repaired)):
+        prev_txt = _normalize_text(repaired[c - 1]).strip()
+        cur_txt = _normalize_text(repaired[c]).strip()
+        m_prev = _SPLIT_PREV_CELL_RX.match(prev_txt)
+        m_cur = _SPLIT_NEXT_CELL_RX.match(cur_txt)
+        if not (m_prev and m_cur):
+            # Flag unrepairable leading-zero truncation on an arm column
+            if c in arm_cols and m_cur and re.match(r"^0\d", m_cur.group(1)):
+                corrupted.add(c)
+            continue
+
+        left_part, spilled = m_prev.group(1).strip(), m_prev.group(2)
+        val_s, rest = m_cur.group(1), m_cur.group(2)
+        is_leading_zero = bool(re.match(r"^0\d", val_s))
+        should_repair = is_leading_zero
+
+        if not should_repair and c in arm_cols:
+            other_vals = [v for col, v in clean_arm_stats.items() if col != c]
+            if other_vals:
+                med_mean = float(np.median([m for m, _ in other_vals]))
+                med_sd = float(np.median([s for _, s in other_vals]))
+                try:
+                    orig_v = float(val_s)
+                    fixed_v = float(spilled + val_s)
+                except ValueError:
+                    orig_v = fixed_v = 0.0
+                orig_err = abs(orig_v - med_mean)
+                fixed_err = abs(fixed_v - med_mean)
+                if orig_err > max(20.0, 4.0 * max(med_sd, 1.0)) and fixed_err < 0.25 * orig_err:
+                    should_repair = True
+
+        if should_repair:
+            repaired[c - 1] = left_part
+            repaired[c] = f"{spilled}{val_s}{rest}"
+            p_new = _parse_continuous_cell(repaired[c])
+            if p_new is not None and c in arm_cols:
+                clean_arm_stats[c] = (float(p_new[1]), float(p_new[2]))
+        elif c in arm_cols and is_leading_zero:
+            corrupted.add(c)
+
+    return repaired, corrupted
 
 
 def _var_cluster(label: str) -> str:
@@ -1516,6 +1604,23 @@ def _carlisle_variable_p(
         p_var = 2.0 * np.minimum(fdtr(d1, d2, var_ratio), fdtrc(d1, d2, var_ratio))
         out["t_point"] = round(t_point, 4)
         out["p_var_mc"] = float(p_var.mean())
+        out["p_var_mcse"] = float(p_var.std() / np.sqrt(draws))
+    else:
+        # Bartlett's test for homogeneity of variances across G > 2 arms,
+        # integrating +/- 0.5 ULP rounding on each arm SD.
+        d_arr = n_arr - 1.0
+        d_tot = float(d_arr.sum())
+        v_safe = np.maximum(variances, 1e-30)
+        v_pooled = np.sum(d_arr * v_safe, axis=1) / d_tot
+        corr = 1.0 + (float(np.sum(1.0 / d_arr)) - 1.0 / d_tot) / (3.0 * (len(ns) - 1))
+        bartlett = np.maximum(
+            (d_tot * np.log(np.maximum(v_pooled, 1e-30)) - np.sum(d_arr * np.log(v_safe), axis=1))
+            / corr,
+            0.0,
+        )
+        p_var = chdtrc(len(ns) - 1, bartlett)
+        out["p_var_mc"] = float(p_var.mean())
+        out["p_var_mcse"] = float(p_var.std() / np.sqrt(draws))
     return out
 
 
@@ -1682,7 +1787,10 @@ def _audit_baseline_table(table_dict: dict) -> dict | None:
     section_hdr = ""
     variables: list[dict] = []
 
-    for r_idx, cells in enumerate(rows[head:], start=head + 1):
+    for r_idx, raw_cells in enumerate(rows[head:], start=head + 1):
+        cells, corrupted_cols = _repair_column_split_row(raw_cells, arm_cols)
+        if corrupted_cols:
+            continue
         stub = " ".join(c for c in cells[: min(arm_cols)] if c and not _parse_continuous_cell(c)).strip()
         if stub and not any(cells[c].strip() for c in arm_cols):
             section_hdr = stub
@@ -1873,6 +1981,1070 @@ def scan_carlisle(
                     "module": MODULE_NAME,
                     "asset": asset,
                     "score": 0.95,
+                    "summary": summary,
+                    "evidence": res,
+                }
+            )
+    return hits
+
+
+# ---------------------------------------------------------------------------
+# Pillar 4B-v2: Bolland Categorical + Continuous Joint Balance & Variance-Ratio
+# ---------------------------------------------------------------------------
+
+BOLLAND_ALPHA = 1e-4
+BOLLAND_LOO_ALPHA = 1e-3
+BOLLAND_MIN_JOINT_VARS = 8
+BOLLAND_MIN_VAR_VARS = 6
+BOLLAND_CAT_MC_DRAWS = 4096
+BOLLAND_U_DRAWS = 1024
+
+BOLLAND_CLUSTERS = {
+    **CARLISLE_CLUSTERS,
+    "sex": r"sex|gender|male|female|men|women|boys?|girls?",
+    "smoking": r"smok(?:er|ing|ed)|tobacco|cigarettes?",
+    "diabetes": r"diabet(?:es|ic)|t2dm|t1dm|\bdm\b",
+    "hypertension": r"hypertens(?:ion|ive)|\bhtn\b",
+    "race": r"race|ethnic(?:ity)?|caucasian|white|black|african|asian|hispanic|latino",
+    "site": r"site|cent(?:er|re)|hospital|clinic|institution|region|country|geographic",
+    "stage": r"stage|grade|\becog\b|\bkps\b|\bnyha\b|severity|risk\s+group|tumou?r\s+stage",
+    "alcohol": r"alcohol|drink(?:er|ing)",
+    "education": r"education|schooling|college|university|degree",
+    "marital": r"marital|married|single|divorced|widowed",
+}
+
+STRAT_CLAUSE_RX = re.compile(
+    r"\b(?:stratified\s+(?:by|for|on|according\s+to)|"
+    r"stratification\s+(?:factors?|variables?|criteria)?\s*(?:were|was|included|:))\s+"
+    r"([^.;\n]{2,240})",
+    re.IGNORECASE,
+)
+
+STRAT_TAIL_CUT_RX = re.compile(
+    r"\b(?:using|with\s+(?:a\s+)?(?:block|permuted|variable|fixed|random)|"
+    r"in\s+a\s+\d+\s*:\s*\d+|via\s+|through\s+|to\s+ensure|to\s+balance|"
+    r"at\s+a\s+\d+\s*:\s*\d+|before\s+random|prior\s+to)\b",
+    re.IGNORECASE,
+)
+
+STRAT_STOPWORDS = {
+    "the", "and", "for", "with", "from", "into", "that", "this", "were", "was",
+    "are", "baseline", "initial", "study", "trial", "patient", "patients",
+    "participant", "participants", "subject", "subjects", "status", "level",
+    "levels", "score", "scores", "type", "types", "group", "groups", "category",
+    "categories", "factor", "factors", "variable", "variables", "preoperative",
+    "pretreatment", "randomization", "randomisation", "allocation", "block",
+    "blocks", "size", "ratio", "presence", "history", "prior", "previous",
+    "use", "current", "total", "mean", "median", "value", "values", "high", "low",
+}
+
+SKEWED_BIOMARKER_RX = re.compile(
+    r"\b(?:crp|hs[- ]?crp|c[- ]?reactive\s+protein|il[- ]?\d+|interleukin|"
+    r"tnf[- ]?[aα]?|cytokine|ferritin|troponin|d[- ]?dimer|nt[- ]?probnp|\bbnp\b|"
+    r"procalcitonin|viral\s+load|rna\s+copies|hiv[- ]?rna|hcv[- ]?rna|hbv[- ]?dna|"
+    r"tit(?:er|re)|antibody|ige|\bpsa\b|\bcea\b|ca[- ]?125|ca[- ]?19[- ]?9|\bafp\b|"
+    r"triglyceride|bilirubin|\balt\b|\bast\b|\balp\b|\bggt\b|\bldh\b|\bck\b|"
+    r"creatine\s+kinase|amylase|lipase|lactate|cortisol|insulin|homa[- ]?ir|"
+    r"leptin|adiponectin|\bpth\b|parathyroid|vitamin\s+d|\btsh\b|\besr\b|"
+    r"sedimentation|wbc|leukocyte|neutrophil|lymphocyte|eosinophil|platelet|"
+    r"albuminuria|proteinuria|\bacr\b|\buacr\b|"
+    r"length\s+of\s+stay|\blos\b|hospital\s+stay|icu\s+stay|duration|"
+    r"time\s+(?:since|from|to)|years\s+since|months\s+since|pack[- ]?years|"
+    r"number\s+of|episodes?|exacerbations?|hospitali[sz]ations?|admissions?|"
+    r"visits?|lesions?|cost|income|expenditure)\b",
+    re.IGNORECASE,
+)
+
+CONTINUOUS_UNIT_HINT_RX = re.compile(
+    r"\b(?:mean|sd|median|iqr|years?|yrs?|months?|weeks?|days?|hours?|"
+    r"kg|cm|mmhg|mg/dl|mmol/l|umol/l|µmol/l|kg/m|g/dl|g/l|u/l|iu/l|ml/min|"
+    r"bpm|beats/min|score|index|ratio)\b",
+    re.IGNORECASE,
+)
+
+MULTISELECT_SECTION_RX = re.compile(
+    r"\b(?:comorbidit|concomitant|medication|drug|therap|treatment|history|"
+    r"medical\s+history|symptom|prior|previous|condition|disease|risk\s+factor|"
+    r"coexisting|baseline\s+drug|baseline\s+medication)\b",
+    re.IGNORECASE,
+)
+
+COMPLEMENT_LABEL_PAIRS = [
+    (re.compile(r"\b(?:male|men|boys?)\b", re.I), re.compile(r"\b(?:female|women|girls?)\b", re.I)),
+    (re.compile(r"\byes\b", re.I), re.compile(r"\bno\b", re.I)),
+    (re.compile(r"\bpresent\b", re.I), re.compile(r"\babsent\b", re.I)),
+    (re.compile(r"\bpositive\b", re.I), re.compile(r"\bnegative\b", re.I)),
+    (re.compile(r"\bsmoker\b", re.I), re.compile(r"\bnon[- ]?smoker\b", re.I)),
+    (re.compile(r"<\s*\d"), re.compile(r"(?:>=|≥|>)\s*\d")),
+]
+
+# Categorical cell formats:
+#   45 (45.0%)  |  45 (45.0)  |  45/100 (45.0%)  |  45.0% (45)  |  45.0% (45/100)
+_CAT_COUNT_PCT_RX = re.compile(
+    r"^(\d{1,3}(?:[,\s]\d{3})+|\d+)(?:\s*/\s*(\d{1,3}(?:[,\s]\d{3})+|\d+))?"
+    r"\s*\(\s*(\d+(?:\.\d+)?)\s*%?\s*\)$"
+)
+_CAT_PCT_COUNT_RX = re.compile(
+    r"^(\d+(?:\.\d+)?)\s*%\s*\(\s*(\d{1,3}(?:[,\s]\d{3})+|\d+)"
+    r"(?:\s*/\s*(\d{1,3}(?:[,\s]\d{3})+|\d+))?\s*\)$"
+)
+
+
+def _bolland_var_cluster(label: str) -> str:
+    low = label.lower()
+    for key, pat in BOLLAND_CLUSTERS.items():
+        if re.search(r"\b(?:" + pat + r")\b", low):
+            return key
+    return re.sub(r"\W+", " ", low.split("(")[0]).strip()
+
+
+def _extract_stratification_factors(text: str) -> dict:
+    """Parse explicitly named stratification covariates from Methods/Abstract."""
+    factors: list[str] = []
+    clusters: set[str] = set()
+    token_sets: list[set[str]] = []
+
+    for m in STRAT_CLAUSE_RX.finditer(text or ""):
+        clause = m.group(1).strip()
+        clause = STRAT_TAIL_CUT_RX.split(clause, maxsplit=1)[0].strip()
+        # Drop parenthetical threshold cutoffs like "(<65 vs >=65 years)"
+        clause = re.sub(r"\([^)]{1,80}\)", " ", clause)
+        raw_parts = re.split(r",|;|\band\b|\bor\b|&|/", clause, flags=re.IGNORECASE)
+        for part in raw_parts:
+            clean = re.sub(r"\s+", " ", part).strip(" :-.")
+            if len(clean) < 2 or len(clean) > 80:
+                continue
+            low = clean.lower()
+            if low in STRAT_STOPWORDS:
+                continue
+            if clean not in factors:
+                factors.append(clean)
+            for key, pat in BOLLAND_CLUSTERS.items():
+                if re.search(r"\b(?:" + pat + r")\b", low):
+                    clusters.add(key)
+            toks = {
+                t
+                for t in re.findall(r"[a-z0-9]+", low)
+                if len(t) >= 3 and t not in STRAT_STOPWORDS and not t.isdigit()
+            }
+            if toks:
+                token_sets.append(toks)
+
+    return {
+        "factors": factors,
+        "clusters": clusters,
+        "token_sets": token_sets,
+    }
+
+
+def _matches_stratification(label: str, section_hdr: str, strat_info: dict) -> bool:
+    """Return True if a baseline row corresponds to a named stratification covariate."""
+    if not strat_info or not strat_info.get("factors"):
+        return False
+    combined = f"{label} {section_hdr}".strip()
+    low = combined.lower()
+    for key in strat_info["clusters"]:
+        pat = BOLLAND_CLUSTERS.get(key)
+        if pat and re.search(r"\b(?:" + pat + r")\b", low):
+            return True
+    row_tokens = {
+        t
+        for t in re.findall(r"[a-z0-9]+", low)
+        if len(t) >= 3 and t not in STRAT_STOPWORDS and not t.isdigit()
+    }
+    if not row_tokens:
+        return False
+    for f_toks in strat_info["token_sets"]:
+        if f_toks <= row_tokens:
+            return True
+    return False
+
+
+def _check_rct_eligibility_bolland(article: dict) -> tuple[bool, dict]:
+    """Check RCT eligibility for Bolland categorical/variance audit with targeted stratification."""
+    kind = article.get("kind", "")
+    if kind and kind not in (
+        "research-article",
+        "article",
+        "brief-report",
+        "clinical-trial",
+        "original-article",
+    ):
+        return False, {"reasons": ["article_type"]}
+
+    title = article.get("title", "")
+    abstract = article.get("abstract", "")
+    methods = article.get("methods", "")
+    body = methods or (article.get("results", "") + " " + article.get("other", ""))
+    intro = f"{title} {abstract}"
+    report = f"{intro} {body}"
+
+    if not re.search(r"\brandomi[sz](?:ed|ing|ation)\b", intro, re.IGNORECASE):
+        return False, {"reasons": ["not_randomized_in_title_or_abstract"]}
+
+    reasons: list[str] = []
+    if RCT_NON_PARALLEL_INTRO_RX.search(intro):
+        reasons.append("non_parallel_or_observational_intro")
+    if RCT_NON_PARALLEL_BODY_RX.search(report):
+        reasons.append("incompatible_design_body")
+    if not RCT_ALLOC_RX.search(report):
+        reasons.append("allocation_unclear")
+    if not re.search(
+        r"\b(?:groups?|arms?|placebo|control\s+group|parallel|versus|vs\.?|1\s*:\s*1)\b",
+        report,
+        re.IGNORECASE,
+    ):
+        reasons.append("arms_unclear")
+    if not re.search(
+        r"\b(?:patients?|participants?|volunteers?|subjects?|children|adults|women|men|infants|neonates)\b",
+        report,
+        re.IGNORECASE,
+    ):
+        reasons.append("human_unclear")
+
+    # Still strictly veto minimization and matching (but NOT stratification!)
+    is_stratified = False
+    for guard_name, rx in RCT_GUARD_PATTERNS:
+        if rx.search(report):
+            if guard_name == "stratification":
+                is_stratified = True
+            else:
+                reasons.append(f"guard_{guard_name}")
+
+    if reasons:
+        return False, {"reasons": reasons}
+
+    strat_info = _extract_stratification_factors(report)
+    if strat_info["factors"]:
+        is_stratified = True
+
+    body_uses_se = bool(
+        re.search(
+            r"mean[s]?\s*(?:±|\+/-|\band\b|\()\s*(?:standard error|\bsem\b|\bse\b)",
+            body,
+            re.IGNORECASE,
+        )
+    )
+    return True, {
+        "is_stratified": is_stratified,
+        "strat_info": strat_info,
+        "body_uses_se": body_uses_se,
+    }
+
+
+def _parse_categorical_cell(
+    cell: str,
+    arm_n: int,
+) -> tuple[int, int, float, str, bool] | None:
+    """Parse 'k (pct%)', 'k/N (pct%)', or 'pct% (k)' -> (k, denom, pct, pct_str, has_pct_sign)."""
+    cleaned = _normalize_text(cell).strip(" *†‡§¶#`")
+    if not cleaned or "±" in cleaned or "+/-" in cleaned or "+-" in cleaned:
+        return None
+    has_pct_sign = "%" in cleaned
+
+    m1 = _CAT_COUNT_PCT_RX.fullmatch(cleaned)
+    if m1:
+        k_s, n_s, pct_s = m1.groups()
+        if re.match(r"^0\d", k_s) or (n_s and re.match(r"^0\d", n_s)):
+            return None
+        k = parse_int_count(k_s)
+        denom = parse_int_count(n_s) if n_s else arm_n
+        pct = float(pct_s)
+        if denom < 5 or k < 0 or k > denom or pct < 0.0 or pct > 100.5:
+            return None
+        return (k, denom, pct, pct_s, has_pct_sign)
+
+    m2 = _CAT_PCT_COUNT_RX.fullmatch(cleaned)
+    if m2:
+        pct_s, k_s, n_s = m2.groups()
+        if re.match(r"^0\d", k_s) or (n_s and re.match(r"^0\d", n_s)):
+            return None
+        k = parse_int_count(k_s)
+        denom = parse_int_count(n_s) if n_s else arm_n
+        pct = float(pct_s)
+        if denom < 5 or k < 0 or k > denom or pct < 0.0 or pct > 100.5:
+            return None
+        return (k, denom, pct, pct_s, True)
+
+    return None
+
+
+def _categorical_row_consistent(
+    parsed_cells: list[tuple[int, int, float, str, bool]],
+) -> bool:
+    """Verify count/percentage consistency (either column % or row %)."""
+    # Column percentages: pct_j ~= 100 * k_j / denom_j
+    col_ok = all(
+        abs(100.0 * k / denom - pct) <= max(1.5, 0.5 * _ulp(pct_s) + 0.6)
+        for k, denom, pct, pct_s, _ in parsed_cells
+    )
+    if col_ok:
+        return True
+
+    # Row percentages: sum(pct_j) ~= 100 and pct_j ~= 100 * k_j / sum(k)
+    total_k = sum(k for k, _, _, _, _ in parsed_cells)
+    total_pct = sum(pct for _, _, pct, _, _ in parsed_cells)
+    if total_k > 0 and abs(total_pct - 100.0) <= 2.5:
+        row_ok = all(
+            abs(100.0 * k / total_k - pct) <= max(1.5, 0.5 * _ulp(pct_s) + 0.6)
+            for k, _, pct, pct_s, _ in parsed_cells
+        )
+        if row_ok:
+            return True
+
+    return False
+
+
+def _labels_are_complementary(lbl1: str, lbl2: str) -> bool:
+    for rx_a, rx_b in COMPLEMENT_LABEL_PAIRS:
+        if (rx_a.search(lbl1) and rx_b.search(lbl2)) or (rx_b.search(lbl1) and rx_a.search(lbl2)):
+            return True
+    return False
+
+
+def _categorical_exact_p(
+    table: np.ndarray,
+    rng: np.random.Generator,
+    mc_draws: int = BOLLAND_CAT_MC_DRAWS,
+) -> dict | None:
+    """Exact randomized mid-p for an R x G contingency table (strictly Uniform(0,1) under H0).
+
+    - For 2 x 2: exact hypergeometric PMF with Fisher two-sided probability ordering.
+    - For 2 x G (G > 2): exact vectorized multivariate hypergeometric Monte Carlo.
+    - For R x G (R >= 3): exact sequential multivariate hypergeometric Monte Carlo.
+
+    Returns ``(p_gt, p_eq, p_mid, p_rand)`` where ``p_rand = p_gt + U * p_eq`` is
+    strictly ``Uniform(0, 1)`` under the conditional randomization null.
+    """
+    arr = np.asarray(table, dtype=np.int64)
+    if arr.ndim != 2 or arr.shape[0] < 2 or arr.shape[1] < 2 or np.any(arr < 0):
+        return None
+    # Drop all-zero rows and columns
+    arr = arr[arr.sum(axis=1) > 0]
+    arr = arr[:, arr.sum(axis=0) > 0]
+    if arr.shape[0] < 2 or arr.shape[1] < 2:
+        return None
+
+    r_sums = arr.sum(axis=1)
+    c_sums = arr.sum(axis=0)
+    total_n = int(r_sums.sum())
+    if total_n < 10:
+        return None
+    if int(np.sum(r_sums >= 4)) < 2:
+        return None
+
+    r_cnt, g_cnt = arr.shape
+    if r_cnt == 2 and g_cnt == 2:
+        a = int(arr[0, 0])
+        k_row = int(r_sums[0])
+        n1 = int(c_sums[0])
+        n2 = int(c_sums[1])
+        lo = max(0, k_row - n2)
+        hi = min(k_row, n1)
+        xs = np.arange(lo, hi + 1, dtype=np.int64)
+        pmfs = hypergeom.pmf(xs, total_n, k_row, n1)
+        obs_idx = a - lo
+        p_obs = float(pmfs[obs_idx])
+        tol = max(1e-15, p_obs * 1e-12)
+        p_gt = float(pmfs[pmfs < p_obs - tol].sum())
+        p_eq = float(pmfs[np.abs(pmfs - p_obs) <= tol].sum())
+        p_gt = float(np.clip(p_gt, 0.0, 1.0))
+        p_eq = float(np.clip(p_eq, 1e-15, 1.0 - p_gt + 1e-15))
+        u = float(rng.uniform(0.0, 1.0))
+        p_rand = float(np.clip(p_gt + u * p_eq, 1e-300, np.nextafter(1.0, 0.0)))
+        return {
+            "p_gt": p_gt,
+            "p_eq": p_eq,
+            "p_mid": float(np.clip(p_gt + 0.5 * p_eq, 1e-300, np.nextafter(1.0, 0.0))),
+            "p_rand": p_rand,
+            "method": "exact_hypergeom_2x2",
+        }
+
+    # Pearson chi-square statistic on R x G table with fixed margins
+    expected = np.outer(r_sums, c_sums) / float(total_n)
+    inv_exp = 1.0 / np.maximum(expected, 1e-30)
+    obs_stat = float(np.sum(((arr - expected) ** 2) * inv_exp))
+
+    if r_cnt == 2:
+        sim_r0 = rng.multivariate_hypergeometric(c_sums, int(r_sums[0]), size=mc_draws)
+        sim_r1 = c_sums[None, :] - sim_r0
+        sim_stat = (
+            np.sum(((sim_r0 - expected[0][None, :]) ** 2) * inv_exp[0][None, :], axis=1)
+            + np.sum(((sim_r1 - expected[1][None, :]) ** 2) * inv_exp[1][None, :], axis=1)
+        )
+        method = f"exact_mhypergeom_2x{g_cnt}"
+    else:
+        sim_stat = np.empty(mc_draws, dtype=float)
+        row_totals = [int(v) for v in r_sums]
+        for b in range(mc_draws):
+            rem = c_sums.copy()
+            stat_b = 0.0
+            for ri in range(r_cnt - 1):
+                draw_r = rng.multivariate_hypergeometric(rem, row_totals[ri])
+                diff = draw_r - expected[ri]
+                stat_b += float(np.sum((diff * diff) * inv_exp[ri]))
+                rem -= draw_r
+            diff = rem - expected[r_cnt - 1]
+            stat_b += float(np.sum((diff * diff) * inv_exp[r_cnt - 1]))
+            sim_stat[b] = stat_b
+        method = f"exact_mhypergeom_{r_cnt}x{g_cnt}"
+
+    tol = 1e-10 * max(1.0, obs_stat)
+    n_gt = int(np.sum(sim_stat > obs_stat + tol))
+    n_eq = int(np.sum(np.abs(sim_stat - obs_stat) <= tol))
+    # Exchangeable rank smoothing over {obs, sim_1, ..., sim_B}: strictly Uniform(0,1)
+    p_gt = n_gt / float(mc_draws + 1)
+    p_eq = (n_eq + 1) / float(mc_draws + 1)
+
+    # Lower-tail refinement when observed chi2 exceeds every MC draw and asymptotic
+    # chi-square approximation is valid (all expected counts >= 5).
+    if n_gt == 0 and float(expected.min()) >= 5.0:
+        df = (r_cnt - 1) * (g_cnt - 1)
+        p_asym = float(chi2.sf(obs_stat, df))
+        if p_asym < 1.0 / float(mc_draws + 1):
+            p_gt = 0.0
+            p_eq = max(p_asym, 1e-300)
+
+    u = float(rng.uniform(0.0, 1.0))
+    p_rand = float(np.clip(p_gt + u * p_eq, 1e-300, np.nextafter(1.0, 0.0)))
+    return {
+        "p_gt": float(p_gt),
+        "p_eq": float(p_eq),
+        "p_mid": float(np.clip(p_gt + 0.5 * p_eq, 1e-300, np.nextafter(1.0, 0.0))),
+        "p_rand": p_rand,
+        "method": method,
+    }
+
+
+def _stouffer_with_u_robustness(
+    items: list[dict],
+    rng: np.random.Generator,
+    u_draws: int = BOLLAND_U_DRAWS,
+) -> dict:
+    """Stouffer combination over continuous + discrete-randomized items with U-ensemble check."""
+    k = len(items)
+    ps_rand = [float(it["p_rand"]) for it in items]
+    base = _stouffer_combine(ps_rand)
+
+    # LOO on deterministic randomized draw
+    loo_lower = [
+        _stouffer_combine(ps_rand[:i] + ps_rand[i + 1 :])["p_stouffer"] for i in range(k)
+    ]
+    loo_upper = [
+        _stouffer_combine(ps_rand[:i] + ps_rand[i + 1 :])["p_upper"] for i in range(k)
+    ]
+
+    p_gt = np.array([float(it["p_gt"]) for it in items], dtype=float)
+    p_eq = np.array([float(it["p_eq"]) for it in items], dtype=float)
+    has_discrete = bool(np.any(p_eq > 0.0))
+
+    if has_discrete:
+        u_mat = rng.uniform(0.0, 1.0, (u_draws, k))
+        p_mat = np.clip(p_gt[None, :] + u_mat * p_eq[None, :], 1e-300, np.nextafter(1.0, 0.0))
+        z_mat = ndtri(p_mat)
+        z_all = z_mat.sum(axis=1) / np.sqrt(k)
+        p_lower_med = float(np.median(ndtr(z_all)))
+        p_upper_med = float(np.median(ndtr(-z_all)))
+        # LOO medians across U draws
+        z_sum = z_mat.sum(axis=1, keepdims=True)
+        z_loo = (z_sum - z_mat) / np.sqrt(k - 1)
+        loo_lower_med_max = float(np.max(np.median(ndtr(z_loo), axis=0)))
+        loo_upper_med_max = float(np.max(np.median(ndtr(-z_loo), axis=0)))
+    else:
+        p_lower_med = base["p_stouffer"]
+        p_upper_med = base["p_upper"]
+        loo_lower_med_max = max(loo_lower)
+        loo_upper_med_max = max(loo_upper)
+
+    return {
+        **base,
+        "p_lower_median": p_lower_med,
+        "p_upper_median": p_upper_med,
+        "loo_max_lower": max(max(loo_lower), loo_lower_med_max),
+        "loo_max_upper": max(max(loo_upper), loo_upper_med_max),
+    }
+
+
+def _audit_bolland_and_variance_table(
+    table_dict: dict,
+    elig_meta: dict,
+) -> dict | None:
+    """Run Bolland joint categorical+continuous balance AND variance-ratio balance on a Table 1."""
+    rows = table_dict["rows"]
+    head = table_dict["head"] or 1
+    if not rows or head >= len(rows):
+        return None
+
+    caption = table_dict["caption"]
+    foot = table_dict["foot"]
+    label = table_dict["label"]
+
+    if re.search(
+        r"\b(?:cohorts?|change|changes|quartiles?|tertiles?|quintiles?|response\s+rates?|"
+        r"outcomes?|end\s+of\s+treatment|between\s+baseline|after|response\s+to|subgroups?|"
+        r"by\s+(?:age|sex|gender)|complications?|adverse\s+events?|efficacy|safety\s+outcomes?|"
+        r"at\s+follow|by\s+treatment\s+response|pharmacokinetic|\bpk\b|analytic\s+sample)\b",
+        caption,
+        re.IGNORECASE,
+    ):
+        return None
+
+    is_baseline_caption = bool(
+        re.search(
+            r"baseline|demograph|initial\s+characteristics|preoperative\s+characteristics|"
+            r"pretreatment|pre[- ]?intervention|before\s+treatment|characteristics\s+of",
+            caption,
+            re.IGNORECASE,
+        )
+    )
+    is_table_1 = bool(re.search(r"\btable\s*1\b", label, re.IGNORECASE)) or table_dict["index"] == 1
+    if not is_baseline_caption and not (is_table_1 and not caption):
+        return None
+
+    heads = [" ".join(dict.fromkeys(c for c in col if c)).strip() for col in zip(*rows[:head])]
+    arm_cols = [i for i, h in enumerate(heads) if i > 0 and _parse_arm_n(h) is not None]
+    if len(arm_cols) < 2:
+        return None
+    arm_names = [heads[i] for i in arm_cols]
+    if len(set(arm_names)) != len(arm_names):
+        return None
+    ns_opt = [_parse_arm_n(heads[i]) for i in arm_cols]
+    ns_int: list[int] = [int(n) for n in ns_opt if n is not None]
+    if len(ns_int) < 2:
+        return None
+
+    if any(
+        re.fullmatch(r"p(?:[- ]?value)?[*.]?", heads[c], re.IGNORECASE)
+        for c in range(arm_cols[0], arm_cols[-1])
+    ):
+        return None
+    if len(ns_int) > 2 and (
+        max(ns_int) >= 5 * min(ns_int) or any(sum(ns_int) - n == n for n in ns_int)
+    ):
+        return None
+
+    joined_arms = " ".join(arm_names)
+    if re.search(
+        r"\b(?:men|women|male|female|train|test|validation|derivation|cohort|quartile|tertile|"
+        r"quintile|after|post|end\s+of\s+treatment|\d+\s+(?:weeks?|months?|years?)|healthy|"
+        r"non[- ]?responders?|responders?|survivors?|non[- ]?survivors?|unmatched|matched|"
+        r"cases?|controls?\s+without|patients\s+with|groups?\s+with|week\s+\d|month\s+\d|"
+        r"follow[- ]?up|extension|ole|part\s+[ab])\b|[≤≥<>]",
+        joined_arms,
+        re.IGNORECASE,
+    ):
+        return None
+
+    table_ctx = f"{caption} {' '.join(heads)} {foot}"
+    table_uses_se = bool(SE_CTX_RX.search(table_ctx)) or bool(elig_meta.get("body_uses_se"))
+    table_declares_sd = bool(SD_CTX_RX.search(table_ctx))
+    table_has_median = bool(re.search(r"\b(?:median|iqr|interquartile)\b", table_ctx, re.IGNORECASE))
+    table_has_range_iqr = any(
+        re.search(rf"{SIGNED_NUM_RX}\s*\(\s*{SIGNED_NUM_RX}\s*(?:-|to|,|;)\s*{SIGNED_NUM_RX}\s*\)", c)
+        for r in rows[head:]
+        for c in (r[col] for col in arm_cols)
+    )
+
+    strat_info = elig_meta.get("strat_info") or {"factors": [], "clusters": set(), "token_sets": []}
+    is_stratified = bool(elig_meta.get("is_stratified"))
+    unnamed_stratification = is_stratified and not strat_info["factors"]
+
+    # Deterministic seed derived from table content
+    seed_src = f"{label}|{arm_names}|{ns_int}|{len(rows)}".encode("utf-8")
+    seed_int = int.from_bytes(hashlib.blake2b(seed_src, digest_size=8).digest(), "little")
+    rng = np.random.default_rng(seed_int)
+
+    row_exclude_rx = re.compile(
+        r"\b(?:median|iqr|interquartile|range|total|change|difference|after|postoperative|"
+        r"extubation|anesthesia\s+time|operation\s+time|duration\s+of\s+(?:anesthesia|surgery)|"
+        r"intraoperative|dose|outcomes?|response|adverse|follow[- ]?up|p[- ]?value|sem|se)\b",
+        re.IGNORECASE,
+    )
+
+    used_clusters: set[str] = set()
+    used_cont_tuples: set[tuple[str, ...]] = set()
+    dropped_strat_rows: list[str] = []
+    continuous_vars: list[dict] = []
+    raw_cat_rows: list[dict] = []
+    section_hdr = ""
+
+    for r_idx, raw_cells in enumerate(rows[head:], start=head + 1):
+        cells, corrupted_cols = _repair_column_split_row(raw_cells, arm_cols)
+        if corrupted_cols:
+            continue
+        stub = " ".join(
+            c
+            for c in cells[: min(arm_cols)]
+            if c and not _parse_continuous_cell(c) and not _parse_categorical_cell(c, ns_int[0])
+        ).strip()
+        if stub and not any(cells[c].strip() for c in arm_cols):
+            section_hdr = stub
+            continue
+        if not stub:
+            continue
+
+        if (
+            section_hdr
+            and re.fullmatch(r"mean(?:\s*(?:±|\+/-|\()\s*sd\)?)?", stub, re.IGNORECASE)
+        ):
+            eff_label = f"{section_hdr} ({stub})"
+            cluster_source = section_hdr
+        else:
+            eff_label = stub
+            cluster_source = stub
+
+        if row_exclude_rx.search(eff_label):
+            continue
+
+        raw_vals = [cells[c].strip() for c in arm_cols]
+        row_ctx = f"{eff_label} {section_hdr}"
+
+        # 1) Try continuous mean +/- SD or mean (SD)
+        parsed_cont_opt = (
+            [_parse_continuous_cell(v) for v in raw_vals] if not table_uses_se else [None]
+        )
+        cont_accepted = False
+        if (
+            not table_uses_se
+            and not SE_CTX_RX.search(row_ctx)
+            and not re.search(r"n\s*\(%\)|\bmedian\b|\biqr\b|\brange\b", eff_label, re.IGNORECASE)
+            and all(p is not None for p in parsed_cont_opt)
+        ):
+            parsed_ok = [p for p in parsed_cont_opt if p is not None]
+            kinds = {p[0] for p in parsed_ok}
+            if len(kinds) == 1:
+                kind = next(iter(kinds))
+                ok_kind = True
+                if kind == "paren" and "%" in eff_label:
+                    ok_kind = False
+                if ok_kind and kind == "paren":
+                    row_declares_sd = bool(SD_CTX_RX.search(row_ctx))
+                    sd_unambiguous = table_declares_sd and (not table_has_median or table_has_range_iqr)
+                    if not (row_declares_sd or sd_unambiguous):
+                        ok_kind = False
+                    elif all(p[1].isdigit() for p in parsed_ok) and all(
+                        int(p[1]) <= n
+                        and abs(100.0 * int(p[1]) / n - float(p[2])) <= _ulp(p[2]) * 0.5 + 1.0
+                        for p, n in zip(parsed_ok, ns_int)
+                    ):
+                        ok_kind = False
+                if ok_kind:
+                    sds = [float(p[2]) for p in parsed_ok]
+                    means = [float(p[1]) for p in parsed_ok]
+                    if all(sd > 0.0 for sd in sds):
+                        if not (
+                            re.search(
+                                r"\b(?:age|height|weight|bmi|sbp|dbp|creatinine|glucose|bilirubin|cholesterol)\b",
+                                eff_label,
+                                re.IGNORECASE,
+                            )
+                            and any(
+                                sd - _ulp(p[2]) / 2.0 > np.sqrt(n) * (abs(m) + _ulp(p[1]) / 2.0)
+                                for p, m, sd, n in zip(parsed_ok, means, sds, ns_int)
+                            )
+                        ):
+                            cont_accepted = True
+                            if _matches_stratification(eff_label, section_hdr, strat_info):
+                                dropped_strat_rows.append(eff_label[:120])
+                                continue
+                            cl = _bolland_var_cluster(cluster_source)
+                            if cl and cl not in used_clusters and tuple(raw_vals) not in used_cont_tuples:
+                                used_clusters.add(cl)
+                                used_cont_tuples.add(tuple(raw_vals))
+                                stat = _carlisle_variable_p(parsed_ok, ns_int, rng)
+                                is_skewed = bool(SKEWED_BIOMARKER_RX.search(row_ctx)) or (
+                                    all(m >= 0.0 for m in means)
+                                    and any(sd > 0.5 * max(abs(m), 1e-9) for m, sd in zip(means, sds))
+                                )
+                                continuous_vars.append(
+                                    {
+                                        "kind": "continuous",
+                                        "row": r_idx,
+                                        "label": eff_label[:120],
+                                        "cluster": cl,
+                                        "values": raw_vals,
+                                        "p_mc": round(stat["p_mc"], 6),
+                                        "p_point": round(stat["p_point"], 6),
+                                        "mcse": round(stat["mcse"], 6),
+                                        "p_var_mc": round(stat["p_var_mc"], 6),
+                                        "p_var_mcse": round(stat["p_var_mcse"], 6),
+                                        "skewed_for_var_lower": is_skewed,
+                                    }
+                                )
+        if cont_accepted:
+            continue
+
+        # 2) Try categorical n (%) / n/N (%) / pct% (n)
+        parsed_cat_opt = [
+            _parse_categorical_cell(v, n) for v, n in zip(raw_vals, ns_int)
+        ]
+        if any(p is None for p in parsed_cat_opt):
+            continue
+        parsed_cat = [p for p in parsed_cat_opt if p is not None]
+        if not _categorical_row_consistent(parsed_cat):
+            continue
+        # Guard against mean (SD) without '%' sign on explicitly continuous-unit rows
+        if not any(p[4] for p in parsed_cat) and CONTINUOUS_UNIT_HINT_RX.search(eff_label):
+            if not re.search(r"%|n\s*\(%\)|\bno\.?\b|\bcount\b", row_ctx, re.IGNORECASE):
+                continue
+
+        raw_cat_rows.append(
+            {
+                "row": r_idx,
+                "label": eff_label[:120],
+                "section_hdr": section_hdr[:120],
+                "ks": [p[0] for p in parsed_cat],
+                "denoms": [p[1] for p in parsed_cat],
+                "values": raw_vals,
+            }
+        )
+
+    # Anti-SE guard on continuous variables (categorical rows remain valid!)
+    if continuous_vars and min(ns_int) >= 25:
+        tiny_cv = 0
+        checked_cv = 0
+        for v in continuous_vars:
+            parsed_v = [_parse_continuous_cell(val) for val in v["values"]]
+            if all(p is not None and abs(float(p[1])) > 1.0 for p in parsed_v):
+                checked_cv += 1
+                cvs = [float(p[2]) / abs(float(p[1])) for p in parsed_v if p is not None]
+                if max(cvs) < 0.025:
+                    tiny_cv += 1
+        if checked_cv >= 4 and tiny_cv / checked_cv >= 0.60:
+            continuous_vars = []
+
+    # Collapse mutually exclusive multi-level blocks & complement pairs to 1 df/variable
+    categorical_vars: list[dict] = []
+    used_cat_signatures: set[tuple] = set()
+    i = 0
+    n_cat = len(raw_cat_rows)
+    while i < n_cat:
+        cur = raw_cat_rows[i]
+        sec = cur["section_hdr"]
+
+        # Check consecutive multi-level block under the same non-empty section header
+        if sec:
+            j = i + 1
+            while j < n_cat and raw_cat_rows[j]["section_hdr"] == sec and raw_cat_rows[j]["denoms"] == cur["denoms"]:
+                j += 1
+            block = raw_cat_rows[i:j]
+            if len(block) >= 2:
+                denoms = cur["denoms"]
+                arm_sums = [sum(r["ks"][g] for r in block) for g in range(len(denoms))]
+                is_exact_partition = all(abs(s - d) <= 1 for s, d in zip(arm_sums, denoms))
+                is_near_partition = all(
+                    abs(s - d) <= max(2, int(0.03 * d)) and s <= d + 2
+                    for s, d in zip(arm_sums, denoms)
+                )
+                is_multiselect = bool(MULTISELECT_SECTION_RX.search(sec))
+                if is_exact_partition or (is_near_partition and not is_multiselect):
+                    i = j
+                    if _matches_stratification(sec, " ".join(r["label"] for r in block), strat_info):
+                        dropped_strat_rows.append(sec[:120])
+                        continue
+                    cl = _bolland_var_cluster(sec)
+                    if cl in used_clusters:
+                        continue
+                    mat = np.array([r["ks"] for r in block], dtype=np.int64)
+                    sig = ("block", tuple(sorted(tuple(int(x) for x in row) for row in mat)))
+                    if sig in used_cat_signatures:
+                        continue
+                    stat = _categorical_exact_p(mat, rng)
+                    if stat is not None:
+                        used_clusters.add(cl)
+                        used_cat_signatures.add(sig)
+                        categorical_vars.append(
+                            {
+                                "kind": "categorical_multilevel",
+                                "row": block[0]["row"],
+                                "label": f"{sec} ({len(block)} levels)"[:120],
+                                "cluster": cl,
+                                "levels": [r["label"] for r in block],
+                                "table": mat.tolist(),
+                                "p_gt": round(stat["p_gt"], 6),
+                                "p_eq": round(stat["p_eq"], 6),
+                                "p_mid": round(stat["p_mid"], 6),
+                                "p_rand": round(stat["p_rand"], 6),
+                                "method": stat["method"],
+                            }
+                        )
+                    continue
+
+        # Check adjacent 2-row complement pair (e.g. Male/Female, Yes/No, <65/>=65)
+        if i + 1 < n_cat:
+            nxt = raw_cat_rows[i + 1]
+            if nxt["denoms"] == cur["denoms"]:
+                denoms = cur["denoms"]
+                sums = [cur["ks"][g] + nxt["ks"][g] for g in range(len(denoms))]
+                complementary_sums = all(abs(s - d) <= 1 for s, d in zip(sums, denoms))
+                if complementary_sums and (
+                    _labels_are_complementary(cur["label"], nxt["label"])
+                    or (all(s == d for s, d in zip(sums, denoms)) and min(denoms) >= 10)
+                ):
+                    i += 2
+                    pair_label = f"{cur['label']} / {nxt['label']}"
+                    if _matches_stratification(pair_label, sec, strat_info):
+                        dropped_strat_rows.append(pair_label[:120])
+                        continue
+                    cl = _bolland_var_cluster(cur["label"])
+                    if cl in used_clusters:
+                        continue
+                    mat = np.array([cur["ks"], nxt["ks"]], dtype=np.int64)
+                    sig = ("bin", tuple(sorted((tuple(cur["ks"]), tuple(nxt["ks"])))))
+                    if sig in used_cat_signatures:
+                        continue
+                    stat = _categorical_exact_p(mat, rng)
+                    if stat is not None:
+                        used_clusters.add(cl)
+                        used_cat_signatures.add(sig)
+                        categorical_vars.append(
+                            {
+                                "kind": "categorical_binary_pair",
+                                "row": cur["row"],
+                                "label": pair_label[:120],
+                                "cluster": cl,
+                                "values": cur["values"],
+                                "table": mat.tolist(),
+                                "p_gt": round(stat["p_gt"], 6),
+                                "p_eq": round(stat["p_eq"], 6),
+                                "p_mid": round(stat["p_mid"], 6),
+                                "p_rand": round(stat["p_rand"], 6),
+                                "method": stat["method"],
+                            }
+                        )
+                    continue
+
+        # Standalone binary row -> 2 x G contingency table
+        i += 1
+        if _matches_stratification(cur["label"], sec, strat_info):
+            dropped_strat_rows.append(cur["label"][:120])
+            continue
+        cl = _bolland_var_cluster(cur["label"])
+        if cl in used_clusters:
+            continue
+        comp = [d - k for k, d in zip(cur["ks"], cur["denoms"])]
+        mat = np.array([cur["ks"], comp], dtype=np.int64)
+        sig = ("bin_row", tuple(cur["ks"]), tuple(cur["denoms"]))
+        if sig in used_cat_signatures:
+            continue
+        stat = _categorical_exact_p(mat, rng)
+        if stat is not None:
+            used_clusters.add(cl)
+            used_cat_signatures.add(sig)
+            categorical_vars.append(
+                {
+                    "kind": "categorical_binary",
+                    "row": cur["row"],
+                    "label": cur["label"][:120],
+                    "cluster": cl,
+                    "values": cur["values"],
+                    "table": mat.tolist(),
+                    "p_gt": round(stat["p_gt"], 6),
+                    "p_eq": round(stat["p_eq"], 6),
+                    "p_mid": round(stat["p_mid"], 6),
+                    "p_rand": round(stat["p_rand"], 6),
+                    "method": stat["method"],
+                }
+            )
+
+    # ------------------------------------------------------------------
+    # Channel 1: Joint Baseline Balance (Categorical + Continuous Means)
+    # ------------------------------------------------------------------
+    joint_items: list[dict] = []
+    for v in continuous_vars:
+        joint_items.append(
+            {
+                "kind": "continuous",
+                "label": v["label"],
+                "p_gt": v["p_mc"],
+                "p_eq": 0.0,
+                "p_rand": v["p_mc"],
+                "mcse": v["mcse"],
+            }
+        )
+    for v in categorical_vars:
+        joint_items.append(
+            {
+                "kind": v["kind"],
+                "label": v["label"],
+                "p_gt": v["p_gt"],
+                "p_eq": v["p_eq"],
+                "p_rand": v["p_rand"],
+                "mcse": 0.0,
+            }
+        )
+
+    joint_result: dict | None = None
+    if len(joint_items) >= BOLLAND_MIN_JOINT_VARS:
+        jst = _stouffer_with_u_robustness(joint_items, rng)
+        j_dir = None
+        if (
+            not unnamed_stratification
+            and jst["p_upper"] < BOLLAND_ALPHA
+            and jst["p_upper_median"] < BOLLAND_ALPHA
+            and jst["loo_max_upper"] < BOLLAND_LOO_ALPHA
+        ):
+            cons_ps = [
+                max(1e-300, it["p_rand"] - 2.0 * it["mcse"]) for it in joint_items
+            ]
+            if _stouffer_combine(cons_ps)["p_upper"] < 5e-4:
+                j_dir = "impossibly_similar"
+        elif (
+            jst["p_stouffer"] < BOLLAND_ALPHA
+            and jst["p_lower_median"] < BOLLAND_ALPHA
+        ):
+            n_sig = sum(1 for it in joint_items if it["p_rand"] < 0.01)
+            if n_sig >= 2 and jst["loo_max_lower"] < 0.01:
+                j_dir = "impossibly_imbalanced"
+
+        if j_dir:
+            joint_result = {
+                "direction": j_dir,
+                "k_total": len(joint_items),
+                "k_continuous": len(continuous_vars),
+                "k_categorical": len(categorical_vars),
+                "stouffer": jst,
+            }
+
+    # ------------------------------------------------------------------
+    # Channel 2: Baseline Variance-Ratio Anomaly (F-test / Bartlett)
+    # ------------------------------------------------------------------
+    var_result: dict | None = None
+    if len(continuous_vars) >= BOLLAND_MIN_VAR_VARS:
+        v_ps = [v["p_var_mc"] for v in continuous_vars]
+        vst = _stouffer_combine(v_ps)
+        v_loo_upper = [
+            _stouffer_combine(v_ps[:idx] + v_ps[idx + 1 :])["p_upper"]
+            for idx in range(len(v_ps))
+        ]
+        v_dir = None
+        var_subset_used = continuous_vars
+        var_stouffer_used = vst
+
+        if vst["p_upper"] < BOLLAND_ALPHA and max(v_loo_upper) < BOLLAND_LOO_ALPHA:
+            cons_vps = [
+                max(1e-300, v["p_var_mc"] - 2.0 * v["p_var_mcse"]) for v in continuous_vars
+            ]
+            if _stouffer_combine(cons_vps)["p_upper"] < 5e-4:
+                v_dir = "impossibly_similar"
+        else:
+            # Exclude skewed biomarkers / heavy-tailed variables from the p -> 0 tail!
+            nonskew = [v for v in continuous_vars if not v["skewed_for_var_lower"]]
+            if len(nonskew) >= BOLLAND_MIN_VAR_VARS:
+                ns_ps = [v["p_var_mc"] for v in nonskew]
+                ns_st = _stouffer_combine(ns_ps)
+                ns_loo_lower = [
+                    _stouffer_combine(ns_ps[:idx] + ns_ps[idx + 1 :])["p_stouffer"]
+                    for idx in range(len(ns_ps))
+                ]
+                n_sig_v = sum(1 for p in ns_ps if p < 0.01)
+                if ns_st["p_stouffer"] < BOLLAND_ALPHA and n_sig_v >= 2 and max(ns_loo_lower) < 0.01:
+                    v_dir = "impossibly_imbalanced"
+                    var_subset_used = nonskew
+                    var_stouffer_used = ns_st
+
+        if v_dir:
+            var_result = {
+                "direction": v_dir,
+                "test": "f_test" if len(ns_int) == 2 else "bartlett",
+                "k_variance": len(var_subset_used),
+                "k_continuous_total": len(continuous_vars),
+                "excluded_skewed_count": len(continuous_vars) - len(var_subset_used),
+                "stouffer": var_stouffer_used,
+            }
+
+    if not joint_result and not var_result:
+        return None
+
+    channels: list[str] = []
+    if joint_result:
+        channels.append("joint_baseline_balance")
+    if var_result:
+        channels.append("variance_ratio_balance")
+
+    primary_dir = (
+        joint_result["direction"] if joint_result else var_result["direction"]  # type: ignore[index]
+    )
+    return {
+        "direction": primary_dir,
+        "channels": channels,
+        "table_label": label or f"Table {table_dict['index']}",
+        "caption": caption[:300],
+        "arms": arm_names,
+        "arm_ns": ns_int,
+        "stratified_rct": is_stratified,
+        "parsed_stratification_factors": strat_info["factors"],
+        "dropped_stratified_rows": dropped_strat_rows,
+        "joint_balance": joint_result,
+        "variance_balance": var_result,
+        "continuous_variables": continuous_vars,
+        "categorical_variables": categorical_vars,
+    }
+
+
+def scan_bolland_and_variance(
+    root: etree._Element,
+    article: dict,
+    *,
+    asset: str = "article.xml",
+) -> list[dict]:
+    """Run Bolland categorical+continuous joint balance and variance-ratio audit."""
+    eligible, elig_meta = _check_rct_eligibility_bolland(article)
+    if not eligible:
+        return []
+
+    hits: list[dict] = []
+    for idx, wrap in enumerate(root.findall(".//table-wrap"), start=1):
+        for tbl in wrap.findall(".//table"):
+            grid_rows, head = _table_grid(tbl)
+            if not grid_rows:
+                continue
+            res = _audit_bolland_and_variance_table(
+                {
+                    "index": idx,
+                    "label": _plain(wrap.find("label")),
+                    "caption": _plain(wrap.find("caption")),
+                    "foot": _plain(wrap.find("table-wrap-foot")),
+                    "rows": grid_rows,
+                    "head": head,
+                },
+                elig_meta,
+            )
+            if not res:
+                continue
+
+            parts: list[str] = []
+            jb = res["joint_balance"]
+            vb = res["variance_balance"]
+            if jb:
+                st = jb["stouffer"]
+                td = (
+                    f"impossibly similar (p_upper={st['p_upper']:.2e}, Z=+{abs(st['z']):.2f})"
+                    if jb["direction"] == "impossibly_similar"
+                    else f"impossibly imbalanced (p_lower={st['p_stouffer']:.2e}, Z={st['z']:.2f})"
+                )
+                parts.append(
+                    f"joint balance ({jb['k_continuous']} cont + {jb['k_categorical']} cat) {td}"
+                )
+            if vb:
+                st = vb["stouffer"]
+                td = (
+                    f"cloned/identical SDs (p_upper={st['p_upper']:.2e}, Z=+{abs(st['z']):.2f})"
+                    if vb["direction"] == "impossibly_similar"
+                    else f"variance divergence (p_lower={st['p_stouffer']:.2e}, Z={st['z']:.2f})"
+                )
+                parts.append(f"variance-ratio {vb['test']} ({vb['k_variance']} vars) {td}")
+
+            summary = (
+                f"RCT baseline {res['table_label']} (arms n={res['arm_ns']}): "
+                + "; ".join(parts)
+            )
+            hits.append(
+                {
+                    "rule": "rct_bolland_categorical_and_variance_balance",
+                    "module": MODULE_NAME,
+                    "asset": asset,
+                    "score": 0.96 if (jb and vb) else 0.95,
                     "summary": summary,
                     "evidence": res,
                 }
@@ -2081,7 +3253,7 @@ def _extract_paper_omics_sample_counts(article: dict) -> list[tuple[int, str]]:
         for pat in patterns:
             m = pat.search(sent)
             if m:
-                n = int(m.group(1).replace(",", ""))
+                n = parse_int_count(m.group(1))
                 if 6 <= n <= 50000:
                     found.append((n, sent[:400]))
                     break
@@ -2251,6 +3423,7 @@ def scan_xml_bytes(
     client: RegistryClient | None = None,
     enable_ctgov: bool = True,
     enable_carlisle: bool = True,
+    enable_bolland: bool | None = None,
     enable_geo: bool = True,
 ) -> list[dict]:
     """Run all enabled Pillar 4 detectors against JATS XML bytes."""
@@ -2259,6 +3432,7 @@ def scan_xml_bytes(
         return []
     article = extract_article(root)
     reg_client = client or RegistryClient()
+    run_bolland = enable_carlisle if enable_bolland is None else enable_bolland
 
     hits: list[dict] = []
     if enable_ctgov:
@@ -2271,6 +3445,11 @@ def scan_xml_bytes(
             hits.extend(scan_carlisle(root, article, asset=asset))
         except Exception as exc:  # noqa: BLE001
             LOG.warning("Carlisle scan failed on %s: %s", asset, exc)
+    if run_bolland:
+        try:
+            hits.extend(scan_bolland_and_variance(root, article, asset=asset))
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("Bolland/variance scan failed on %s: %s", asset, exc)
     if enable_geo:
         try:
             hits.extend(scan_geo(article, reg_client, asset=asset))
@@ -2289,6 +3468,7 @@ def scan_xml(
     client: RegistryClient | None = None,
     enable_ctgov: bool = True,
     enable_carlisle: bool = True,
+    enable_bolland: bool | None = None,
     enable_geo: bool = True,
 ) -> list[dict]:
     """Run all enabled Pillar 4 detectors on a JATS XML file path."""
@@ -2299,5 +3479,37 @@ def scan_xml(
         client=client,
         enable_ctgov=enable_ctgov,
         enable_carlisle=enable_carlisle,
+        enable_bolland=enable_bolland,
         enable_geo=enable_geo,
     )
+
+
+def scan_paper(
+    files: Iterable[Path | str] | Path | str,
+    *,
+    client: RegistryClient | None = None,
+    enable_ctgov: bool = False,
+    enable_carlisle: bool = True,
+    enable_bolland: bool = True,
+    enable_geo: bool = False,
+) -> list[dict]:
+    """Scan a paper's XML file(s), emitting both Carlisle and Bolland/variance rules cleanly."""
+    if isinstance(files, (str, Path)):
+        paths = [Path(files)]
+    else:
+        paths = [Path(f) for f in files]
+    hits: list[dict] = []
+    for path in paths:
+        if path.suffix.lower() not in (".xml", ".nxml") or not path.is_file():
+            continue
+        hits.extend(
+            scan_xml(
+                path,
+                client=client,
+                enable_ctgov=enable_ctgov,
+                enable_carlisle=enable_carlisle,
+                enable_bolland=enable_bolland,
+                enable_geo=enable_geo,
+            )
+        )
+    return hits
