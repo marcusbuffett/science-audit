@@ -4,7 +4,7 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from defusedxml import ElementTree as ET
+from . import safe_etree as ET
 
 from .detectors.clinical_diag_forensics import estimate, without_level
 

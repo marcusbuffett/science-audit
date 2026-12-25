@@ -49,7 +49,7 @@ try:
 except ImportError:
     import fitz  # type: ignore[no-redef]
 import numpy as np
-from defusedxml import ElementTree as ET
+from .. import safe_etree as ET
 from PIL import Image
 
 from ._pdf_safe import disable_struct_tree, shrink_store

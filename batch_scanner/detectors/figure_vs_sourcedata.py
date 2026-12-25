@@ -24,7 +24,7 @@ from typing import Any, Iterable
 import numpy as np
 import openpyxl
 import pymupdf
-from defusedxml import ElementTree as ET
+from .. import safe_etree as ET
 from openpyxl.utils import get_column_letter
 from scipy import stats
 

@@ -62,7 +62,7 @@ import numpy as np
 import pymupdf
 
 from ._pdf_safe import disable_struct_tree, shrink_store
-from defusedxml import ElementTree as ET
+from .. import safe_etree as ET
 from lxml import etree as LET
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter

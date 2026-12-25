@@ -13,7 +13,7 @@ from threading import Lock
 from urllib.parse import quote, unquote, urljoin, urlparse
 
 import requests
-from defusedxml import ElementTree as ET
+from . import safe_etree as ET
 from lxml import etree
 from lxml import html as markup
 from requests.adapters import HTTPAdapter

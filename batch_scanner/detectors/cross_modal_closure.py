@@ -50,7 +50,7 @@ from typing import Any
 
 import numpy as np
 import pymupdf
-from defusedxml import ElementTree as ET
+from .. import safe_etree as ET
 from scipy import stats as scipy_stats
 
 from ._pdf_safe import MAX_PDF_PAGES, disable_struct_tree, page_stream_safe, shrink_store
