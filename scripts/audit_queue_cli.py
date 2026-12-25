@@ -70,6 +70,7 @@ ZERO_TP_RULES: tuple[str, ...] = (
 
 # High-EV rules prioritized first by claim-s1.
 GOLD_RULES: tuple[str, ...] = (
+    "batch_v16/prng_deep_stream",
     "batch_v16/cross_paper_column_affine",
     "batch_v16/cross_paper_curve_reuse",
     "batch_v16/cross_paper_tail_dx_reuse",

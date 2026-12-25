@@ -1,6 +1,8 @@
 //! Candidate generators for review. A match alone does not establish misconduct.
 pub mod image_forensics;
 pub mod pdf_vector;
+pub mod prng_sweep;
+pub mod prng_ziggurat;
 pub mod reagent_gencode;
 pub mod stats_closure;
 

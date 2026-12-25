@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
 use science_audit_scanners::{
-    Finding, image_forensics as image, pdf_vector as pdf, reagent_gencode as reagent,
+    Finding, image_forensics as image, pdf_vector as pdf, prng_sweep, reagent_gencode as reagent,
     stats_closure as stats,
 };
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,26 @@ enum Action {
     Benchmark {
         #[arg(long)]
         sample_dir: String,
+    },
+    PrngSweep {
+        #[arg(long)]
+        corpus: Option<PathBuf>,
+        #[arg(long, default_value = "deep")]
+        mode: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        depth: Option<usize>,
+        #[arg(long)]
+        max_seed: Option<u64>,
+        #[arg(long, default_value_t = 300)]
+        ts_window_sec: i64,
+        #[arg(long, default_value_t = 85.0)]
+        min_bits: f64,
+        #[arg(long, value_delimiter = ',')]
+        generators: Option<Vec<String>>,
+        #[arg(long)]
+        self_test: bool,
     },
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -482,10 +502,39 @@ fn main() -> Result<()> {
             .num_threads(n as usize)
             .build_global()?
     }
+    if let Action::PrngSweep {
+        corpus,
+        mode,
+        out,
+        depth,
+        max_seed,
+        ts_window_sec,
+        min_bits,
+        generators,
+        self_test,
+    } = cli.action
+    {
+        if self_test {
+            return prng_sweep::self_test();
+        }
+        let corpus = corpus.context("--corpus is required unless --self-test is passed")?;
+        let out = out.context("--out is required unless --self-test is passed")?;
+        return prng_sweep::run_sweep(
+            &corpus,
+            &mode,
+            &out,
+            depth,
+            max_seed,
+            ts_window_sec,
+            min_bits,
+            generators.as_deref(),
+        );
+    }
     let tmp = tempfile::tempdir()?;
     let input = match &cli.action {
         Action::Scan { input, .. } | Action::ExtractFeatures { input, .. } => input,
         Action::Benchmark { sample_dir } => sample_dir,
+        Action::PrngSweep { .. } => unreachable!(),
     };
     let root = stage(input, &tmp.path().join("input"), true)?;
     ensure!(
@@ -518,6 +567,7 @@ fn main() -> Result<()> {
             out
         }
         Action::ExtractFeatures { out, .. } => out,
+        Action::PrngSweep { .. } => unreachable!(),
     };
     let remote = path.starts_with("gs://");
     let output = if remote {
@@ -557,7 +607,7 @@ fn main() -> Result<()> {
             )?
         }
         Action::ExtractFeatures { .. } => save_cache(&assets, &output)?,
-        Action::Benchmark { .. } => unreachable!(),
+        Action::Benchmark { .. } | Action::PrngSweep { .. } => unreachable!(),
     }
     if remote {
         copy(output.to_str().context("staging path")?, path, false)?
