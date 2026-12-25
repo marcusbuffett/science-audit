@@ -304,9 +304,15 @@ def claim_rescan(db, job, count):
         or v13_rescan_mode()
         or v14_rescan_mode()
         or v15_rescan_mode()
+        or v16_rescan_mode()
+        or v16_numeric_index_mode()
     ):
         kind = (
-            "v15"
+            "v16_numeric"
+            if v16_numeric_index_mode()
+            else "v16"
+            if v16_rescan_mode()
+            else "v15"
             if v15_rescan_mode()
             else "v14"
             if v14_rescan_mode()
@@ -444,13 +450,15 @@ def finish(db, paper, hits, error, *, assets=None):
         and not v8_rescan_mode()
         and not v9_rescan_mode()
         and not v10_rescan_mode()
-        and not v10b_rescan_mode(),
+        and not v10b_rescan_mode()
+        and not v16_rescan_mode()
+        and not v16_numeric_index_mode(),
     )
     with db.transaction():
         if rescan:
             if error:
                 return "failed", []
-            if paper.get("rescan_kind") in ("v6", "v7", "v8", "v9", "v10", "v10b", "v12", "v13", "v14", "v15"):
+            if paper.get("rescan_kind") in ("v6", "v7", "v8", "v9", "v10", "v10b", "v12", "v13", "v14", "v15", "v16", "v16_numeric"):
                 kind = paper["rescan_kind"]
                 patch = {f"{kind}_done": True, **asset_patch}
                 result = db.execute(

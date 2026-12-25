@@ -598,7 +598,10 @@ def extract_staged_corpus(
     if not in_root.is_dir():
         raise FileNotFoundError(f"Staged input directory not found: {in_root}")
 
-    paper_dirs = sorted(p for p in in_root.iterdir() if p.is_dir())
+    paper_dirs = sorted(
+        p for p in in_root.iterdir()
+        if p.is_dir() and not p.name.startswith(("tmp", "."))
+    )
     if limit is not None and limit > 0:
         paper_dirs = paper_dirs[: int(limit)]
 

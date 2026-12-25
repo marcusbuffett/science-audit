@@ -302,6 +302,7 @@ def launch_vm(
             "BATCH_CLAIM_SIZE": "25",
             "SPOT_MAX_HOURS": str(max_hours),
             "PUBLISHER_MIN_INTERVAL_SEC": "0",
+            "BATCH_EMIT_NUMERIC_INDEX_GCS": "gs://mbuffett-science-audit-corpus/numeric_index/shards",
         }
     )
     proc = subprocess.run(
