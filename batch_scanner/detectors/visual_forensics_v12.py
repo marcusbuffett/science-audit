@@ -106,13 +106,19 @@ def tesseract_available() -> bool:
 
 
 def _run_tesseract(
-    image: np.ndarray, *args: str, timeout: float
+    images: list[np.ndarray], *args: str, timeout: float
 ) -> subprocess.CompletedProcess[str] | None:
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmp:
-        cv.imwrite(tmp.name, image)
+    with tempfile.TemporaryDirectory() as folder:
+        names = [f"{folder}/{i}.png" for i in range(len(images))]
+        for name, image in zip(names, images):
+            cv.imwrite(name, image)
+        source = names[0]
+        if len(names) > 1:
+            source = f"{folder}/images.txt"
+            Path(source).write_text("\n".join(names) + "\n")
         try:
             return subprocess.run(
-                ["tesseract", tmp.name, "stdout", *args],
+                ["tesseract", source, "stdout", *args],
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -986,20 +992,25 @@ def _ocr_scale_label_from_crop(crop: np.ndarray) -> str | None:
         crop[0:rh, w - rw : w],        # top-right
         crop[0:rh, 0:rw],              # top-left
     ]
+    candidates = []
     for roi in corners:
         gray = cv.cvtColor(roi, cv.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
         up = cv.resize(gray, None, fx=3.0, fy=3.0, interpolation=cv.INTER_CUBIC)
         # Try both polarities (white text on dark, black text on bright).
-        candidates = [
+        candidates += [
             cv.threshold(up, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)[1],
             cv.threshold(255 - up, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)[1],
         ]
-        for proc in candidates:
-            res = _run_tesseract(proc, "--psm", "6", timeout=5)
-            if res is None:
-                return None
-            if res.returncode == 0 and parse_scale_label_um(res.stdout):
-                return res.stdout.strip()
+    res = _run_tesseract(candidates, "--psm", "6", timeout=5)
+    if res and res.returncode == 0 and res.stdout.count("\f") == len(candidates):
+        texts = res.stdout.split("\f")
+        return next((t.strip() for t in texts if parse_scale_label_um(t)), None)
+    for proc in candidates:
+        res = _run_tesseract([proc], "--psm", "6", timeout=5)
+        if res is None:
+            return None
+        if res.returncode == 0 and parse_scale_label_um(res.stdout):
+            return res.stdout.strip()
     return None
 
 
@@ -1690,7 +1701,7 @@ def _extract_ocr_lines_from_image(image: np.ndarray) -> list[dict[str, Any]]:
     if not tesseract_available():
         return []
     gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY) if image.ndim == 3 else image
-    res = _run_tesseract(gray, "--psm", "11", "tsv", timeout=15)
+    res = _run_tesseract([gray], "--psm", "11", "tsv", timeout=15)
     if res is None or res.returncode != 0 or not res.stdout:
         return []
 
