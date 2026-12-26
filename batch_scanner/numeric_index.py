@@ -171,18 +171,13 @@ _TITLE_PUNCT_RX = re.compile(r"[^a-z0-9]+")
 # Standard x-axis / coordinate / index / metadata column headers.
 AXIS_HEADER_RX = re.compile(
     r"(?:^|[^a-z0-9])(?:"
-    r"time|times|timepoint|time\s*point|timestamp|sec|secs|second|seconds|ms|msec|"
-    r"min|mins|minute|minutes|hr|hrs|hour|hours|day|days|week|weeks|wk|wks|"
-    r"month|months|year|years|yr|yrs|date|age|ages|"
-    r"wavelength|wavenumber|cm-?1|nm|um|mm|hz|khz|mhz|ghz|freq|frequency|"
-    r"mass|m/z|mz|2\s*-?\s*theta|2θ|theta|angle|deg|degree|degrees|rad|radian|ppm|"
-    r"temp|temperature|kelvin|celsius|voltage|potential|mv|kv|ev|kev|mev|"
-    r"position|pos|distance|dist|depth|height|length|radius|coord|coordinates?|"
+    r"timestamp|date|"
+    r"wavelength|wavenumber|cm-?1|m/z|mz|2\s*-?\s*theta|2θ|"
     r"pixel|pixels|px|frame|frames|slice|slices|bin|bins|bucket|"
     r"index|idx|row|rows|rank|ranks|order|serial|number|no\.?|id|ids|"
     r"sample\s*id|subject\s*id|patient\s*id|gene\s*id|probe\s*id|"
-    r"x|x-?axis|x_?val\w*|dose|doses|conc|conc\.|concentration|molar|log\s*conc|"
-    r"retention\s*time|rt|scan|scans|cycle|cycles|epoch|epochs|step|steps|iteration"
+    r"x-?axis|x_?val\w*|"
+    r"retention\s*time|scan|scans|cycle|cycles|epoch|epochs|step|steps|iteration"
     r")(?=$|[^a-z0-9])",
     re.IGNORECASE,
 )

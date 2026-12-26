@@ -4,6 +4,7 @@ pub mod pdf_vector;
 pub mod prng_sweep;
 pub mod prng_ziggurat;
 pub mod reagent_gencode;
+pub mod sedivy_sweep;
 pub mod stats_closure;
 
 use serde::{Deserialize, Serialize};

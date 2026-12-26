@@ -13,7 +13,9 @@ use std::time::Instant;
 
 const MAGIC: &[u8; 8] = b"PRNGCORP";
 const WIN_LEN: usize = 14;
+const WIN_LEN_SHORT: usize = 10;
 const CANON_FLIP_MASK: u64 = 0x00DD_DDDD_DDDD_DDDD;
+const CANON_FLIP_MASK_SHORT: u64 = 0x0000_0099_9999_9999;
 const BLOOM_BITS_LOG2: u32 = 30; // 2^30 bits = 128 MiB
 const BLOOM_MASK: u64 = (1u64 << BLOOM_BITS_LOG2) - 1;
 
@@ -21,13 +23,20 @@ const BLOOM_MASK: u64 = (1u64 << BLOOM_BITS_LOG2) - 1;
 pub enum Generator {
     MatlabNormal,
     MatlabUniform,
+    MatlabAbsNormal,
+    MatlabExp,
     NumpyMtNormal,
     NumpyMtUniform,
+    NumpyMtAbsNormal,
+    NumpyMtExp,
     NumpyPcg64Normal,
     NumpyPcg64Uniform,
+    NumpyPcg64AbsNormal,
     RNormal,
     RUniform,
+    RAbsNormal,
     PythonGauss,
+    PythonAbsGauss,
     PythonNormalvariate,
     PythonUniform,
     CppMt19937,
@@ -40,13 +49,20 @@ impl Generator {
         match self {
             Self::MatlabNormal => "matlab_normal",
             Self::MatlabUniform => "matlab_uniform",
+            Self::MatlabAbsNormal => "matlab_abs_normal",
+            Self::MatlabExp => "matlab_exp",
             Self::NumpyMtNormal => "numpy_mt_normal",
             Self::NumpyMtUniform => "numpy_mt_uniform",
+            Self::NumpyMtAbsNormal => "numpy_mt_abs_normal",
+            Self::NumpyMtExp => "numpy_mt_exp",
             Self::NumpyPcg64Normal => "numpy_pcg64_normal",
             Self::NumpyPcg64Uniform => "numpy_pcg64_uniform",
+            Self::NumpyPcg64AbsNormal => "numpy_pcg64_abs_normal",
             Self::RNormal => "r_normal",
             Self::RUniform => "r_uniform",
+            Self::RAbsNormal => "r_abs_normal",
             Self::PythonGauss => "python_gauss",
+            Self::PythonAbsGauss => "python_abs_gauss",
             Self::PythonNormalvariate => "python_normalvariate",
             Self::PythonUniform => "python_uniform",
             Self::CppMt19937 => "cpp_mt19937",
@@ -59,13 +75,20 @@ impl Generator {
         &[
             Self::MatlabNormal,
             Self::MatlabUniform,
+            Self::MatlabAbsNormal,
+            Self::MatlabExp,
             Self::NumpyMtNormal,
             Self::NumpyMtUniform,
+            Self::NumpyMtAbsNormal,
+            Self::NumpyMtExp,
             Self::NumpyPcg64Normal,
             Self::NumpyPcg64Uniform,
+            Self::NumpyPcg64AbsNormal,
             Self::RNormal,
             Self::RUniform,
+            Self::RAbsNormal,
             Self::PythonGauss,
+            Self::PythonAbsGauss,
             Self::PythonNormalvariate,
             Self::PythonUniform,
             Self::CppMt19937,
@@ -91,13 +114,20 @@ impl Generator {
         match s {
             "matlab_normal" => Some(Self::MatlabNormal),
             "matlab_uniform" => Some(Self::MatlabUniform),
+            "matlab_abs_normal" => Some(Self::MatlabAbsNormal),
+            "matlab_exp" => Some(Self::MatlabExp),
             "numpy_mt_normal" => Some(Self::NumpyMtNormal),
             "numpy_mt_uniform" => Some(Self::NumpyMtUniform),
+            "numpy_mt_abs_normal" => Some(Self::NumpyMtAbsNormal),
+            "numpy_mt_exp" => Some(Self::NumpyMtExp),
             "numpy_pcg64_normal" => Some(Self::NumpyPcg64Normal),
             "numpy_pcg64_uniform" => Some(Self::NumpyPcg64Uniform),
+            "numpy_pcg64_abs_normal" => Some(Self::NumpyPcg64AbsNormal),
             "r_normal" => Some(Self::RNormal),
             "r_uniform" => Some(Self::RUniform),
+            "r_abs_normal" => Some(Self::RAbsNormal),
             "python_gauss" => Some(Self::PythonGauss),
+            "python_abs_gauss" => Some(Self::PythonAbsGauss),
             "python_normalvariate" => Some(Self::PythonNormalvariate),
             "python_uniform" => Some(Self::PythonUniform),
             "cpp_mt19937" => Some(Self::CppMt19937),
@@ -516,13 +546,20 @@ impl GlibcRand {
 enum StreamState {
     MatlabNormal(Mt19937),
     MatlabUniform(Mt19937),
+    MatlabAbsNormal(Mt19937),
+    MatlabExp(Mt19937),
     NumpyMtNormal(Mt19937, Option<f64>),
     NumpyMtUniform(Mt19937),
+    NumpyMtAbsNormal(Mt19937, Option<f64>),
+    NumpyMtExp(Mt19937),
     NumpyPcg64Normal(Pcg64),
     NumpyPcg64Uniform(Pcg64),
+    NumpyPcg64AbsNormal(Pcg64),
     RNormal(Mt19937),
     RUniform(Mt19937),
+    RAbsNormal(Mt19937),
     PythonGauss(Mt19937, Option<f64>),
+    PythonAbsGauss(Mt19937, Option<f64>),
     PythonNormalvariate(Mt19937),
     PythonUniform(Mt19937),
     CppMt19937(Mt19937),
@@ -541,15 +578,34 @@ impl StreamState {
                 let s = if seed == 0 { 5489 } else { seed as u32 };
                 Self::MatlabUniform(Mt19937::from_genrand(s))
             }
+            Generator::MatlabAbsNormal => {
+                let s = if seed == 0 { 5489 } else { seed as u32 };
+                Self::MatlabAbsNormal(Mt19937::from_genrand(s))
+            }
+            Generator::MatlabExp => {
+                let s = if seed == 0 { 5489 } else { seed as u32 };
+                Self::MatlabExp(Mt19937::from_genrand(s))
+            }
             Generator::NumpyMtNormal => {
                 Self::NumpyMtNormal(Mt19937::from_genrand(seed as u32), None)
             }
             Generator::NumpyMtUniform => Self::NumpyMtUniform(Mt19937::from_genrand(seed as u32)),
+            Generator::NumpyMtAbsNormal => {
+                Self::NumpyMtAbsNormal(Mt19937::from_genrand(seed as u32), None)
+            }
+            Generator::NumpyMtExp => Self::NumpyMtExp(Mt19937::from_genrand(seed as u32)),
             Generator::NumpyPcg64Normal => Self::NumpyPcg64Normal(Pcg64::from_numpy_seed(seed)),
             Generator::NumpyPcg64Uniform => Self::NumpyPcg64Uniform(Pcg64::from_numpy_seed(seed)),
+            Generator::NumpyPcg64AbsNormal => {
+                Self::NumpyPcg64AbsNormal(Pcg64::from_numpy_seed(seed))
+            }
             Generator::RNormal => Self::RNormal(Mt19937::from_r_seed(seed as u32)),
             Generator::RUniform => Self::RUniform(Mt19937::from_r_seed(seed as u32)),
+            Generator::RAbsNormal => Self::RAbsNormal(Mt19937::from_r_seed(seed as u32)),
             Generator::PythonGauss => Self::PythonGauss(Mt19937::from_python_seed(seed), None),
+            Generator::PythonAbsGauss => {
+                Self::PythonAbsGauss(Mt19937::from_python_seed(seed), None)
+            }
             Generator::PythonNormalvariate => {
                 Self::PythonNormalvariate(Mt19937::from_python_seed(seed))
             }
@@ -561,53 +617,89 @@ impl StreamState {
     }
 
     #[inline(always)]
-    fn next_f64(&mut self) -> f64 {
-        match self {
-            Self::MatlabNormal(mt) => {
-                let tbl = matlab_zig_table();
+    fn matlab_next_normal(mt: &mut Mt19937) -> f64 {
+        let tbl = matlab_zig_table();
+        loop {
+            let a = mt.next_u32();
+            let b = mt.next_u32();
+            let i = ((b >> 24) + 1) as usize;
+            let raw = (((a >> 3) as u64) * (1u64 << 24) + ((b & 0x00ff_ffff) as u64)) as f64;
+            let v = (raw * (1.0 / 4503599627370496.0) - 1.0) * tbl.x[i];
+            if v.abs() < tbl.x[i - 1] {
+                return v;
+            }
+            if i == 256 {
                 loop {
-                    let a = mt.next_u32();
-                    let b = mt.next_u32();
-                    let i = ((b >> 24) + 1) as usize;
-                    let raw = (((a >> 3) as u64) * (1u64 << 24) + ((b & 0x00ff_ffff) as u64)) as f64;
-                    let v = (raw * (1.0 / 4503599627370496.0) - 1.0) * tbl.x[i];
-                    if v.abs() < tbl.x[i - 1] {
-                        return v;
-                    }
-                    if i == 256 {
-                        loop {
-                            let t = -mt.next_f64_53().ln() / tbl.x[255];
-                            if -2.0 * mt.next_f64_53().ln() >= t * t {
-                                return (tbl.x[255] + t).copysign(v);
-                            }
-                        }
-                    } else if tbl.density[i]
-                        + mt.next_f64_53() * (tbl.density[i - 1] - tbl.density[i])
-                        < (-0.5 * v * v).exp()
-                    {
-                        return v;
+                    let t = -mt.next_f64_53().ln() / tbl.x[255];
+                    if -2.0 * mt.next_f64_53().ln() >= t * t {
+                        return (tbl.x[255] + t).copysign(v);
                     }
                 }
+            } else if tbl.density[i] + mt.next_f64_53() * (tbl.density[i - 1] - tbl.density[i])
+                < (-0.5 * v * v).exp()
+            {
+                return v;
             }
+        }
+    }
+
+    #[inline(always)]
+    fn numpy_mt_next_normal(mt: &mut Mt19937, spare: &mut Option<f64>) -> f64 {
+        if let Some(v) = spare.take() {
+            return v;
+        }
+        loop {
+            let x1 = 2.0 * mt.next_f64_53() - 1.0;
+            let x2 = 2.0 * mt.next_f64_53() - 1.0;
+            let r2 = x1 * x1 + x2 * x2;
+            if r2 < 1.0 && r2 != 0.0 {
+                let f = (-2.0 * r2.ln() / r2).sqrt();
+                *spare = Some(f * x1);
+                return f * x2;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn r_next_normal(mt: &mut Mt19937) -> f64 {
+        let mut u1 = (mt.next_u32() as f64) * (1.0 / 4294967296.0);
+        if u1 == 0.0 {
+            u1 = 0.5 / 4294967295.0;
+        }
+        let mut u2 = (mt.next_u32() as f64) * (1.0 / 4294967296.0);
+        if u2 == 0.0 {
+            u2 = 0.5 / 4294967295.0;
+        }
+        let p = ((134217728.0 * u1).floor() + u2) * (1.0 / 134217728.0);
+        qnorm_as241(p)
+    }
+
+    #[inline(always)]
+    fn py_next_gauss(mt: &mut Mt19937, spare: &mut Option<f64>) -> f64 {
+        if let Some(v) = spare.take() {
+            return v;
+        }
+        let x2pi = mt.next_f64_53() * (2.0 * PI);
+        let g2rad = (-2.0 * (1.0 - mt.next_f64_53()).ln()).sqrt();
+        let z = x2pi.cos() * g2rad;
+        *spare = Some(x2pi.sin() * g2rad);
+        z
+    }
+
+    #[inline(always)]
+    fn next_f64(&mut self) -> f64 {
+        match self {
+            Self::MatlabNormal(mt) => Self::matlab_next_normal(mt),
+            Self::MatlabAbsNormal(mt) => Self::matlab_next_normal(mt).abs(),
+            Self::MatlabExp(mt) => -mt.next_f64_53().max(1e-300).ln(),
             Self::MatlabUniform(mt) | Self::NumpyMtUniform(mt) | Self::PythonUniform(mt) => {
                 mt.next_f64_53()
             }
-            Self::NumpyMtNormal(mt, spare) => {
-                if let Some(v) = spare.take() {
-                    return v;
-                }
-                loop {
-                    let x1 = 2.0 * mt.next_f64_53() - 1.0;
-                    let x2 = 2.0 * mt.next_f64_53() - 1.0;
-                    let r2 = x1 * x1 + x2 * x2;
-                    if r2 < 1.0 && r2 != 0.0 {
-                        let f = (-2.0 * r2.ln() / r2).sqrt();
-                        *spare = Some(f * x1);
-                        return f * x2;
-                    }
-                }
-            }
+            Self::NumpyMtNormal(mt, spare) => Self::numpy_mt_next_normal(mt, spare),
+            Self::NumpyMtAbsNormal(mt, spare) => Self::numpy_mt_next_normal(mt, spare).abs(),
+            Self::NumpyMtExp(mt) => -(1.0 - mt.next_f64_53()).max(1e-300).ln(),
             Self::NumpyPcg64Normal(pcg) => pcg.next_normal(),
+            Self::NumpyPcg64AbsNormal(pcg) => pcg.next_normal().abs(),
             Self::NumpyPcg64Uniform(pcg) => pcg.next_f64(),
             Self::RUniform(mt) => {
                 let mut u = (mt.next_u32() as f64) * (1.0 / 4294967296.0);
@@ -616,28 +708,10 @@ impl StreamState {
                 }
                 u
             }
-            Self::RNormal(mt) => {
-                let mut u1 = (mt.next_u32() as f64) * (1.0 / 4294967296.0);
-                if u1 == 0.0 {
-                    u1 = 0.5 / 4294967295.0;
-                }
-                let mut u2 = (mt.next_u32() as f64) * (1.0 / 4294967296.0);
-                if u2 == 0.0 {
-                    u2 = 0.5 / 4294967295.0;
-                }
-                let p = ((134217728.0 * u1).floor() + u2) * (1.0 / 134217728.0);
-                qnorm_as241(p)
-            }
-            Self::PythonGauss(mt, spare) => {
-                if let Some(v) = spare.take() {
-                    return v;
-                }
-                let x2pi = mt.next_f64_53() * (2.0 * PI);
-                let g2rad = (-2.0 * (1.0 - mt.next_f64_53()).ln()).sqrt();
-                let z = x2pi.cos() * g2rad;
-                *spare = Some(x2pi.sin() * g2rad);
-                z
-            }
+            Self::RNormal(mt) => Self::r_next_normal(mt),
+            Self::RAbsNormal(mt) => Self::r_next_normal(mt).abs(),
+            Self::PythonGauss(mt, spare) => Self::py_next_gauss(mt, spare),
+            Self::PythonAbsGauss(mt, spare) => Self::py_next_gauss(mt, spare).abs(),
             Self::PythonNormalvariate(mt) => {
                 const NV_MAGICCONST: f64 = 1.7155277699214135; // 4 * exp(-0.5) / sqrt(2)
                 loop {
@@ -885,6 +959,164 @@ impl OrdinalIndex {
     }
 }
 
+#[inline(always)]
+fn short_bin_range(t: f64) -> (u64, u64) {
+    let f = t * 16.0;
+    let lo = (f - 0.25).floor().clamp(0.0, 15.0) as u64;
+    let hi = (f + 0.25).floor().clamp(0.0, 15.0) as u64;
+    (lo, hi)
+}
+
+#[inline(always)]
+fn short_keys_10(w: &[f64]) -> Option<(Vec<u64>, usize)> {
+    let mut rk = [0u8; WIN_LEN_SHORT];
+    for i in 0..WIN_LEN_SHORT {
+        let xi = w[i];
+        let mut r = 0u8;
+        for j in 0..WIN_LEN_SHORT {
+            if i != j {
+                let xj = w[j];
+                if (xi - xj).abs() <= 1e-12 * xi.abs().max(xj.abs()).max(1.0) {
+                    return None;
+                }
+                r += (xj < xi) as u8;
+            }
+        }
+        rk[i] = r;
+    }
+    let mut by_rank = [0.0f64; WIN_LEN_SHORT];
+    for i in 0..WIN_LEN_SHORT {
+        by_rank[rk[i] as usize] = w[i];
+    }
+    let span = by_rank[WIN_LEN_SHORT - 1] - by_rank[0];
+    if !(span > 0.0 && span.is_finite()) {
+        return None;
+    }
+    let mut ord: u64 = 0;
+    for i in 0..WIN_LEN_SHORT {
+        ord |= (rk[i] as u64) << (i * 4);
+    }
+    let flipped = (ord & 0xf) >= 5;
+    if flipped {
+        ord = CANON_FLIP_MASK_SHORT - ord;
+    }
+    let (t2, t5, t7) = if !flipped {
+        (
+            (by_rank[2] - by_rank[0]) / span,
+            (by_rank[5] - by_rank[0]) / span,
+            (by_rank[7] - by_rank[0]) / span,
+        )
+    } else {
+        (
+            (by_rank[9] - by_rank[7]) / span,
+            (by_rank[9] - by_rank[4]) / span,
+            (by_rank[9] - by_rank[2]) / span,
+        )
+    };
+    let (b2_lo, b2_hi) = short_bin_range(t2);
+    let (b5_lo, b5_hi) = short_bin_range(t5);
+    let (b7_lo, b7_hi) = short_bin_range(t7);
+    let mut keys = Vec::with_capacity(8);
+    for b2 in b2_lo..=b2_hi {
+        for b5 in b5_lo..=b5_hi {
+            for b7 in b7_lo..=b7_hi {
+                keys.push(ord | (b2 << 40) | (b5 << 44) | (b7 << 48));
+            }
+        }
+    }
+    let count = keys.len();
+    Some((keys, count))
+}
+
+struct ShortOrdinalIndex {
+    bloom: Vec<u64>,
+    entries: Vec<AnchorEntry>,
+}
+
+impl ShortOrdinalIndex {
+    fn build(corpus: &Corpus) -> Self {
+        let t0 = Instant::now();
+        let entries_per_chunk: Vec<Vec<AnchorEntry>> = (0..corpus.metas.len())
+            .into_par_iter()
+            .chunks(16384)
+            .map(|chunk| {
+                let mut local = Vec::with_capacity(chunk.len() * 2);
+                for col_idx in chunk {
+                    let x = corpus.col_slice(col_idx);
+                    if x.len() < WIN_LEN_SHORT || x.len() >= WIN_LEN {
+                        continue;
+                    }
+                    let max_off = x.len() - WIN_LEN_SHORT;
+                    let offs: [usize; 2] = if max_off >= 2 {
+                        [0, max_off]
+                    } else {
+                        [0, usize::MAX]
+                    };
+                    for &off in &offs {
+                        if off == usize::MAX {
+                            continue;
+                        }
+                        if let Some((keys, _)) = short_keys_10(&x[off..off + WIN_LEN_SHORT]) {
+                            for key in keys {
+                                local.push(AnchorEntry {
+                                    key,
+                                    col_idx: col_idx as u32,
+                                    col_off: off as u16,
+                                });
+                            }
+                        }
+                    }
+                }
+                local
+            })
+            .collect();
+
+        let total_entries: usize = entries_per_chunk.iter().map(|v| v.len()).sum();
+        let mut entries = Vec::with_capacity(total_entries);
+        for v in entries_per_chunk {
+            entries.extend(v);
+        }
+        entries.par_sort_unstable_by_key(|e| e.key);
+
+        let mut bloom = vec![0u64; 1usize << (BLOOM_BITS_LOG2 - 6)];
+        for e in &entries {
+            let b1 = (hash1(e.key) & BLOOM_MASK) as usize;
+            let b2 = (hash2(e.key) & BLOOM_MASK) as usize;
+            bloom[b1 >> 6] |= 1u64 << (b1 & 63);
+            bloom[b2 >> 6] |= 1u64 << (b2 & 63);
+        }
+        eprintln!(
+            "[short-index] built {} anchor keys from 10..13-len cols in {:.2}s (bloom=128MB, entries={:.1}MB)",
+            entries.len(),
+            t0.elapsed().as_secs_f64(),
+            (entries.len() * std::mem::size_of::<AnchorEntry>()) as f64 / 1e6
+        );
+        Self { bloom, entries }
+    }
+
+    #[inline(always)]
+    fn maybe_contains(&self, key: u64) -> bool {
+        let b1 = (hash1(key) & BLOOM_MASK) as usize;
+        if (unsafe { *self.bloom.get_unchecked(b1 >> 6) } & (1u64 << (b1 & 63))) == 0 {
+            return false;
+        }
+        let b2 = (hash2(key) & BLOOM_MASK) as usize;
+        (unsafe { *self.bloom.get_unchecked(b2 >> 6) } & (1u64 << (b2 & 63))) != 0
+    }
+
+    fn lookup(&self, key: u64) -> &[AnchorEntry] {
+        let start = self.entries.partition_point(|e| e.key < key);
+        if start >= self.entries.len() || self.entries[start].key != key {
+            return &[];
+        }
+        let mut end = start + 1;
+        while end < self.entries.len() && self.entries[end].key == key {
+            end += 1;
+        }
+        &self.entries[start..end]
+    }
+}
+
 // ============================================================================
 // Exact f64 Verifier (OLS + Rounding-Interval Intersection + Bit-Score)
 // ============================================================================
@@ -942,9 +1174,10 @@ fn fit_affine_verified(
     z: &[f64],
     q: f64,
     min_bits: f64,
+    min_len: usize,
 ) -> Option<(usize, f64, f64, f64, f64, f64, Vec<usize>)> {
     let n = x.len();
-    if n < WIN_LEN || z.len() < n {
+    if n < min_len || z.len() < n {
         return None;
     }
     let tol = (0.55 * q).max(1e-11 * x.iter().map(|v| v.abs()).fold(1.0f64, f64::max));
@@ -1023,7 +1256,7 @@ fn fit_affine_verified(
     // If still slightly outside tol due to coarse rounding (e.g. 2dp), refine with exact interval intersection on inliers
     if bad_cnt > 0 && bad_cnt <= max_outliers + 4 && n <= 256 {
         let inliers: Vec<usize> = (0..n).filter(|&i| mask[i]).collect();
-        if inliers.len() >= WIN_LEN {
+        if inliers.len() >= min_len {
             let mut lo = f64::NEG_INFINITY;
             let mut hi = f64::INFINITY;
             for ii in 0..inliers.len() {
@@ -1072,7 +1305,7 @@ fn fit_affine_verified(
         }
     }
     let matched = inlier_x.len();
-    if matched < WIN_LEN || outliers.len() > max_outliers {
+    if matched < min_len || outliers.len() > max_outliers {
         return None;
     }
 
@@ -1117,6 +1350,7 @@ fn verify_candidate(
     stream_pos: usize,
     stream: &[f64],
     min_bits: f64,
+    win_len: usize,
 ) -> Option<VerifiedHit> {
     let x_full = corpus.col_slice(col_idx as usize);
     let col_off = col_off as usize;
@@ -1128,7 +1362,7 @@ fn verify_candidate(
     let avail_col = x_full.len() - col_start;
     let avail_stream = stream.len().saturating_sub(stream_start);
     let cmp_len = avail_col.min(avail_stream);
-    if cmp_len < WIN_LEN {
+    if cmp_len < win_len {
         return None;
     }
 
@@ -1142,15 +1376,15 @@ fn verify_candidate(
     };
     let x_slice = &x_full[col_start..col_start + z_slice.len()];
 
-    // Fast reject: check correlation on the 14-point anchor window first (handles 99.9% of ordinal collisions!)
+    // Fast reject: check correlation on the anchor window first
     let rel_off = col_off - col_start;
-    if rel_off + WIN_LEN <= x_slice.len() {
-        let xa = &x_slice[rel_off..rel_off + WIN_LEN];
-        let za = &z_slice[rel_off..rel_off + WIN_LEN];
-        let mx = xa.iter().sum::<f64>() / WIN_LEN as f64;
-        let mz = za.iter().sum::<f64>() / WIN_LEN as f64;
+    if rel_off + win_len <= x_slice.len() {
+        let xa = &x_slice[rel_off..rel_off + win_len];
+        let za = &z_slice[rel_off..rel_off + win_len];
+        let mx = xa.iter().sum::<f64>() / win_len as f64;
+        let mz = za.iter().sum::<f64>() / win_len as f64;
         let (mut vx, mut vz, mut cov) = (0.0, 0.0, 0.0);
-        for i in 0..WIN_LEN {
+        for i in 0..win_len {
             let dx = xa[i] - mx;
             let dz = za[i] - mz;
             vx += dx * dx;
@@ -1163,15 +1397,14 @@ fn verify_candidate(
             0.0
         };
         if r_anchor < 0.90 {
-            // Try log transform on anchor if positive before rejecting
             let all_pos = xa.iter().all(|&v| v > 0.0);
             if !all_pos {
                 return None;
             }
             let lx: Vec<f64> = xa.iter().map(|v| v.ln()).collect();
-            let mlx = lx.iter().sum::<f64>() / WIN_LEN as f64;
+            let mlx = lx.iter().sum::<f64>() / win_len as f64;
             let (mut vlx, mut covl) = (0.0, 0.0);
-            for i in 0..WIN_LEN {
+            for i in 0..win_len {
                 let dx = lx[i] - mlx;
                 let dz = za[i] - mz;
                 vlx += dx * dx;
@@ -1192,7 +1425,7 @@ fn verify_candidate(
     let meta = corpus.metas[col_idx as usize];
 
     if let Some((matched, loc, scale, r, max_resid, bits_raw, outliers)) =
-        fit_affine_verified(x_slice, z_slice, q, min_bits)
+        fit_affine_verified(x_slice, z_slice, q, min_bits, win_len)
     {
         return Some(VerifiedHit {
             col_idx,
@@ -1221,7 +1454,7 @@ fn verify_candidate(
         let min_x = x_slice.iter().copied().fold(f64::INFINITY, f64::min);
         let q_log = (q / min_x.max(1e-12)).max(1e-12);
         if let Some((matched, loc, scale, r, max_resid, bits_raw, outliers)) =
-            fit_affine_verified(&lx, z_slice, q_log, min_bits + 10.0)
+            fit_affine_verified(&lx, z_slice, q_log, min_bits + 10.0, win_len)
         {
             return Some(VerifiedHit {
                 col_idx,
@@ -1316,6 +1549,7 @@ fn scan_stream(
                 pos,
                 &stream,
                 min_bits,
+                WIN_LEN,
             ) {
                 seen_cols.insert(entry.col_idx);
                 out_hits.push(hit);
@@ -1405,6 +1639,174 @@ fn scan_stream(
     }
 }
 
+fn scan_stream_short(
+    corpus: &Corpus,
+    index: &ShortOrdinalIndex,
+    kind: Generator,
+    seed: u64,
+    depth: usize,
+    min_bits: f64,
+    bloom_hits: &AtomicU64,
+    out_hits: &mut Vec<VerifiedHit>,
+) {
+    if depth < WIN_LEN_SHORT {
+        return;
+    }
+    let mut st = StreamState::new(kind, seed);
+    let mut stream = Vec::with_capacity(depth);
+    for _ in 0..depth {
+        stream.push(st.next_f64());
+    }
+
+    let mut win = [0.0f64; WIN_LEN_SHORT];
+    let mut rk = [0u8; WIN_LEN_SHORT];
+    let mut ties = false;
+    for i in 0..WIN_LEN_SHORT {
+        win[i] = stream[i];
+    }
+    for i in 0..WIN_LEN_SHORT {
+        let mut r = 0u8;
+        for j in 0..WIN_LEN_SHORT {
+            if i != j {
+                if win[i] == win[j] {
+                    ties = true;
+                }
+                r += (win[j] < win[i]) as u8;
+            }
+        }
+        rk[i] = r;
+    }
+
+    let mut seen_cols: HashSet<u32> = HashSet::new();
+    let probe = |pos: usize,
+                 slot: usize,
+                 win: &[f64; WIN_LEN_SHORT],
+                 rk: &[u8; WIN_LEN_SHORT],
+                 seen_cols: &mut HashSet<u32>,
+                 out_hits: &mut Vec<VerifiedHit>| {
+        let mut ord: u64 = 0;
+        let mut by_rank = [0.0f64; WIN_LEN_SHORT];
+        for i in 0..WIN_LEN_SHORT {
+            let idx = if slot + i < WIN_LEN_SHORT {
+                slot + i
+            } else {
+                slot + i - WIN_LEN_SHORT
+            };
+            let r = rk[idx];
+            ord |= (r as u64) << (i * 4);
+            by_rank[r as usize] = win[idx];
+        }
+        let span = by_rank[WIN_LEN_SHORT - 1] - by_rank[0];
+        if !(span > 0.0 && span.is_finite()) {
+            return;
+        }
+        let flipped = (ord & 0xf) >= 5;
+        if flipped {
+            ord = CANON_FLIP_MASK_SHORT - ord;
+        }
+        let (t2, t5, t7) = if !flipped {
+            (
+                (by_rank[2] - by_rank[0]) / span,
+                (by_rank[5] - by_rank[0]) / span,
+                (by_rank[7] - by_rank[0]) / span,
+            )
+        } else {
+            (
+                (by_rank[9] - by_rank[7]) / span,
+                (by_rank[9] - by_rank[4]) / span,
+                (by_rank[9] - by_rank[2]) / span,
+            )
+        };
+        let b2 = (t2 * 16.0).floor().clamp(0.0, 15.0) as u64;
+        let b5 = (t5 * 16.0).floor().clamp(0.0, 15.0) as u64;
+        let b7 = (t7 * 16.0).floor().clamp(0.0, 15.0) as u64;
+        let key = ord | (b2 << 40) | (b5 << 44) | (b7 << 48);
+
+        if !index.maybe_contains(key) {
+            return;
+        }
+        bloom_hits.fetch_add(1, Ordering::Relaxed);
+        for entry in index.lookup(key) {
+            if seen_cols.contains(&entry.col_idx) {
+                continue;
+            }
+            if let Some(hit) = verify_candidate(
+                corpus,
+                entry.col_idx,
+                entry.col_off,
+                kind,
+                seed,
+                pos,
+                &stream,
+                min_bits,
+                WIN_LEN_SHORT,
+            ) {
+                seen_cols.insert(entry.col_idx);
+                out_hits.push(hit);
+            }
+        }
+    };
+
+    if !ties {
+        probe(0, 0, &win, &rk, &mut seen_cols, out_hits);
+    }
+
+    let mut slot: usize = 0;
+    for t in WIN_LEN_SHORT..depth {
+        let z_new = stream[t];
+        let r_old = rk[slot];
+        let mut r_new: u8 = 0;
+        let mut has_tie = false;
+        for k in 0..WIN_LEN_SHORT {
+            if k != slot {
+                let mut r = rk[k];
+                if r > r_old {
+                    r -= 1;
+                }
+                let wk = win[k];
+                if wk == z_new {
+                    has_tie = true;
+                }
+                let lt = (wk < z_new) as u8;
+                r_new += lt;
+                r += 1 - lt;
+                rk[k] = r;
+            }
+        }
+        win[slot] = z_new;
+        rk[slot] = r_new;
+        slot += 1;
+        if slot == WIN_LEN_SHORT {
+            slot = 0;
+        }
+
+        if has_tie {
+            ties = true;
+            continue;
+        }
+        if ties {
+            ties = false;
+            for i in 0..WIN_LEN_SHORT {
+                let mut r = 0u8;
+                for j in 0..WIN_LEN_SHORT {
+                    if i != j {
+                        if win[i] == win[j] {
+                            ties = true;
+                        }
+                        r += (win[j] < win[i]) as u8;
+                    }
+                }
+                rk[i] = r;
+            }
+            if ties {
+                continue;
+            }
+        }
+
+        probe(t + 1 - WIN_LEN_SHORT, slot, &win, &rk, &mut seen_cols, out_hits);
+    }
+}
+
 // ============================================================================
 // Seed List Builders & Public Runner
 // ============================================================================
@@ -1472,8 +1874,6 @@ pub fn run_sweep(
         corpus.vals.len(),
         t0.elapsed().as_secs_f64()
     );
-    let index = OrdinalIndex::build(&corpus);
-
     let gens: Vec<Generator> = if let Some(list) = generators_filter {
         let mut g = Vec::new();
         for name in list {
@@ -1500,7 +1900,7 @@ pub fn run_sweep(
                 }
             }
         }
-        "deep" => {
+        "deep" | "short-deep" => {
             let depth = depth_override.unwrap_or(200_000);
             let seeds = build_common_seeds();
             for &g in &gens {
@@ -1565,7 +1965,7 @@ pub fn run_sweep(
                 }
             }
         }
-        other => anyhow::bail!("unknown mode '{}'; expected ultra-deep|deep|wide|timestamp", other),
+        other => anyhow::bail!("unknown mode '{}'; expected ultra-deep|deep|short-deep|wide|timestamp", other),
     }
 
     let total_draws: u64 = tasks.iter().map(|t| t.2 as u64).sum();
@@ -1578,43 +1978,82 @@ pub fn run_sweep(
         min_bits
     );
 
-    let t_scan = Instant::now();
     let bloom_hits = AtomicU64::new(0);
     let done_tasks = AtomicU64::new(0);
     let total_tasks = tasks.len() as u64;
 
-    let all_hits: Vec<VerifiedHit> = tasks
-        .par_iter()
-        .chunks(64)
-        .flat_map(|chunk| {
-            let mut local = Vec::new();
-            for &&(kind, seed, depth, ts_win) in &chunk {
-                scan_stream(
-                    &corpus,
-                    &index,
-                    kind,
-                    seed,
-                    depth,
-                    min_bits,
-                    ts_win,
-                    &bloom_hits,
-                    &mut local,
-                );
-            }
-            let d = done_tasks.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
-            if d == total_tasks || (total_tasks >= 2000 && d % 10000 < chunk.len() as u64) {
-                let elapsed = t_scan.elapsed().as_secs_f64();
-                eprintln!(
-                    "[sweep] progress {}/{} tasks ({:.1}%) in {:.1}s",
-                    d,
-                    total_tasks,
-                    100.0 * d as f64 / total_tasks.max(1) as f64,
-                    elapsed
-                );
-            }
-            local
-        })
-        .collect();
+    let (all_hits, t_scan) = if mode == "short-deep" {
+        let short_index = ShortOrdinalIndex::build(&corpus);
+        let t_scan = Instant::now();
+        let hits: Vec<VerifiedHit> = tasks
+            .par_iter()
+            .chunks(64)
+            .flat_map(|chunk| {
+                let mut local = Vec::new();
+                for &&(kind, seed, depth, _) in &chunk {
+                    scan_stream_short(
+                        &corpus,
+                        &short_index,
+                        kind,
+                        seed,
+                        depth,
+                        min_bits,
+                        &bloom_hits,
+                        &mut local,
+                    );
+                }
+                let d = done_tasks.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
+                if d == total_tasks || (total_tasks >= 2000 && d % 10000 < chunk.len() as u64) {
+                    let elapsed = t_scan.elapsed().as_secs_f64();
+                    eprintln!(
+                        "[sweep] progress {}/{} tasks ({:.1}%) in {:.1}s",
+                        d,
+                        total_tasks,
+                        100.0 * d as f64 / total_tasks.max(1) as f64,
+                        elapsed
+                    );
+                }
+                local
+            })
+            .collect();
+        (hits, t_scan)
+    } else {
+        let index = OrdinalIndex::build(&corpus);
+        let t_scan = Instant::now();
+        let hits: Vec<VerifiedHit> = tasks
+            .par_iter()
+            .chunks(64)
+            .flat_map(|chunk| {
+                let mut local = Vec::new();
+                for &&(kind, seed, depth, ts_win) in &chunk {
+                    scan_stream(
+                        &corpus,
+                        &index,
+                        kind,
+                        seed,
+                        depth,
+                        min_bits,
+                        ts_win,
+                        &bloom_hits,
+                        &mut local,
+                    );
+                }
+                let d = done_tasks.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
+                if d == total_tasks || (total_tasks >= 2000 && d % 10000 < chunk.len() as u64) {
+                    let elapsed = t_scan.elapsed().as_secs_f64();
+                    eprintln!(
+                        "[sweep] progress {}/{} tasks ({:.1}%) in {:.1}s",
+                        d,
+                        total_tasks,
+                        100.0 * d as f64 / total_tasks.max(1) as f64,
+                        elapsed
+                    );
+                }
+                local
+            })
+            .collect();
+        (hits, t_scan)
+    };
 
     // Deduplicate best hit per col_idx
     let mut best_by_col: HashMap<u32, VerifiedHit> = HashMap::new();

@@ -207,7 +207,9 @@ def test_stage1_negative_filters_axes_monotonic_low_denom_dates(tmp_path: Path):
 
     indexed_headers = [c.header for c in rec.cols if c.window_tag == "full"]
     assert indexed_headers == ["ValidFluorescence"]
-    assert rec.rejected_columns.get("axis_header", 0) >= 2
+    assert (
+        rec.rejected_columns.get("axis_header", 0) + rec.rejected_columns.get("v10_axis", 0) >= 2
+    )
     assert rec.rejected_columns.get("smooth_monotonic", 0) >= 1
     assert rec.rejected_columns.get("excel_dates", 0) >= 1
     assert rec.rejected_columns.get("low_denom_grid", 0) >= 1

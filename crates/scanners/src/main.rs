@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
 use science_audit_scanners::{
     Finding, image_forensics as image, pdf_vector as pdf, prng_sweep, reagent_gencode as reagent,
-    stats_closure as stats,
+    sedivy_sweep, stats_closure as stats,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -84,6 +84,18 @@ enum Action {
         generators: Option<Vec<String>>,
         #[arg(long)]
         self_test: bool,
+    },
+    SedivySweep {
+        #[arg(long)]
+        corpus: PathBuf,
+        #[arg(long)]
+        groups: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1e-5)]
+        rel_tol: f64,
+        #[arg(long, default_value_t = 100.0)]
+        min_bits: f64,
     },
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -530,11 +542,21 @@ fn main() -> Result<()> {
             generators.as_deref(),
         );
     }
+    if let Action::SedivySweep {
+        corpus,
+        groups,
+        out,
+        rel_tol,
+        min_bits,
+    } = cli.action
+    {
+        return sedivy_sweep::run_sedivy_sweep(&corpus, &groups, &out, rel_tol, min_bits);
+    }
     let tmp = tempfile::tempdir()?;
     let input = match &cli.action {
         Action::Scan { input, .. } | Action::ExtractFeatures { input, .. } => input,
         Action::Benchmark { sample_dir } => sample_dir,
-        Action::PrngSweep { .. } => unreachable!(),
+        Action::PrngSweep { .. } | Action::SedivySweep { .. } => unreachable!(),
     };
     let root = stage(input, &tmp.path().join("input"), true)?;
     ensure!(
@@ -567,7 +589,7 @@ fn main() -> Result<()> {
             out
         }
         Action::ExtractFeatures { out, .. } => out,
-        Action::PrngSweep { .. } => unreachable!(),
+        Action::PrngSweep { .. } | Action::SedivySweep { .. } => unreachable!(),
     };
     let remote = path.starts_with("gs://");
     let output = if remote {
@@ -607,7 +629,9 @@ fn main() -> Result<()> {
             )?
         }
         Action::ExtractFeatures { .. } => save_cache(&assets, &output)?,
-        Action::Benchmark { .. } | Action::PrngSweep { .. } => unreachable!(),
+        Action::Benchmark { .. } | Action::PrngSweep { .. } | Action::SedivySweep { .. } => {
+            unreachable!()
+        }
     }
     if remote {
         copy(output.to_str().context("staging path")?, path, false)?

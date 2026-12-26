@@ -12,9 +12,13 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
+import math
 import os
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -74,7 +78,7 @@ def _run(cmd: list[str], *, cwd: Path = ROOT) -> None:
 
 def _enqueue_prng_hits(prng_dir: Path, sweep_tag: str) -> int:
     by_col: dict[int, dict] = {}
-    for fn in ("hits_deep.jsonl", "hits_ultradeep.jsonl", "hits_wide.jsonl"):
+    for fn in ("hits_deep.jsonl", "hits_short_deep.jsonl", "hits_ultradeep.jsonl", "hits_wide.jsonl"):
         p = prng_dir / fn
         if not p.is_file():
             continue
@@ -167,6 +171,195 @@ def _enqueue_prng_hits(prng_dir: Path, sweep_tag: str) -> int:
                 """
                 INSERT INTO scanner_hits (paper_id, scanner_name, score, status, summary, evidence_json, is_private)
                 VALUES (%s, 'batch_v16/prng_deep_stream', %s, 'new', %s, %s::jsonb, FALSE)
+                """,
+                (pid, score, summary, json.dumps(ev)),
+            )
+            inserted += 1
+        conn.commit()
+    return inserted
+
+
+_SEDIVY_NORM_RX = re.compile(
+    r"(?:norm(?:al[iz]+ed)?|raw[_\s-]?data|relative[_\s-]?data|fold[\s_-]*change|fpkm|rpkm|tpm|cpm|"
+    r"uncertaint|uncertan|error|\berr\b|stdev|\bstd\b|\bsem\b|\bsd\b|\bse\b|ci95|lower|upper|percent|\bpct\b|%|\bnor\b|"
+    r"scaled|rescaled|ratio|baseline|bg[\s_-]?sub|subtract|calibrat|corrected|\bavg\b|\bmean\b|median|total|sum\b|"
+    r"se\s+amp|sd\s+amp|cohend|tvalue|zscore|z-score)",
+    re.IGNORECASE,
+)
+_SEDIVY_PRESTIGE_RX = re.compile(
+    r"^(?:Nature|Science|Cell|Lancet|NEJM|N Engl J Med|JAMA|BMJ|PNAS|Proc Natl Acad Sci|"
+    r"Nat |Sci |Cell |Mol Cell|Dev Cell|Immunity|Neuron|Cancer Cell|Ann Intern Med|Circulation|"
+    r"J Clin Invest|J Clin Oncol|Gastroenterology|Hepatology|Eur Heart J|Blood|Gut|eLife|PLoS Biol|EMBO)",
+    re.IGNORECASE,
+)
+
+
+def _is_sqrt_n_ratio(k: float) -> bool:
+    ak = abs(k)
+    if ak <= 0:
+        return True
+    for n in range(2, 65):
+        s = math.sqrt(n)
+        if abs(ak - s) <= 1e-4 * s or abs(ak - 1.0 / s) <= 1e-4 / s:
+            return True
+    for p in range(1, 13):
+        for q in range(1, 13):
+            if p != q:
+                r = math.sqrt(p / q)
+                if abs(ak - r) <= 1e-4 * r:
+                    return True
+    return False
+
+
+def _build_sedivy_groups_bin(prng_dir: Path) -> Path:
+    t = pq.read_table(prng_dir / "columns_meta.parquet", columns=["book_id", "sheet", "header"])
+    n = len(t)
+    book_ids = t["book_id"].to_pylist()
+    sheets = t["sheet"].to_pylist()
+    headers = t["header"].to_pylist()
+    book_map: dict[str, int] = {}
+    sh_cache: dict[str, int] = {}
+    hh_cache: dict[str, int] = {}
+    out_grp = prng_dir / "groups.bin"
+    with out_grp.open("wb") as f:
+        f.write(b"SEDI_GRP" + struct.pack("<II", n, 1))
+        chunk = bytearray()
+        for b, s, h in zip(book_ids, sheets, headers):
+            bg = book_map.get(b)
+            if bg is None:
+                bg = len(book_map)
+                book_map[b] = bg
+            s = s or ""
+            sh = sh_cache.get(s)
+            if sh is None:
+                sh = struct.unpack("<Q", hashlib.blake2b(s.encode("utf-8"), digest_size=8).digest())[0]
+                sh_cache[s] = sh
+            h = h or ""
+            hh = hh_cache.get(h)
+            if hh is None:
+                hh = struct.unpack("<Q", hashlib.blake2b(h.encode("utf-8"), digest_size=8).digest())[0]
+                hh_cache[h] = hh
+            chunk += struct.pack("<IQQ", bg, sh, hh)
+            if len(chunk) >= 4_000_000:
+                f.write(chunk)
+                chunk.clear()
+        if chunk:
+            f.write(chunk)
+    return out_grp
+
+
+def _enqueue_sedivy_hits(prng_dir: Path, sweep_tag: str, max_papers: int = 40) -> int:
+    hits_path = prng_dir / "hits_sedivy.jsonl"
+    if not hits_path.is_file():
+        return 0
+    rc = []
+    with hits_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            h = json.loads(line)
+            if (
+                h.get("kind") == "noisy_rescaled_copy"
+                and float(h["max_inlier_rel_err"]) <= 1e-10
+                and int(h["edited"]) >= 1
+                and int(h["matched"]) >= 7
+                and int(h["distinct_matched_vals"]) >= 7
+                and float(h["median_edit_rel_err"]) >= 0.03
+                and 0.05 <= (int(h["edited"]) / max(int(h["n"]), 1)) <= 0.45
+                and not _is_sqrt_n_ratio(float(h["ratio_k"]))
+            ):
+                rc.append(h)
+    if not rc:
+        return 0
+    col_ids = sorted({int(h["col_a"]) for h in rc} | {int(h["col_b"]) for h in rc})
+    meta = pq.read_table(prng_dir / "columns_meta.parquet")
+    sub = meta.take(pa.array(col_ids, type=pa.int64())).to_pylist()
+    by_idx = {int(r["rust_col_idx"]): r for r in sub}
+
+    by_paper: dict[str, list[tuple[dict, dict, dict]]] = defaultdict(list)
+    for h in rc:
+        ma, mb = by_idx[int(h["col_a"])], by_idx[int(h["col_b"])]
+        sa, sb = (ma["sheet"] or ""), (mb["sheet"] or "")
+        ha, hb = (ma["header"] or ""), (mb["header"] or "")
+        if _SEDIVY_NORM_RX.search(sa) or _SEDIVY_NORM_RX.search(sb) or _SEDIVY_NORM_RX.search(ha) or _SEDIVY_NORM_RX.search(hb):
+            continue
+        k = abs(float(h["ratio_k"]))
+        if abs(k - round(k, 2)) < 1e-9 and h["same_sheet"]:
+            continue
+        if h["same_sheet"] and (not ha.strip() or not hb.strip() or ha.strip().lower() == hb.strip().lower()):
+            continue
+        if not _SEDIVY_PRESTIGE_RX.search(ma["journal"] or ""):
+            continue
+        by_paper[ma["paper_id"]].append((h, ma, mb))
+    if not by_paper:
+        return 0
+
+    ranked = sorted(
+        by_paper.items(),
+        key=lambda kv: (
+            any(not it[0]["same_sheet"] for it in kv[1]),
+            min(len(kv[1]), 6),
+            max(float(it[0]["bits_est"]) for it in kv[1]),
+        ),
+        reverse=True,
+    )
+    inserted = 0
+    with psycopg.connect(os.environ["DATABASE_URL"]) as conn, conn.cursor() as cur:
+        pids = [p for p, _ in ranked]
+        cur.execute("SELECT DISTINCT paper_id FROM findings WHERE paper_id = ANY(%s)", (pids,))
+        in_f = {r[0] for r in cur.fetchall()}
+        cur.execute(
+            "SELECT DISTINCT paper_id FROM scanner_hits WHERE paper_id = ANY(%s) AND scanner_name = 'batch_v16/noisy_rescaled_copy'",
+            (pids,),
+        )
+        in_h = {r[0] for r in cur.fetchall()}
+        for pid, items in ranked:
+            if inserted >= max_papers:
+                break
+            if pid in in_f or pid in in_h:
+                continue
+            items.sort(key=lambda it: (not it[0]["same_sheet"], float(it[0]["bits_est"])), reverse=True)
+            h, ma, mb = items[0]
+            summary = (
+                f"Partial rescaled column copy ({h['matched']}/{h['n']} rows match k={h['ratio_k']:.6g} "
+                f"to {h['max_inlier_rel_err']:.1e}, {h['edited']} edited rows med_err={h['median_edit_rel_err']:.2f}, "
+                f"{len(items)} pair(s)): {ma['asset']} [{ma['sheet']}:{ma['header']}] <-> [{mb['sheet']}:{mb['header']}]"
+            )
+            ev = {
+                "rule": "noisy_rescaled_copy",
+                "sweep": sweep_tag,
+                "doi": ma["doi"],
+                "journal": ma["journal"],
+                "year": ma["year"],
+                "book": ma["asset"],
+                "n_pairs": len(items),
+                "best_ratio_k": h["ratio_k"],
+                "best_matched": h["matched"],
+                "best_n": h["n"],
+                "best_edited": h["edited"],
+                "best_bits_est": round(float(h["bits_est"]), 1),
+                "pairs": [
+                    {
+                        "asset": a["asset"],
+                        "sheet_a": a["sheet"], "header_a": a["header"], "col_idx_a": a["col_idx"],
+                        "start_row_a": a["start_row"], "end_row_a": a["end_row"],
+                        "sheet_b": b["sheet"], "header_b": b["header"], "col_idx_b": b["col_idx"],
+                        "start_row_b": b["start_row"], "end_row_b": b["end_row"],
+                        "same_sheet": x["same_sheet"], "n": x["n"], "matched": x["matched"],
+                        "edited": x["edited"], "ratio_k": x["ratio_k"],
+                        "max_inlier_rel_err": x["max_inlier_rel_err"],
+                        "median_edit_rel_err": x["median_edit_rel_err"],
+                        "bits_est": round(float(x["bits_est"]), 1),
+                        "edited_offsets": x["edited_offsets"][:25],
+                    }
+                    for x, a, b in items[:15]
+                ],
+            }
+            score = min(0.995, 0.90 + min(float(h["bits_est"]), 2000.0) / 25000.0)
+            cur.execute(
+                """
+                INSERT INTO scanner_hits (paper_id, scanner_name, score, status, summary, evidence_json, is_private)
+                VALUES (%s, 'batch_v16/noisy_rescaled_copy', %s, 'new', %s, %s::jsonb, FALSE)
                 """,
                 (pid, score, summary, json.dumps(ev)),
             )
@@ -314,8 +507,9 @@ def main() -> None:
         compact_ok = False
         print(f"[corpus-sweeps] WARN compact-and-index failed ({exc}); continuing to PRNG sweep if cols.parquet exists", flush=True)
 
-    # 2. Export binary corpus & run Rust deep-offset PRNG sweeps (low worker count to protect RAM)
+    # 2. Export binary corpus & run Rust deep-offset PRNG + Sedivy sweeps (low worker count to protect RAM)
     prng_added = 0
+    sedivy_added = 0
     if (work_dir / "index" / "cols.parquet").is_file() and (work_dir / "index" / "meta.parquet").is_file():
         _run(
             [
@@ -358,6 +552,24 @@ def main() -> None:
                 "--corpus",
                 str(cols_bin),
                 "--mode",
+                "short-deep",
+                "--depth",
+                "200000",
+                "--min-bits",
+                "85",
+                "--out",
+                str(prng_dir / "hits_short_deep.jsonl"),
+            ]
+        )
+        _run(
+            [
+                str(RUST_BIN),
+                "--threads",
+                "10",
+                "prng-sweep",
+                "--corpus",
+                str(cols_bin),
+                "--mode",
                 "ultra-deep",
                 "--depth",
                 "2000000",
@@ -389,6 +601,27 @@ def main() -> None:
         )
         prng_added = _enqueue_prng_hits(prng_dir, sweep_tag)
 
+        groups_bin = _build_sedivy_groups_bin(prng_dir)
+        _run(
+            [
+                str(RUST_BIN),
+                "--threads",
+                "10",
+                "sedivy-sweep",
+                "--corpus",
+                str(cols_bin),
+                "--groups",
+                str(groups_bin),
+                "--rel-tol",
+                "1e-5",
+                "--min-bits",
+                "100",
+                "--out",
+                str(prng_dir / "hits_sedivy.jsonl"),
+            ]
+        )
+        sedivy_added = _enqueue_sedivy_hits(prng_dir, sweep_tag)
+
     # 3. Cross-paper verify & enqueue
     cp_added = 0
     if compact_ok and not args.skip_cross_paper:
@@ -417,6 +650,7 @@ def main() -> None:
             "last_remaining": cur_rem,
             "last_sweep_tag": sweep_tag,
             "last_prng_enqueued": prng_added,
+            "last_sedivy_enqueued": sedivy_added,
             "last_cross_paper_enqueued": cp_added,
             "last_elapsed_sec": round(time.time() - t0, 1),
             "updated_at": datetime.now(timezone.utc).isoformat(),
