@@ -94,7 +94,7 @@ DEFAULT_MAX_DF = 15
 DEFAULT_TOP_K = 12
 DEFAULT_MIN_CURVE_COS = 0.990
 DEFAULT_TITLE_SIM_DEDUP = 0.88
-DEFAULT_DUCKDB_MEMORY = "8GB"
+DEFAULT_DUCKDB_MEMORY = "16GB"
 
 MAX_BRUTE_FORCE_CURVES = 50_000
 CURVE_BLOCK = 65_536
@@ -703,7 +703,9 @@ def _connect_duckdb(memory_limit: str = DEFAULT_DUCKDB_MEMORY, spill_dir: Path |
     con.execute(f"SET memory_limit={_sql_quote(memory_limit)}")
     con.execute("SET preserve_insertion_order=false")
     if spill_dir is not None:
+        spill_dir.mkdir(parents=True, exist_ok=True)
         con.execute(f"SET temp_directory={_sql_quote(spill_dir)}")
+        con.execute("SET max_temp_directory_size='80GB'")
     return con
 
 

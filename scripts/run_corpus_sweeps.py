@@ -296,93 +296,102 @@ def main() -> None:
         raise SystemExit("gcloud CLI not found in PATH")
     _run([gcloud, "storage", "rsync", "-r", GCS_SHARDS_URI, str(shards_dir)])
 
-    # 1. Rebuild compacted index (needed both for cols.parquet/meta.parquet and cross-paper query)
-    _run(
-        [
-            PYTHON_BIN,
-            str(ROOT / "scripts" / "cross_paper_numeric_index.py"),
-            "compact-and-index",
-            "--work-dir",
-            str(work_dir),
-        ]
-    )
+    # 1. Rebuild compacted index (needed for both cross-paper and PRNG corpus metadata)
+    compact_ok = True
+    try:
+        _run(
+            [
+                PYTHON_BIN,
+                str(ROOT / "scripts" / "cross_paper_numeric_index.py"),
+                "compact-and-index",
+                "--work-dir",
+                str(work_dir),
+                "--duckdb-memory",
+                "24GB",
+            ]
+        )
+    except subprocess.CalledProcessError as exc:
+        compact_ok = False
+        print(f"[corpus-sweeps] WARN compact-and-index failed ({exc}); continuing to PRNG sweep if cols.parquet exists", flush=True)
 
     # 2. Export binary corpus & run Rust deep-offset PRNG sweeps (low worker count to protect RAM)
-    _run(
-        [
-            PYTHON_BIN,
-            str(ROOT / "scripts" / "export_prng_corpus.py"),
-            "--work-dir",
-            str(work_dir),
-            "--workers",
-            "4",
-        ]
-    )
-    if not RUST_BIN.is_file():
-        _run(["cargo", "build", "--release", "-p", "science-audit-scanners"])
+    prng_added = 0
+    if (work_dir / "index" / "cols.parquet").is_file() and (work_dir / "index" / "meta.parquet").is_file():
+        _run(
+            [
+                PYTHON_BIN,
+                str(ROOT / "scripts" / "export_prng_corpus.py"),
+                "--work-dir",
+                str(work_dir),
+                "--workers",
+                "3",
+            ]
+        )
+        if not RUST_BIN.is_file():
+            _run(["cargo", "build", "--release", "-p", "science-audit-scanners"])
 
-    cols_bin = prng_dir / "columns.bin"
-    _run(
-        [
-            str(RUST_BIN),
-            "--threads",
-            "10",
-            "prng-sweep",
-            "--corpus",
-            str(cols_bin),
-            "--mode",
-            "deep",
-            "--depth",
-            "200000",
-            "--min-bits",
-            "85",
-            "--out",
-            str(prng_dir / "hits_deep.jsonl"),
-        ]
-    )
-    _run(
-        [
-            str(RUST_BIN),
-            "--threads",
-            "10",
-            "prng-sweep",
-            "--corpus",
-            str(cols_bin),
-            "--mode",
-            "ultra-deep",
-            "--depth",
-            "2000000",
-            "--min-bits",
-            "85",
-            "--out",
-            str(prng_dir / "hits_ultradeep.jsonl"),
-        ]
-    )
-    _run(
-        [
-            str(RUST_BIN),
-            "--threads",
-            "10",
-            "prng-sweep",
-            "--corpus",
-            str(cols_bin),
-            "--mode",
-            "wide",
-            "--max-seed",
-            "20000",
-            "--depth",
-            "1000",
-            "--min-bits",
-            "90",
-            "--out",
-            str(prng_dir / "hits_wide.jsonl"),
-        ]
-    )
-    prng_added = _enqueue_prng_hits(prng_dir, sweep_tag)
+        cols_bin = prng_dir / "columns.bin"
+        _run(
+            [
+                str(RUST_BIN),
+                "--threads",
+                "10",
+                "prng-sweep",
+                "--corpus",
+                str(cols_bin),
+                "--mode",
+                "deep",
+                "--depth",
+                "200000",
+                "--min-bits",
+                "85",
+                "--out",
+                str(prng_dir / "hits_deep.jsonl"),
+            ]
+        )
+        _run(
+            [
+                str(RUST_BIN),
+                "--threads",
+                "10",
+                "prng-sweep",
+                "--corpus",
+                str(cols_bin),
+                "--mode",
+                "ultra-deep",
+                "--depth",
+                "2000000",
+                "--min-bits",
+                "85",
+                "--out",
+                str(prng_dir / "hits_ultradeep.jsonl"),
+            ]
+        )
+        _run(
+            [
+                str(RUST_BIN),
+                "--threads",
+                "10",
+                "prng-sweep",
+                "--corpus",
+                str(cols_bin),
+                "--mode",
+                "wide",
+                "--max-seed",
+                "20000",
+                "--depth",
+                "1000",
+                "--min-bits",
+                "90",
+                "--out",
+                str(prng_dir / "hits_wide.jsonl"),
+            ]
+        )
+        prng_added = _enqueue_prng_hits(prng_dir, sweep_tag)
 
     # 3. Cross-paper verify & enqueue
     cp_added = 0
-    if not args.skip_cross_paper:
+    if compact_ok and not args.skip_cross_paper:
         verified_out = work_dir / "verified_hits.jsonl"
         _run(
             [
@@ -398,6 +407,9 @@ def main() -> None:
             ]
         )
         cp_added = _enqueue_cross_paper_hits(verified_out, sweep_tag)
+
+    if not compact_ok and prng_added == 0:
+        raise SystemExit(1)
 
     state.update(
         {
