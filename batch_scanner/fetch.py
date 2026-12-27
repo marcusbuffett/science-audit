@@ -301,6 +301,8 @@ class Package:
                 if not iszip and not item.isfile():
                     continue
                 file = Path(item.filename if iszip else item.name)
+                if "__MACOSX" in file.parts or file.name.startswith("._"):
+                    continue
                 ext = file.suffix.lower()
                 if ext not in self.assets | ARCHIVES:
                     self.skipped_pdf |= ext == ".pdf"
