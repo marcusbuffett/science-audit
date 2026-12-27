@@ -760,6 +760,8 @@ ZERO_TP_RULES = {
     "keyed_offset_pool",
     "formula_breakpoint_splice",
     "keyboard_step_runs",
+    "vector_pdf_occluded_na_polygon_overlay",
+    "bh_rank_inversion",
     "omics_cloned_expression_samples",
 }
 

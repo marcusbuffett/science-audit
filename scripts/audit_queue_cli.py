@@ -70,18 +70,18 @@ ZERO_TP_RULES: tuple[str, ...] = (
     "batch_v16/genetics_hwe_and_pk_nca_table_closure",
     "batch_v16/xps_spin_orbit_splitting_and_xrd_bragg_physics",
     "batch_v16/electrochem_faradaic_thermodynamic_and_bet_physics",
+    "batch_v18/vector_pdf_occluded_na_polygon_overlay",
+    "batch_v18/bh_rank_inversion",
 )
 
 # High-EV rules prioritized first by claim-s1.
 GOLD_RULES: tuple[str, ...] = (
     "batch_v18/social_science_replication_forensics",
-    "batch_v18/bh_rank_inversion",
     "batch_v18/f1_single_component_ceiling",
     "batch_v18/complementary_proportion_sd_consistency",
     "batch_v18/growth_rate_doubling_time_closure",
     "batch_v18/monotonic_axis_tail_splice",
     "batch_v18/piecewise_xrd_intensity_ratio_runs",
-    "batch_v18/vector_pdf_occluded_na_polygon_overlay",
     "batch_v16/prng_deep_stream",
     "batch_v16/noisy_rescaled_copy",
     "batch_v16/supp_pdf_sift_overlap",

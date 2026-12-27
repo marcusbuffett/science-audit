@@ -949,6 +949,13 @@ def python_hits(source, emit):
                         {v.value for v in col.elts if isinstance(v, ast.Constant)},
                         first,
                     )
+            lambda_args = {
+                a.arg
+                for n in nodes
+                if isinstance(n, ast.Lambda)
+                for a in (n.args.posonlyargs + n.args.args + n.args.kwonlyargs)
+            }
+            non_lambda_names = names - lambda_args
             label_column = any(
                 isinstance(n, ast.Subscript)
                 and isinstance(n.slice, ast.Constant)
@@ -956,7 +963,7 @@ def python_hits(source, emit):
                 for n in nodes
             )
             if not in_fold and (
-                test_labels or names & {"y", "target", "labels"} or label_column
+                test_labels or non_lambda_names & {"target", "labels", "y_train", "y_test"} or label_column
             ):
                 if isinstance(lhs, ast.Subscript) and FEATURE.fullmatch(
                     symbol(lhs.value)

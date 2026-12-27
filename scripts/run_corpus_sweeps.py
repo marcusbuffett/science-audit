@@ -444,22 +444,27 @@ def _run_v17_external_sweeps(work_dir: Path) -> dict[str, str]:
                 env["GITHUB_TOKEN"] = tok
         except Exception:
             pass
-    sweeps = [
-        (
-            "panel_index_gcs",
-            [
-                PYTHON_BIN,
-                str(ROOT / "scripts" / "sweep_panel_index_gcs.py"),
-                "--work-dir",
-                str(ROOT / "data_tmp" / "panel_index_sweep"),
-                "--verify-sift",
-                "--max-pairs",
-                "100",
-                "--enqueue",
-            ],
-            600,
-        ),
-        (
+    sweeps = []
+    if _available_ram_gb() >= 48.0:
+        sweeps.append(
+            (
+                "panel_index_gcs",
+                [
+                    PYTHON_BIN,
+                    str(ROOT / "scripts" / "sweep_panel_index_gcs.py"),
+                    "--work-dir",
+                    str(ROOT / "data_tmp" / "panel_index_sweep"),
+                    "--verify-sift",
+                    "--max-pairs",
+                    "100",
+                    "--enqueue",
+                ],
+                600,
+            )
+        )
+    sweeps.extend(
+        [
+            (
             "code_leakage",
             [
                 PYTHON_BIN,
@@ -570,6 +575,7 @@ def _run_v17_external_sweeps(work_dir: Path) -> dict[str, str]:
             900,
         ),
     ]
+    )
     for name, cmd, timeout_sec in sweeps:
         print(f"[corpus-sweeps] v17/{name} $ {' '.join(cmd)}", flush=True)
         try:

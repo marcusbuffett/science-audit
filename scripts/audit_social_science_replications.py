@@ -342,11 +342,28 @@ def clones(cols, names, emit):
     if len(vectors) > 400:
         return
     for left, right in combinations(vectors, 2):
+        if min(len(left), len(right)) >= 4 and (
+            left.startswith(right)
+            or right.startswith(left)
+            or left.endswith(right)
+            or right.endswith(left)
+        ):
+            continue
         x, y = vectors[left], vectors[right]
         if not np.array_equal(np.isnan(x), np.isnan(y)):
             continue
         mask = np.isfinite(x)
         x, y = x[mask], y[mask]
+        def _is_normalized(arr: np.ndarray) -> bool:
+            m, s = float(arr.mean()), float(arr.std(ddof=1))
+            mn, mx = float(arr.min()), float(arr.max())
+            return (
+                abs(m) < 1e-3
+                or (abs(m) < 1e-2 and abs(s - 1.0) < 2e-2)
+                or (abs(mn) < 1e-3 and abs(mx - 1.0) < 1e-3)
+            )
+        if _is_normalized(x) != _is_normalized(y):
+            continue
         with np.errstate(all="ignore"):
             dx, dy = x - x.mean(), y - y.mean()
             r = float(np.dot(dx, dy) / (np.linalg.norm(dx) * np.linalg.norm(dy)))
