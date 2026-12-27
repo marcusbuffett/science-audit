@@ -131,18 +131,37 @@ def find_candidates(
                 "via": via,
             }
 
-    # 1. Exact SHA-256 and 16-bit pHash band buckets
+    # 1. Exact SHA-256 and 16-bit pHash band buckets (ignore ubiquitous logos/banners across >= 4 papers)
     by_sha: dict[str, list[int]] = defaultdict(list)
-    by_band: dict[tuple[int, int], list[int]] = defaultdict(list)
+    by_phash: dict[int, set[str]] = defaultdict(set)
     for idx, r in enumerate(rows):
         if float(r["entropy"] or 0.0) < 3.5:
             continue
         by_sha[r["sha256"]].append(idx)
+        by_phash[int(r["phash64"])].add(r["paper_id"])
+
+    banned_sha = {
+        sha for sha, idxs in by_sha.items() if len({rows[i]["paper_id"] for i in idxs}) >= 4
+    }
+    banned_phash = {ph for ph, pids in by_phash.items() if len(pids) >= 4}
+    valid_mask = [
+        float(r["entropy"] or 0.0) >= 3.5
+        and r["sha256"] not in banned_sha
+        and int(r["phash64"]) not in banned_phash
+        for r in rows
+    ]
+
+    by_band: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for idx, r in enumerate(rows):
+        if not valid_mask[idx]:
+            continue
         ph = int(r["phash64"])
         for b in range(4):
             by_band[(b, (ph >> (b * 16)) & 0xFFFF)].append(idx)
 
-    for idxs in by_sha.values():
+    for sha, idxs in by_sha.items():
+        if sha in banned_sha:
+            continue
         if 1 < len(idxs) <= 12:
             for a_i in range(len(idxs)):
                 for b_i in range(a_i + 1, len(idxs)):
@@ -181,7 +200,7 @@ def find_candidates(
                 dists = res.distances[i] if n > 1 else [res.distances[0]]
                 for k_raw, dist in zip(nbrs, dists):
                     j = int(k_raw)
-                    if j <= i:
+                    if j <= i or not valid_mask[i] or not valid_mask[j]:
                         continue
                     sim = 1.0 - float(dist)
                     if sim >= min_cosine:
@@ -196,9 +215,11 @@ def find_candidates(
             bindex.add(bkeys, bvecs)
             bres = bindex.search(bvecs, min(top_k, len(blot_idxs)))
             for row_pos, i in enumerate(blot_idxs):
+                if not valid_mask[i]:
+                    continue
                 for k_raw, dist in zip(bres.keys[row_pos], bres.distances[row_pos]):
                     j = int(k_raw)
-                    if j <= i:
+                    if j <= i or not valid_mask[j]:
                         continue
                     sim = 1.0 - float(dist)
                     if sim >= min_blot_cosine:

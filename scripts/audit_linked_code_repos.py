@@ -88,8 +88,13 @@ class Fetch:
         timeout = min(8, self.deadline - time.monotonic())
         if timeout <= 0 or self.remaining <= 0:
             raise TimeoutError("fetch budget")
+        headers = {}
+        if urlsplit(url).netloc == "api.github.com":
+            tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+            if tok:
+                headers["Authorization"] = f"Bearer {tok}"
         with self.session.get(
-            url, stream=True, timeout=timeout, allow_redirects=False
+            url, stream=True, timeout=timeout, allow_redirects=False, headers=headers or None
         ) as r:
             if r.is_redirect and redirects:
                 target = urljoin(url, r.headers["Location"])
