@@ -20,6 +20,7 @@ CLAIM_SIZE="${BATCH_CLAIM_SIZE:-20}"
 MAX_HOURS="${SPOT_MAX_HOURS:-8}"
 PUBLISHER_MIN_INTERVAL="${PUBLISHER_MIN_INTERVAL_SEC:-0}"
 NUMERIC_INDEX_GCS="${BATCH_EMIT_NUMERIC_INDEX_GCS:-}"
+PANEL_INDEX_GCS="${BATCH_EMIT_PANEL_INDEX_GCS:-}"
 IMAGE="${BATCH_SCANNER_IMAGE:-}"
 SQL_INSTANCE="${CLOUD_SQL_INSTANCE:-mbuffett-personal:us-central1:science-audit-pg}"
 DB_SECRET="${DB_URL_SECRET:-science-audit-cloudrun-database-url}"
@@ -84,6 +85,9 @@ ENV_FILE=/run/scanner.env
   printf 'CLOUD_RUN_TASK_COUNT=%s\n' "${WORKERS}"
   if [[ -n "${NUMERIC_INDEX_GCS}" ]]; then
     printf 'BATCH_EMIT_NUMERIC_INDEX_GCS=%s\n' "${NUMERIC_INDEX_GCS}"
+  fi
+  if [[ -n "${PANEL_INDEX_GCS}" ]]; then
+    printf 'BATCH_EMIT_PANEL_INDEX_GCS=%s\n' "${PANEL_INDEX_GCS}"
   fi
   printf 'BATCH_JOB_ID=spot-%s-%s\n' "${VM_NAME}" "\$(date -u +%Y%m%d%H%M)"
 } > "\$ENV_FILE"

@@ -72,6 +72,7 @@ ZERO_TP_RULES: tuple[str, ...] = (
 GOLD_RULES: tuple[str, ...] = (
     "batch_v16/prng_deep_stream",
     "batch_v16/noisy_rescaled_copy",
+    "batch_v16/supp_pdf_sift_overlap",
     "batch_v16/cross_paper_column_affine",
     "batch_v16/cross_paper_curve_reuse",
     "batch_v16/cross_paper_tail_dx_reuse",

@@ -139,9 +139,11 @@ def queue_status() -> dict[str, int]:
                 SELECT
                     count(*) FILTER (WHERE corpus_source='pmc_oa' AND scan_status='pending'
                         AND COALESCE((impact_signals->>'scan_deferred_until')::timestamptz <= now(), true)) AS pmc_oa_pending,
+                    count(*) FILTER (WHERE corpus_source='europe_pmc_ft' AND scan_status='pending'
+                        AND COALESCE((impact_signals->>'scan_deferred_until')::timestamptz <= now(), true)) AS europe_pmc_ft_pending,
                     count(*) FILTER (WHERE corpus_source='nih_author_manuscript' AND scan_status='pending'
                         AND COALESCE((impact_signals->>'scan_deferred_until')::timestamptz <= now(), true)) AS nihms_pending,
-                    count(*) FILTER (WHERE corpus_source IN ('pmc_oa','nih_author_manuscript') AND scan_status='claimed') AS oa_claimed,
+                    count(*) FILTER (WHERE corpus_source IN ('pmc_oa','europe_pmc_ft','nih_author_manuscript') AND scan_status='claimed') AS oa_claimed,
                     count(*) FILTER (WHERE corpus_source='pmc_oa' AND journal='PLoS One' AND scan_status='pending') AS plos_one_pending,
                     count(*) FILTER (WHERE corpus_source='pmc_oa' AND journal='PLoS One' AND scan_status IN ('scanned_clean','flagged')) AS plos_one_done,
                     count(*) FILTER (WHERE scan_status IN ('scanned_clean','flagged') AND NOT (COALESCE(impact_signals, '{}'::jsonb) ? 'v16_done')
@@ -160,7 +162,7 @@ def requeue_stale_oa_claims(stale_minutes: int = 75) -> int:
                 """
                 UPDATE grade_s_candidates
                 SET scan_status='pending', claimed_at=NULL, batch_job_id=NULL, updated_at=now()
-                WHERE corpus_source IN ('pmc_oa', 'nih_author_manuscript', 'blast_radius_pmc')
+                WHERE corpus_source IN ('pmc_oa', 'europe_pmc_ft', 'nih_author_manuscript', 'blast_radius_pmc')
                   AND scan_status='claimed'
                   AND claimed_at < now() - make_interval(mins => %s)
                 """,
@@ -412,6 +414,11 @@ def launch_vm(
             "SPOT_MAX_HOURS": str(max_hours),
             "PUBLISHER_MIN_INTERVAL_SEC": "0",
             "BATCH_EMIT_NUMERIC_INDEX_GCS": "gs://mbuffett-science-audit-corpus/numeric_index/shards",
+            **(
+                {"BATCH_EMIT_PANEL_INDEX_GCS": "gs://mbuffett-science-audit-corpus/panel_index/shards"}
+                if scan_mode == "normal"
+                else {}
+            ),
         }
     )
     proc = subprocess.run(
@@ -456,7 +463,7 @@ def main() -> None:
             status = queue_status()
 
     active = list_active_spot_vms(args.project)
-    pending_key = ("v16_rescan_pending",) if args.scan_mode == "v16_rescan" else ("pmc_oa_pending", "nihms_pending")
+    pending_key = ("v16_rescan_pending",) if args.scan_mode == "v16_rescan" else ("pmc_oa_pending", "europe_pmc_ft_pending", "nihms_pending")
     if sum(status[k] for k in pending_key) > 0:
         active = replace_degraded_vms(
             args.project, active, args.workers, state, dry_run=args.dry_run
@@ -475,8 +482,13 @@ def main() -> None:
         pending_total = status["v16_rescan_pending"]
         corpus_filter = "all"
     else:
-        pending_total = status["pmc_oa_pending"] + status["nihms_pending"]
-        corpus_filter = "pmc_oa" if status["pmc_oa_pending"] > 0 else "nih_author_manuscript"
+        pending_total = status["pmc_oa_pending"] + status["europe_pmc_ft_pending"] + status["nihms_pending"]
+        if status["pmc_oa_pending"] > 0:
+            corpus_filter = "pmc_oa"
+        elif status["europe_pmc_ft_pending"] > 0:
+            corpus_filter = "europe_pmc_ft"
+        else:
+            corpus_filter = "nih_author_manuscript"
     free_vcpus = max(0, cpu_limit - cpu_usage)
     quota_max_vms = len(active) + (free_vcpus // vcpus_per_vm)
     cap_vms = min(args.target_vms, quota_max_vms) if args.auto_scale_to_quota else args.target_vms

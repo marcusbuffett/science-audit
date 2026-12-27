@@ -44,6 +44,7 @@ from .detectors import (
     source_data_forensics_v10,
     source_data_forensics_v15,
     spectroscopy_forensics,
+    supp_pdf_image_extract,
     vector_plot_forensics,
     visual_forensics_v12,
     visual_forensics_v13,
@@ -120,6 +121,8 @@ V16_RULES = (
         "cross_paper_workbook_genealogy",
         "ctgov_false_prospective_registration",
         "ctgov_posted_result_flip",
+        "supp_pdf_sift_overlap",
+        "supp_pdf_phash_overlap",
     }
 )
 V16_MODULES = {
@@ -133,6 +136,7 @@ V16_MODULES = {
 FILTERS = {
     "all": "NOT is_private",
     "pmc_oa": "NOT is_private AND corpus_source='pmc_oa'",
+    "europe_pmc_ft": "NOT is_private AND corpus_source='europe_pmc_ft'",
     "staged_publisher": "NOT is_private AND (impact_signals ? 'staged_gcs_prefix') AND COALESCE((impact_signals->>'staged_files')::int, 0) > 0",
     "staged_offline": "NOT is_private AND (impact_signals ? 'staged_at') AND COALESCE((impact_signals->>'staged_files')::int, 0) > 0",
     "S_only": "NOT is_private AND predicted_grade='S'",
@@ -1143,6 +1147,62 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
                 )
             except Exception:
                 pass
+            if not rescan:
+                supp_out = Path(root) / "_supp_pdf_imgs"
+                supp_records = []
+                for pf in v16_pdf[:6]:
+                    try:
+                        supp_records.extend(
+                            supp_pdf_image_extract.extract_supp_pdf_images(
+                                pf, supp_out, render=True, max_pages=40
+                            )
+                        )
+                    except Exception:
+                        pass
+                if supp_records:
+                    main_fig_paths = [
+                        f for f in dedup_v16 if f.suffix.lower() in FIGURES
+                    ]
+                    try:
+                        supp_hits = supp_pdf_image_extract.scan_supp_pdf_images(
+                            supp_records, main_figures=main_fig_paths
+                        )
+                        for sh in supp_hits:
+                            rname = sh.get("rule")
+                            if rname not in ("sift_overlap", "phash_overlap"):
+                                continue
+                            if rname == "sift_overlap" and not (
+                                (sh.get("inliers") or 0) >= 20
+                                and (sh.get("zncc") or 0) >= 0.80
+                            ):
+                                continue
+                            a_ref = [Path(sh["a"][0]).name, sh["a"][1]]
+                            b_ref = [Path(sh["b"][0]).name, sh["b"][1]]
+                            hits.append(
+                                dict(
+                                    sh,
+                                    rule=f"supp_pdf_{rname}",
+                                    a=a_ref,
+                                    b=b_ref,
+                                    file=a_ref[0],
+                                )
+                            )
+                    except Exception:
+                        pass
+                    if panel_emitter is not None:
+                        try:
+                            supp_imgs = {}
+                            for rec in supp_records[:24]:
+                                p = Path(rec["path"])
+                                img = cv.imread(str(p))
+                                if img is not None:
+                                    supp_imgs[p.name] = img
+                            if supp_imgs:
+                                meta = dict(paper_meta or {"paper_id": Path(root).name})
+                                meta.setdefault("paper_id", Path(root).name)
+                                panel_emitter.add_paper(meta, supp_imgs, {})
+                        except Exception:
+                            pass
         if v16_only and v16_xml:
             for xf in v16_xml:
                 try:
