@@ -2,24 +2,30 @@
 
 import html
 import io
+import json
+import logging
 import os
 import re
 import shutil
+import subprocess
 import tarfile
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Timer
 from urllib.parse import quote, unquote, urljoin, urlparse
 
 import requests
-from . import safe_etree as ET
 from lxml import etree
 from lxml import html as markup
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import HTTPError as TransportError
 from urllib3.util.retry import Retry
 
+from . import safe_etree as ET
 from .pacing import BREAKER, FetchError, HostPacer, PublisherAdapter, RateLimited
 
 S3 = "https://pmc-oa-opendata.s3.amazonaws.com/"
@@ -27,7 +33,9 @@ EU = "https://www.ebi.ac.uk/europepmc/webservices/rest/"
 FIGURES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 XML = {".xml", ".nxml"}
 BOOKS = {".xlsx", ".xls", ".csv", ".tsv"}
-ASSETS = FIGURES | XML | (BOOKS - {".xls"}) | {".pdf"}
+ARCHIVES = {".zip", ".rar"}
+ASSETS = FIGURES | XML | BOOKS | {".pdf"}
+REPOSITORY_MAX_BYTES = 50 << 20
 TABLE_ASSETS = ASSETS - FIGURES - {".pdf"}
 LIMIT = 512 << 20
 ZIP_TAIL = 256 << 10
@@ -48,31 +56,151 @@ def _pace_publisher():
         _PUBLISHER_NEXT_AT = max(now, _PUBLISHER_NEXT_AT) + interval
     if wait > 0:
         time.sleep(wait)
+
+
+REPOSITORY_HOSTS = ("figshare.com", "zenodo.org", "datadryad.org", "osf.io")
 ALLOWED_PUBLISHER_HOSTS = (
     "static-content.springer.com",
     "media.springernature.com",
     "cdn.elifesciences.org",
     "journals.plos.org",
-    "ndownloader.figshare.com",
-    "figshare.com",
-    "zenodo.org",
-    "datadryad.org",
-    "osf.io",
-)
+) + REPOSITORY_HOSTS
 SPRINGER_ESM_RX = re.compile(
     r"https://(?:static-content\.springer\.com/esm/|"
     r"media\.springernature\.com/(?:original|full)/springer-static/)"
-    r"[^\x22'\s<>?#]+?\.(?:xlsx?|csv|tsv|zip)\b(?:\?[^\x22'\s<>]*)?",
+    r"[^\x22'\s<>?#]+?\.(?:xlsx?|csv|tsv|zip|rar)\b(?:\?[^\x22'\s<>]*)?",
     re.IGNORECASE,
 )
 ELIFE_BOOK_RX = re.compile(
-    r"https://cdn\.elifesciences\.org/articles/[^\"'\s<>]+?\.(?:xlsx|csv|tsv|zip)(?:\?[^\"'\s<>]*)?",
+    r"https://cdn\.elifesciences\.org/articles/[^\"'\s<>]+?\.(?:xlsx?|csv|tsv|zip|rar)(?:\?[^\"'\s<>]*)?",
     re.IGNORECASE,
 )
 XML_BOOK_URL_RX = re.compile(
-    r"https://[A-Za-z0-9.-]+/[^\"'\s<>]+?\.(?:xlsx|csv|tsv|zip)(?:\?[^\"'\s<>]*)?",
+    r"https://[A-Za-z0-9.-]+/[^\"'\s<>]+?\.(?:xlsx?|csv|tsv|zip|rar)(?:\?[^\"'\s<>]*)?",
     re.IGNORECASE,
 )
+
+
+def _repository_url(url):
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    return (
+        parsed.scheme == "https"
+        and parsed.username is None
+        and parsed.port in (None, 443)
+        and any(host == h or host.endswith("." + h) for h in REPOSITORY_HOSTS)
+    )
+
+
+def dataset_links(text, *, stored=False):
+    from .external_repos import extract_repo_links
+
+    text = re.sub(
+        r"<ref-list\b.*?</ref-list>", " ", text, flags=re.IGNORECASE | re.DOTALL
+    )
+    refs = []
+    links = []
+    for match in re.finditer(
+        r"""(?<![\w./-])(?:https?://|(?:zenodo\.org|figshare\.com|datadryad\.org|osf\.io)/"""
+        r"""|10\.\d{4,9}/)[^\s<>"']+""",
+        text,
+        re.IGNORECASE,
+    ):
+        url = html.unescape(match[0]).rstrip(".,);]")
+        if not url.lower().startswith(("http:", "https:", "10.")):
+            url = "https://" + url
+        if XML_BOOK_URL_RX.fullmatch(url):
+            try:
+                if _repository_url(url):
+                    links.append({"repo": "file", "id": url, "url": url})
+            except ValueError:
+                continue
+        else:
+            refs.append(html.escape(unquote(url)))
+    if refs:
+        parsed = extract_repo_links(
+            f'<section id="data-availability">{" ".join(refs)}</section>'
+        )
+        links.extend(
+            link
+            for link in parsed
+            if stored or link["repo"] in {"zenodo", "figshare", "dryad", "osf"}
+        )
+    return links
+
+
+def _paper_links(paper):
+    values = [paper.get("text"), paper.get("data_availability")]
+    links = dataset_links(" ".join(v for v in values if isinstance(v, str)))
+    if isinstance(paper.get("source_urls"), list):
+        sources = " ".join(v for v in paper["source_urls"] if isinstance(v, str))
+        links.extend(dataset_links(sources, stored=True))
+    return links
+
+
+@contextmanager
+def _rar_output(command, deadline):
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as proc:
+        timer = Timer(max(0, deadline - time.monotonic()), proc.kill)
+        timer.start()
+        try:
+            yield proc.stdout
+            if proc.wait():
+                raise ValueError("RAR extraction failed")
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+
+
+def _rar_members(path):
+    tool = next((t for t in ("bsdtar", "unrar", "7z", "7zz") if shutil.which(t)), None)
+    if not tool:
+        try:
+            import rarfile
+        except ImportError:
+            return
+        with rarfile.RarFile(path) as archive:
+            if len(archive.infolist()) > 5000:
+                return
+            for entry in archive.infolist():
+                if (
+                    entry.is_file()
+                    and not entry.needs_password()
+                    and not entry.file_redir
+                ):
+                    yield entry.filename, partial(archive.open, entry)
+        return
+    deadline = time.monotonic() + 15
+    source = str(path.resolve())
+    if tool == "bsdtar":
+        listing = [tool, "-tf", source]
+        extract = [tool, "-xOf", source, "--"]
+    elif tool == "unrar":
+        listing = [tool, "lb", "-p-", "--", source]
+        extract = [tool, "p", "-inul", "-p-", "--", source]
+    else:
+        listing = [tool, "l", "-ba", "-slt", "--", source]
+        extract = [tool, "x", "-so", "-spd", "--", source]
+    with _rar_output(listing, deadline) as output:
+        data = output.read((2 << 20) + 1)
+        if len(data) > 2 << 20:
+            raise ValueError("RAR listing limit")
+    names = data.decode().splitlines()
+    if tool in ("7z", "7zz"):
+        names = [n[7:] for n in names if n.startswith("Path = ")]
+    if len(names) > 5000:
+        return
+    for name in names:
+        if not re.search(r"[\x00-\x1f*?\[\]]", name) and not name.startswith(
+            ("-", "@")
+        ):
+            yield name, partial(_rar_output, [*extract, name], deadline)
 
 
 class Package:
@@ -97,13 +225,17 @@ class Package:
             ),
         )
 
-    def copy(self, source, name):
+    def copy(self, source, name, *, max_bytes=LIMIT):
         with (self.root / name).open("xb") as out:
-            while chunk := source.read(1 << 18):
+            while chunk := source.read(min(1 << 18, max_bytes + 1)):
                 with self.lock:
                     self.remaining -= len(chunk)
                     if self.remaining < 0:
+                        self.remaining = 0
                         raise ValueError("package limit")
+                max_bytes -= len(chunk)
+                if max_bytes < 0:
+                    raise ValueError("file limit")
                 out.write(chunk)
 
     def download(self, url, name):
@@ -112,10 +244,54 @@ class Package:
             r.raw.decode_content = True
             self.copy(r.raw, name)
 
+    def _rar_tables(self, path, slots):
+        tables = []
+        try:
+            with path.open("rb") as stream:
+                if stream.read(7) not in (b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01"):
+                    return []
+            limit = min(PUBLISHER_BOOK_MAX_BYTES, 200 * path.stat().st_size)
+            for i, (name, open_member) in enumerate(_rar_members(path)):
+                if len(tables) >= slots or self.remaining <= 0 or limit <= 0:
+                    break
+                item = Path(name)
+                if (
+                    item.suffix.lower() not in BOOKS
+                    or item.is_absolute()
+                    or ".." in item.parts
+                    or "\\" in name
+                ):
+                    continue
+                dest = self.root / f"{path.stem[:35]}-{i}-{item.name[-130:]}"
+                if dest.exists():
+                    continue
+                try:
+                    with open_member() as src:
+                        self.copy(src, dest.name, max_bytes=min(self.remaining, limit))
+                    size = dest.stat().st_size
+                    if size:
+                        limit -= size
+                        tables.append(dest)
+                    else:
+                        dest.unlink()
+                except Exception:
+                    dest.unlink(missing_ok=True)
+                    raise
+        except Exception:
+            logging.getLogger(__name__).debug("RAR extraction failed", exc_info=True)
+            for table in tables:
+                table.unlink(missing_ok=True)
+            return []
+        finally:
+            path.unlink(missing_ok=True)
+        return tables
+
     def unpack(self, name, depth=0):
         if depth > 2:
             raise ValueError("archive depth")
         path = self.root / name
+        if path.suffix.lower() == ".rar":
+            return self._rar_tables(path, PUBLISHER_BOOK_MAX_FILES)
         iszip = name.lower().endswith(".zip")
         with zipfile.ZipFile(path) if iszip else tarfile.open(path, "r|gz") as archive:
             for i, item in enumerate(archive.infolist() if iszip else archive):
@@ -125,13 +301,13 @@ class Package:
                     continue
                 file = Path(item.filename if iszip else item.name)
                 ext = file.suffix.lower()
-                if ext not in self.assets | {".zip"}:
+                if ext not in self.assets | ARCHIVES:
                     self.skipped_pdf |= ext == ".pdf"
                     continue
                 dest = f"{path.stem[:35]}-{i}-{file.name[-130:]}"
                 with archive.open(item) if iszip else archive.extractfile(item) as src:
                     self.copy(src, dest)
-                if ext == ".zip":
+                if ext in ARCHIVES:
                     self.unpack(dest, depth + 1)
         path.unlink()
 
@@ -153,7 +329,7 @@ class Package:
         except (requests.RequestException, zipfile.BadZipFile, OSError):
             return False
         suffixes = {Path(name).suffix.lower() for name in names}
-        if len(names) > 5000 or suffixes & (self.assets | {".zip"}):
+        if len(names) > 5000 or suffixes & (self.assets | ARCHIVES):
             return False
         with self.lock:
             self.remaining -= size
@@ -185,7 +361,7 @@ class Package:
             for item in root.findall("{*}Contents"):
                 k = item.findtext("{*}Key")
                 match = re.match(pmc + r"\.(\d+)/", k)
-                if match and Path(k).suffix.lower() in ASSETS | {".zip"}:
+                if match and Path(k).suffix.lower() in ASSETS | ARCHIVES:
                     versions.setdefault(int(match[1]), []).append(
                         (k, int(item.findtext("{*}Size")))
                     )
@@ -195,7 +371,9 @@ class Package:
             params["continuation-token"] = token
         objects = versions[max(versions)]
         wanted = [
-            (k, n) for k, n in objects if Path(k).suffix.lower() in self.assets | {".zip"}
+            (k, n)
+            for k, n in objects
+            if Path(k).suffix.lower() in self.assets | ARCHIVES
         ]
         self.skipped_pdf |= any(
             k.lower().endswith(".pdf") for k, n in objects if (k, n) not in wanted
@@ -216,7 +394,7 @@ class Package:
             self.download(S3 + quote(k), name)
             if (self.root / name).stat().st_size != n:
                 raise ValueError("short object")
-            if name.lower().endswith(".zip"):
+            if Path(name).suffix.lower() in ARCHIVES:
                 self.unpack(name)
 
         with ThreadPoolExecutor(4) as pool:
@@ -277,22 +455,12 @@ class Package:
             if cl and cl.isdigit() and int(cl) > max_bytes:
                 raise ValueError("publisher file too large")
             r.raw.decode_content = True
-            written = 0
-            target = self.root / name
-            out = target.open("xb")
             try:
-                with out:
-                    while chunk := r.raw.read(1 << 18):
-                        written += len(chunk)
-                        if written > max_bytes:
-                            raise ValueError("publisher file too large")
-                        with self.lock:
-                            self.remaining -= len(chunk)
-                            if self.remaining < 0:
-                                raise ValueError("package limit")
-                        out.write(chunk)
+                self.copy(r.raw, name, max_bytes=max_bytes)
+            except FileExistsError:
+                raise
             except Exception:
-                target.unlink(missing_ok=True)
+                (self.root / name).unlink(missing_ok=True)
                 raise
 
     def _discover_publisher_book_urls(
@@ -356,7 +524,9 @@ class Package:
         if article_url:
             host = urlparse(article_url).hostname
             try:
-                direct = isinstance(self.session.get_adapter(article_url), PublisherAdapter)
+                direct = isinstance(
+                    self.session.get_adapter(article_url), PublisherAdapter
+                )
                 if not direct:
                     BREAKER.check(host)
                     _pace_publisher()
@@ -394,6 +564,8 @@ class Package:
         self._download_bounded(url, name)
         if self.staged_urls is not None:
             self.staged_urls.append(url)
+        if target.suffix.lower() == ".rar":
+            return self._rar_tables(target, slots)
         if target.suffix.lower() != ".zip":
             return [target]
         tables = []
@@ -447,13 +619,22 @@ class Package:
             for p in self.root.iterdir()
             if p.suffix.lower() in BOOKS
         }
-        # Only hit publisher HTML if the PMC package has no spreadsheets yet (or NIHMS deposit).
-        has_books = bool(existing_names)
-        is_nihms = paper.get("corpus_source") == "nih_author_manuscript"
-        if has_books and not is_nihms:
-            return 0
-        urls = self._discover_publisher_book_urls(paper)
-        return len(self.fetch_tables(urls, existing_names))
+        links = _paper_links(paper)
+        for path in self.root.iterdir():
+            if path.suffix.lower() in XML:
+                with path.open("rb") as stream:
+                    links.extend(
+                        dataset_links(stream.read(16 << 20).decode(errors="ignore"))
+                    )
+        tables = []
+        if not existing_names or paper.get("corpus_source") == "nih_author_manuscript":
+            urls = self._discover_publisher_book_urls(
+                paper, on_article=lambda text: links.extend(dataset_links(text))
+            )
+            tables = self.fetch_tables(
+                [u for u in urls if not _repository_url(u)], existing_names
+            )
+        return self._repository_tables(links, len(tables))
 
     def fetch_tables(self, urls, existing_names=None, *, errors=None, strict=False):
         existing_names = set(existing_names or ())
@@ -462,7 +643,7 @@ class Package:
             if len(downloaded) >= PUBLISHER_BOOK_MAX_FILES or self.remaining <= 0:
                 break
             raw_name = Path(urlparse(url).path).name[-130:]
-            if not raw_name or Path(raw_name).suffix.lower() not in BOOKS | {".zip"}:
+            if not raw_name or Path(raw_name).suffix.lower() not in BOOKS | ARCHIVES:
                 continue
             if raw_name.lower() in existing_names:
                 continue
@@ -487,7 +668,7 @@ class Package:
     def publisher_direct(self, paper, *, pacer=None):
         """Fetch only public tables. A paper may legitimately have none."""
         # external_repos imports Package for its bounded archive downloader.
-        from .external_repos import RepositoryClient, extract_repo_links
+        from .external_repos import extract_repo_links
 
         staging = pacer is not None
         if pacer is None:
@@ -501,7 +682,7 @@ class Package:
 
         self.staged_urls = []
         configure(self)
-        links = []
+        links = _paper_links(paper)
         urls = []
         if (paper.get("doi") or "").strip().lower().startswith("10.1038/"):
             try:
@@ -509,36 +690,45 @@ class Package:
                     paper,
                     include_xml=False,
                     strict=True,
-                    on_article=lambda text: links.extend(extract_repo_links(text)),
+                    on_article=lambda text: links.extend(
+                        extract_repo_links(text) + dataset_links(text)
+                    ),
                 )
             except (requests.RequestException, ValueError, etree.ParserError) as exc:
                 if staging:
                     raise FetchError(f"publisher_direct {type(exc).__name__}") from exc
                 _raise_transient(exc)
-        sources = paper.get("source_urls")
-        if isinstance(sources, list) and sources:
-            # Parse stored DOIs through the same allowlisted resolver as HTML.
-            text = " ".join(html.escape(v) for v in sources if isinstance(v, str))
-            links.extend(
-                extract_repo_links(f'<section id="data-availability">{text}</section>')
-            )
-
-        if staging and not links and not (paper.get("doi") or "").strip().lower().startswith("10.1038/"):
+        if (
+            staging
+            and not links
+            and not (paper.get("doi") or "").strip().lower().startswith("10.1038/")
+        ):
             raise FetchError("no supported publisher or repository")
         errors = []
         tables = self.fetch_tables(urls, strict=True, errors=errors)
         # Non-transient per-file errors (e.g. oversized table ValueError or corrupt zip)
         # should not discard other already-downloaded publisher tables.
-        if staging and errors and not tables and any(
-            e.get("error") not in ("ValueError", "BadZipFile") for e in errors
+        if (
+            staging
+            and errors
+            and not tables
+            and any(e.get("error") not in ("ValueError", "BadZipFile") for e in errors)
         ):
             raise FetchError("incomplete publisher download")
-        if not links or len(tables) >= PUBLISHER_BOOK_MAX_FILES or self.remaining <= 0:
-            return
-        client = RepositoryClient(self.root)
-        configure(client.package)
-        client.count = len(tables)
-        client.package.remaining = self.remaining
+        self._repository_tables(links, len(tables), configure=configure)
+
+    def _repository_tables(self, links, count, *, configure=None):
+        if not links or count >= PUBLISHER_BOOK_MAX_FILES or self.remaining <= 0:
+            return count
+        client = _repository_client(self.root)
+        if configure:
+            configure(client.package)
+        else:
+            client.package.session.mount("https://", HTTPAdapter(max_retries=0))
+            client.package.session.hooks["response"].append(_guard_response)
+        client.count = count
+        budget = min(self.remaining, REPOSITORY_MAX_BYTES)
+        client.package.remaining = budget
         seen = set()
         try:
             for link in links:
@@ -549,31 +739,53 @@ class Package:
                     len(seen) >= PUBLISHER_BOOK_MAX_FILES
                     or client.count >= PUBLISHER_BOOK_MAX_FILES
                     or client.package.remaining <= 0
+                    or client.attempts <= 0
                 ):
                     break
                 seen.add(key)
                 try:
-                    if link["repo"] in ("dryad", "dataverse"):
-                        _fetch_public_dataset(client, link, staging=staging)
-                        continue
-                    for result in client.fetch(link):
-                        if result.get("error") in NETWORK_ERRORS and not tables:
-                            raise FetchError("repository " + result["error"])
+                    if link["repo"] == "github":
+                        for result in client.fetch(link):
+                            if result.get("error") in NETWORK_ERRORS:
+                                raise FetchError("repository " + result["error"])
+                    else:
+                        _fetch_public_dataset(client, link, direct=bool(configure))
                 except RateLimited:
-                    raise
+                    if configure:
+                        raise
                 except FetchError as exc:
-                    # External repo 401/403/404 or any external error when Springer
-                    # tables were already downloaded should not discard the paper.
-                    msg = str(exc)
-                    if tables or any(code in msg for code in ("HTTP 401", "HTTP 403", "HTTP 404")):
-                        continue
-                    raise
+                    if (
+                        configure
+                        and not client.count
+                        and not any(
+                            code in str(exc)
+                            for code in ("HTTP 401", "HTTP 403", "HTTP 404")
+                        )
+                    ):
+                        raise
+                except TransportError as exc:
+                    if configure and not client.count:
+                        _raise_transient(exc)
+                except (
+                    TypeError,
+                    AttributeError,
+                    OSError,
+                    RuntimeError,
+                    OverflowError,
+                ):
+                    continue
+            return client.count
         finally:
-            self.remaining = client.package.remaining
+            self.remaining -= budget - client.package.remaining
             client.close()
 
     def fetch(
-        self, paper, *, xml_only=False, workbooks_and_xml_only=False, fetch_publisher_books=True
+        self,
+        paper,
+        *,
+        xml_only=False,
+        workbooks_and_xml_only=False,
+        fetch_publisher_books=True,
     ):
         if workbooks_and_xml_only:
             self.assets = TABLE_ASSETS
@@ -581,6 +793,7 @@ class Package:
         try:
             if (paper.get("impact_signals") or {}).get("staged_gcs_prefix"):
                 from .staged import load_bundle
+
                 load_bundle(paper, self.root, local=False)
                 return "gcs_staged"
             if paper.get("corpus_source") in (
@@ -673,24 +886,73 @@ def _guard_response(response, **kwargs):
             raise ValueError("untrusted repository redirect")
 
 
-def _public_dataset_files(client, link):
+def _repository_client(root):
+    from .external_repos import RepositoryClient
+
+    class Client(RepositoryClient):
+        attempts = PUBLISHER_BOOK_MAX_FILES
+        metadata_remaining = 8 << 20
+
+        def _json(self, url):
+            if url.startswith("https://api.github.com/"):
+                return super()._json(url)
+            if self.metadata_remaining <= 0:
+                raise ValueError("repository metadata limit")
+            self._pace()
+            with self.package.session.get(url, stream=True, timeout=15) as response:
+                response.raise_for_status()
+                response.raw.decode_content = True
+                data = response.raw.read(self.metadata_remaining + 1)
+                self.metadata_remaining -= len(data)
+                if self.metadata_remaining < 0:
+                    raise ValueError("repository metadata limit")
+                return json.loads(data)
+
+    return Client(root)
+
+
+def _dryad_files(client, doi):
+    base = "https://datadryad.org"
+    dataset = base + "/api/v2/datasets/" + quote("doi:" + doi, safe="")
+    try:
+        page = client._json(dataset + "/files")
+    except requests.HTTPError as exc:
+        if exc.response.status_code != 404:
+            raise
+        version = client._json(dataset)["_links"]["stash:version"]["href"]
+        if not re.fullmatch(r"/api/v2/versions/\d+", version):
+            return
+        page = client._json(base + version + "/files")
+    for file in page["_embedded"]["stash:files"]:
+        href = file["_links"]["stash:download"]["href"]
+        match = re.fullmatch(r"/api/v2/files/(\d+)/download", href)
+        if match:
+            yield file["path"], base + href, file.get("size")
+
+
+def _public_dataset_files(client, link, direct):
     """Resolve only public file IDs on fixed hosts. Never follow a supplied URL."""
     raw = unquote(link["url"])
-    if link["repo"] == "dryad":
+    if link["repo"] == "file":
+        yield Path(urlparse(raw).path).name, link["url"], None
+    elif link["repo"] == "dryad":
         match = re.search(r"10\.5061/dryad\.[\w.-]+", raw, re.IGNORECASE)
         if not match:
+            return
+        if not direct or "/stash/dataset/" in raw:
+            yield from _dryad_files(client, match[0])
             return
         base = "https://datadryad.org"
         client._pace()
         with client.package.session.get(
-            base + "/dataset/doi:" + match[0], timeout=20
+            base + "/dataset/doi:" + match[0], timeout=15
         ) as page:
             page.raise_for_status()
             tree = markup.fromstring(page.content)
         for a in tree.xpath("//a[@href]"):
             if re.fullmatch(r"/downloads/file_stream/\d+", a.get("href")):
-                yield a.text_content().strip(), base + a.get("href")
-    else:
+                yield a.text_content().strip(), base + a.get("href"), None
+    elif link["repo"] == "dataverse":
         match = re.search(r"10\.7910/dvn/[a-z0-9]+", raw, re.IGNORECASE)
         if not match:
             return
@@ -703,26 +965,46 @@ def _public_dataset_files(client, link):
             if item.get("restricted") or not str(file["id"]).isdigit():
                 continue
             name = file.get("originalFileName") or file["filename"]
-            yield name, f"{base}/access/datafile/{file['id']}?format=original"
+            yield name, f"{base}/access/datafile/{file['id']}?format=original", None
+    else:
+        yield from client._files(link.copy())
 
 
-def _fetch_public_dataset(client, link, *, staging=False):
+def _download_dataset_file(client, url, dest, slots):
     try:
-        for name, url in _public_dataset_files(client, link):
+        return client.package.download_tables(url, dest, slots)
+    except requests.HTTPError as exc:
+        match = re.fullmatch(r"https://datadryad\.org/api/v2/files/(\d+)/download", url)
+        if not match or exc.response.status_code not in (401, 403):
+            raise
+        client._pace()
+        public = "https://datadryad.org/downloads/file_stream/" + match[1]
+        return client.package.download_tables(public, dest, slots)
+
+
+def _fetch_public_dataset(client, link, *, direct):
+    try:
+        for name, url, size in _public_dataset_files(client, link, direct):
             if (
                 client.count >= PUBLISHER_BOOK_MAX_FILES
                 or client.package.remaining <= 0
+                or client.attempts <= 0
             ):
                 break
-            if Path(name).suffix.lower() not in BOOKS | {".zip"}:
+            if Path(name).suffix.lower() not in BOOKS | ARCHIVES:
                 continue
+            if size and int(size) > min(
+                PUBLISHER_BOOK_MAX_BYTES, client.package.remaining
+            ):
+                continue
+            if link["repo"] != "dataverse" and not _repository_url(url):
+                continue
+            client.attempts -= 1
             client._pace()
+            dest = f"repo-{client.count}-{Path(name).name[-120:]}"
+            slots = PUBLISHER_BOOK_MAX_FILES - client.count
             try:
-                paths = client.package.download_tables(
-                    url,
-                    f"repo-{client.count}-{Path(name).name[-120:]}",
-                    PUBLISHER_BOOK_MAX_FILES - client.count,
-                )
+                paths = _download_dataset_file(client, url, dest, slots)
                 client.count += len(paths)
             except (requests.RequestException, ValueError, zipfile.BadZipFile) as exc:
                 _raise_transient(exc)
