@@ -88,7 +88,7 @@ def test_source_data_and_repo_share_budget(tmp_path, http):
         "https://zenodo.org/api/records/12",
         "https://zenodo.org/files/a",
     ]
-    assert {p.read_bytes() for p in tmp_path.iterdir()} == {
+    assert {p.read_bytes() for p in tmp_path.iterdir() if p.name != "_archive_manifest.json"} == {
         b"xlsx",
         b"xls",
         b"tsv",

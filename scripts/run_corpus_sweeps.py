@@ -548,6 +548,27 @@ def _run_v17_external_sweeps(work_dir: Path) -> dict[str, str]:
             ],
             600,
         ),
+        (
+            "social_science_replications",
+            [
+                PYTHON_BIN,
+                str(ROOT / "scripts" / "audit_social_science_replications.py"),
+                "--sources",
+                "osf,zenodo,openalex",
+                "--min-citations",
+                "15",
+                "--since-year",
+                "2016",
+                "--limit",
+                "75",
+                "--checked-file",
+                str(work_dir / "v18_checked_social_science.txt"),
+                "--out",
+                str(work_dir / "v18_social_science_latest.jsonl"),
+                "--enqueue",
+            ],
+            900,
+        ),
     ]
     for name, cmd, timeout_sec in sweeps:
         print(f"[corpus-sweeps] v17/{name} $ {' '.join(cmd)}", flush=True)

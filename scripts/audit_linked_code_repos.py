@@ -5,6 +5,7 @@ import ast
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import subprocess
@@ -12,8 +13,10 @@ import sys
 import time
 import zipfile
 import zlib
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
 
@@ -24,7 +27,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from batch_scanner.detectors.repo_code_audit import (
-    CODE_EXTENSIONS,
+    CODE_EXTENSIONS as BASE_CODE_EXTENSIONS,
+)
+from batch_scanner.detectors.repo_code_audit import (
     CV_EVAL_FUNCTIONS,
     CV_SPLITTER_CLASSES,
     FUNCTIONAL_SCALERS,
@@ -38,6 +43,7 @@ from batch_scanner.detectors.repo_code_audit import (
 )
 from scripts.audit_db import connect
 
+CODE_EXTENSIONS = BASE_CODE_EXTENSIONS | {".do", ".qmd"}
 SCANNER = "batch_v17/code_leakage_or_bug"
 JOURNALS = (
     "Nature,Science,Cell,Lancet,The Lancet,N Engl J Med,NEJM,New England Journal of Medicine,"
@@ -523,6 +529,317 @@ def check_metric(dest, expr, ops, env, state, first, last, emit):
                 )
 
 
+def check_ticks(breaks, labels, first, last, emit):
+    if not breaks or not labels or len(breaks) != len(labels):
+        return
+    try:
+        x, y = ([float(v) for v in values] for values in (breaks, labels))
+    except (ValueError, TypeError, OverflowError):
+        return
+    if not all(map(math.isfinite, x + y)) or min(len(set(x)), len(set(y))) < 3:
+        return
+
+    def close(a, b):
+        return math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-12)
+
+    pairs = list(zip(x, y))
+    for factor in (1, -1, 10, 100, 1000, 0.1, 0.01, 0.001, 60, 3600, 24, 1e6, 1e-6):
+        if all(close(a * factor, b) for a, b in pairs):
+            return
+    for base in (10, 2, math.e):
+        if all(b > 0 and close(a, math.log(b, base)) for a, b in pairs):
+            return
+    low, high = min(pairs), max(pairs)
+    slope = (high[1] - low[1]) / (high[0] - low[0])
+    offset = low[1] - slope * low[0]
+    if (
+        slope > 0
+        and not close(offset, 0)
+        and all(close(a * slope + offset, b) for a, b in pairs)
+    ):
+        return
+    emit(
+        "ggplot_colorbar_breaks_labels_mismatch",
+        first,
+        last,
+        "Numeric tick labels differ from their positions. Verify the intended scale conversion",
+        0.94,
+    )
+
+
+def numeric_vector(node):
+    if isinstance(node, (ast.List, ast.Tuple)):
+        try:
+            values = ast.literal_eval(node)
+            if all(type(v) in (int, float, str) for v in values):
+                return values
+        except (ValueError, TypeError):
+            return None
+
+
+def method(node, op):
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == op
+    )
+
+
+def overlap_count(node):
+    if not isinstance(node, ast.Call) or symbol(node.func) != "len" or not node.args:
+        return False
+    obj = node.args[0]
+    return (isinstance(obj, ast.BinOp) and isinstance(obj.op, ast.BitAnd)) or method(
+        obj, "intersection"
+    )
+
+
+def column_ref(node):
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Name)
+        and isinstance(node.slice, (ast.Constant, ast.Name))
+    ):
+        return node.value.id, ast.unparse(node.slice)
+
+
+def check_analysis(stmt, expr, targets, nodes, calls, name, facts, pending, emit):
+    def ref(node):
+        return node.id if isinstance(node, ast.Name) else column_ref(node)
+
+    def get(node, kind):
+        fact = facts.get(ref(node))
+        if fact and fact[0] == kind:
+            return fact[1]
+
+    def distance(node):
+        if (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Sub)
+            and number(node.left, 1)
+        ):
+            return (
+                isinstance(node.right, ast.Call)
+                and name(node.right.func) == "cosine_similarity"
+            )
+        if isinstance(node, ast.Call):
+            op = name(node.func)
+            if op == "squareform" and node.args:
+                return distance(node.args[0]) or get(node.args[0], "distance")
+            return op in {
+                "cosine_distances",
+                "euclidean_distances",
+                "pairwise_distances",
+                "cdist",
+                "pdist",
+            }
+
+    def rounded(node):
+        if isinstance(node, ast.Call) and name(node.func) == "round":
+            return get(argument(node, 0, "a"), "fpr") or get(
+                getattr(node.func, "value", None), "fpr"
+            )
+        return get(node, "rounded")
+
+    def selection(node):
+        if isinstance(node, ast.Compare) and isinstance(node.ops[0], (ast.Lt, ast.LtE)):
+            return rounded(node.left)
+        if (
+            isinstance(node, ast.Call)
+            and name(node.func) in {"where", "nonzero", "flatnonzero"}
+            and node.args
+        ):
+            return selection(node.args[0])
+        if isinstance(node, ast.Subscript):
+            return selection(node.value)
+        return get(node, "selection")
+
+    def filtered(node):
+        if method(node, "copy"):
+            return filtered(node.func.value)
+        if method(node, "query"):
+            return symbol(node.func.value)
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Name)
+            and isinstance(
+                node.slice,
+                (
+                    ast.Name,
+                    ast.Compare,
+                    ast.BinOp,
+                    ast.UnaryOp,
+                    ast.Call,
+                    ast.Subscript,
+                ),
+            )
+        ):
+            return node.value.id
+        return get(node, "filtered")
+
+    def aggregate(node):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"sum", "count", "size"}
+        ):
+            group = node.func.value
+            if isinstance(group, ast.Subscript):
+                group = group.value
+            if method(group, "groupby"):
+                table = filtered(group.func.value)
+                key = argument(group, 0, "by")
+                if table and isinstance(key, (ast.Name, ast.Constant)):
+                    return table, ast.unparse(key)
+        return get(node, "aggregate")
+
+    def hypergeom(node, op):
+        return method(node, op) and name(node.func.value) == "hypergeom"
+
+    if isinstance(stmt, ast.AugAssign):
+        targets = [stmt.target]
+    lhs = targets[0] if targets else None
+    dest = ref(lhs)
+    first, last = expr.lineno, expr.end_lineno
+    result = None
+    if overlap_count(expr):
+        result = "overlap", first
+    elif distance(expr):
+        result = "distance", first
+    elif origin := rounded(expr):
+        result = "rounded", origin
+    elif origin := selection(expr):
+        result = "selection", origin
+    elif table := filtered(expr):
+        result = "filtered", table
+    elif group := aggregate(expr):
+        result = "aggregate", group
+    elif method(expr, "map") and isinstance(dest, tuple):
+        key = column_ref(expr.func.value)
+        if key and key[0] == dest[0] and key == aggregate(argument(expr, 0, "arg")):
+            result = "mapped", first
+
+    def correction(total, mass):
+        if not hypergeom(mass, "pmf"):
+            return
+        k = argument(mass, 0, "k")
+        if k is None:
+            return
+        if hypergeom(total, "sf"):
+            observed = argument(total, 0, "k")
+            if observed and ast.dump(observed) == ast.dump(k):
+                corrected.add(total)
+        elif (prior := get(total, "tail")) and prior[1] == ast.dump(k):
+            pending.pop(("tail", prior[0]), None)
+
+    corrected = set()
+    if isinstance(stmt, ast.AugAssign) and isinstance(stmt.op, ast.Add):
+        correction(stmt.target, expr)
+    for node in nodes:
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            correction(node.left, node.right)
+            correction(node.right, node.left)
+
+    filled = set()
+    for call in calls:
+        if method(call, "fillna") and number(argument(call, 0, "value"), 0):
+            filled.update(ast.walk(call.func.value))
+            if origin := get(call.func.value, "mapped"):
+                for key in [k for k in pending if k[:2] == ("map", origin)]:
+                    del pending[key]
+                facts.pop(ref(call.func.value))
+            elif ratio := get(call.func.value, "ratio"):
+                pending.pop(ratio, None)
+        if name(call.func) in {"score_K", "vendi_score"}:
+            matrix = argument(call, 0, "K")
+            origin = get(matrix, "distance")
+            if origin or distance(matrix):
+                emit(
+                    "vendi_distance_as_similarity",
+                    origin or first,
+                    last,
+                    "Vendi score receives pairwise distances directly as a similarity matrix",
+                    0.97,
+                )
+        if method(call, "set_ticks") or method(call, "set_ticklabels"):
+            key = ("ticks", ast.unparse(call.func.value))
+            if method(call, "set_ticks"):
+                facts[key] = (first, numeric_vector(argument(call, 0, "ticks")))
+                labels = numeric_vector(argument(call, 1, "labels"))
+            else:
+                labels = numeric_vector(argument(call, 0, "labels"))
+            if key in facts and labels:
+                start, breaks = facts[key]
+                check_ticks(breaks, labels, start, last, emit)
+        if hypergeom(call, "sf"):
+            k = argument(call, 0, "k")
+            origin = get(k, "overlap")
+            if (origin or overlap_count(k)) and call not in corrected:
+                pending["tail", call.lineno] = (
+                    "overlap_pvalue_excludes_observation",
+                    origin or first,
+                    last,
+                    "Hypergeometric survival function excludes the observed overlap",
+                    0.97,
+                )
+                if call is expr:
+                    result = "tail", (call.lineno, ast.dump(k))
+
+    for node in nodes:
+        if (
+            isinstance(node, ast.Subscript)
+            and (origin := get(node.value, "tpr"))
+            and selection(node.slice) == origin
+        ):
+            emit(
+                "rounded_fpr_before_threshold",
+                origin,
+                last,
+                "Sensitivity selected after rounding false-positive rates before the cutoff",
+                0.96,
+            )
+        if node in filled:
+            continue
+        if (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)) or (
+            isinstance(node, ast.Call) and name(node.func) in {"mean", "div", "divide"}
+        ):
+            for part in ast.walk(node):
+                if part not in filled and (origin := get(part, "mapped")):
+                    key = ("map", origin, last)
+                    if node is expr:
+                        result = "ratio", key
+                    pending[key] = (
+                        "pandas_filtered_groupby_map_missing_fillna_zero",
+                        origin,
+                        last,
+                        "Filtered group totals mapped onto the full table can leave absent groups missing in a ratio or mean",
+                        0.94,
+                    )
+
+    for target in targets:
+        key = ref(target)
+        facts.pop(key, None)
+        if isinstance(key, str):
+            facts.pop(("ticks", key), None)
+            for item, (kind, source) in list(facts.items()):
+                if (
+                    (isinstance(item, tuple) and item[0] == key)
+                    or (kind == "filtered" and source == key)
+                    or (kind == "aggregate" and source[0] == key)
+                ):
+                    del facts[item]
+    if (
+        isinstance(expr, ast.Call)
+        and name(expr.func) == "roc_curve"
+        and len(targets) >= 2
+    ):
+        for target, kind in zip(targets, ("fpr", "tpr")):
+            if isinstance(target, ast.Name):
+                facts[target.id] = (kind, first)
+    elif dest and result and not isinstance(stmt, ast.AugAssign):
+        facts[dest] = result
+
+
 def python_hits(source, emit):
     tree = _parse_python_quiet(source)
     if tree is None:
@@ -533,7 +850,10 @@ def python_hits(source, emit):
         raw = symbol(expr)
         return imports.get(raw, raw)
 
-    def inspect(block, env, in_fold=False):
+    def inspect(block, env, in_fold=False, facts=None):
+        facts = {} if facts is None else facts
+        pending = {}
+
         def lookup(expr, key):
             if isinstance(expr, ast.Name):
                 return env.get(expr.id, {}).get(key)
@@ -589,6 +909,10 @@ def python_hits(source, emit):
             names = {n.id for n in nodes if isinstance(n, ast.Name)}
             calls = [n for n in nodes if isinstance(n, ast.Call)]
             ops = {name(c.func) for c in calls}
+            if expr:
+                check_analysis(
+                    stmt, expr, targets, nodes, calls, name, facts, pending, emit
+                )
             fold = False
             if isinstance(expr, ast.Call):
                 state["type"] = name(expr.func)
@@ -738,8 +1062,14 @@ def python_hits(source, emit):
                 nested = getattr(stmt, field, None)
                 if nested:
                     inspect(
-                        nested, {k: v.copy() for k, v in env.items()}, in_fold or fold
+                        nested,
+                        {k: v.copy() for k, v in env.items()},
+                        in_fold or fold,
+                        facts.copy(),
                     )
+
+        for hit in pending.values():
+            emit(*hit)
 
     inspect(tree.body, {})
 
@@ -896,10 +1226,310 @@ def r_hits(source, ext, emit):
             models[dest] = fit[1]
 
 
+def r_analysis(source, ext, emit):
+    lines = source.splitlines()
+    active = list(lines) if ext == ".r" else [""] * len(lines)
+    if ext != ".r":
+        for line, code in _extract_rmd_r_chunks(source):
+            active[line - 1] = code
+
+    def mask(match):
+        literal = match[0]
+        if literal.startswith("#"):
+            return ""
+        return literal if re.fullmatch(RNUM, literal[1:-1].strip()) else "''"
+
+    code = "\n".join(RSTRING.sub(mask, line) for line in active)
+    starts = [0] + [m.end() for m in re.finditer("\n", code)]
+
+    def line(pos):
+        return bisect_right(starts, pos)
+
+    pairs, commas, stack = {}, defaultdict(list), []
+    for token in re.finditer(r"[()[\]{},]", code):
+        if token[0] in "([{":
+            stack.append(token.start())
+        elif stack:
+            if token[0] == ",":
+                commas[stack[-1]].append(token.start())
+            else:
+                pairs[stack.pop()] = token.start()
+
+    def arguments(start):
+        edges = [start, *commas[start], pairs[start]]
+        return [code[a + 1 : b].strip() for a, b in pairwise(edges)]
+
+    def vector(value):
+        if m := re.fullmatch(r"c\s*\(([^()]*)\)", value):
+            values = [v.strip().strip("'\"") for v in m[1].split(",")]
+            if all(re.fullmatch(RNUM, v) for v in values):
+                return values
+
+    def overlap(value):
+        return re.fullmatch(
+            r"length\s*\(\s*intersect\s*\(.*\)\s*\)|sum\s*\(.*&.*\)", value, re.DOTALL
+        )
+
+    def through_origin(value):
+        fit = re.match(r"(?:stats::)?lm\s*\(", value)
+        if not fit:
+            return False
+        formula = value[fit.end() : -1]
+        while "(" in formula:
+            simplified = re.sub(r"\([^()]*\)", "term", formula)
+            if simplified == formula:
+                return False
+            formula = simplified
+        _, _, rhs = formula.split(",", 1)[0].partition("~")
+        terms = re.findall(
+            r"(?:^|\+)\s*[01](?=\s*(?:[+-]|$))|-\s*1(?=\s*(?:[+-]|$))", rhs
+        )
+        return bool(terms and (terms[-1].endswith("0") or "-" in terms[-1]))
+
+    models, counts, loops = {}, {}, []
+    events = re.compile(
+        rf"(?<![\w.])(?:(?P<field>{RID})\s*\$\s*(?:adj\.)?r\.squared\b|"
+        rf"(?P<dest>{RID})\s*(?:<-|=(?!=))\s*|"
+        r"(?P<fn>for|[sl]apply|ks\.test|wilcox\.test|t\.test|function|phyper|summary|glance|scale_\w+)\s*\()"
+    )
+
+    def report_r2(origin, last):
+        if (
+            origin
+            and last - origin <= 30
+            and not re.search(
+                r"cent(?:er|re)(?:ed|d)?|standardi[sz]ed|\bscale\s*\(",
+                "\n".join(lines[max(0, origin - 2) : last]),
+                re.IGNORECASE,
+            )
+        ):
+            emit(
+                "r_uncentered_r2_through_origin",
+                origin,
+                last,
+                "R² from a model without an intercept uses the uncentered sum of squares",
+                0.95,
+            )
+
+    for event in events.finditer(code):
+        pos = event.start()
+        first = line(pos)
+        if field := event["field"]:
+            report_r2(models.get(field), first)
+            continue
+        if dest := event["dest"]:
+            models.pop(dest, None)
+            counts.pop(dest, None)
+            rhs = re.compile(r"(?:\w+::)?(?:lm|length|sum|summary|glance)\s*\(").match(
+                code, event.end()
+            )
+            if rhs and rhs.end() - 1 in pairs:
+                stop = pairs[rhs.end() - 1] + 1
+                value = code[rhs.start() : stop]
+                summary = re.fullmatch(
+                    rf"(?:\w+::)?(?:summary|glance)\s*\(\s*({RID})\s*\)", value
+                )
+                if summary and summary[1] in models:
+                    models[dest] = models[summary[1]]
+                elif through_origin(value):
+                    models[dest] = first
+                elif overlap(value) and re.compile(r"[ \t]*(?:$|[;\n}])").match(
+                    code, stop
+                ):
+                    counts[dest] = first
+            continue
+        fn = event["fn"]
+        start = event.end() - 1
+        if start not in pairs:
+            continue
+        end = pairs[start]
+        last = line(end)
+        if fn == "function":
+            models.clear()
+            counts.clear()
+            continue
+        args = arguments(start)
+        if fn in {"for", "sapply", "lapply"}:
+            if fn == "for":
+                loop = re.fullmatch(rf"({RID})\s+in\s+({RID})", args[0])
+                if not loop:
+                    continue
+                iterator, vec = loop.groups()
+                body = re.compile(r"\S").search(code, end + 1)
+                if not body:
+                    continue
+                stop = pairs.get(
+                    body.start(),
+                    starts[line(body.start())]
+                    if line(body.start()) < len(starts)
+                    else len(code),
+                )
+            else:
+                if len(args) < 2 or not re.fullmatch(RID, args[0]):
+                    continue
+                loop = re.match(rf"function\s*\(\s*({RID})\s*\)", args[1])
+                if not loop:
+                    continue
+                iterator, vec, stop = loop[1], args[0], end
+            loops = [loop for loop in loops if loop[0] > pos]
+            loops.append((stop, iterator, vec, first))
+        elif fn in {"ks.test", "wilcox.test", "t.test"}:
+            nested = [loop for loop in loops if loop[0] > pos][-2:]
+            if len(nested) != 2 or len(args) < 2:
+                continue
+            selectors = [
+                set(
+                    re.findall(
+                        RID,
+                        " ".join(
+                            selector
+                            for selector in re.findall(r"\[([^\]]+)\]", arg)
+                            if "==" in selector
+                            or "!=" in selector
+                            or re.fullmatch(RID, selector.strip())
+                        ),
+                    )
+                )
+                for arg in args[:2]
+            ]
+            if all(
+                vec in sel and it not in sel
+                for (_, it, vec, _), sel in zip(nested, selectors)
+            ):
+                emit(
+                    "r_pairwise_test_recycled_selectors",
+                    nested[0][3],
+                    last,
+                    f"Both {fn} subsets use whole loop vectors instead of the current values",
+                    0.97,
+                )
+        elif fn in {"summary", "glance"}:
+            if not re.compile(r"\s*\$\s*(?:adj\.)?r\.squared\b").match(code, end + 1):
+                continue
+            origin = models.get(args[0])
+            if not origin and through_origin(args[0]):
+                origin = first
+            report_r2(origin, last)
+        else:
+            named = {
+                k.strip(): v.strip()
+                for arg in args
+                if "=" in arg
+                for k, v in [arg.split("=", 1)]
+            }
+            if fn == "phyper" and named.get("lower.tail") in {"FALSE", "F"}:
+                k = named.get("q", args[0])
+                correction = re.compile(
+                    r"\s*\+\s*(?:stats::)?dhyper\s*\(\s*(?:x\s*=\s*)?"
+                    + re.escape(k)
+                    + r"\s*,"
+                )
+                if (k in counts or overlap(k)) and not correction.match(code, end + 1):
+                    emit(
+                        "overlap_pvalue_excludes_observation",
+                        counts.get(k, first),
+                        last,
+                        "Upper hypergeometric tail excludes the observed overlap",
+                        0.97,
+                    )
+            elif fn.endswith("_continuous") or fn.startswith(
+                ("scale_fill_", "scale_color_", "scale_colour_")
+            ):
+                check_ticks(
+                    vector(named.get("breaks", "")),
+                    vector(named.get("labels", "")),
+                    first,
+                    last,
+                    emit,
+                )
+
+
+def stata_hits(source, emit):
+    def mask(match):
+        if match[0].startswith('"'):
+            return "''"
+        if match[0].startswith("///"):
+            return "///"
+        return "\n" * match[0].count("\n")
+
+    code = re.sub(
+        r'(?m)"[^"\n]*"|/\*[\s\S]*?\*/|//[^\n]*|^[ \t]*\*[^\n]*', mask, source
+    )
+    complete = set()
+    for line, raw in enumerate(code.splitlines(), 1):
+        command = raw.strip()
+        if re.match(r"(?:use|clear|merge|append|import|restore)\b", command):
+            complete.clear()
+        if guard := re.fullmatch(
+            r"(?:drop\s+if\s+|(?:keep\s+if|assert)\s+!\s*)missing\(\s*(\w+)\s*\)",
+            command,
+        ):
+            complete.add(guard[1])
+        if re.match(
+            r"^(?:(?:qui(?:etly)?|cap(?:ture)?|noi(?:sily)?)\s+)*merge\s+m:m\b", command
+        ):
+            emit(
+                "stata_merge_mm",
+                line,
+                line,
+                "Many-to-many merge pairs repeated keys by observation order",
+                0.98,
+            )
+        condition = re.match(
+            r"(?:(?:gen(?:erate)?|replace)\s+(?:byte\s+|int\s+|float\s+|double\s+)?\w+\s*=|(?:keep|drop)\s+if)\s*\(?\s*([A-Za-z_]\w*)\s*>=?\s*"
+            + RNUM
+            + r"\s*\)?\s*$",
+            command,
+        )
+        if condition and condition[1] not in complete:
+            emit(
+                "stata_missing_gt_trap",
+                line,
+                line,
+                f"Stata counts missing {condition[1]} values as greater than a numeric cutoff",
+                0.94,
+            )
+
+
+def scanpy_warnings(raw, cells, emit):
+    positions = {index: start for start, _, index in cells}
+    for index, cell in enumerate(json.loads(raw)["cells"]):
+        if not isinstance(cell, dict) or cell.get("cell_type") != "code":
+            continue
+        for output in cell.get("outputs", []):
+            if (
+                not isinstance(output, dict)
+                or output.get("output_type") != "stream"
+                or output.get("name", "stderr") != "stderr"
+            ):
+                continue
+            message = "".join(output.get("text", ""))
+            context = (
+                r"(?:scanpy[/\\]tools[/\\]_rank_genes_groups\.py|rank_genes_groups\b)"
+            )
+            overflow = r"RuntimeWarning:\s*overflow encountered in expm1\b"
+            warning = re.search(
+                rf"{context}[^\n]*\s*{overflow}|{overflow}[^\n]*{context}", message
+            )
+            if warning:
+                start = positions.get(index, 1)
+                emit(
+                    "scanpy_raw_count_expm1_dge_overflow",
+                    start,
+                    start,
+                    "Saved Scanpy differential-expression warning reports expm1 overflow. Verify input normalization",
+                    0.99,
+                    output_cell=index + 1,
+                    warning=warning[0][:500],
+                )
+                break
+
+
 def scan_source(path, source):
     ext = Path(path).suffix.lower()
     cells = []
     if ext == ".ipynb":
+        raw = source
         notebook = _extract_notebook_python(source)
         if not notebook:
             raise ValueError("notebook format")
@@ -907,7 +1537,7 @@ def scan_source(path, source):
     lines = source.splitlines()
     matches = {}
 
-    def emit(rule, start, end, summary, score):
+    def emit(rule, start, end, summary, score, *, output_cell=None, warning=None):
         snippet = (
             lines[start - 1 : end]
             if end - start <= 2
@@ -931,12 +1561,28 @@ def scan_source(path, source):
                         evidence["cell_" + key] = idx + 1
                         evidence["cell_line_" + key] = line - a + 1
                         break
-        matches[rule, start, end] = evidence
+        if output_cell is not None:
+            evidence.update(
+                cell_start=output_cell, cell_end=output_cell, warning=warning
+            )
+            if not any(index + 1 == output_cell for _, _, index in cells):
+                evidence["code_snippet"] = ""
+        matches[rule, start, end, output_cell] = evidence
 
     if ext in (".r", ".rmd"):
         r_hits(source, ext, emit)
+    if ext in (".r", ".rmd", ".qmd"):
+        r_analysis(source, ext, emit)
+    elif ext == ".do":
+        stata_hits(source, emit)
     elif ext in (".py", ".ipynb"):
-        python_hits(source, emit)
+        if ext == ".ipynb":
+            scanpy_warnings(raw, cells, emit)
+        try:
+            python_hits(source, emit)
+        except SyntaxError:
+            if not matches:
+                raise
     return list(matches.values())
 
 

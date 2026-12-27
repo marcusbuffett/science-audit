@@ -32,7 +32,7 @@ import subprocess
 import sys
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -496,6 +496,8 @@ This high-impact paper **ALREADY PASSED all existing deterministic scanners clea
 
 ### Discovery Protocol
 1. **Fetch real primary sources into `{scratch_dir}`:**
+   - FIRST run `{PYTHON_BIN} {REPO_ROOT}/scripts/fetch_paper_source.py --paper-id {pmcid} --out {scratch_dir}/sources --include-figures` to retrieve the staged GCS bundle (`staged_gcs_prefix`) and available PMC files.
+   - Check `source_urls` in the metadata for repository files. If no primary source is reachable, go straight to step 4 and commit `unfetchable`, recording what failed. Metadata alone is insufficient. Use `clean` only after inspecting primary evidence.
    - Download PMC JATS XML / publisher HTML, ALL available Source Data `.xlsx`/`.csv`/`.zip` files, PDF figures, and check for any linked GitHub/Zenodo/Figshare code or data repos.
 2. **Hunt from first principles for things existing scanners MISS:**
    - **Domain / Instrument-Physics Impossibilities:** chemical/spectroscopic constants (XPS spin-orbit doublets, XRD peaks, conservation/efficiency bounds), clinical baseline balance (Carlisle/Bolland), Kaplan-Meier step-size quantization, qPCR/Ct arithmetic, thermodynamic/unit/biological impossibilities, drawn-in-Illustrator Bezier spectra.
@@ -512,7 +514,7 @@ This high-impact paper **ALREADY PASSED all existing deterministic scanners clea
    Write JSON to `{disc_payload}`:
    ```json
    {{
-     "outcome": "finding_promoted | suspicious_pattern | clean",
+     "outcome": "finding_promoted | suspicious_pattern | clean | unfetchable",
      "finding_id": null,
      "summary": "Concise factual summary of what primary sources you inspected and what you found.",
      "checks_performed": ["source_data_audit", "text_vs_table_math", "domain_physics", "..."],

@@ -27,6 +27,7 @@ from .detectors import (
     clinical_omics_registry,
     container_hidden_history,
     cross_modal_closure,
+    discovery_flywheel_v18,
     facs_colony_forensics,
     fcs_raw_forensics,
     figure_vs_sourcedata,
@@ -136,6 +137,7 @@ V16_MODULES = {
     "ctgov_v16",
 }
 V17_RULES = fcs_raw_forensics.V17_RULES | km_hr_forensics.V17_RULES
+V18_RULES = discovery_flywheel_v18.V18_RULES
 FILTERS = {
     "all": "NOT is_private",
     "pmc_oa": "NOT is_private AND corpus_source='pmc_oa'",
@@ -320,6 +322,8 @@ def panel_index_backfill_mode():
 
 
 def scanner_name(hit):
+    if hit.get("scanner_name", "").startswith("batch_v18/") or hit["rule"] in V18_RULES:
+        return "batch_v18/" + hit["rule"]
     if hit.get("scanner_name", "").startswith("batch_v17/") or hit["rule"] in V17_RULES:
         return "batch_v17/" + hit["rule"]
     if (
@@ -805,7 +809,7 @@ def reserved_leads(hits, labels):
     # Group first so a prolific rule cannot exhaust the paper budget.
     grouped = list(leads(hits, labels))
     if len(grouped) > 256:
-        priority_rules = V17_RULES | V16_RULES | V15_RULES | V14_RULES | V13_RULES | V11_RULES | V10_RULES | source_data_forensics_v9.V9_RULES
+        priority_rules = V18_RULES | V17_RULES | V16_RULES | V15_RULES | V14_RULES | V13_RULES | V11_RULES | V10_RULES | source_data_forensics_v9.V9_RULES
         grouped.sort(key=lambda h: h["rule"] not in priority_rules)
         print(f"paper hit cap dropped {len(grouped)-256} rules", flush=True)
     return grouped[:256]
@@ -1244,6 +1248,17 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
                 hits.extend(fcs_raw_forensics.scan_paper(fcs_files))
             except Exception:
                 pass
+        if v16_xml or v16_books or (v16_pdf and not fast):
+            try:
+                hits.extend(
+                    discovery_flywheel_v18.scan_paper(
+                        xml_paths=v16_xml,
+                        workbook_paths=v16_books,
+                        pdf_paths=(v16_pdf[:2] if not fast else ()),
+                    )
+                )
+            except Exception:
+                pass
         if v16_only and v16_xml:
             for xf in v16_xml:
                 try:
@@ -1261,6 +1276,19 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
         hits = [h for h in hits if h.get("rule") not in HIGH_FP_RULES]
     if not include_zero_tp():
         hits = [h for h in hits if h.get("rule") not in ZERO_TP_RULES]
+    manifest_path = Path(root) / "_archive_manifest.json"
+    if hits and manifest_path.is_file():
+        try:
+            archive_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            archive_manifest = {}
+        if isinstance(archive_manifest, dict):
+            for h in hits:
+                for key in ("file", "asset"):
+                    name = h.get(key)
+                    if isinstance(name, str) and name in archive_manifest:
+                        h.setdefault("archive_provenance", archive_manifest[name])
+                        break
     labels = (
         captions(f.read_bytes() for f in files if f.suffix.lower() in XML)
         if hits and not fast

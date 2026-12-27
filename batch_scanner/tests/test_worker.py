@@ -13,7 +13,7 @@ def test_archive_traversal(tmp_path):
         z.writestr("../../bad.csv", "test")
         z.writestr("folder/not.an.asset", "ignored")
     Package(tmp_path).unpack("files.zip")
-    assert [p.name for p in tmp_path.iterdir()] == ["files-0-bad.csv"]
+    assert [p.name for p in tmp_path.iterdir() if p.name != "_archive_manifest.json"] == ["files-0-bad.csv"]
 
 
 def test_fallback(tmp_path, monkeypatch):

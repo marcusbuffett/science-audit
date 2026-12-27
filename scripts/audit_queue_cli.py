@@ -20,8 +20,10 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import inspect
+import io
 import json
 import os
 import re
@@ -31,6 +33,7 @@ import sys
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -40,8 +43,8 @@ if str(REPO_ROOT) not in sys.path:
 if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from scripts.audit_db import connect
 from scripts import explainer_spec_builder
+from scripts.audit_db import connect, require_env
 from scripts.explainer_spec_builder import validate_explainer_spec
 from scripts.image_compare_align import validate_image_compare_align
 
@@ -232,8 +235,28 @@ PRESTIGIOUS_JOURNALS: tuple[str, ...] = (
     "J Clin Invest",
     "PNAS",
     "Proc Natl Acad Sci U S A",
-    "PNAS",
+    "Proceedings of the National Academy of Sciences",
+    "Proceedings of the National Academy of Sciences of the United States of America",
 )
+
+
+def journal_key(journal: str | None) -> str:
+    return (journal or "").lower().replace(".", "").replace(" ", "")
+
+
+PRESTIGIOUS_KEYS = sorted({journal_key(j) for j in PRESTIGIOUS_JOURNALS})
+
+
+def prestigious_sql(column: str) -> str:
+    return f"translate(lower({column}), '. ', '') = ANY(%s)"
+
+
+FETCHABLE_SOURCE_SQL = r"""(
+    g.pmcid LIKE 'PMC%%'
+    OR (g.impact_signals ? 'staged_gcs_prefix'
+        AND COALESCE((g.impact_signals->>'staged_files')::int, 0) > 0)
+    OR COALESCE(g.source_urls::text, '') ~* 'zenodo\.org|osf\.io|figshare\.com|github\.com|dryad|storage\.googleapis\.com'
+)"""
 
 EXCLUDED_TABULAR_JOURNAL_SUBSTRINGS: tuple[str, ...] = (
     "Physics",
@@ -268,6 +291,23 @@ VALID_ISSUE_TYPES = {
     "legacy_cell_line",
     "other",
 }
+CANONICAL_CATEGORIES = {issue: issue for issue in VALID_ISSUE_TYPES}
+CATEGORY_ALIASES = {
+    "data_duplication": "vector_or_data_duplication",
+    "source_data_duplication": "vector_or_data_duplication",
+    "image_duplication": "unexplained_image_duplication",
+    "image_reuse": "unexplained_image_duplication",
+    "statistical_errors": "miscalculation_or_reporting",
+    "statistical_error": "miscalculation_or_reporting",
+    "statistical_inconsistency": "miscalculation_or_reporting",
+    "arithmetic_inconsistency": "miscalculation_or_reporting",
+    "statistics": "miscalculation_or_reporting",
+    "miscalculation_or_reporting_error": "miscalculation_or_reporting",
+    "reagent_mismatch": "wrong_target_reagent",
+    "cell_line_misidentification": "legacy_cell_line",
+    "retracted_source": "retracted_source_dependency",
+}
+VALID_DISCOVERY_OUTCOMES = {"finding_promoted", "suspicious_pattern", "clean", "unfetchable"}
 VALID_S2_VERDICTS = {"confirmed", "dismissed"}
 PROMOTE_REQUIRED_FIELDS: tuple[str, ...] = (
     "paper_id",
@@ -286,6 +326,14 @@ PROMOTE_REQUIRED_FIELDS: tuple[str, ...] = (
     "rationale",
 )
 READER_BRIEF_REQUIRED_FIELDS = ("paper_overview", "what_we_found", "scope_verdict", "scope_explanation")
+
+
+def normalize_category(raw: Any) -> str:
+    key = re.sub(r"[\s-]+", "_", raw.strip().lower()) if isinstance(raw, str) else ""
+    category = CATEGORY_ALIASES.get(key, key)
+    if category not in CANONICAL_CATEGORIES:
+        raise ValueError(f"Invalid category_canonical {raw!r}. Choose from {', '.join(sorted(CANONICAL_CATEGORIES))}")
+    return category
 
 
 def normalize_authors(raw: Any) -> str:
@@ -313,7 +361,7 @@ def normalize_venue_tier(raw: Any, journal: str = "") -> str:
     j = (journal or "").strip()
     if j in ("Nature", "Science", "Cell", "New England Journal of Medicine", "The Lancet", "JAMA"):
         return "flagship"
-    if j in PRESTIGIOUS_JOURNALS:
+    if journal_key(j) in PRESTIGIOUS_KEYS:
         return "leading_specialty"
     return "standard"
 
@@ -483,6 +531,116 @@ PRE_TRANSFORMED_IMAGE_RE = re.compile(
 )
 
 
+class CropError(Exception):
+    pass
+
+
+@cache
+def proof_bucket():
+    from google.cloud import storage
+    from google.oauth2.credentials import Credentials
+
+    name = (os.environ.get("GCS_PUBLIC_BUCKET") or "mbuffett-science-audit-public").removeprefix("gs://").rstrip("/")
+    project = os.environ.get("GCP_PROJECT") or "mbuffett-personal"
+    token = subprocess.check_output(["gcloud", "auth", "print-access-token"], text=True).strip()
+    return storage.Client(project=project, credentials=Credentials(token)).bucket(name)
+
+
+def upload_crop(data: bytes, ext: str) -> str:
+    key = f"proofs/crops/{hashlib.sha256(data).hexdigest()[:24]}.{ext}"
+    try:
+        bucket = proof_bucket()
+        obj = bucket.blob(key)
+        obj.cache_control = "public, max-age=31536000, immutable"
+        obj.upload_from_string(data, content_type=f"image/{ext}", timeout=45)
+        url = f"https://storage.googleapis.com/{bucket.name}/{key}"
+        with urllib.request.urlopen(url, timeout=20) as response:
+            cache_control = response.headers.get("Cache-Control", "")
+            if response.status != 200 or response.read() != data or "immutable" not in cache_control:
+                raise ValueError("public bytes or cache headers do not match")
+        return url
+    except Exception as exc:
+        raise CropError(f"GCS upload or verification failed for {key}: {exc}") from exc
+
+
+def publish_inline_crops(ic: Any, *, dry_run: bool = False) -> int:
+    if not isinstance(ic, dict):
+        return 0
+    crops = {}
+    for field in ("panel_a_url", "panel_b_url"):
+        url = ic.get(field)
+        if not isinstance(url, str) or not url.startswith("data:image/"):
+            continue
+        from PIL import Image
+
+        try:
+            header, encoded = url.split(",", 1)
+            if not header.endswith(";base64"):
+                raise ValueError("expected base64")
+            data = base64.b64decode(encoded, validate=True)
+            with Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "WEBP")) as image:
+                image.load()
+                ext = image.format.lower()
+        except (ValueError, OSError, SyntaxError, Image.DecompressionBombError) as exc:
+            raise CropError(f"image_compare.{field} must contain a valid base64 PNG, JPEG or WebP") from exc
+        crops[field] = (data, ext)
+    if not dry_run and os.getenv("AUDIT_SKIP_GCS_UPLOAD") != "1":
+        ic.update({field: upload_crop(*crop) for field, crop in crops.items()})
+    return len(crops)
+
+
+def cmd_migrate_inline_images(args: argparse.Namespace) -> int:
+    if args.apply and os.getenv("AUDIT_SKIP_GCS_UPLOAD") == "1":
+        raise CropError("Unset AUDIT_SKIP_GCS_UPLOAD before applying the migration")
+    query = """
+        SELECT f.id, f.evidence_json #> '{reader_brief,image_compare}' AS ic,
+               f.is_embargoed OR p.is_embargoed AS embargoed
+        FROM findings f JOIN papers p ON p.pmcid = f.paper_id
+        WHERE f.effective_verdict = 'confirmed'
+          AND (f.evidence_json #>> '{reader_brief,image_compare,panel_a_url}' LIKE 'data:image/%'
+            OR f.evidence_json #>> '{reader_brief,image_compare,panel_b_url}' LIKE 'data:image/%')
+        ORDER BY f.id
+    """
+    panels = embargoed = 0
+    migrated = {}
+    with connect() as conn:
+        rows = conn.execute(query + (" FOR UPDATE OF f, p" if args.apply else "")).fetchall()
+        for row in rows:
+            if row["embargoed"]:
+                embargoed += 1
+                continue
+            ic = row["ic"]
+            try:
+                panels += publish_inline_crops(ic, dry_run=not args.apply)
+            except CropError as exc:
+                raise CropError(f"Finding {row['id']}: {exc}") from exc
+            if args.apply:
+                conn.execute(
+                    """UPDATE findings SET updated_at = now(),
+                       evidence_json = jsonb_set(evidence_json, '{reader_brief,image_compare}', %s::jsonb)
+                       WHERE id = %s""",
+                    (json.dumps(ic), row["id"]),
+                )
+                migrated[row["id"]] = ic
+    if migrated:
+        with connect() as conn:
+            saved = conn.execute(
+                "SELECT id, evidence_json #> '{reader_brief,image_compare}' AS ic FROM findings WHERE id = ANY(%s)",
+                (list(migrated),),
+            )
+            if {r["id"]: r["ic"] for r in saved} != migrated:
+                raise CropError("Migration committed but image comparison readback differed")
+    print(json.dumps({
+        "ok": True,
+        "dry_run": not args.apply,
+        "findings": len(rows) - embargoed,
+        "panels": panels,
+        "skipped_embargoed": embargoed,
+        "updated": len(migrated),
+    }))
+    return 0
+
+
 def ensure_image_compare_align(
     rb: Any,
     *,
@@ -522,9 +680,14 @@ def ensure_image_compare_align(
     if errs:
         return False, errs
 
+    import cv2
+
     from scripts.backfill_image_compare_align import compute_image_compare_align
 
-    res = compute_image_compare_align(url_a, url_b)
+    try:
+        res = compute_image_compare_align(url_a, url_b)
+    except (ValueError, cv2.error):
+        return False, ["Cannot decode or align image_compare crops"]
     if res.get("ok") and res.get("align"):
         ic["align"] = res["align"]
         ic["overlay_aligned"] = True
@@ -618,7 +781,9 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
             )
 
             # 2) Build prioritized, lock-free claim query (1 hit per distinct paper).
+            prestigious = prestigious_sql("COALESCE(NULLIF(g.journal, ''), p.journal_canonical, '')")
             where_clauses = [
+                FETCHABLE_SOURCE_SQL,
                 "sh.status = 'new'",
                 "NOT (sh.scanner_name = ANY(%s))",
                 "(sh.scanner_name = 'batch_v15/sibling_escalation' OR NOT EXISTS (SELECT 1 FROM findings f WHERE f.paper_id = sh.paper_id))",
@@ -627,13 +792,13 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 # Avoid coarse integer-grid replicate_equals_mean hits
                 "NOT (sh.scanner_name = 'batch_v9/replicate_equals_mean' AND COALESCE((sh.evidence_json->>'q')::float, 1.0) > 0.01)",
                 # Cell-line & wrong-gene-primer hits on standard venues <50c almost never meet the critical-only bar
-                "(sh.scanner_name NOT IN ('batch_v14/misidentified_cell_line_claim', 'batch_v14/mouse_wrong_gene_primer_or_shrna') OR COALESCE(g.citations, p.citations, 0) >= 50 OR COALESCE(g.journal, p.journal_canonical, '') = ANY(%s))",
+                f"(sh.scanner_name NOT IN ('batch_v14/misidentified_cell_line_claim', 'batch_v14/mouse_wrong_gene_primer_or_shrna') OR COALESCE(g.citations, p.citations, 0) >= 50 OR {prestigious})",
             ]
-            params: list[Any] = [list(ZERO_TP_RULES), list(PRESTIGIOUS_JOURNALS)]
+            params: list[Any] = [list(ZERO_TP_RULES), PRESTIGIOUS_KEYS]
 
             # Exclude tabular Physics/Geo/Climate/Astronomy/ML/Sustainability noise
             excl_sql = " AND ".join(
-                "COALESCE(g.journal, p.journal_canonical, '') NOT ILIKE %s"
+                "COALESCE(NULLIF(g.journal, ''), p.journal_canonical, '') NOT ILIKE %s"
                 for _ in EXCLUDED_TABULAR_JOURNAL_SUBSTRINGS
             )
             where_clauses.append(
@@ -660,8 +825,8 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 params.append(args.min_cites)
 
             if args.prestigious_only:
-                where_clauses.append("COALESCE(g.journal, p.journal_canonical, '') = ANY(%s)")
-                params.append(list(PRESTIGIOUS_JOURNALS))
+                where_clauses.append(prestigious)
+                params.append(PRESTIGIOUS_KEYS)
 
             sql = f"""
                 WITH ranked AS (
@@ -669,7 +834,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                            sh.paper_id,
                            sh.scanner_name,
                            sh.score,
-                           COALESCE(g.journal, p.journal_canonical, '') AS journal,
+                           COALESCE(NULLIF(g.journal, ''), p.journal_canonical, '') AS journal,
                            COALESCE(g.citations, p.citations, 0) AS cites,
                            CASE
                                WHEN sh.scanner_name = ANY(%s) THEN 3
@@ -681,7 +846,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                                ELSE 3
                            END AS rule_tier,
                            CASE
-                               WHEN COALESCE(g.journal, p.journal_canonical, '') = ANY(%s) THEN 1
+                               WHEN {prestigious} THEN 1
                                ELSE 2
                            END AS venue_tier
                     FROM scanner_hits sh
@@ -709,7 +874,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 RETURNING sh.id, sh.paper_id, sh.scanner_name, sh.score, sh.summary, sh.evidence_json
             """
             full_params = (
-                [list(GOLD_RULES), list(MID_RULES), list(PRESTIGIOUS_JOURNALS)]
+                [list(GOLD_RULES), list(MID_RULES), PRESTIGIOUS_KEYS]
                 + params
                 + [max(limit * 20, 60), limit, args.worker]
             )
@@ -724,12 +889,12 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                     SELECT COALESCE(p.doi, g.doi) AS doi,
                            COALESCE(p.pmid, g.pmid) AS pmid,
                            COALESCE(p.title, g.title) AS title,
-                           COALESCE(p.journal_canonical, g.journal) AS journal,
+                           COALESCE(NULLIF(g.journal, ''), p.journal_canonical) AS journal,
                            COALESCE(p.year, g.year) AS year,
                            COALESCE(p.citations, g.citations, 0) AS citations,
                            COALESCE(p.url, '') AS url,
                            g.s3_bucket,
-                           g.s3_key,
+                           g.s3_key, g.source_urls,
                            g.impact_signals->>'staged_gcs_prefix' AS staged_gcs_prefix,
                            g.impact_signals->>'staged_local_dir' AS staged_local_dir
                     FROM (SELECT %s::text AS pmcid) k
@@ -740,7 +905,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 )
                 meta = cur.fetchone()
                 item["paper_meta"] = dict(meta) if meta else {}
-                item["is_prestigious_venue"] = (item["paper_meta"].get("journal") or "") in PRESTIGIOUS_JOURNALS
+                item["is_prestigious_venue"] = journal_key(item["paper_meta"].get("journal")) in PRESTIGIOUS_KEYS
                 if private_scope:
                     cur.execute(
                         """
@@ -799,6 +964,12 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
         if not isinstance(val, str) or not val.strip():
             errors.append(f"missing or empty required field: {req}")
 
+    try:
+        category = normalize_category(payload.get("category_canonical"))
+    except ValueError as exc:
+        errors.append(str(exc))
+        category = None
+
     sev = (payload.get("initial_severity") or "").strip().lower()
     if sev not in VALID_SEVERITIES:
         errors.append(f"invalid initial_severity: {sev!r}")
@@ -828,7 +999,7 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
         errors.extend(validate_reader_brief(rb))
         spec = rb.get("explainer_spec") if isinstance(rb, dict) else ev.get("explainer_spec")
         is_image_reuse = (
-            (payload.get("category_canonical") or "") in ("image_duplication", "unexplained_image_duplication")
+            category == "image_duplication"
             or (payload.get("issue_type") or "") in ("image_duplication", "unexplained_image_duplication")
             or (isinstance(spec, dict) and spec.get("kind") == "paired_crops")
         )
@@ -857,6 +1028,10 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
     linked_tickers: list[str] = []
     with connect() as pconn:
         with pconn.cursor() as pcur:
+            paper_embargoed = False
+            if ev["reader_brief"].get("image_compare"):
+                pcur.execute("SELECT is_embargoed FROM papers WHERE pmcid = %s", (paper_id,))
+                paper_embargoed = (pcur.fetchone() or {}).get("is_embargoed")
             if args.hit_id:
                 pcur.execute(
                     "SELECT is_private, private_scope FROM scanner_hits WHERE id = %s",
@@ -895,6 +1070,9 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
         if nih_info["is_nih_funded"]:
             is_embargoed = True
             embargo_reason = "nih_funded:" + ",".join(nih_info["grants"][:6])
+
+    if not (is_embargoed or paper_embargoed):
+        publish_inline_crops(ev["reader_brief"].get("image_compare"))
 
     with connect() as conn:
         with conn.cursor() as cur:
@@ -1022,8 +1200,7 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
 
             issue_type = payload["issue_type"].strip()
             if issue_type not in VALID_ISSUE_TYPES:
-                cat_c = payload["category_canonical"].strip()
-                issue_type = cat_c if cat_c in VALID_ISSUE_TYPES else "other"
+                issue_type = CANONICAL_CATEGORIES[category]
 
             # Omit generated columns has_visual_proof and search_tsv
             cur.execute(
@@ -1054,7 +1231,7 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
                     paper_id,
                     args.worker,
                     payload.get("category_raw") or payload["category_canonical"],
-                    payload["category_canonical"],
+                    category,
                     issue_type,
                     impact,
                     sev,
@@ -1168,7 +1345,7 @@ def cmd_claim_s2(args: argparse.Namespace) -> int:
                           OR (f.source_metadata->'s2_lease'->>'claimed_at')::timestamptz < NOW() - (%s * INTERVAL '1 minute')
                       )
                     ORDER BY
-                        CASE WHEN COALESCE(p.journal_canonical, '') = ANY(%s) THEN 1 ELSE 2 END,
+                        CASE WHEN {prestigious_sql("p.journal_canonical")} THEN 1 ELSE 2 END,
                         CASE f.effective_severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 ELSE 3 END,
                         COALESCE(p.citations, 0) DESC,
                         f.id DESC
@@ -1178,7 +1355,7 @@ def cmd_claim_s2(args: argparse.Namespace) -> int:
                 SELECT id, s1_model, n_reviews
                 FROM eligible
                 """,
-                (lease_min, list(PRESTIGIOUS_JOURNALS)),
+                (lease_min, PRESTIGIOUS_KEYS),
             )
             picked_id = None
             picked_s1_model = None
@@ -1239,7 +1416,7 @@ def cmd_claim_s2(args: argparse.Namespace) -> int:
             finding["stage1_reviews"] = [dict(r) for r in cur.fetchall()]
             finding["stage1_model"] = picked_s1_model
             finding["stage1_family"] = model_family(picked_s1_model)
-            finding["is_prestigious_venue"] = (finding.get("journal_canonical") or "") in PRESTIGIOUS_JOURNALS
+            finding["is_prestigious_venue"] = journal_key(finding.get("journal_canonical")) in PRESTIGIOUS_KEYS
         conn.commit()
 
     print(json.dumps({"worker": args.worker, "claimed": finding}, default=str))
@@ -1293,7 +1470,7 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
 
             cur.execute(
                 """
-                SELECT f.id, f.paper_id, f.issue_type, f.effective_verdict, f.cross_model_verified,
+                SELECT f.id, f.paper_id, f.category_canonical, f.issue_type, f.effective_verdict, f.cross_model_verified,
                        f.verification_script, f.verification_sha256, f.evidence_json,
                        f.has_visual_proof, f.has_catalog_explainer,
                        f.is_embargoed, f.embargo_reason, p.pmid, p.doi, p.is_embargoed AS paper_embargoed
@@ -1349,18 +1526,26 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
                 )
                 return 2
 
+            try:
+                category = normalize_category(updates.get("category_canonical", f_row["category_canonical"]))
+            except ValueError as exc:
+                print(json.dumps({"ok": False, "errors": [str(exc)]}))
+                return 2
+
             # Validate existing explainer_spec + script sha256 if confirming without replacement
             final_script = updates.get("verification_script") or f_row["verification_script"] or ""
             final_sha = compute_script_sha256(final_script) if final_script else f_row["verification_sha256"]
 
+            merged_ev = dict(f_row["evidence_json"] or {})
+            if isinstance(updates.get("evidence_json"), dict):
+                merged_ev.update(updates["evidence_json"])
+            merged_rb = merged_ev.get("reader_brief") if isinstance(merged_ev.get("reader_brief"), dict) else {}
+            ic_mutated = False
             if verdict == "confirmed":
-                merged_ev = dict(f_row["evidence_json"] or {})
-                if isinstance(updates.get("evidence_json"), dict):
-                    merged_ev.update(updates["evidence_json"])
-                merged_rb = merged_ev.get("reader_brief") if isinstance(merged_ev.get("reader_brief"), dict) else {}
                 spec_chk = merged_rb.get("explainer_spec") or merged_ev.get("explainer_spec")
                 is_image_reuse = (
-                    (f_row["issue_type"] or "") in ("image_duplication", "unexplained_image_duplication")
+                    category == "image_duplication"
+                    or f_row["issue_type"] == "unexplained_image_duplication"
                     or (isinstance(spec_chk, dict) and spec_chk.get("kind") == "paired_crops")
                 )
                 if merged_rb.get("image_compare") is not None:
@@ -1370,10 +1555,6 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
                     if align_errs:
                         print(json.dumps({"ok": False, "errors": align_errs}))
                         return 2
-                    if ic_mutated:
-                        merged_ev["reader_brief"] = merged_rb
-                        updates = dict(updates)
-                        updates["evidence_json"] = merged_ev
                 if spec_chk is not None:
                     py_errs = validate_explainer_spec(spec_chk)
                     if py_errs:
@@ -1446,10 +1627,11 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
                 "effective_severity = %s",
                 "cross_model_verified = TRUE",
                 "verification_sha256 = %s",
+                "category_canonical = %s",
                 "source_metadata = COALESCE(source_metadata, '{}'::jsonb) - 's2_lease'",
                 "updated_at = NOW()",
             ]
-            set_vals: list[Any] = [verdict, final_sev, final_sha]
+            set_vals: list[Any] = [verdict, final_sev, final_sha, category]
 
             # Defense-in-depth NIH embargo guard on confirmation.
             s2_embargo = bool(f_row["is_embargoed"] or f_row["paper_embargoed"])
@@ -1468,6 +1650,9 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
                 if nih_chk["is_nih_funded"]:
                     s2_embargo = True
                     s2_embargo_reason = "nih_funded:" + ",".join(nih_chk["grants"][:6])
+            uploaded = not s2_embargo and publish_inline_crops(merged_rb.get("image_compare"))
+            if uploaded or ic_mutated:
+                updates["evidence_json"] = merged_ev
             if s2_embargo and not f_row["is_embargoed"]:
                 set_parts.append("is_embargoed = TRUE")
                 set_parts.append("embargo_reason = COALESCE(embargo_reason, %s)")
@@ -1768,54 +1953,29 @@ def cmd_commit_explainer(args: argparse.Namespace) -> int:
 
     with connect() as conn:
         with conn.cursor() as cur:
-            align_payload = None
+            cur.execute(
+                """SELECT f.evidence_json->'reader_brief' AS rb, f.is_embargoed OR p.is_embargoed AS embargoed
+                   FROM findings f JOIN papers p ON p.pmcid = f.paper_id
+                   WHERE f.id = %s FOR UPDATE OF f""",
+                (args.finding_id,),
+            )
+            frow = cur.fetchone()
+            if not frow:
+                print(json.dumps({"ok": False, "errors": [f"finding {args.finding_id} not found"]}))
+                return 2
+            rb = frow["rb"] if isinstance(frow["rb"], dict) else {}
             if spec.get("kind") == "paired_crops":
-                cur.execute(
-                    "SELECT evidence_json->'reader_brief' AS rb FROM findings WHERE id = %s",
-                    (args.finding_id,),
-                )
-                frow = cur.fetchone()
-                if not frow:
-                    print(json.dumps({"ok": False, "errors": [f"finding {args.finding_id} not found"]}))
-                    return 2
-                rb_existing = dict(frow["rb"]) if isinstance(frow["rb"], dict) else {}
-                ic_mutated, align_errs = ensure_image_compare_align(rb_existing, require_align=True)
+                _, align_errs = ensure_image_compare_align(rb, require_align=True)
                 if align_errs:
                     print(json.dumps({"ok": False, "errors": align_errs}))
                     return 2
-                if ic_mutated:
-                    align_payload = rb_existing.get("image_compare")
-
+            if not frow["embargoed"]:
+                publish_inline_crops(rb.get("image_compare"))
+            rb["explainer_spec"] = spec
             cur.execute(
                 """
                 UPDATE findings
-                SET evidence_json = CASE
-                        WHEN %s::jsonb IS NOT NULL THEN jsonb_set(
-                            jsonb_set(
-                                CASE
-                                    WHEN jsonb_typeof(COALESCE(evidence_json, '{}'::jsonb)->'reader_brief') = 'object'
-                                        THEN COALESCE(evidence_json, '{}'::jsonb)
-                                    ELSE jsonb_set(COALESCE(evidence_json, '{}'::jsonb), '{reader_brief}', '{}'::jsonb, true)
-                                END,
-                                '{reader_brief,image_compare}',
-                                %s::jsonb,
-                                true
-                            ),
-                            '{reader_brief,explainer_spec}',
-                            %s::jsonb,
-                            true
-                        )
-                        ELSE jsonb_set(
-                            CASE
-                                WHEN jsonb_typeof(COALESCE(evidence_json, '{}'::jsonb)->'reader_brief') = 'object'
-                                    THEN COALESCE(evidence_json, '{}'::jsonb)
-                                ELSE jsonb_set(COALESCE(evidence_json, '{}'::jsonb), '{reader_brief}', '{}'::jsonb, true)
-                            END,
-                            '{reader_brief,explainer_spec}',
-                            %s::jsonb,
-                            true
-                        )
-                    END,
+                SET evidence_json = jsonb_set(COALESCE(evidence_json, '{}'::jsonb), '{reader_brief}', %s::jsonb),
                     source_metadata = (COALESCE(source_metadata, '{}'::jsonb) - 'explainer_lease' - 'explainer_skip')
                                       || %s::jsonb,
                     updated_at = NOW()
@@ -1823,10 +1983,7 @@ def cmd_commit_explainer(args: argparse.Namespace) -> int:
                 RETURNING id, has_explainer, (evidence_json->'reader_brief'->'explainer_spec'->>'kind') AS kind
                 """,
                 (
-                    json.dumps(align_payload) if align_payload is not None else None,
-                    json.dumps(align_payload) if align_payload is not None else None,
-                    json.dumps(spec),
-                    json.dumps(spec),
+                    json.dumps(rb),
                     json.dumps(
                         {
                             "explainer_backfill": {
@@ -1899,14 +2056,15 @@ def cmd_claim_discovery(args: argparse.Namespace) -> int:
             )
 
             cur.execute(
-                """
+                f"""
                 WITH picked AS (
                     SELECT g.pmcid
                     FROM grade_s_candidates g
                     WHERE g.scan_status = 'scanned_clean'
+                      AND {FETCHABLE_SOURCE_SQL}
                       AND NOT COALESCE(g.is_private, FALSE)
                       AND (
-                          g.journal = ANY(%s)
+                          {prestigious_sql("g.journal")}
                           OR COALESCE(g.citations, 0) >= 100
                       )
                       AND NOT COALESCE((g.impact_signals->>'discovery_done')::boolean, FALSE)
@@ -1921,7 +2079,7 @@ def cmd_claim_discovery(args: argparse.Namespace) -> int:
                                  OR g.journal LIKE 'Nat %%'
                                  OR g.journal IN ('Nature', 'Science', 'Cell', 'Sci Adv', 'eLife', 'EMBO J', 'EMBO Rep', 'Cell Rep')
                              ) DESC,
-                             (g.journal = ANY(%s) AND g.journal <> 'Nucleic Acids Res') DESC,
+                             ({prestigious_sql("g.journal")} AND g.journal <> 'Nucleic Acids Res') DESC,
                              (COALESCE(g.year, 0) >= 2022) DESC,
                              COALESCE(g.citations, 0) DESC,
                              g.pmcid
@@ -1929,16 +2087,17 @@ def cmd_claim_discovery(args: argparse.Namespace) -> int:
                     LIMIT 1
                 )
                 UPDATE grade_s_candidates g
-                SET impact_signals = COALESCE(g.impact_signals, '{}'::jsonb) || %s::jsonb
+                SET impact_signals = COALESCE(g.impact_signals, '{{}}'::jsonb) || %s::jsonb
                 FROM picked
                 WHERE g.pmcid = picked.pmcid
                 RETURNING g.pmcid, g.pmid, g.doi, g.title, g.journal, g.year, g.citations,
                           g.corpus_source, g.s3_bucket, g.s3_key, g.source_urls,
+                          g.impact_signals->>'staged_gcs_prefix' AS staged_gcs_prefix,
                           g.has_source_data, g.fda_clearances, g.citing_ncts, g.guideline_pmids
                 """,
                 (
-                    list(PRESTIGIOUS_JOURNALS),
-                    list(PRESTIGIOUS_JOURNALS),
+                    PRESTIGIOUS_KEYS,
+                    PRESTIGIOUS_KEYS,
                     json.dumps(
                         {
                             "discovery_lease": {
@@ -1952,7 +2111,7 @@ def cmd_claim_discovery(args: argparse.Namespace) -> int:
             row = cur.fetchone()
             claimed = dict(row) if row else None
             if claimed:
-                claimed["is_prestigious_venue"] = (claimed.get("journal") or "") in PRESTIGIOUS_JOURNALS
+                claimed["is_prestigious_venue"] = journal_key(claimed.get("journal")) in PRESTIGIOUS_KEYS
         conn.commit()
     print(json.dumps({"worker": args.worker, "claimed": claimed}, default=str))
     return 0
@@ -1965,7 +2124,10 @@ def cmd_commit_discovery(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "errors": ["payload must be a JSON object"]}))
         return 2
 
-    outcome = str(payload.get("outcome") or "clean").strip()
+    outcome = str(payload.get("outcome") or "").strip()
+    if outcome not in VALID_DISCOVERY_OUTCOMES:
+        print(json.dumps({"ok": False, "errors": [f"outcome must be one of {sorted(VALID_DISCOVERY_OUTCOMES)}"]}))
+        return 2
     summary = str(payload.get("summary") or "").strip()
     finding_id = payload.get("finding_id")
     ideas = payload.get("detector_ideas") or []
@@ -2077,8 +2239,18 @@ def cmd_contract(_args: argparse.Namespace) -> int:
     print("reader_brief, required non-empty strings:", ", ".join(READER_BRIEF_REQUIRED_FIELDS))
     print("initial_severity / final_severity:", " | ".join(sorted(VALID_SEVERITIES)))
     print("conclusion_impact:", " | ".join(sorted(VALID_IMPACTS)))
+    print("category_canonical:", " | ".join(sorted(CANONICAL_CATEGORIES)))
     print("issue_type:", " | ".join(sorted(VALID_ISSUE_TYPES)))
+    print("commit-s2 accepts category corrections in finding_updates.category_canonical.")
     print("commit-s2 verdict:", " | ".join(sorted(VALID_S2_VERDICTS)))
+    print("commit-discovery outcome:", " | ".join(sorted(VALID_DISCOVERY_OUTCOMES)))
+    print("build_partition allows 1–240 total rows and 1–3 segments whose counts sum to at most total.")
+    print("build_streams_spec requires exactly 4 draws, 4 published values and, if supplied, exactly 4 cells.")
+    print("Keep strings short. Use generator != source (algorithm vs figure). Together with a 10 px gap they")
+    print("must fit 324 px. Each cell fits 80 px, column 40 px, result and scope 324 px each.")
+    print("Use 1–40 blocks with at most 200000 examined in total, nonzero scale and 0–12 decimals.")
+    print("image_compare requires unaltered original published crops only. Never pre-flip, pre-rotate,")
+    print("scale, recolor or annotate either panel. Store transformations in align.")
     print("\nexplainer_spec builders (from scripts.explainer_spec_builder import ...):")
     for name in builders:
         fn = getattr(explainer_spec_builder, name)
@@ -2251,6 +2423,12 @@ def build_parser() -> argparse.ArgumentParser:
     az.add_argument("--dry-run", action="store_true")
     az.set_defaults(func=cmd_archive_zero_tp)
 
+    mi = sub.add_parser("migrate-inline-images", help="Publish confirmed inline comparison crops (default dry run)")
+    mode = mi.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", dest="apply", action="store_false")
+    mode.add_argument("--apply", action="store_true")
+    mi.set_defaults(func=cmd_migrate_inline_images, apply=False)
+
     ct = sub.add_parser("contract", help="Print payload fields, allowed values and explainer builder signatures")
     ct.set_defaults(func=cmd_contract)
 
@@ -2262,7 +2440,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except CropError as exc:
+        print(json.dumps({"ok": False, "errors": [str(exc)]}))
+        return 2
 
 
 if __name__ == "__main__":

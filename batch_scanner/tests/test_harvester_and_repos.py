@@ -70,7 +70,7 @@ def test_doi_only_zip(tmp_path):
         paths = fetch.fetch_publisher_assets_by_doi("10.1038/example", tmp_path)
     assert get.call_args_list[0].args[0] == "https://www.nature.com/articles/example"
     assert [p.read_bytes() for p in paths] == [b"safe"] * 3 + [b"x"]
-    assert set(paths) == set(tmp_path.iterdir())
+    assert set(paths) == {p for p in tmp_path.iterdir() if p.name != "_archive_manifest.json"}
 
 
 @pytest.mark.parametrize(

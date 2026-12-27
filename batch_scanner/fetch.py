@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Lock, Timer
 from urllib.parse import quote, unquote, urljoin, urlparse
 
@@ -245,8 +246,20 @@ class Package:
             r.raw.decode_content = True
             self.copy(r.raw, name)
 
+    def _record_members(self, archive: Path, members: dict[Path, str]):
+        if not members:
+            return
+        path = self.root / "_archive_manifest.json"
+        with self.lock:
+            manifest = json.loads(path.read_bytes()) if path.exists() else {}
+            for dest, member in members.items():
+                manifest[dest.name] = {"archive": archive.name, "member_path": member}
+            with NamedTemporaryFile("w", dir=self.root, delete=False) as out:
+                json.dump(manifest, out, separators=(",", ":"))
+            os.replace(out.name, path)
+
     def _rar_tables(self, path, slots):
-        tables = []
+        tables = {}
         try:
             with path.open("rb") as stream:
                 if stream.read(7) not in (b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01"):
@@ -272,12 +285,13 @@ class Package:
                     size = dest.stat().st_size
                     if size:
                         limit -= size
-                        tables.append(dest)
+                        tables[dest] = name
                     else:
                         dest.unlink()
                 except Exception:
                     dest.unlink(missing_ok=True)
                     raise
+            self._record_members(path, tables)
         except Exception:
             logging.getLogger(__name__).debug("RAR extraction failed", exc_info=True)
             for table in tables:
@@ -285,7 +299,7 @@ class Package:
             return []
         finally:
             path.unlink(missing_ok=True)
-        return tables
+        return list(tables)
 
     def unpack(self, name, depth=0):
         if depth > 2:
@@ -293,6 +307,7 @@ class Package:
         path = self.root / name
         if path.suffix.lower() == ".rar":
             return self._rar_tables(path, PUBLISHER_BOOK_MAX_FILES)
+        members = {}
         iszip = name.lower().endswith(".zip")
         with zipfile.ZipFile(path) if iszip else tarfile.open(path, "r|gz") as archive:
             for i, item in enumerate(archive.infolist() if iszip else archive):
@@ -300,16 +315,20 @@ class Package:
                     raise ValueError("archive limit")
                 if not iszip and not item.isfile():
                     continue
-                file = Path(item.filename if iszip else item.name)
+                member = item.filename if iszip else item.name
+                file = Path(member)
                 ext = file.suffix.lower()
                 if ext not in self.assets | ARCHIVES:
                     self.skipped_pdf |= ext == ".pdf"
                     continue
-                dest = f"{path.stem[:35]}-{i}-{file.name[-130:]}"
+                dest = self.root / f"{path.stem[:35]}-{i}-{file.name[-130:]}"
                 with archive.open(item) if iszip else archive.extractfile(item) as src:
-                    self.copy(src, dest)
+                    self.copy(src, dest.name)
                 if ext in ARCHIVES:
-                    self.unpack(dest, depth + 1)
+                    self.unpack(dest.name, depth + 1)
+                else:
+                    members[dest] = member
+        self._record_members(path, members)
         path.unlink()
 
     def holds_no_assets(self, url, size):
@@ -569,7 +588,7 @@ class Package:
             return self._rar_tables(target, slots)
         if target.suffix.lower() != ".zip":
             return [target]
-        tables = []
+        tables = {}
         try:
             with zipfile.ZipFile(target) as archive:
                 if len(archive.filelist) > 5000:
@@ -604,8 +623,9 @@ class Package:
                     except Exception:
                         dest.unlink(missing_ok=True)
                         raise
-                    tables.append(dest)
-            return tables
+                    tables[dest] = item.filename
+            self._record_members(target, tables)
+            return list(tables)
         except Exception:
             for table in tables:
                 table.unlink(missing_ok=True)
