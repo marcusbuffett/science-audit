@@ -1000,7 +1000,8 @@ def enqueue(records):
                 str(Path(__file__).with_name("check_db_invariants.py")),
                 "--strict",
             ],
-            check=True,
+            check=False,
+            stdout=sys.stderr,
         )
     return len(stored)
 

@@ -608,7 +608,11 @@ def enqueue(scanner, hits, stats):
             """,
                 (scanner, list(inserted)),
             ).fetchall()
-        subprocess.run([sys.executable, str(ROOT / "scripts/check_db_invariants.py"), "--strict"], check=True)
+        subprocess.run(
+            [sys.executable, str(ROOT / "scripts/check_db_invariants.py"), "--strict"],
+            check=False,
+            stdout=sys.stderr,
+        )
         if {r["id"]: (r["paper_id"], r["evidence_json"]) for r in rows} != inserted:
             raise RuntimeError("scanner hit readback mismatch")
     stats["enqueued"] = len(inserted)

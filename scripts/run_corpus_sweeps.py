@@ -434,6 +434,100 @@ def _enqueue_cross_paper_hits(verified_jsonl: Path, sweep_tag: str, max_per_rule
     return inserted
 
 
+def _run_v17_external_sweeps(work_dir: Path) -> dict[str, str]:
+    results: dict[str, str] = {}
+    env = os.environ.copy()
+    if not env.get("GITHUB_TOKEN") and not env.get("GH_TOKEN"):
+        try:
+            tok = subprocess.check_output(["gh", "auth", "token"], text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
+            if tok:
+                env["GITHUB_TOKEN"] = tok
+        except Exception:
+            pass
+    sweeps = [
+        (
+            "panel_index_gcs",
+            [
+                PYTHON_BIN,
+                str(ROOT / "scripts" / "sweep_panel_index_gcs.py"),
+                "--work-dir",
+                str(ROOT / "data_tmp" / "panel_index_sweep"),
+                "--verify-sift",
+                "--max-pairs",
+                "100",
+                "--enqueue",
+            ],
+            600,
+        ),
+        (
+            "code_leakage",
+            [
+                PYTHON_BIN,
+                str(ROOT / "scripts" / "audit_linked_code_repos.py"),
+                "--since-year",
+                "2021",
+                "--pmc-only",
+                "--min-citations",
+                "25",
+                "--limit",
+                "150",
+                "--enqueue",
+            ],
+            900,
+        ),
+        (
+            "geo_sra",
+            [
+                PYTHON_BIN,
+                str(ROOT / "scripts" / "audit_geo_sra_genomics.py"),
+                "--min-citations",
+                "25",
+                "--limit",
+                "150",
+                "--out",
+                str(work_dir / "v17_geo_sra_latest.jsonl"),
+                "--enqueue",
+            ],
+            900,
+        ),
+        (
+            "ctgov_history",
+            [
+                PYTHON_BIN,
+                str(ROOT / "scripts" / "audit_ctgov_history_and_km_hr.py"),
+                "ctgov-history",
+                "--limit",
+                "150",
+                "--out",
+                str(work_dir / "v17_ctgov_latest.jsonl"),
+                "--enqueue",
+            ],
+            900,
+        ),
+        (
+            "pdb_crystallography",
+            [
+                PYTHON_BIN,
+                str(ROOT / "scripts" / "audit_raw_instrument_files.py"),
+                "pdb",
+                "--limit",
+                "250",
+                "--enqueue",
+            ],
+            600,
+        ),
+    ]
+    for name, cmd, timeout_sec in sweeps:
+        print(f"[corpus-sweeps] v17/{name} $ {' '.join(cmd)}", flush=True)
+        try:
+            subprocess.run(cmd, cwd=str(ROOT), env=env, timeout=timeout_sec, check=True)
+            results[name] = "ok"
+        except Exception as exc:
+            print(f"[corpus-sweeps] WARN v17/{name} failed: {exc}", flush=True)
+            results[name] = f"err:{type(exc).__name__}"
+    return results
+
+
 def main() -> None:
     _load_env()
     ap = argparse.ArgumentParser(description="Incremental full-corpus PRNG + cross-paper sweep")
@@ -463,9 +557,10 @@ def main() -> None:
         f"[corpus-sweeps] v16_done={cur_done:,} remaining={cur_rem:,} last_swept={last_done:,} delta={delta:,}",
         flush=True,
     )
+    v17_status = _run_v17_external_sweeps(work_dir)
     if not args.force and delta < args.min_new_papers and not drained:
         print(
-            f"[corpus-sweeps] waiting for +{args.min_new_papers:,} new papers (or Spot drain); skipping",
+            f"[corpus-sweeps] v17 sweeps={v17_status}; waiting for +{args.min_new_papers:,} new papers for full DuckDB/Rust sweep",
             flush=True,
         )
         return
