@@ -256,6 +256,7 @@ def rescan_mode():
         "v15_rescan",
         "v16_rescan",
         "v16_numeric_index",
+        "panel_index_backfill",
     )
 
 
@@ -309,6 +310,10 @@ def v16_rescan_mode():
 
 def v16_numeric_index_mode():
     return os.getenv("BATCH_SCAN_MODE") == "v16_numeric_index"
+
+
+def panel_index_backfill_mode():
+    return os.getenv("BATCH_SCAN_MODE") == "panel_index_backfill"
 
 
 def scanner_name(hit):
@@ -380,9 +385,12 @@ def claim_rescan(db, job, count):
         or v15_rescan_mode()
         or v16_rescan_mode()
         or v16_numeric_index_mode()
+        or panel_index_backfill_mode()
     ):
         kind = (
-            "v16_numeric"
+            "panel_idx"
+            if panel_index_backfill_mode()
+            else "v16_numeric"
             if v16_numeric_index_mode()
             else "v16"
             if v16_rescan_mode()
@@ -537,7 +545,7 @@ def finish(db, paper, hits, error, *, assets=None):
         if rescan:
             if error:
                 return "failed", []
-            if paper.get("rescan_kind") in ("v6", "v7", "v8", "v9", "v10", "v10b", "v12", "v13", "v14", "v15", "v16", "v16_numeric"):
+            if paper.get("rescan_kind") in ("v6", "v7", "v8", "v9", "v10", "v10b", "v12", "v13", "v14", "v15", "v16", "v16_numeric", "panel_idx"):
                 kind = paper["rescan_kind"]
                 patch = {f"{kind}_done": True, **asset_patch}
                 result = db.execute(
@@ -753,12 +761,13 @@ def skip_high_fp():
 def include_zero_tp():
     return os.getenv("BATCH_INCLUDE_ZERO_TP", "0") == "1"
 def fast_mode():
-    # v12_rescan, v13_rescan, and v14_rescan need images/PDFs, so they must not activate fast mode.
+    # v12_rescan, v13_rescan, v14_rescan, and panel_index_backfill need images/PDFs.
     return (
         rescan_mode()
         and not v12_rescan_mode()
         and not v13_rescan_mode()
         and not v14_rescan_mode()
+        and not panel_index_backfill_mode()
     ) or os.getenv("BATCH_FAST_CLINICAL_ONLY", "0") == "1"
 
 
@@ -812,6 +821,7 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
     v15_only = v15_rescan_mode()
     v16_only = v16_rescan_mode()
     v16_idx_only = v16_numeric_index_mode()
+    panel_idx_only = panel_index_backfill_mode()
     fast = fast_mode()
     files = sorted(
         f
@@ -838,7 +848,7 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
                 if min(image.shape[:2]) >= 12:
                     images[f.name] = image
     has_docs = any(f.suffix.lower() in XML | {".pdf"} for f in files)
-    if v6_only or v7_only or v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or v14_only or v15_only or v16_only or v16_idx_only or not has_docs:
+    if v6_only or v7_only or v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or v14_only or v15_only or v16_only or v16_idx_only or panel_idx_only or not has_docs:
         hits = []
     elif v5_only:
         hits = [
@@ -857,7 +867,7 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
             numeric_emitter.add_paper(meta, _dedup_by_sha256(books), xml_paths=xml_for_idx or None)
         except Exception:
             pass
-    if books and not v12_only and not v13_only and not v14_only and not v16_only and not v16_idx_only:
+    if books and not v12_only and not v13_only and not v14_only and not v16_only and not v16_idx_only and not panel_idx_only:
         disclosed = source_data_forensics_v8.disclosed_books(
             books, (f for f in files if f.suffix.lower() in XML)
         )
@@ -905,7 +915,7 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
         else:
             hits.extend(book_hits)
     for f in files:
-        if v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or v14_only or v15_only or v16_only or v16_idx_only:
+        if v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or v14_only or v15_only or v16_only or v16_idx_only or panel_idx_only:
             continue
         if not v5_only and not v6_only and not v7_only and f.suffix.lower() in XML | {".pdf"}:
             hits.extend(clinical_diag_forensics.scan(f, segmentation_only=rescan))
@@ -915,7 +925,7 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
             hits.extend(xml_forensics_v5.scan_xml(f))
         if f.suffix.lower() in XML and (v7_only or not rescan):
             hits.extend(xml_forensics_v7.scan_xml(f))
-    if not fast and not v12_only and not v13_only and not v14_only and not v15_only and not v16_only and not v16_idx_only:
+    if not fast and not v12_only and not v13_only and not v14_only and not v15_only and not v16_only and not v16_idx_only and not panel_idx_only:
         if skip_high_fp():
             hits.extend(visual_sift_forensics.scan(images))
             polar_fn = getattr(facs_colony_forensics, "scan_polar", facs_colony_forensics.scan)
@@ -963,7 +973,7 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
                 if fig_caption:
                     eligible_captions[f.name] = fig_caption
             if eligible_images:
-                if not v13_only:
+                if not v13_only and not panel_idx_only:
                     try:
                         hits.extend(
                             visual_forensics_v12.scan_paper_v12(
@@ -975,7 +985,7 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
                         )
                     except Exception:
                         pass
-                if not v12_only:
+                if not v12_only and not panel_idx_only:
                     try:
                         hits.extend(
                             visual_forensics_v13.scan_paper_v13(
@@ -1257,9 +1267,12 @@ def process(paper, *, panel_emitter=None, numeric_emitter=None):
     root.mkdir(parents=True, exist_ok=False)
     try:
         tables_only = v16_rescan_mode() or v16_numeric_index_mode()
+        figs_only = panel_index_backfill_mode()
         provider = Package(root).fetch(
             paper,
             workbooks_and_xml_only=tables_only,
+            figures_and_xml_only=figs_only,
+            fetch_publisher_books=not figs_only,
             xml_only=fast_mode()
             and not v5_rescan_mode()
             and not v6_rescan_mode()
@@ -1269,7 +1282,8 @@ def process(paper, *, panel_emitter=None, numeric_emitter=None):
             and not v10_rescan_mode()
             and not v10b_rescan_mode()
             and not v16_rescan_mode()
-            and not v16_numeric_index_mode(),
+            and not v16_numeric_index_mode()
+            and not panel_index_backfill_mode(),
         )
         extensions = [f.suffix.lower() for f in root.iterdir()]
         assets = {
@@ -1327,7 +1341,8 @@ def main():
 
         panel_emitter = PanelIndexEmitter(
             panel_index_target,
-            flush_every_papers=int(env.get("BATCH_PANEL_INDEX_FLUSH_PAPERS", 200)),
+            flush_every_papers=int(env.get("BATCH_PANEL_INDEX_FLUSH_PAPERS", 50)),
+            flush_interval_sec=float(env.get("BATCH_PANEL_INDEX_FLUSH_SEC", 300)),
             worker_id=f"{job}_{index}",
         )
 
@@ -1358,10 +1373,14 @@ def main():
     def settle(force=False):
         if not held:
             return
-        if numeric_emitter.has_pending():
+        if numeric_emitter is not None and numeric_emitter.has_pending():
             if not (force or numeric_emitter.should_flush()):
                 return
             retrying(numeric_emitter.flush, Exception)
+        if panel_emitter is not None and panel_emitter.has_pending():
+            if not (force or panel_emitter.should_flush()):
+                return
+            retrying(panel_emitter.flush, Exception)
         while held:
             commit(*held[0])
             held.pop(0)
@@ -1429,7 +1448,10 @@ def main():
                     error=error, source=provider, seconds=round(time.monotonic() - t, 3)
                 )
                 done = (paper, hits, error, assets, report)
-                if numeric_emitter is not None and (assets or {}).get("workbooks"):
+                if (
+                    (numeric_emitter is not None and (assets or {}).get("workbooks"))
+                    or (panel_index_backfill_mode() and panel_emitter is not None and (assets or {}).get("figures"))
+                ):
                     held.append(done)
                 else:
                     commit(*done)

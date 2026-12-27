@@ -148,7 +148,10 @@ def queue_status() -> dict[str, int]:
                     count(*) FILTER (WHERE corpus_source='pmc_oa' AND journal='PLoS One' AND scan_status IN ('scanned_clean','flagged')) AS plos_one_done,
                     count(*) FILTER (WHERE scan_status IN ('scanned_clean','flagged') AND NOT (COALESCE(impact_signals, '{}'::jsonb) ? 'v16_done')
                         AND COALESCE((impact_signals->>'v16_deferred_until')::timestamptz <= now(), true)) AS v16_rescan_pending,
-                    count(*) FILTER (WHERE COALESCE(impact_signals, '{}'::jsonb) ? 'v16_done') AS v16_rescan_done
+                    count(*) FILTER (WHERE COALESCE(impact_signals, '{}'::jsonb) ? 'v16_done') AS v16_rescan_done,
+                    count(*) FILTER (WHERE scan_status IN ('scanned_clean','flagged') AND NOT (COALESCE(impact_signals, '{}'::jsonb) ? 'panel_idx_done')
+                        AND COALESCE((impact_signals->>'panel_idx_deferred_until')::timestamptz <= now(), true)) AS panel_idx_pending,
+                    count(*) FILTER (WHERE COALESCE(impact_signals, '{}'::jsonb) ? 'panel_idx_done') AS panel_idx_done
                 FROM grade_s_candidates
                 """
             )
@@ -413,10 +416,14 @@ def launch_vm(
             "BATCH_CLAIM_SIZE": "25",
             "SPOT_MAX_HOURS": str(max_hours),
             "PUBLISHER_MIN_INTERVAL_SEC": "0",
-            "BATCH_EMIT_NUMERIC_INDEX_GCS": "gs://mbuffett-science-audit-corpus/numeric_index/shards",
+            **(
+                {"BATCH_EMIT_NUMERIC_INDEX_GCS": "gs://mbuffett-science-audit-corpus/numeric_index/shards"}
+                if scan_mode != "panel_index_backfill"
+                else {}
+            ),
             **(
                 {"BATCH_EMIT_PANEL_INDEX_GCS": "gs://mbuffett-science-audit-corpus/panel_index/shards"}
-                if scan_mode == "normal"
+                if scan_mode in ("normal", "panel_index_backfill")
                 else {}
             ),
         }
@@ -438,7 +445,7 @@ def launch_vm(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", default="mbuffett-personal")
-    parser.add_argument("--scan-mode", default="normal", choices=("normal", "v16_rescan"))
+    parser.add_argument("--scan-mode", default="normal", choices=("normal", "v16_rescan", "panel_index_backfill"))
     parser.add_argument("--target-vms", type=int, default=12)
     parser.add_argument("--auto-scale-to-quota", action="store_true")
     parser.add_argument("--machine-type", default="n2-highcpu-32")
@@ -463,7 +470,13 @@ def main() -> None:
             status = queue_status()
 
     active = list_active_spot_vms(args.project)
-    pending_key = ("v16_rescan_pending",) if args.scan_mode == "v16_rescan" else ("pmc_oa_pending", "europe_pmc_ft_pending", "nihms_pending")
+    pending_key = (
+        ("v16_rescan_pending",)
+        if args.scan_mode == "v16_rescan"
+        else ("panel_idx_pending",)
+        if args.scan_mode == "panel_index_backfill"
+        else ("pmc_oa_pending", "europe_pmc_ft_pending", "nihms_pending")
+    )
     if sum(status[k] for k in pending_key) > 0:
         active = replace_degraded_vms(
             args.project, active, args.workers, state, dry_run=args.dry_run
@@ -481,6 +494,9 @@ def main() -> None:
     if args.scan_mode == "v16_rescan":
         pending_total = status["v16_rescan_pending"]
         corpus_filter = "all"
+    elif args.scan_mode == "panel_index_backfill":
+        pending_total = status["panel_idx_pending"]
+        corpus_filter = "pmc_oa"
     else:
         pending_total = status["pmc_oa_pending"] + status["europe_pmc_ft_pending"] + status["nihms_pending"]
         if status["pmc_oa_pending"] > 0:

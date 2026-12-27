@@ -785,10 +785,13 @@ class Package:
         *,
         xml_only=False,
         workbooks_and_xml_only=False,
+        figures_and_xml_only=False,
         fetch_publisher_books=True,
     ):
         if workbooks_and_xml_only:
             self.assets = TABLE_ASSETS
+        elif figures_and_xml_only:
+            self.assets = FIGURES | XML
         errors = []
         try:
             if (paper.get("impact_signals") or {}).get("staged_gcs_prefix"):

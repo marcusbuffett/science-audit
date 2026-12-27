@@ -32,6 +32,7 @@ import math
 import os
 import re
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -1052,7 +1053,8 @@ class PanelIndexEmitter:
         output_uri_or_dir: str | Path,
         *,
         embedder: VisualEmbedder | None = None,
-        flush_every_papers: int = 200,
+        flush_every_papers: int = 50,
+        flush_interval_sec: float = 300.0,
         shard_prefix: str = "panels",
         worker_id: str | None = None,
         min_entropy: float = DEFAULT_MIN_ENTROPY,
@@ -1062,6 +1064,7 @@ class PanelIndexEmitter:
         self.is_gcs = self.output.startswith("gs://")
         self.embedder = embedder or VisualEmbedder()
         self.flush_every_papers = max(1, int(flush_every_papers))
+        self.flush_interval_sec = max(1.0, float(flush_interval_sec))
         self.shard_prefix = shard_prefix
         self.worker_id = worker_id or uuid.uuid4().hex[:8]
         self.min_entropy = float(min_entropy)
@@ -1069,11 +1072,23 @@ class PanelIndexEmitter:
 
         self._buffer: list[ExtractedPanelRecord] = []
         self._papers_in_buffer: int = 0
+        self._last_flush_ts: float = time.monotonic()
         self._shard_seq: int = 0
         self.total_papers: int = 0
         self.total_panels: int = 0
         self.written_shards: list[str] = []
         self._gcs_bucket = None
+
+    def has_pending(self) -> bool:
+        return bool(self._buffer) or self._papers_in_buffer > 0
+
+    def should_flush(self) -> bool:
+        if not self.has_pending():
+            return False
+        return (
+            self._papers_in_buffer >= self.flush_every_papers
+            or (time.monotonic() - self._last_flush_ts) >= self.flush_interval_sec
+        )
 
     def _get_gcs_bucket(self):
         if self._gcs_bucket is None:
@@ -1111,7 +1126,7 @@ class PanelIndexEmitter:
         self._papers_in_buffer += 1
         self.total_papers += 1
         self.total_panels += len(records)
-        if self._papers_in_buffer >= self.flush_every_papers:
+        if self.should_flush():
             self.flush()
         return len(records)
 
@@ -1163,6 +1178,7 @@ class PanelIndexEmitter:
         self.written_shards.append(dest)
         self._buffer.clear()
         self._papers_in_buffer = 0
+        self._last_flush_ts = time.monotonic()
         return dest
 
     def close(self) -> list[str]:
