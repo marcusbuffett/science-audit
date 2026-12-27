@@ -15,6 +15,7 @@ the explainer applies to B (see ``image_compare_color.py``). Nothing is written 
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import hashlib
 import json
@@ -274,16 +275,46 @@ def attach_color_match(res: dict[str, Any], img_a: np.ndarray, img_b: np.ndarray
         res["align"]["color_match"] = color
 
 
+def load_image(url: str) -> np.ndarray | None:
+    if not isinstance(url, str) or not url:
+        return None
+    if url.startswith("data:image/"):
+        _, _, b64 = url.partition(",")
+        if not b64:
+            return None
+        raw = base64.b64decode(b64)
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if url.startswith("http"):
+        return download_image(url)
+    return None
+
+
+def compute_image_compare_align(url_a: str, url_b: str) -> dict[str, Any]:
+    img_a = load_image(url_a)
+    img_b = load_image(url_b)
+    if img_a is None or img_b is None:
+        return {"ok": False, "skip": "decode_failed"}
+    res = estimate_alignment(img_a, img_b)
+    attach_color_match(res, img_a, img_b)
+    return res
+
+
 def process_row(row: dict[str, Any], save_preview_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
     fid = row["id"]
     ic = row["ic"]
     url_a = ic.get("panel_a_url", "")
     url_b = ic.get("panel_b_url", "")
-    if not (isinstance(url_a, str) and url_a.startswith("http") and isinstance(url_b, str) and url_b.startswith("http")):
-        return fid, {"ok": False, "skip": "non_http"}
+    if not (
+        isinstance(url_a, str)
+        and (url_a.startswith("http") or url_a.startswith("data:image/"))
+        and isinstance(url_b, str)
+        and (url_b.startswith("http") or url_b.startswith("data:image/"))
+    ):
+        return fid, {"ok": False, "skip": "unsupported_url"}
     try:
-        img_a = download_image(url_a)
-        img_b = download_image(url_b)
+        img_a = load_image(url_a)
+        img_b = load_image(url_b)
         if img_a is None or img_b is None:
             return fid, {"ok": False, "skip": "decode_failed"}
         res = estimate_alignment(img_a, img_b)
@@ -308,6 +339,7 @@ def main() -> None:
     mode.add_argument("--apply", action="store_true", help="Write results to Postgres")
     mode.add_argument("--dry-run", action="store_true", help="Report only (default when --apply is absent)")
     parser.add_argument("--limit", type=int, default=None, help="Process at most N findings (evenly spread by id)")
+    parser.add_argument("--missing-only", action="store_true", help="Only process findings missing align")
     parser.add_argument("--preview-dir", type=Path, default=None, help="Save 50/50 blended previews")
     args = parser.parse_args()
 
@@ -324,12 +356,18 @@ def main() -> None:
                 (args.ids,),
             )
         else:
+            missing_clause = (
+                "AND evidence_json->'reader_brief'->'image_compare'->'align' IS NULL"
+                if args.missing_only
+                else ""
+            )
             cur.execute(
-                """
+                f"""
                 SELECT id, evidence_json->'reader_brief'->'image_compare' AS ic
                 FROM findings
                 WHERE effective_verdict = 'confirmed'
                   AND evidence_json->'reader_brief'->'image_compare' IS NOT NULL
+                  {missing_clause}
                 ORDER BY id
                 """
             )

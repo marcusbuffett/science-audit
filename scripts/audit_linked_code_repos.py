@@ -52,10 +52,26 @@ ELIGIBLE = """
 """
 
 
-def candidates(limit, minimum, journals, since_year=0, pmc_only=False):
+def _load_checked(path: Path | None) -> set[str]:
+    if not path or not path.is_file():
+        return set()
+    return {line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
+
+
+def _append_checked(path: Path | None, ids: list[str]) -> None:
+    if not path or not ids:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        for item in ids:
+            fh.write(f"{item}\n")
+
+
+def candidates(limit, minimum, journals, since_year=0, pmc_only=False, exclude=()):
     preferred = [
         s.strip().lower() for s in (journals or JOURNALS).split(",") if s.strip()
     ]
+    excluded = list(exclude)
     with connect() as conn:
         return conn.execute(
             f"""
@@ -67,10 +83,23 @@ def candidates(limit, minimum, journals, since_year=0, pmc_only=False):
               AND (%s OR lower(journal) = ANY(%s))
               AND (%s = 0 OR COALESCE(year, 0) >= %s)
               AND (NOT %s OR pmcid LIKE 'PMC%%')
+              AND (NOT %s OR NOT (pmcid = ANY(%s)))
             ORDER BY (lower(journal) = ANY(%s)) DESC NULLS LAST, citations DESC, pmcid
             LIMIT %s
         """,
-            (SCANNER, minimum, not journals, preferred, since_year, since_year, pmc_only, preferred, limit),
+            (
+                SCANNER,
+                minimum,
+                not journals,
+                preferred,
+                since_year,
+                since_year,
+                pmc_only,
+                bool(excluded),
+                excluded,
+                preferred,
+                limit,
+            ),
         ).fetchall()
 
 
@@ -1017,6 +1046,7 @@ def main():
     parser.add_argument("--journals", help="Comma-separated journal names to include")
     parser.add_argument("--since-year", type=int, default=0)
     parser.add_argument("--pmc-only", action="store_true")
+    parser.add_argument("--checked-file", type=Path, help="Persist checked paper IDs to skip on future runs")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--dry-run",
@@ -1029,15 +1059,20 @@ def main():
     args = parser.parse_args()
     if args.limit < 0 or args.min_citations < 0:
         parser.error("Limits must be nonnegative")
-    papers = candidates(args.limit, args.min_citations, args.journals, args.since_year, args.pmc_only)
+    checked = _load_checked(args.checked_file)
+    papers = candidates(
+        args.limit, args.min_citations, args.journals, args.since_year, args.pmc_only, checked
+    )
     counts = Counter(papers=len(papers), hits=0, files=0, repositories=0)
     hits = []
+    processed_ids = []
     with requests.Session() as session:
         session.trust_env = False
         session.headers["User-Agent"] = (
             "AuditScience-LinkedCode/1 (+https://audit.science)"
         )
         for paper in papers:
+            processed_ids.append(paper["paper_id"])
             repos = discover(session, paper, counts)
             meta = {
                 k: v
@@ -1086,6 +1121,7 @@ def main():
                 flush=True,
             )
     counts["inserted"] = len(enqueue(hits)) if args.enqueue else 0
+    _append_checked(args.checked_file, processed_ids)
     print(json.dumps(counts), file=sys.stderr)
 
 

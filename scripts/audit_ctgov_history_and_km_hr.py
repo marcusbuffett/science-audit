@@ -58,13 +58,31 @@ DISCLOSED = re.compile(
 )
 
 
-def candidates(limit, min_citations, links=None):
+def _load_checked(path: Path | None) -> set[str]:
+    if not path or not path.is_file():
+        return set()
+    return {line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
+
+
+def _append_checked(path: Path | None, ids: list[str]) -> None:
+    if not path or not ids:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        for item in ids:
+            fh.write(f"{item}\n")
+
+
+def candidates(limit, min_citations, links=None, exclude=()):
+    excluded = list(exclude)
     params = {
         "limit": limit,
         "min": min_citations,
         "journals": JOURNALS,
         "trial": TRIAL,
         "pmids": list(links or {}),
+        "has_exclude": bool(excluded),
+        "exclude": excluded,
     }
     if links is None:
         condition = "corpus_source = 'pmc_oa' AND s3_key IS NOT NULL AND title ~* %(trial)s AND title ~* 'survival|cancer|carcinoma|lymphoma|melanoma|mortality'"
@@ -80,6 +98,7 @@ def candidates(limit, min_citations, links=None):
                    s3_key, citing_ncts
             FROM grade_s_candidates
             WHERE NOT is_private AND pmcid LIKE 'PMC%%' AND citations >= %(min)s AND ({condition})
+              AND (NOT %(has_exclude)s OR NOT (pmcid = ANY(%(exclude)s)))
               AND title !~* 'protocol|meta.analysis|systematic review|post.hoc|secondary analysis'
             ORDER BY (journal = ANY(%(journals)s)) DESC NULLS LAST, citations DESC, pmcid
             LIMIT %(limit)s
@@ -463,12 +482,14 @@ def history_scan(args, session, stats):
             links, archive = archived_data(session)
         except (requests.RequestException, ValueError, KeyError) as exc:
             stats["archive_" + error_key(exc)] += 1
-    papers = candidates(max(len(links), 3 * args.limit), args.min_citations, links)
+    checked = _load_checked(args.checked_file)
+    papers = candidates(max(len(links), 3 * args.limit), args.min_citations, links, checked)
     if archive:
         papers.sort(
             key=lambda paper: links[paper["pmid"]] not in (paper["citing_ncts"] or [])
         )
     seen = set()
+    processed_ids = []
     for paper in papers:
         if len(seen) >= args.limit:
             break
@@ -486,6 +507,7 @@ def history_scan(args, session, stats):
         if nct in seen or not re.fullmatch(r"NCT\d{8}", nct):
             continue
         seen.add(nct)
+        processed_ids.append(paper["pmcid"])
         stats["trials"] += 1
         stats["database_nct_matches"] += nct in (paper["citing_ncts"] or [])
         stage = "latest"
@@ -550,6 +572,7 @@ def history_scan(args, session, stats):
             TypeError,
         ) as e:
             stats[stage + "_" + error_key(e)] += 1
+    _append_checked(args.checked_file, processed_ids)
 
 
 def reconstruct_ipd_guyot(times, surv, n_risk_times, n_risk_counts, arm=0):
@@ -866,12 +889,15 @@ def km_scan(args, session, stats):
     if local:
         papers = [{"pmcid": spec.get("paper_id", local.stem)}]
     else:
-        papers = candidates(4 * args.limit, args.min_citations)
+        papers = candidates(4 * args.limit, args.min_citations, exclude=_load_checked(args.checked_file))
+    processed_ids = []
     for paper in papers:
         if stats["pdf"] >= args.limit:
             break
         stats["papers"] += 1
         pmc = paper["pmcid"]
+        if not local:
+            processed_ids.append(pmc)
         try:
             if local and not args.pdf:
                 panels = [
@@ -929,6 +955,8 @@ def km_scan(args, session, stats):
             stats[error_key(exc)] += 1
         finally:
             lattice.shrink_store()
+    if not local:
+        _append_checked(args.checked_file, processed_ids)
 
 
 def record(paper, rule, asset, summary, evidence):
@@ -1015,6 +1043,11 @@ def main():
         command.add_argument("--limit", type=int, default=20)
         command.add_argument("--min-citations", type=int, default=10)
         command.add_argument("--out", type=Path, help="Write hits as JSON Lines")
+        command.add_argument(
+            "--checked-file",
+            type=Path,
+            help="Persist checked paper IDs to skip on future runs",
+        )
         mode = command.add_mutually_exclusive_group()
         mode.add_argument("--dry-run", action="store_true", help="Read only (default)")
         mode.add_argument(

@@ -82,7 +82,23 @@ class Paper:
     s3_key: str | None = None
 
 
-def candidates(limit, minimum):
+def _load_checked(path: Path | None) -> set[str]:
+    if not path or not path.is_file():
+        return set()
+    return {line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
+
+
+def _append_checked(path: Path | None, ids: list[str]) -> None:
+    if not path or not ids:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        for item in ids:
+            fh.write(f"{item}\n")
+
+
+def candidates(limit, minimum, exclude=()):
+    excluded = list(exclude)
     with connect() as db:
         rows = db.execute(
             """
@@ -90,12 +106,13 @@ def candidates(limit, minimum):
             FROM grade_s_candidates
             WHERE NOT is_private AND citations >= %s
               AND (pmcid ~ '^PMC[0-9]+$' OR pmid ~ '^[0-9]+$')
+              AND (NOT %s OR NOT (pmcid = ANY(%s)))
             ORDER BY CASE WHEN journal = ANY(%s) THEN
                          CASE WHEN title ~* %s THEN 0 ELSE 1 END ELSE 2 END,
                      citations DESC, pmcid
             LIMIT %s
         """,
-            (minimum, JOURNALS, TOPICS, limit),
+            (minimum, bool(excluded), excluded, JOURNALS, TOPICS, limit),
         ).fetchall()
     return {r["pmcid"]: Paper(**r) for r in rows}
 
@@ -823,6 +840,11 @@ def main():
         type=Path,
         help="Write one JSONL record per flagged paper (default stdout)",
     )
+    parser.add_argument(
+        "--checked-file",
+        type=Path,
+        help="Persist checked paper IDs to skip on future runs",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="Read only (default)")
     mode.add_argument(
@@ -831,7 +853,8 @@ def main():
     args = parser.parse_args()
     if args.limit < 1 or args.max_links < 1 or args.min_citations < 0:
         parser.error("Limits must be positive and minimum citations nonnegative")
-    papers = candidates(args.limit, args.min_citations)
+    checked = _load_checked(args.checked_file)
+    papers = candidates(args.limit, args.min_citations, checked)
     stats = Counter(
         papers=len(papers),
         sex_annotated_matrices=0,
@@ -883,6 +906,7 @@ def main():
             output.close()
     stats["flagged_papers"] = len(records)
     stats["enqueued"] = enqueue(records) if args.enqueue and records else 0
+    _append_checked(args.checked_file, list(papers.keys()))
     print(json.dumps(dict(stats), sort_keys=True), file=sys.stderr)
 
 

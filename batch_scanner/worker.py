@@ -1201,12 +1201,18 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
                             if sh.get("rule") != "sift_overlap":
                                 continue
                             if not (
-                                (sh.get("inliers") or 0) >= 25
-                                and (sh.get("zncc") or 0) >= 0.85
+                                (sh.get("inliers") or 0) >= 45
+                                and (sh.get("zncc") or 0) >= 0.88
                             ):
                                 continue
                             a_ref = [Path(sh["a"][0]).name, sh["a"][1]]
                             b_ref = [Path(sh["b"][0]).name, sh["b"][1]]
+                            if (
+                                "-render-" in a_ref[0]
+                                and "-render-" in b_ref[0]
+                                and a_ref[1] == b_ref[1]
+                            ):
+                                continue
                             hits.append(
                                 dict(
                                     sh,

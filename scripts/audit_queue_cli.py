@@ -43,6 +43,7 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 from scripts.audit_db import connect
 from scripts import explainer_spec_builder
 from scripts.explainer_spec_builder import validate_explainer_spec
+from scripts.image_compare_align import validate_image_compare_align
 
 # ---------------------------------------------------------------------------
 # Policy constants
@@ -475,6 +476,72 @@ def lint_copy(payload: dict[str, Any]) -> list[str]:
     return errors
 
 
+PRE_TRANSFORMED_IMAGE_RE = re.compile(
+    r"(?:flipped|rotated|mirrored|inverted|transposed|turned|reflected)\s+(?:[^.]{0,40}\s+)?for\s+(?:comparison|alignment|display|overlay)"
+    r"|\b(?:pre-flipped|pre-rotated|pre-mirrored|already\s+(?:flipped|rotated|mirrored))\b",
+    re.IGNORECASE,
+)
+
+
+def ensure_image_compare_align(
+    rb: Any,
+    *,
+    require_align: bool = False,
+) -> tuple[bool, list[str]]:
+    if not isinstance(rb, dict):
+        return False, []
+    ic = rb.get("image_compare")
+    if ic is None:
+        return False, []
+    if not isinstance(ic, dict):
+        return False, ["reader_brief.image_compare must be a dict"]
+    errs: list[str] = []
+    for field in ("caption", "panel_a_note", "panel_b_note"):
+        val = ic.get(field)
+        if isinstance(val, str) and PRE_TRANSFORMED_IMAGE_RE.search(val):
+            errs.append(
+                f"reader_brief.image_compare.{field} indicates a pre-transformed crop ({val!r}); "
+                "store panel_a_url and panel_b_url in their exact original published orientation so the "
+                "explainer animates every flip/rotation/scale/color step in order"
+            )
+    url_a = ic.get("panel_a_url")
+    url_b = ic.get("panel_b_url")
+    if not (isinstance(url_a, str) and url_a.strip() and isinstance(url_b, str) and url_b.strip()):
+        errs.append("reader_brief.image_compare requires non-empty panel_a_url and panel_b_url")
+        return False, errs
+
+    mutated = False
+    existing_align = ic.get("align")
+    if existing_align is not None:
+        align_errs = validate_image_compare_align(existing_align)
+        if not align_errs:
+            return False, errs
+        errs.extend(align_errs)
+        return False, errs
+
+    if errs:
+        return False, errs
+
+    from scripts.backfill_image_compare_align import compute_image_compare_align
+
+    res = compute_image_compare_align(url_a, url_b)
+    if res.get("ok") and res.get("align"):
+        ic["align"] = res["align"]
+        ic["overlay_aligned"] = True
+        mutated = True
+    else:
+        ic["overlay_aligned"] = False
+        mutated = True
+        if require_align:
+            errs.append(
+                "reader_brief.image_compare could not be geometrically aligned "
+                f"(zncc={res.get('zncc')}, inliers={res.get('inliers')}, skip={res.get('skip')}); "
+                "image reuse findings require clean unaltered published crops that align into the "
+                "step-by-step transformation explainer"
+            )
+    return mutated, errs
+
+
 def validate_reader_brief(rb: Any) -> list[str]:
     if not isinstance(rb, dict):
         return ["evidence_json.reader_brief must be a dict"]
@@ -760,6 +827,14 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
             rb.setdefault("explainer_spec", ev.pop("explainer_spec"))
         errors.extend(validate_reader_brief(rb))
         spec = rb.get("explainer_spec") if isinstance(rb, dict) else ev.get("explainer_spec")
+        is_image_reuse = (
+            (payload.get("category_canonical") or "") in ("image_duplication", "unexplained_image_duplication")
+            or (payload.get("issue_type") or "") in ("image_duplication", "unexplained_image_duplication")
+            or (isinstance(spec, dict) and spec.get("kind") == "paired_crops")
+        )
+        if isinstance(rb, dict) and rb.get("image_compare") is not None:
+            _, align_errs = ensure_image_compare_align(rb, require_align=is_image_reuse)
+            errors.extend(align_errs)
         if spec is not None:
             py_errs = validate_explainer_spec(spec)
             errors.extend(f"python explainer_spec: {e}" for e in py_errs)
@@ -1284,6 +1359,21 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
                     merged_ev.update(updates["evidence_json"])
                 merged_rb = merged_ev.get("reader_brief") if isinstance(merged_ev.get("reader_brief"), dict) else {}
                 spec_chk = merged_rb.get("explainer_spec") or merged_ev.get("explainer_spec")
+                is_image_reuse = (
+                    (f_row["issue_type"] or "") in ("image_duplication", "unexplained_image_duplication")
+                    or (isinstance(spec_chk, dict) and spec_chk.get("kind") == "paired_crops")
+                )
+                if merged_rb.get("image_compare") is not None:
+                    ic_mutated, align_errs = ensure_image_compare_align(
+                        merged_rb, require_align=is_image_reuse
+                    )
+                    if align_errs:
+                        print(json.dumps({"ok": False, "errors": align_errs}))
+                        return 2
+                    if ic_mutated:
+                        merged_ev["reader_brief"] = merged_rb
+                        updates = dict(updates)
+                        updates["evidence_json"] = merged_ev
                 if spec_chk is not None:
                     py_errs = validate_explainer_spec(spec_chk)
                     if py_errs:
@@ -1678,19 +1768,54 @@ def cmd_commit_explainer(args: argparse.Namespace) -> int:
 
     with connect() as conn:
         with conn.cursor() as cur:
+            align_payload = None
+            if spec.get("kind") == "paired_crops":
+                cur.execute(
+                    "SELECT evidence_json->'reader_brief' AS rb FROM findings WHERE id = %s",
+                    (args.finding_id,),
+                )
+                frow = cur.fetchone()
+                if not frow:
+                    print(json.dumps({"ok": False, "errors": [f"finding {args.finding_id} not found"]}))
+                    return 2
+                rb_existing = dict(frow["rb"]) if isinstance(frow["rb"], dict) else {}
+                ic_mutated, align_errs = ensure_image_compare_align(rb_existing, require_align=True)
+                if align_errs:
+                    print(json.dumps({"ok": False, "errors": align_errs}))
+                    return 2
+                if ic_mutated:
+                    align_payload = rb_existing.get("image_compare")
+
             cur.execute(
                 """
                 UPDATE findings
-                SET evidence_json = jsonb_set(
-                        CASE
-                            WHEN jsonb_typeof(COALESCE(evidence_json, '{}'::jsonb)->'reader_brief') = 'object'
-                                THEN COALESCE(evidence_json, '{}'::jsonb)
-                            ELSE jsonb_set(COALESCE(evidence_json, '{}'::jsonb), '{reader_brief}', '{}'::jsonb, true)
-                        END,
-                        '{reader_brief,explainer_spec}',
-                        %s::jsonb,
-                        true
-                    ),
+                SET evidence_json = CASE
+                        WHEN %s::jsonb IS NOT NULL THEN jsonb_set(
+                            jsonb_set(
+                                CASE
+                                    WHEN jsonb_typeof(COALESCE(evidence_json, '{}'::jsonb)->'reader_brief') = 'object'
+                                        THEN COALESCE(evidence_json, '{}'::jsonb)
+                                    ELSE jsonb_set(COALESCE(evidence_json, '{}'::jsonb), '{reader_brief}', '{}'::jsonb, true)
+                                END,
+                                '{reader_brief,image_compare}',
+                                %s::jsonb,
+                                true
+                            ),
+                            '{reader_brief,explainer_spec}',
+                            %s::jsonb,
+                            true
+                        )
+                        ELSE jsonb_set(
+                            CASE
+                                WHEN jsonb_typeof(COALESCE(evidence_json, '{}'::jsonb)->'reader_brief') = 'object'
+                                    THEN COALESCE(evidence_json, '{}'::jsonb)
+                                ELSE jsonb_set(COALESCE(evidence_json, '{}'::jsonb), '{reader_brief}', '{}'::jsonb, true)
+                            END,
+                            '{reader_brief,explainer_spec}',
+                            %s::jsonb,
+                            true
+                        )
+                    END,
                     source_metadata = (COALESCE(source_metadata, '{}'::jsonb) - 'explainer_lease' - 'explainer_skip')
                                       || %s::jsonb,
                     updated_at = NOW()
@@ -1698,6 +1823,9 @@ def cmd_commit_explainer(args: argparse.Namespace) -> int:
                 RETURNING id, has_explainer, (evidence_json->'reader_brief'->'explainer_spec'->>'kind') AS kind
                 """,
                 (
+                    json.dumps(align_payload) if align_payload is not None else None,
+                    json.dumps(align_payload) if align_payload is not None else None,
+                    json.dumps(spec),
                     json.dumps(spec),
                     json.dumps(
                         {

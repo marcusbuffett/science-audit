@@ -26,7 +26,23 @@ ENTRY = "https://data.rcsb.org/rest/v1/core/entry/{}"
 CIF = "https://files.rcsb.org/download/{}.cif.gz"
 XRAY = "X-RAY DIFFRACTION"
 FLAGSHIPS = ["Nature", "Science", "Cell"]
-JOURNALS = FLAGSHIPS + ["Nat Struct Mol Biol", "Mol Cell", "Proc Natl Acad Sci U S A"]
+JOURNALS = FLAGSHIPS + [
+    "Nat. Struct. Mol. Biol.",
+    "Nat Struct Mol Biol",
+    "Mol. Cell",
+    "Mol Cell",
+    "Proc. Natl. Acad. Sci. U.S.A.",
+    "Proc Natl Acad Sci U S A",
+    "Nat. Commun.",
+    "Nat. Med.",
+    "Nat. Chem. Biol.",
+    "Nat. Biotechnol.",
+    "Nat. Cell Biol.",
+    "Nat. Immunol.",
+    "Sci. Adv.",
+    "Cell Rep.",
+    "Elife",
+]
 SCANNERS = {"fcs": "batch_v17/fcs_raw_forensics", "pdb": "batch_v17/pdb_crystallography_anomaly"}
 PROTEIN = {
     "ALA",
@@ -253,7 +269,22 @@ def fcs_hits(tubes):
         }
 
 
-def discover_pdb(limit, journals):
+def _load_checked(path):
+    if not path or not path.is_file():
+        return set()
+    return {line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
+
+
+def _append_checked(path, ids):
+    if not path or not ids:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        for item in ids:
+            fh.write(f"{item}\n")
+
+
+def discover_pdb(limit, journals, min_year=1995, max_year=2026, exclude=(), risk_filter="none"):
     def term(attribute, operator, value):
         return {
             "type": "terminal",
@@ -261,25 +292,54 @@ def discover_pdb(limit, journals):
             "parameters": {"attribute": attribute, "operator": operator, "value": value},
         }
 
-    query = {
-        "type": "group",
-        "logical_operator": "and",
-        "nodes": [
-            term("exptl.method", "exact_match", XRAY),
-            term("rcsb_primary_citation.rcsb_journal_abbrev", "in", journals),
-            term("rcsb_primary_citation.year", "greater_or_equal", 2024),
-        ],
-    }
-    for start in range(0, limit, 500):
+    nodes = [
+        term("exptl.method", "exact_match", XRAY),
+        term("rcsb_primary_citation.rcsb_journal_abbrev", "in", journals),
+        term(
+            "rcsb_primary_citation.year",
+            "range",
+            {"from": min_year, "to": max_year, "include_lower": True, "include_upper": True},
+        ),
+    ]
+    if risk_filter == "high_risk":
+        nodes.append(
+            {
+                "type": "group",
+                "logical_operator": "or",
+                "nodes": [
+                    term("pdbx_vrpt_summary_geometry.clashscore", "greater_or_equal", 35),
+                    term("pdbx_vrpt_summary_geometry.percent_ramachandran_outliers", "greater_or_equal", 6),
+                ],
+            }
+        )
+    query = {"type": "group", "logical_operator": "and", "nodes": nodes}
+    excluded = set(exclude)
+    yielded = 0
+    start = 0
+    while yielded < limit:
         options = {
-            "paginate": {"start": start, "rows": min(limit - start, 500)},
+            "paginate": {"start": start, "rows": 500},
             "sort": [{"sort_by": "rcsb_primary_citation.year", "direction": "desc"}],
         }
         payload = {"query": query, "return_type": "entry", "request_options": options}
-        result = json.loads(fetch(SEARCH, params={"json": json.dumps(payload, separators=(",", ":"))}))
-        for row in result["result_set"]:
-            yield row["identifier"]
-        if start + 500 >= result["total_count"]:
+        raw = fetch(SEARCH, params={"json": json.dumps(payload, separators=(",", ":"))})
+        if not raw:
+            break
+        result = json.loads(raw)
+        rows = result.get("result_set") or []
+        if not rows:
+            break
+        for row in rows:
+            ident = row["identifier"]
+            if ident in excluded:
+                continue
+            excluded.add(ident)
+            yield ident
+            yielded += 1
+            if yielded >= limit:
+                break
+        start += 500
+        if start >= result.get("total_count", 0):
             break
 
 
@@ -376,12 +436,22 @@ def duplicate_chains(chains):
 
 
 def scan_pdb(args, stats):
-    ids = args.ids or discover_pdb(args.limit, FLAGSHIPS if args.flagships_only else JOURNALS)
+    checked = _load_checked(args.checked_file)
+    ids = args.ids or discover_pdb(
+        args.limit,
+        FLAGSHIPS if args.flagships_only else JOURNALS,
+        min_year=args.min_year,
+        max_year=args.max_year,
+        exclude=checked,
+        risk_filter=args.risk_filter,
+    )
     chains, citations = {}, {}
     journals = Counter()
     years = Counter()
+    processed = []
     for pdb in ids:
         stats["requested"] += 1
+        processed.append(pdb)
         try:
             if not re.fullmatch("[0-9][A-Z0-9]{3}", pdb):
                 raise ValueError("expected four-character PDB code")
@@ -441,6 +511,7 @@ def scan_pdb(args, stats):
     stats["journals"] = dict(journals)
     stats["years"] = dict(years)
     stats["distinct_dois"] = len({c["doi"] for c in citations.values() if c["doi"]})
+    _append_checked(args.checked_file, processed)
 
 
 def repositories(text):
@@ -481,7 +552,7 @@ def repository_files(repo, record):
         yield name, base + path
 
 
-def candidate_papers(limit):
+def candidate_papers(limit, exclude=()):
     params = {
         "query": '(BODY:"FlowRepository" OR (BODY:"fcs files" AND BODY:"zenodo")) AND IN_EPMC:Y',
         "pageSize": 1000,
@@ -490,7 +561,12 @@ def candidate_papers(limit):
     }
     search = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
     result = json.loads(fetch(search, params=params))
-    ids = [row["pmcid"] for row in result["resultList"]["result"] if row.get("pmcid")]
+    excluded = set(exclude)
+    ids = [
+        row["pmcid"]
+        for row in result["resultList"]["result"]
+        if row.get("pmcid") and row["pmcid"] not in excluded
+    ]
     with connect() as db:
         return db.execute(
             """
@@ -528,9 +604,11 @@ def scan_fcs(args, stats):
         stats["datasets_with_fcs"] += 1
         yield from scan_tubes(files, stats, args.pmcid, args.directory.resolve().name)
         return
-    for paper in candidate_papers(args.limit):
+    processed = []
+    for paper in candidate_papers(args.limit, _load_checked(args.checked_file)):
         stats["papers"] += 1
         pmcid, key = paper["pmcid"], paper["s3_key"]
+        processed.append(pmcid)
         text = json.dumps(paper["source_urls"])
         url = (
             f"https://pmc-oa-opendata.s3.amazonaws.com/{quote(key)}"
@@ -553,6 +631,7 @@ def scan_fcs(args, stats):
                     yield from scan_tubes(files, stats, pmcid, dataset)
             except (requests.RequestException, ValueError, KeyError, etree.XMLSyntaxError) as exc:
                 failed(stats, dataset, exc)
+    _append_checked(args.checked_file, processed)
 
 
 def paper_for_entry(db, hit):
@@ -632,8 +711,17 @@ def main():
     )
     pdb.add_argument("--flagships-only", action="store_true", help="restrict search to Nature, Science and Cell")
     pdb.add_argument("--metadata-only", action="store_true", help="skip mmCIF downloads")
+    pdb.add_argument("--min-year", type=int, default=1995, help="earliest primary citation year")
+    pdb.add_argument("--max-year", type=int, default=2026, help="latest primary citation year")
+    pdb.add_argument(
+        "--risk-filter",
+        choices=("none", "high_risk"),
+        default="none",
+        help="restrict RCSB search to anomalous geometry outliers",
+    )
     for command in (fcs, pdb):
         command.add_argument("--limit", type=int, default=25, help="maximum papers or PDB entries to discover")
+        command.add_argument("--checked-file", type=Path, help="persist checked IDs to skip on future runs")
         mode = command.add_mutually_exclusive_group()
         mode.add_argument("--dry-run", action="store_true", help="report only (default)")
         mode.add_argument("--enqueue", action="store_true", help="write new hits to the scanner review queue")
