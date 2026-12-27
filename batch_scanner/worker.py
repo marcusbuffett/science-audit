@@ -1148,9 +1148,19 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
             except Exception:
                 pass
             if not rescan:
+                supp_pdfs = [
+                    pf
+                    for pf in v16_pdf
+                    if not re.search(r"(?:^|\d+-)PMC\d+(?:\.\d+)?\.pdf$", pf.name, re.I)
+                    and re.search(
+                        r"(?:moesm|supp|esm|mmc|appendix|additional|media|extended|source|(?:^|[._-])s\d+\b|(?:^|[._-])si(?:[._-]|$))",
+                        pf.name,
+                        re.I,
+                    )
+                ]
                 supp_out = Path(root) / "_supp_pdf_imgs"
                 supp_records = []
-                for pf in v16_pdf[:6]:
+                for pf in supp_pdfs[:6]:
                     try:
                         supp_records.extend(
                             supp_pdf_image_extract.extract_supp_pdf_images(
@@ -1168,12 +1178,11 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
                             supp_records, main_figures=main_fig_paths
                         )
                         for sh in supp_hits:
-                            rname = sh.get("rule")
-                            if rname not in ("sift_overlap", "phash_overlap"):
+                            if sh.get("rule") != "sift_overlap":
                                 continue
-                            if rname == "sift_overlap" and not (
-                                (sh.get("inliers") or 0) >= 20
-                                and (sh.get("zncc") or 0) >= 0.80
+                            if not (
+                                (sh.get("inliers") or 0) >= 25
+                                and (sh.get("zncc") or 0) >= 0.85
                             ):
                                 continue
                             a_ref = [Path(sh["a"][0]).name, sh["a"][1]]
@@ -1181,7 +1190,7 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
                             hits.append(
                                 dict(
                                     sh,
-                                    rule=f"supp_pdf_{rname}",
+                                    rule="supp_pdf_sift_overlap",
                                     a=a_ref,
                                     b=b_ref,
                                     file=a_ref[0],
