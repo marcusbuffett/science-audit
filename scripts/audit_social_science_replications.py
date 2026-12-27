@@ -314,7 +314,7 @@ def timing(cols, rows, emit):
 
 
 DERIVED = re.compile(
-    r"\b(?:id|index|year|date|time|age|rank|z|zscore|standardized|scaled|norm(?:alized)?|log|ln|raw|sum|total|average|mean|sd|std|se|sem|median|var|variance|min|max|pct|percent|score|kg|lb|lbs|cm|mm|ft|inches|usd|eur|seconds?|minutes?|hours?|ms|sec|mins?|fahrenheit|celsius)\b",
+    r"\b(?:id|index|year|date|time|age|rank|z|zscore|standardized|scaled|norm(?:alized)?|log|ln|raw|sum|total|average|mean|sd|std|se|sem|median|var|variance|min|max|pct|percent|score|kg|lb|lbs|cm|mm|ft|inches|usd|eur|seconds?|minutes?|hours?|ms|sec|mins?|fahrenheit|celsius|reproduced|replicated|recovered|rerun|original|published|publicado|submitted|matlab|stata|audit|expected|predicted|fitted)\b",
     re.IGNORECASE,
 )
 
