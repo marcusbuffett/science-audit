@@ -783,7 +783,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
             # 2) Build prioritized, lock-free claim query (1 hit per distinct paper).
             prestigious = prestigious_sql("COALESCE(NULLIF(g.journal, ''), p.journal_canonical, '')")
             where_clauses = [
-                FETCHABLE_SOURCE_SQL,
+                f"({FETCHABLE_SOURCE_SQL} OR sh.scanner_name = 'batch_v18/social_science_replication_forensics' OR COALESCE(sh.evidence_json::text, '') ~* 'osf:|zenodo:|github:|osf\\.io|zenodo\\.org|github\\.com')",
                 "sh.status = 'new'",
                 "NOT (sh.scanner_name = ANY(%s))",
                 "(sh.scanner_name = 'batch_v15/sibling_escalation' OR NOT EXISTS (SELECT 1 FROM findings f WHERE f.paper_id = sh.paper_id))",
@@ -997,9 +997,22 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
         if "explainer_spec" in ev and ev["explainer_spec"] is not None and isinstance(rb, dict):
             rb.setdefault("explainer_spec", ev.pop("explainer_spec"))
         errors.extend(validate_reader_brief(rb))
+        scope_tone = (rb.get("scope_tone") or "").strip().lower() if isinstance(rb, dict) else ""
+        if sev == "critical" and scope_tone in ("amber", "teal"):
+            errors.append(
+                f"critical severity cannot use non-central scope_tone={scope_tone!r}; "
+                "use scope_tone='crimson' if central or lower initial_severity to 'high'"
+            )
+        if sev == "high" and scope_tone == "teal":
+            errors.append(
+                "high severity cannot use scope_tone='teal'; "
+                "use scope_tone='amber' or 'crimson' or lower initial_severity"
+            )
+        if sev == "critical" and impact in ("minor_reporting_error", "unknown"):
+            errors.append(f"critical severity cannot use conclusion_impact={impact!r}")
         spec = rb.get("explainer_spec") if isinstance(rb, dict) else ev.get("explainer_spec")
         is_image_reuse = (
-            category == "image_duplication"
+            category in ("image_duplication", "unexplained_image_duplication")
             or (payload.get("issue_type") or "") in ("image_duplication", "unexplained_image_duplication")
             or (isinstance(spec, dict) and spec.get("kind") == "paired_crops")
         )
@@ -1542,6 +1555,43 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
             merged_rb = merged_ev.get("reader_brief") if isinstance(merged_ev.get("reader_brief"), dict) else {}
             ic_mutated = False
             if verdict == "confirmed":
+                scope_tone = (merged_rb.get("scope_tone") or "").strip().lower()
+                if final_sev == "critical" and scope_tone in ("amber", "teal"):
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "errors": [
+                                    f"critical severity cannot use non-central scope_tone={scope_tone!r}; "
+                                    "update reader_brief.scope_tone to 'crimson' if central or calibrate final_severity to 'high'"
+                                ],
+                            }
+                        )
+                    )
+                    return 2
+                if final_sev == "high" and scope_tone == "teal":
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "errors": [
+                                    "high severity cannot use scope_tone='teal'; "
+                                    "update reader_brief.scope_tone or calibrate final_severity"
+                                ],
+                            }
+                        )
+                    )
+                    return 2
+                if final_sev == "critical" and impact in ("minor_reporting_error", "unknown"):
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "errors": [f"critical severity cannot use conclusion_impact={impact!r}"],
+                            }
+                        )
+                    )
+                    return 2
                 spec_chk = merged_rb.get("explainer_spec") or merged_ev.get("explainer_spec")
                 is_image_reuse = (
                     category == "image_duplication"
