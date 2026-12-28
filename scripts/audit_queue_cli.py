@@ -99,6 +99,7 @@ IMAGE_PRIORITY_RULES: tuple[str, ...] = (
 # High-EV rules prioritized first by claim-s1.
 GOLD_RULES: tuple[str, ...] = (
     *IMAGE_PRIORITY_RULES,
+    "batch_v3/sift_overlap",
     "batch_v20/cross_sheet_repeated_timepoint_consistency",
     "batch_v20/hematology_subset_conservation",
     "batch_v20/sd_from_mean_only_and_proportional_clusters",
