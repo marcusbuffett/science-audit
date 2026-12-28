@@ -279,3 +279,14 @@ test('ListScene renders interactive steps for image plans and top-right Replay b
   assert.match(seriesHtml, /class="scene-replay"/)
   assert.match(seriesHtml, /aria-label="Replay animation"/)
 })
+
+test('reel restarts the transform at each boundary and holds the final match', () => {
+  const derived = ['First', 'Second'].map(label => ({ panel_b_label: label, panel_b_url: '/' + label, align: align9697 }))
+  const render = progress => renderToStaticMarkup(createElement(PairedCrops, {
+    pair: { ...pairWithAlign, derived }, id: -1, progress, onError() {},
+  }))
+  assert.match(render(0.49), /Match 1\/2 · First/)
+  assert.match(render(0.5), /Match 2\/2 · Second/)
+  assert.match(render(1), /\/Second/)
+  assert.doesNotMatch(render(1), /<image\b/)
+})

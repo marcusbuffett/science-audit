@@ -774,3 +774,93 @@ export function timelineDurationMs(plan: TransformPlan, unitMs = 520) {
   for (let i = 1; i <= last; i++) total += MOVE + (i < last ? (i === cropIdx ? CROP_HOLD : HOLD) : 0)
   return total * unitMs
 }
+
+export interface ChannelCorrelation {
+  label: string
+  r: number
+  matched?: boolean
+  color?: string
+}
+
+export interface SourceMarker {
+  x: number
+  y: number
+  w: number
+  h: number
+  label?: string
+}
+
+export interface DerivedPanel {
+  panel_b_url: string
+  panel_b_label: string
+  panel_b_note?: string
+  metric?: string
+  align?: ImageCompareAlign
+  channel_scores?: ChannelCorrelation[]
+  context_url?: string
+  context_w?: number
+  context_h?: number
+  source_box?: SourceMarker
+}
+
+export interface ImageCompareData extends DerivedPanel {
+  panel_a_url: string
+  panel_a_label: string
+  panel_a_note?: string
+  caption?: string
+  overlay_aligned?: boolean
+  derived?: DerivedPanel[]
+  context_markers?: {
+    image_url: string
+    image_w: number
+    image_h: number
+    boxes: (SourceMarker & { label: string; derived_index?: number })[]
+  }
+}
+
+const nonempty = (v: unknown) => typeof v === 'string' && !!v.trim()
+const positive = (v: unknown) => finite(v) && v > 0
+
+function validBox(b: SourceMarker, w?: number, h?: number) {
+  return b && finite(b.x) && finite(b.y) && b.x >= 0 && b.y >= 0 && positive(b.w) && positive(b.h)
+    && (w === undefined || b.x + b.w <= w) && (h === undefined || b.y + b.h <= h)
+    && (b.label === undefined || nonempty(b.label))
+}
+
+function validPanel(p: DerivedPanel) {
+  return p && nonempty(p.panel_b_url) && nonempty(p.panel_b_label)
+    && (p.align === undefined || !!parseImageCompareAlign(p.align))
+    && [p.panel_b_note, p.metric].every(v => v === undefined || typeof v === 'string')
+    && (p.context_url === undefined || nonempty(p.context_url))
+    && [p.context_w, p.context_h].every(v => v === undefined || positive(v))
+    && (p.source_box === undefined || validBox(p.source_box, p.context_w, p.context_h))
+    && (p.channel_scores === undefined || (Array.isArray(p.channel_scores) && p.channel_scores.length > 0
+      && p.channel_scores.every(s => s && nonempty(s.label) && finite(s.r) && Math.abs(s.r) <= 1
+        && (s.matched === undefined || typeof s.matched === 'boolean')
+        && (s.color === undefined || (typeof s.color === 'string' && /^#[\da-f]{6}$/i.test(s.color))))))
+}
+
+export function normalizeDerivedMatches(data: ImageCompareData): DerivedPanel[] {
+  const { panel_b_url, panel_b_label, panel_b_note, align, metric, channel_scores, derived } = data
+  const primary = { panel_b_url, panel_b_label, panel_b_note, align, metric, channel_scores }
+  if (!derived?.length) return [primary]
+  return derived.length === 1 ? [primary, ...derived] : derived
+}
+
+export function parseImageCompare(raw: unknown): ImageCompareData | null {
+  const d = raw as ImageCompareData
+  if (!d || !nonempty(d.panel_a_url) || !nonempty(d.panel_a_label) || !validPanel(d)) return null
+  if (d.derived !== undefined && (!Array.isArray(d.derived) || !d.derived.length ||
+    d.derived.length > 20 || !d.derived.every(validPanel))) return null
+  const m = d.context_markers
+  if (m !== undefined) {
+    const count = normalizeDerivedMatches(d).length
+    if (!m || !nonempty(m.image_url) || !positive(m.image_w) || !positive(m.image_h) ||
+      !Array.isArray(m.boxes) || !m.boxes.length || !m.boxes.every((b, i) => {
+        if (!validBox(b, m.image_w, m.image_h) || !nonempty(b.label)) return false
+        const index = b.derived_index === undefined ? i : b.derived_index
+        return Number.isInteger(index) && index >= 0 && index < count
+      })) return null
+  }
+  return d
+}

@@ -1027,14 +1027,24 @@ fn note_svg(x: f64, y0: f64, text: &str) -> (String, usize) {
     (svg, lines.len())
 }
 
+fn first_match(ic: &Value) -> (&Value, String) {
+    let Some(matches) = ic["derived"].as_array().filter(|items| !items.is_empty() && items.len() <= 20) else {
+        return (ic, String::new());
+    };
+    let (first, count) = if matches.len() == 1 { (ic, 2) } else { (&matches[0], matches.len()) };
+    let kind = if ic["context_markers"].is_object() { "stamped copies" } else { "derived panels" };
+    (first, format!(" · 1 of {count} {kind}"))
+}
+
 /// Builds the image pair for a card from `image_compare` and the two fetched panels.
 fn compare_art(ic: &Value, a: &Panel, b: &Panel) -> CompareArt {
     let label_a = ic["panel_a_label"].as_str().unwrap_or("Panel A");
-    let label_b = ic["panel_b_label"].as_str().unwrap_or("Panel B");
+    let (target, suffix) = first_match(ic);
+    let label_b = target["panel_b_label"].as_str().unwrap_or("Panel B");
     let (uri_a, uri_b) = (a.data_uri(), b.data_uri());
     let right_x = COMPARE_X + TILE_W + TILE_GAP;
 
-    let aligned = ic
+    let aligned = target
         .get("align")
         .and_then(AlignSpec::parse)
         .and_then(|mut spec| {
@@ -1047,7 +1057,13 @@ fn compare_art(ic: &Value, a: &Panel, b: &Panel) -> CompareArt {
         // "Aligned:" already says it; a trailing ", aligned" or a bare "aligned" would just repeat it.
         let what = plan.summary.strip_suffix(", aligned").unwrap_or(&plan.summary);
         let what = if what == "aligned" { "same framing" } else { what };
-        let disclosure = og_sanitize(&format!("Aligned: {what}"));
+        let mut disclosure = og_sanitize(&format!("Aligned: {what}"));
+        if !suffix.is_empty() {
+            if wrap_lines(&disclosure, NOTE_CHARS, 3).len() > 1 {
+                disclosure = truncate(&disclosure, NOTE_CHARS);
+            }
+            disclosure.push_str(&suffix);
+        }
         let TileLayout { scale, w, h, top, ax, bx } = aligned_tile_layout(v, &disclosure);
         let (note, _) = note_svg(COMPARE_X, top + h + CAPTION_DROP + NOTE_DROP, &disclosure);
         let m = align::tile_matrix(&spec.matrix, v, scale);
@@ -1127,7 +1143,7 @@ fn compare_art(ic: &Value, a: &Panel, b: &Panel) -> CompareArt {
             tile_frame(x, top, TILE_W, box_h)
         )
     };
-    let disclosure = "Panels shown as published".to_owned();
+    let disclosure = format!("Panels shown as published{suffix}");
     let (note, _) = note_svg(COMPARE_X, top + box_h + CAPTION_DROP + NOTE_DROP, &disclosure);
     let tiles_svg = format!(
         "{}{}{}{}{note}",
@@ -1146,7 +1162,7 @@ fn matrix_attr(m: &align::Mat) -> String {
 /// Fetches both panels and builds the card art; `None` (plain text card) when anything is missing or slow.
 async fn load_compare_art(ic: &Value) -> Option<CompareArt> {
     let url_a = ic["panel_a_url"].as_str()?;
-    let url_b = ic["panel_b_url"].as_str()?;
+    let url_b = first_match(ic).0["panel_b_url"].as_str()?;
     let both = async { tokio::join!(fetch_panel(url_a), fetch_panel(url_b)) };
     let (a, b) = tokio::time::timeout(PANEL_TIMEOUT + Duration::from_secs(1), both).await.ok()?;
     Some(compare_art(ic, &a?, &b?))
@@ -1700,6 +1716,16 @@ mod tests {
         assert_eq!(sniff_mime(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
         assert_eq!(sniff_mime(b"<svg xmlns='http://www.w3.org/2000/svg'/>"), None);
         assert_eq!(sniff_mime(b""), None);
+    }
+
+    #[test]
+    fn disclosure_counts_matches_and_uses_first_alignment() {
+        let matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let (a, b) = synthetic_pair(matrix, (300, 220), |c| c);
+        let mut ic = serde_json::json!({"derived": [ic_json(matrix, (300, 220), None), {}]});
+        assert_eq!(compare_art(&ic, &a, &b).disclosure, "Aligned: same framing · 1 of 2 derived panels");
+        ic["context_markers"] = serde_json::json!({});
+        assert!(compare_art(&ic, &a, &b).disclosure.ends_with("1 of 2 stamped copies"));
     }
 
     #[test]

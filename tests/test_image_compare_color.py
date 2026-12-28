@@ -263,3 +263,19 @@ def test_local_warp_recovers_direction_on_a_locked_background():
     assert grid["grid_w"] == grid["grid_h"] == 10
     assert max(grid["dx"]) > 4 and max(map(abs, grid["dy"])) < 1
     assert "local_warp" not in estimate_photometric_steps(a, np.roll(a, 4, axis=1), IDENTITY_M)
+
+
+def test_validate_comparison_targets_and_marker_bounds():
+    from scripts.image_compare_align import validate_image_compare
+
+    target = {"panel_b_url": "/b", "panel_b_label": "B", "channel_scores": [{"label": "Green", "r": .95}]}
+    box = {"x": 0, "y": 0, "w": 10, "h": 10, "label": "2", "derived_index": 1}
+    data = dict(panel_a_url="/a", panel_a_label="A", **target, derived=[target, target.copy()],
+                context_markers={"image_url": "/map", "image_w": 10, "image_h": 10, "boxes": [box]})
+    assert not validate_image_compare(data)
+    data["derived"][1]["align"] = {}
+    box["derived_index"] = 2
+    target["channel_scores"][0]["r"] = float("nan")
+    errors = " ".join(validate_image_compare(data))
+    for field in ("derived[1].align", "derived_index", "channel_scores[0]"):
+        assert field in errors

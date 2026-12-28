@@ -922,8 +922,27 @@ export function PairedCrops({ id, progress, pair, onError, labelA, labelB, align
     const built = align ? buildTransformPlan(align) : null
     return built && built.steps.length > 1 ? built : null
   }, [pair.align])
+  const reel = useMemo(() => {
+    if (!Array.isArray(pair.derived) || pair.derived.length < 2 || pair.derived.length > 20) return []
+    return pair.derived.flatMap(match => {
+      const align = parseImageCompareAlign(match?.align)
+      if (!align || typeof match.panel_b_url !== 'string' || !match.panel_b_url.trim()
+        || typeof match.panel_b_label !== 'string' || !match.panel_b_label.trim()) return []
+      const plan = buildTransformPlan(align)
+      return plan && plan.steps.length > 1 ? [{ match, plan }] : []
+    }).slice(0, svgOnly ? 20 : 6)
+  }, [pair.derived, svgOnly])
   const catalogued = pairs[id]
   const [a, b, aligned] = catalogued ?? [labelA ?? pair.panel_a_label, labelB ?? pair.panel_b_label, alignedFade ?? false]
+
+  if (!interactive && reel.length >= 2) {
+    const time = Math.max(0, Math.min(1, progress)) * reel.length
+    const index = Math.min(Math.floor(time), reel.length - 1)
+    const current = reel[index]
+    return <AlignedCrops pair={{ ...pair, ...current.match }} plan={current.plan} onError={onError}
+      labelA={a} labelB={`Match ${index + 1}/${reel.length} · ${current.match.panel_b_label}`}
+      progress={time - index} svgOnly={svgOnly} />
+  }
 
   if (plan) {
     return <AlignedCrops

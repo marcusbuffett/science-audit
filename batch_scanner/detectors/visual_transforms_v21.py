@@ -6,6 +6,7 @@ from itertools import combinations, islice, product
 
 import cv2 as cv
 import numpy as np
+from scipy.cluster.hierarchy import DisjointSet
 from scipy.stats import rankdata
 
 from . import visual_sift_forensics as sharp
@@ -436,11 +437,7 @@ def small_patch_cross_panel_clone(images, size, deadline):
     cv.setRNGSeed(21)
     index = cv.flann_Index(invariant, {"algorithm": 1, "trees": 2})
     indices, dist = index.knnSearch(invariant, min(4, len(key)), params={"checks": 16})
-    rows, cols = np.where(
-        (dist < 0.065)
-        & (dist[:, -1:] > 0.0001)
-        & (indices != np.arange(len(key))[:, None])
-    )
+    rows, cols = np.where((dist < 0.065) & (indices != np.arange(len(key))[:, None]))
     i, j = indices[rows, cols], rows
     hits = []
     for k in range(6):
@@ -666,9 +663,7 @@ def verify(a, b, H, kind):
             for d, z in zip(high, (x, y))
         ]
         transformed = np.linalg.det(H) < 0 or abs(H[0, 1]) > 0.15
-        if max(ratios) < 1.8 * min(ratios) and not (
-            transformed and masked_corr(*high, m) < 0.65
-        ):
+        if max(ratios) < 1.55 * min(ratios):
             return
         if not transformed and masked_corr(*high, m) > 0.55:
             return
@@ -1371,17 +1366,182 @@ def panel_hits(tiles, deadline):
             yield a, b, hit
 
 
-def patch_hits(gray, deadline):
+def aligned_patch(hit, tiles):
+    if hit["transform"] != "identity":
+        return False
+    offsets = []
+    for key in "ab":
+        x, y, w, h = hit["box_" + key]
+        for panel in tiles:
+            u, v, s, t = panel.box
+            if (
+                panel.path == hit[key]
+                and u <= x
+                and v <= y
+                and x + w <= u + s
+                and y + h <= v + t
+            ):
+                offsets.append((panel, x - u, y - v))
+                break
+    if len(offsets) != 2:
+        return False
+    (a, x, y), (b, u, v) = offsets
+    return (
+        a is not b
+        and abs(x - u) <= 3
+        and abs(y - v) <= 3
+        and all(abs(i - j) <= 0.06 * max(i, j) for i, j in zip(a.box[2:], b.box[2:]))
+    )
+
+
+def channel_evidence(hit, colors):
+    a, b = [crop(colors[hit[k]], hit["box_" + k]) for k in "ab"]
+    a = move(a, OPS.index(hit["transform"]))
+    scores = {}
+    active = []
+    for name, x, y in zip("bgr", cv.split(a), cv.split(b)):
+        scores[name] = patch_corr(x, y)
+        if min(x.std(), y.std()) >= 12:
+            active.append(scores[name])
+    hit["channel_scores"] = scores
+    active.sort(reverse=True)
+    if len(active) >= 2 and active[0] >= 0.85 and active[1] <= 0.35:
+        hit["single_channel_stamp"] = True
+
+
+def patch_hits(gray, colors, tiles, deadline):
     hits = []
-    for size in (40, 64):
-        hits.extend(isolated(small_patch_cross_panel_clone, gray, size, deadline) or [])
+    channels = [{}, {}, {}]
+    for name, im in colors.items():
+        check(deadline)
+        if sharp.pixels.channel_spread(im).mean() > 10:
+            for group, plane in zip(channels, cv.split(im)):
+                if cv.meanStdDev(plane)[1].item() >= 12 and not np.array_equal(
+                    plane, gray[name]
+                ):
+                    group[name] = plane
+    for group in [gray, *channels]:
+        if not group:
+            continue
+        for size in (40, 64):
+            for hit in (
+                isolated(small_patch_cross_panel_clone, group, size, deadline) or []
+            ):
+                if not aligned_patch(hit, tiles):
+                    channel_evidence(hit, colors)
+                    hits.append(hit)
     return hits
+
+
+def cluster_one_to_many(hits):
+    if len(hits) < 2:
+        return hits
+    locations = [hit[key] for hit in hits for key in "ab"]
+    patches = [hit["rule"] in (PATCH, BAND) for hit in hits]
+    nodes = DisjointSet(range(len(locations)))
+    for i, j in combinations(range(len(locations)), 2):
+        file, (x, y, w, h) = locations[i]
+        other, (u, v, s, t) = locations[j]
+        if file != other or patches[i // 2] != patches[j // 2]:
+            continue
+        overlap = max(0, min(x + w, u + s) - max(x, u)) * max(
+            0, min(y + h, v + t) - max(y, v)
+        )
+        threshold = 0.35 if patches[i // 2] else 0.50
+        if overlap >= threshold * (w * h + s * t - overlap):
+            nodes.merge(i, j)
+
+    def position(i):
+        name, (x, y, w, h) = locations[i]
+        return name, y, x, w, h
+
+    canonical = {
+        i: min(group, key=position) for group in nodes.subsets() for i in group
+    }
+    graph = {}
+    components = DisjointSet(set(canonical.values()))
+    edges = []
+    for i, hit in enumerate(hits):
+        a, b = canonical[2 * i], canonical[2 * i + 1]
+        edges.append((a, b))
+        components.merge(a, b)
+        for src, dst in ((a, b), (b, a)):
+            neighbors = graph.setdefault(src, {})
+            if src != dst and (
+                dst not in neighbors or hits[neighbors[dst]]["score"] < hit["score"]
+            ):
+                neighbors[dst] = i
+
+    result = []
+    seen = set()
+    for i, (a, b) in enumerate(edges):
+        if components.subset_size(a) < 3:
+            result.append(hits[i])
+            continue
+        if a in seen:
+            continue
+        group = components.subset(a)
+        anchor = min(group, key=lambda n: (-len(graph[n]), position(n)))
+        best = max(
+            (h for h, (src, dst) in zip(hits, edges) if src in group),
+            key=lambda h: h["score"],
+        )
+        derived = []
+        queue = [anchor]
+        seen.add(anchor)
+        for src in queue:
+            for dst in sorted(graph[src], key=position):
+                if dst in seen:
+                    continue
+                seen.add(dst)
+                queue.append(dst)
+                index = graph[src][dst]
+                hit = hits[index]
+                data = hit["evidence_json"]
+                derived.append(
+                    dict(
+                        target=locations[dst],
+                        source=locations[src],
+                        reversed=edges[index][0] != src,
+                        rule=hit["rule"],
+                        score=hit["score"],
+                        **{
+                            key: data.get(key)
+                            for key in (
+                                "transform",
+                                "matrix",
+                                "channel_scores",
+                                "single_channel_stamp",
+                                "invert",
+                            )
+                        },
+                    )
+                )
+        cluster = {
+            "anchor": locations[anchor],
+            "cluster_size": len(group),
+            "derived_count": len(derived),
+            "kind": "stamped_clones" if patches[i] else "one_to_many_panels",
+            "derived": derived,
+        }
+        summary = f"One-to-many cluster: 1 source → {len(derived)} derived copies"
+        if any(item["single_channel_stamp"] for item in derived):
+            summary += " (single-channel cell stamp)"
+        result.append(
+            dict(
+                best,
+                summary=summary,
+                evidence_json=dict(best["evidence_json"], cluster=cluster),
+            )
+        )
+    return result
 
 
 def scan_paper(images: dict[str, np.ndarray], *, time_budget_s: float = 3.5):
     deadline = time.monotonic() + time_budget_s
     hits = []
     gray = {}
+    colors = {}
     tiles = []
 
     def location(name, box):
@@ -1423,6 +1583,7 @@ def scan_paper(images: dict[str, np.ndarray], *, time_budget_s: float = 3.5):
 
     try:
         for name, im in prepare(images, deadline):
+            colors[name] = im
             gray[name] = sift.plane(im)
             tiles.extend(
                 isolated(lambda im=im, name=name: list(panels(im, name))) or []
@@ -1430,7 +1591,7 @@ def scan_paper(images: dict[str, np.ndarray], *, time_budget_s: float = 3.5):
         if not gray:
             return hits
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(patch_hits, gray, deadline)
+            pending = pool.submit(patch_hits, gray, colors, tiles, deadline)
             items = []
             for name, g in gray.items():
                 check(deadline)
@@ -1469,4 +1630,4 @@ def scan_paper(images: dict[str, np.ndarray], *, time_budget_s: float = 3.5):
         logger.warning("Visual scan reached its time budget")
     except Exception:
         logger.exception("Visual scan failed")
-    return hits
+    return cluster_one_to_many(hits)

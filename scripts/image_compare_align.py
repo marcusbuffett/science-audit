@@ -19,6 +19,7 @@ Rows written before ``color_match`` existed carry only the first six keys and st
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 MAX_COLOR_COEFFICIENT = 16.0
@@ -129,4 +130,83 @@ def validate_image_compare_align(align: Any) -> list[str]:
                     and -0.5 <= curve[2] <= 0.5
                 ):
                     errors.append(f"align.color_match.gamma.{channel}: invalid amplitude, exponent or offset")
+    return errors
+
+
+def validate_image_compare(ic: Any) -> list[str]:
+    if not isinstance(ic, dict):
+        return ["image_compare: must be an object"]
+    errors: list[str] = []
+
+    def text(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    def positive(value):
+        return _num(value) and value > 0
+
+    def box_valid(box, width, height):
+        return (isinstance(box, dict) and all(_num(box.get(k)) and box[k] >= 0 for k in ("x", "y"))
+                and positive(box.get("w")) and positive(box.get("h"))
+                and ("label" not in box or text(box["label"]))
+                and (width is None or (positive(width) and box["x"] + box["w"] <= width))
+                and (height is None or (positive(height) and box["y"] + box["h"] <= height)))
+
+    def panel(p, path):
+        if not isinstance(p, dict):
+            errors.append(f"{path}must be an object")
+            return
+        for key in ("panel_b_url", "panel_b_label"):
+            if not text(p.get(key)):
+                errors.append(f"{path}{key}: expected nonempty string")
+        for key in ("metric", "panel_b_note"):
+            if key in p and not isinstance(p[key], str):
+                errors.append(f"{path}{key}: expected string")
+        if "align" in p:
+            errors.extend(path + e for e in validate_image_compare_align(p["align"]))
+        if "context_url" in p and not text(p["context_url"]):
+            errors.append(f"{path}context_url: expected nonempty string")
+        for key in ("context_w", "context_h"):
+            if key in p and not positive(p[key]):
+                errors.append(f"{path}{key}: expected positive dimension")
+        if "source_box" in p and not box_valid(p["source_box"], p.get("context_w"), p.get("context_h")):
+            errors.append(f"{path}source_box: invalid bounds")
+        scores = p.get("channel_scores", [])
+        if "channel_scores" in p and (not isinstance(scores, list) or not scores):
+            errors.append(f"{path}channel_scores: expected nonempty list")
+            return
+        for i, score in enumerate(scores):
+            if not (isinstance(score, dict) and text(score.get("label"))
+                    and _num(score.get("r")) and abs(score["r"]) <= 1
+                    and ("matched" not in score or isinstance(score["matched"], bool))
+                    and ("color" not in score or (isinstance(score["color"], str)
+                         and re.fullmatch(r"#[0-9a-fA-F]{6}", score["color"])))):
+                errors.append(f"{path}channel_scores[{i}]: invalid correlation")
+
+    for key in ("panel_a_url", "panel_a_label"):
+        if not text(ic.get(key)):
+            errors.append(f"{key}: expected nonempty string")
+    panel(ic, "")
+    count = 1
+    if "derived" in ic:
+        items = ic["derived"]
+        if not isinstance(items, list) or not 1 <= len(items) <= 20:
+            errors.append("derived: expected 1 to 20 panels")
+        else:
+            count = max(2, len(items))
+            for i, item in enumerate(items):
+                panel(item, f"derived[{i}].")
+    if "context_markers" in ic:
+        m = ic["context_markers"]
+        if not (isinstance(m, dict) and text(m.get("image_url"))
+                and positive(m.get("image_w")) and positive(m.get("image_h"))
+                and isinstance(m.get("boxes"), list) and m["boxes"]):
+            errors.append("context_markers: expected image, dimensions and boxes")
+        else:
+            for i, box in enumerate(m["boxes"]):
+                if not box_valid(box, m["image_w"], m["image_h"]) or not text(box.get("label")):
+                    errors.append(f"context_markers.boxes[{i}]: invalid bounds or label")
+                else:
+                    index = box.get("derived_index", i)
+                    if not _num(index) or index != int(index) or not 0 <= index < count:
+                        errors.append(f"context_markers.boxes[{i}].derived_index: invalid match")
     return errors

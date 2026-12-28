@@ -175,3 +175,22 @@ test('the comparison rail discloses local warp and blur', () => {
   } })
   assert.match(out, /Reverse local warp.*Match blur/s)
 })
+
+test('derived targets replace the legacy target, with shared scores and selectable markers', async () => {
+  const { module: { parseImageCompare, normalizeDerivedMatches } } = await runnerImport('./src/components/imageTransform.ts')
+  const match = { panel_b_url: '/first.png', panel_b_label: 'First', align: align10111 }
+  const data = { ...base, derived: [match, { ...match, panel_b_label: 'Second', panel_b_url: '/second.png' }],
+    channel_scores: [{ label: 'Blue', r: -0.07 }],
+    context_markers: { image_url: '/map.png', image_w: 60, image_h: 40,
+      boxes: [0, 1].map(i => ({ x: 30 * i, y: 0, w: 30, h: 30, label: String(i + 1) })) } }
+  const out = html(data)
+  assert.match(out, /2 stamped copies/)
+  assert.match(out, /\/map.png/)
+  assert.match(out, /\/first.png/)
+  assert.doesNotMatch(out, /\/b.png/)
+  assert.match(out, /Blue · r = −0.07/)
+  assert.equal(normalizeDerivedMatches({ ...base, derived: [match] })[0].panel_b_url, '/b.png')
+  assert.equal(parseImageCompare({ ...data, channel_scores: [{ label: 'Bad', r: 2 }] }), null)
+  assert.equal(parseImageCompare({ ...data, derived: [{ ...match, align: {} }] }), null)
+  assert.equal(parseImageCompare({ ...data, context_markers: { ...data.context_markers, image_w: 59 } }), null)
+})

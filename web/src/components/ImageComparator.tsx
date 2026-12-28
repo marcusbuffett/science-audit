@@ -7,22 +7,12 @@ import {
   buildTransformPlan, computeFrame, parseImageCompareAlign, stageLayout, suggestStageHeight,
   summarizeAlignment, timelineAt, timelineDurationMs,
 } from './imageTransform'
-import type { CompareMode, ImageCompareAlign, TransformPlan } from './imageTransform'
+import type { CompareMode, TransformPlan } from './imageTransform'
 
-export type { ImageCompareAlign } from './imageTransform'
-
-export interface ImageCompareData {
-  panel_a_url: string
-  panel_a_label: string
-  panel_a_note?: string
-  panel_b_url: string
-  panel_b_label: string
-  panel_b_note?: string
-  metric?: string
-  caption?: string
-  align?: ImageCompareAlign
-  overlay_aligned?: boolean
-}
+import { normalizeDerivedMatches, parseImageCompare } from './imageTransform'
+import type { ImageCompareData, DerivedPanel, ChannelCorrelation } from './imageTransform'
+export type { ImageCompareAlign, ImageCompareData, DerivedPanel, ChannelCorrelation, SourceMarker } from './imageTransform'
+export { normalizeDerivedMatches } from './imageTransform'
 
 function ZoomDialog({
   dialogRef, label, footer, children, lazy, onClose,
@@ -333,6 +323,7 @@ function AlignedComparator({ data, plan }: { data: ImageCompareData; plan: Trans
           </div>
         )}
       </div>
+      <ChannelStrip scores={data.channel_scores} />
 
       {atEnd && (
         <div className="ic-compare-bar">
@@ -454,6 +445,7 @@ function PlainComparator({ data }: { data: ImageCompareData }) {
         </div>
       )}
 
+      <ChannelStrip scores={data.channel_scores} />
       {data.caption && (
         <div className="ic-caption">
           <strong>What to look for:</strong> {data.caption}
@@ -463,7 +455,7 @@ function PlainComparator({ data }: { data: ImageCompareData }) {
   )
 }
 
-export function ImageComparator({ data }: { data: ImageCompareData }) {
+function SingleComparator({ data }: { data: ImageCompareData }) {
   const plan = useMemo(() => {
     const align = parseImageCompareAlign(data.align)
     return align ? buildTransformPlan(align) : null
@@ -471,4 +463,84 @@ export function ImageComparator({ data }: { data: ImageCompareData }) {
   return plan && plan.steps.length > 1
     ? <AlignedComparator data={data} plan={plan} />
     : <PlainComparator data={data} />
+}
+
+export function ChannelStrip({ scores }: { scores?: ChannelCorrelation[] }) {
+  if (!scores?.length) return null
+  return <div className="ic-channels" aria-label="Channel correlations">
+    {scores.map((s, i) => <span key={i} data-match={s.matched ?? s.r >= 0.72}
+      style={{ borderColor: s.color }}>{s.label} · r = {s.r.toFixed(2).replace('-', '−')}</span>)}
+  </div>
+}
+
+export function ContextMap({ map, active, select }: {
+  map: NonNullable<ImageCompareData['context_markers']>
+  active: number
+  select: (i: number) => void
+}) {
+  return <div className="ic-context" style={{ maxWidth: 240 * map.image_w / map.image_h }}>
+    <img src={map.image_url} alt="Context map" />
+    {map.boxes.map((b, i) => {
+      const index = b.derived_index ?? i
+      return <button key={i} type="button" aria-pressed={index === active} onClick={() => select(index)}
+        style={{ left: b.x / map.image_w * 100 + '%', top: b.y / map.image_h * 100 + '%',
+          width: b.w / map.image_w * 100 + '%', height: b.h / map.image_h * 100 + '%' }}>
+        <span>{b.label}</span>
+      </button>
+    })}
+  </div>
+}
+
+export function MatchPicker({ matches, active, select, stamped }: {
+  matches: DerivedPanel[]
+  active: number
+  select: (i: number) => void
+  stamped: boolean
+}) {
+  const row = useRef<HTMLDivElement>(null)
+  const count = matches.length
+  useEffect(() => {
+    const strip = row.current
+    const button = strip?.children[active] as HTMLElement | undefined
+    if (strip && button) strip.scrollLeft = button.offsetLeft - (strip.clientWidth - button.offsetWidth) / 2
+  }, [active])
+  function move(delta: number) {
+    const next = (active + delta + count) % count
+    select(next)
+    row.current?.querySelectorAll('button')[next].focus()
+  }
+  return <div className="ic-picker" onKeyDown={e => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+    e.preventDefault()
+    move(e.key === 'ArrowLeft' ? -1 : 1)
+  }}>
+    <div><strong>1 source → {count} {stamped ? 'stamped copies' : 'derived panels'}</strong>
+      <button type="button" onClick={() => move(-1)}>Prev</button>
+      <button type="button" onClick={() => move(1)}>Next</button>
+    </div>
+    <div ref={row}>{matches.map((m, i) => {
+      const plan = m.align && buildTransformPlan(m.align)
+      const summary = plan && summarizeAlignment(plan).split(', ').filter(part => part !== 'aligned').slice(0, 2).join(', ')
+      return <button type="button" key={i} aria-pressed={active === i} onClick={() => select(i)}>
+        {i + 1} · {m.panel_b_label}
+        {plan && <small>{summary || 'aligned'}</small>}
+      </button>
+    })}</div>
+  </div>
+}
+
+export function ImageComparator({ data }: { data: ImageCompareData }) {
+  const [selected, select] = useState(0)
+  const parsed = useMemo(() => parseImageCompare(data), [data])
+  if (!parsed) return <SingleComparator data={{ ...data, channel_scores: undefined }} />
+  const matches = normalizeDerivedMatches(parsed)
+  const active = selected < matches.length ? selected : 0
+  const match = matches[active]
+  const map = parsed.context_markers
+  return <>
+    {map && <ContextMap map={map} active={active} select={select} />}
+    {matches.length > 1 && <MatchPicker matches={matches} active={active} select={select} stamped={!!map} />}
+    <SingleComparator key={active} data={{ ...data, ...match, align: match.align,
+      metric: match.metric, panel_b_note: match.panel_b_note, channel_scores: match.channel_scores ?? data.channel_scores }} />
+  </>
 }

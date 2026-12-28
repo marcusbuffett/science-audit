@@ -694,6 +694,9 @@ def finish(db, paper, hits, error, *, assets=None):
                     job=paper["rescan_job"] if rescan else paper["batch_job_id"],
                     grade=paper["predicted_grade"],
                 )
+                nested = hit.get("evidence_json")
+                if name.startswith("batch_v21/") and isinstance(nested, dict) and "cluster" in nested:
+                    evidence["cluster"] = nested["cluster"]
                 is_priv = bool(paper.get("is_private", False))
                 priv_scope = paper.get("private_scope") if is_priv else None
                 db.execute(
