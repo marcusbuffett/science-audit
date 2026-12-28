@@ -516,6 +516,9 @@ impl SharedSnapshot {
                 return Ok(self.remember(bytes, remaining));
             }
         }
+        sqlx::query("SET LOCAL statement_timeout = '30000'")
+            .execute(&mut *tx)
+            .await?;
         let bytes = (self.loader)(&mut tx).await?;
         sqlx::query(
             "INSERT INTO public.api_cached_snapshots (cache_key, payload, updated_at)
