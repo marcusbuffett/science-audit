@@ -12,9 +12,19 @@ export type Pt = [number, number]
 export type Mat6 = [number, number, number, number, number, number]
 export interface Rect { x: number; y: number; w: number; h: number }
 
+type GammaCurve = [amplitude: number, exponent: number, offset: number]
+type Gamma = Record<'r' | 'g' | 'b', GammaCurve>
+
+interface SharedChannels {
+  fe_color_matrix_a: number[]
+  fe_color_matrix_b: number[]
+  note: string
+}
+
 export interface ColorMatch {
   /** 4×5 SVG feColorMatrix (row-major, offsets in the 5th column on a 0–1 scale), mapping B's sRGB to A's. */
   fe_color_matrix: number[]
+  gamma?: Gamma
   note?: string
 }
 
@@ -26,6 +36,7 @@ export interface ImageCompareAlign {
   matrix: Mat6
   /** Human-readable alignment disclosure, e.g. "Aligned for overlay · scale 0.91× · shift (−38, +4 px)" */
   note?: string
+  shared_channels?: SharedChannels
   color_match?: ColorMatch
 }
 
@@ -33,6 +44,15 @@ export const IDENTITY: Mat6 = [1, 0, 0, 1, 0, 0]
 export const IDENTITY_COLOR = [1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]
 
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+
+const validMatrix = (m: unknown) =>
+  Array.isArray(m) && m.length === 20 && m.every(v => finite(v) && Math.abs(v) <= 16)
+
+function validCurve(curve: unknown) {
+  if (!Array.isArray(curve) || curve.length !== 3 || !curve.every(finite)) return false
+  const [amp, exp, off] = curve
+  return amp >= 0.05 && amp <= 6 && exp >= 0.25 && exp <= 4 && Math.abs(off) <= 0.5
+}
 
 /** Strict validator. Existing rows carry only {a_w,a_h,b_w,b_h,matrix,note}; `color_match` is optional. */
 export function parseImageCompareAlign(raw: unknown): ImageCompareAlign | null {
@@ -43,11 +63,19 @@ export function parseImageCompareAlign(raw: unknown): ImageCompareAlign | null {
   if (!Array.isArray(m) || m.length !== 6 || !m.every(finite)) return null
   if (Math.abs(m[0] * m[3] - m[1] * m[2]) < 1e-6) return null
   if (o.note !== undefined && typeof o.note !== 'string') return null
+  if (o.shared_channels !== undefined) {
+    const shared = o.shared_channels as Record<string, unknown> | null
+    if (!shared || !validMatrix(shared.fe_color_matrix_a) || !validMatrix(shared.fe_color_matrix_b)) return null
+    if (typeof shared.note !== 'string' || shared.note.length > 160) return null
+  }
   if (o.color_match !== undefined) {
     const cm = o.color_match as Record<string, unknown> | null
     if (!cm || typeof cm !== 'object' || Array.isArray(cm)) return null
-    const fe = cm.fe_color_matrix
-    if (!Array.isArray(fe) || fe.length !== 20 || !fe.every(v => finite(v) && Math.abs(v) <= 16)) return null
+    if (!validMatrix(cm.fe_color_matrix)) return null
+    if (cm.gamma !== undefined) {
+      const gamma = cm.gamma as Record<string, unknown> | null
+      if (!gamma || !['r', 'g', 'b'].every(c => validCurve(gamma[c]))) return null
+    }
     if (cm.note !== undefined && (typeof cm.note !== 'string' || cm.note.length > 160)) return null
   }
   return o as unknown as ImageCompareAlign
@@ -225,7 +253,7 @@ export function decompose(m: Mat6): Decomposition {
 
 // ── steps & plan ─────────────────────────────────────────────────────────────
 
-export type TransformStepKind = 'original' | 'flip' | 'rotate' | 'scale' | 'crop' | 'color' | 'compare'
+export type TransformStepKind = 'original' | 'flip' | 'rotate' | 'scale' | 'crop' | 'channels' | 'color' | 'compare'
 export interface TransformStep { kind: TransformStepKind; label: string; detail: string }
 
 export interface Overlap {
@@ -250,6 +278,7 @@ export interface TransformPlan {
   overlap: Overlap | null
   /** Framing shown in the crop/compare stages, in panel A pixels. */
   viewport: Rect
+  sharedChannels: SharedChannels | null
   colorMatch: ColorMatch | null
   steps: TransformStep[]
 }
@@ -323,13 +352,14 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
     }
   }
 
+  const sharedChannels = align.shared_channels ?? null
   const colorMatch = align.color_match ?? null
   const steps: TransformStep[] = [{
     kind: 'original', label: 'Original',
     detail: 'Both panels as published, with the region they share outlined',
   }]
   if (!overlap) {
-    return { align, decomposition, used, overlap, viewport: { x: 0, y: 0, w: align.a_w, h: align.a_h }, colorMatch, steps }
+    return { align, decomposition, used, overlap, viewport: { x: 0, y: 0, w: align.a_w, h: align.a_h }, sharedChannels, colorMatch, steps }
   }
   if (used.flip !== 'none') {
     steps.push({
@@ -353,9 +383,12 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
       ? `Frame both panels on the region they share (${Math.round(overlap.fracA * 100)}% of panel A)`
       : 'Lay panel B onto panel A so both share the same frame',
   })
+  if (sharedChannels) {
+    steps.push({ kind: 'channels', label: 'Isolate channels', detail: sharedChannels.note })
+  }
   if (colorMatch) {
     steps.push({
-      kind: 'color', label: 'Match tone',
+      kind: 'color', label: colorMatch.gamma ? 'Match contrast / tone' : 'Match tone',
       detail: colorMatch.note ? `Adjust panel B: ${colorMatch.note}` : "Match panel B's brightness and colour to panel A",
     })
   }
@@ -363,7 +396,7 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
     kind: 'compare', label: 'Slide to compare',
     detail: 'Drag the divider: every structure stays locked across the split line',
   })
-  return { align, decomposition, used, overlap, viewport: overlap.viewport, colorMatch, steps }
+  return { align, decomposition, used, overlap, viewport: overlap.viewport, sharedChannels, colorMatch, steps }
 }
 
 export function buildTransformSteps(align: ImageCompareAlign): TransformStep[] {
@@ -383,6 +416,7 @@ export function summarizeAlignment(plan: TransformPlan): string {
       else parts.push(`rotated ${fmtAngle(deg)}° ${turn}`)
     } else if (s.kind === 'scale') parts.push(s.label.startsWith('Stretch') ? 'stretched' : 'scaled')
     else if (s.kind === 'crop') parts.push(s.label === 'Crop overlap' ? 'cropped to overlap' : 'aligned')
+    else if (s.kind === 'channels') parts.push('shared channels isolated')
     else if (s.kind === 'color') parts.push('tone matched')
   }
   return parts.length ? parts.join(', ') : 'same framing'
@@ -428,8 +462,8 @@ export interface PanelDraw {
 export interface Frame {
   pos: number
   activeIndex: number
-  a: PanelDraw
-  b: PanelDraw & { filterMatrix: number[] | null }
+  a: PanelDraw & { filterMatrix: number[] | null }
+  b: PanelDraw & { channelMatrix: number[] | null; filterMatrix: number[] | null; gamma: Gamma | null }
   /** Dashed overlap outlines in stage coordinates. */
   outlineA: Pt[]
   outlineB: Pt[]
@@ -540,18 +574,26 @@ export function computeFrame(
   } else if (m > 0 && mode === 'fade') opacityB = lerp(1, w, m)
   else if (m > 0 && mode === 'blink') opacityB = blinkB ? 1 : lerp(1, 0, m)
 
-  const colorIdx = stepIndex(plan, 'color')
-  const tcol = plan.colorMatch ? (colorIdx >= 0 ? ease(pos, colorIdx - 1, colorIdx) : 1) : 0
-  const filterMatrix = plan.colorMatch && tcol > 0
-    ? IDENTITY_COLOR.map((v, i) => lerp(v, plan.colorMatch!.fe_color_matrix[i], tcol))
+  const tchan = stepT(plan, 'channels', pos)
+  const tcol = stepT(plan, 'color', pos)
+  const blendMatrix = (target: number[] | undefined, t: number) =>
+    target && t > 0 ? IDENTITY_COLOR.map((v, i) => lerp(v, target[i], t)) : null
+  const filterMatrixA = blendMatrix(plan.sharedChannels?.fe_color_matrix_a, tchan)
+  const channelMatrix = blendMatrix(plan.sharedChannels?.fe_color_matrix_b, tchan)
+  const filterMatrix = blendMatrix(plan.colorMatch?.fe_color_matrix, tcol)
+  const blendCurve = ([amp, exp, off]: GammaCurve): GammaCurve =>
+    [lerp(1, amp, tcol), lerp(1, exp, tcol), off * tcol]
+  const curves = plan.colorMatch?.gamma
+  const gamma = curves && tcol > 0
+    ? { r: blendCurve(curves.r), g: blendCurve(curves.g), b: blendCurve(curves.b) }
     : null
 
   const overlap = plan.overlap
   return {
     pos,
     activeIndex: Math.min(last, Math.max(0, Math.round(pos))),
-    a: { matrix: aM, clip: aClip, opacity: 1 },
-    b: { matrix: bM, clip: bClip, opacity: opacityB, filterMatrix },
+    a: { matrix: aM, clip: aClip, opacity: 1, filterMatrix: filterMatrixA },
+    b: { matrix: bM, clip: bClip, opacity: opacityB, channelMatrix, filterMatrix, gamma },
     outlineA: overlap ? mapPoly(aM, overlap.polyA) : [],
     outlineB: overlap ? mapPoly(bM, overlap.polyB) : [],
     outlineOpacity: (1 - tc) * (1 - m),

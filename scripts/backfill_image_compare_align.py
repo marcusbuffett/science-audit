@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Compute verified SIFT affine alignment matrices for reader_brief.image_compare.
 
 Enables pixel-locked SVG Fade Overlay in ImageComparator.tsx without ever altering
@@ -20,7 +19,6 @@ import concurrent.futures
 import hashlib
 import json
 import math
-import os
 import sys
 import urllib.request
 from pathlib import Path
@@ -31,8 +29,12 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.audit_db import connect
-from scripts.image_compare_color import estimate_color_match
-
+from scripts.image_compare_align import validate_image_compare_align
+from scripts.image_compare_color import (
+    estimate_photometric_steps,
+    overlap_rms_change,
+    refine_subpixel_translation,
+)
 
 CACHE_DIR = Path("/tmp/image_align_cache")
 
@@ -80,8 +82,7 @@ def compute_overlap_zncc(img_a: np.ndarray, img_b: np.ndarray, M: np.ndarray) ->
     # Also check individual channels (fluorescence / recolored stains)
     for c in range(3):
         z = zncc_1d(img_a[:, :, c][mask], warped[:, :, c][mask])
-        if z > best:
-            best = z
+        best = max(best, z)
     # Also check gradient magnitude correlation (invariant to stain/color shift!)
     ga = cv2.Sobel(cv2.cvtColor(img_a, cv2.COLOR_BGR2GRAY), cv2.CV_32F, 1, 0, ksize=3) ** 2 + \
          cv2.Sobel(cv2.cvtColor(img_a, cv2.COLOR_BGR2GRAY), cv2.CV_32F, 0, 1, ksize=3) ** 2
@@ -101,9 +102,7 @@ def matrix_sanity(M: np.ndarray, aw: int, ah: int, bw: int, bh: int) -> bool:
     sy = math.hypot(float(M[0, 1]), float(M[1, 1]))
     if min(sx, sy) < 0.25 or max(sx, sy) > 4.0:
         return False
-    if max(sx, sy) / max(min(sx, sy), 1e-6) > 1.85:
-        return False
-    return True
+    return max(sx, sy) / min(sx, sy) <= 1.85
 
 
 def estimate_alignment(img_a: np.ndarray, img_b: np.ndarray) -> dict[str, Any]:
@@ -265,14 +264,20 @@ def estimate_alignment(img_a: np.ndarray, img_b: np.ndarray) -> dict[str, Any]:
 
 
 def attach_color_match(res: dict[str, Any], img_a: np.ndarray, img_b: np.ndarray) -> None:
-    """Add ``align.color_match`` to an ok alignment result when panel B's tone genuinely differs."""
     if not res.get("ok"):
         return
     m = res["align"]["matrix"]
     M = np.array([[m[0], m[2], m[4]], [m[1], m[3], m[5]]], dtype=np.float64)
-    color = estimate_color_match(img_a, img_b, M)
-    if color:
-        res["align"]["color_match"] = color
+    M, shift = refine_subpixel_translation(img_a, img_b, M)
+    align = res["align"].copy()
+    if shift != (0.0, 0.0):
+        align["matrix"] = [*m[:4], *M[:, 2].tolist()]
+    align.pop("shared_channels", None)
+    align.pop("color_match", None)
+    align.update(estimate_photometric_steps(img_a, img_b, M))
+    if errors := validate_image_compare_align(align):
+        raise ValueError(", ".join(errors))
+    res["align"] = align
 
 
 def load_image(url: str) -> np.ndarray | None:
@@ -300,16 +305,16 @@ def compute_image_compare_align(url_a: str, url_b: str) -> dict[str, Any]:
     return res
 
 
-def process_row(row: dict[str, Any], save_preview_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
+def process_row(row: dict[str, Any], save_preview_dir: Path | None = None, photometric_only: bool = False) -> tuple[int, dict[str, Any]]:
     fid = row["id"]
     ic = row["ic"]
     url_a = ic.get("panel_a_url", "")
     url_b = ic.get("panel_b_url", "")
     if not (
         isinstance(url_a, str)
-        and (url_a.startswith("http") or url_a.startswith("data:image/"))
+        and (url_a.startswith(("http", "data:image/")))
         and isinstance(url_b, str)
-        and (url_b.startswith("http") or url_b.startswith("data:image/"))
+        and (url_b.startswith(("http", "data:image/")))
     ):
         return fid, {"ok": False, "skip": "unsupported_url"}
     try:
@@ -317,8 +322,20 @@ def process_row(row: dict[str, Any], save_preview_dir: Path | None = None) -> tu
         img_b = load_image(url_b)
         if img_a is None or img_b is None:
             return fid, {"ok": False, "skip": "decode_failed"}
-        res = estimate_alignment(img_a, img_b)
+        if photometric_only:
+            original = ic["align"]
+            if errors := validate_image_compare_align(original):
+                return fid, {"ok": False, "error": ", ".join(errors)}
+            if img_a.shape[:2] != (original["a_h"], original["a_w"]) or img_b.shape[:2] != (original["b_h"], original["b_w"]):
+                return fid, {"ok": False, "skip": "dimension_mismatch"}
+            res = {"ok": True, "align": original}
+        else:
+            res = estimate_alignment(img_a, img_b)
         attach_color_match(res, img_a, img_b)
+        if photometric_only and res["align"] != original:
+            res["rms"] = overlap_rms_change(img_a, img_b, original, res["align"])
+            if res["rms"] is None:
+                return fid, {"ok": False, "skip": "insufficient_overlap"}
         if save_preview_dir and res.get("ok"):
             save_preview_dir.mkdir(parents=True, exist_ok=True)
             m = res["align"]["matrix"]
@@ -328,23 +345,38 @@ def process_row(row: dict[str, Any], save_preview_dir: Path | None = None) -> tu
             blend = cv2.addWeighted(img_a, 0.5, warped, 0.5, 0)
             cv2.imwrite(str(save_preview_dir / f"blend_{fid}.png"), blend)
         return fid, res
-    except Exception as exc:
+    except (OSError, ValueError, cv2.error, ArithmeticError, np.linalg.LinAlgError) as exc:
         return fid, {"ok": False, "error": str(exc)}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ids", type=int, nargs="*", help="Optional specific finding IDs")
+    parser.add_argument("--ids", type=int, nargs="+", help="Optional specific finding IDs")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="Write results to Postgres")
     mode.add_argument("--dry-run", action="store_true", help="Report only (default when --apply is absent)")
     parser.add_argument("--limit", type=int, default=None, help="Process at most N findings (evenly spread by id)")
-    parser.add_argument("--missing-only", action="store_true", help="Only process findings missing align")
+    parser.add_argument("--workers", type=int, default=12)
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--photometric-only", action="store_true", help="Refresh existing alignments across all verdicts")
+    scope.add_argument("--missing-only", action="store_true", help="Only process findings missing align")
     parser.add_argument("--preview-dir", type=Path, default=None, help="Save 50/50 blended previews")
     args = parser.parse_args()
 
     with connect() as conn, conn.cursor() as cur:
-        if args.ids:
+        if args.photometric_only:
+            cur.execute(
+                """
+                SELECT id, evidence_json #> '{reader_brief,image_compare}' AS ic
+                FROM findings
+                WHERE evidence_json #> '{reader_brief,image_compare,align}' IS NOT NULL
+                  AND evidence_json #> '{reader_brief,image_compare,align}' <> 'null'::jsonb
+                  AND (%s::bigint[] IS NULL OR id = ANY(%s::bigint[]))
+                ORDER BY id
+                """,
+                (args.ids, args.ids),
+            )
+        elif args.ids:
             cur.execute(
                 """
                 SELECT id, evidence_json->'reader_brief'->'image_compare' AS ic
@@ -378,11 +410,73 @@ def main() -> None:
         rows = [rows[int(i * step)] for i in range(args.limit)]
     print(f"Loaded {len(rows)} image_compare findings", flush=True)
     results: dict[int, dict[str, Any]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
-        futs = [pool.submit(process_row, r, args.preview_dir) for r in rows]
+    cv2.setNumThreads(1)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+        futs = [pool.submit(process_row, r, args.preview_dir, args.photometric_only) for r in rows]
         for fut in concurrent.futures.as_completed(futs):
             fid, res = fut.result()
             results[fid] = res
+
+    if args.photometric_only:
+        originals = {row["id"]: row["ic"] for row in rows}
+        valid = {fid: r["align"] for fid, r in results.items() if r["ok"]}
+        changed = sorted(fid for fid in valid if valid[fid] != originals[fid]["align"])
+        for fid, r in sorted(results.items()):
+            if not r["ok"]:
+                print(f"#{fid}: {r.get('skip') or r['error']}")
+        for fid in args.ids or []:
+            if fid not in results:
+                print(f"#{fid}: no existing alignment")
+            elif fid in valid:
+                a = valid[fid]
+                cm = a.get("color_match", {})
+                rms = results[fid].get("rms")
+                delta = np.subtract(a["matrix"][4:], originals[fid]["align"]["matrix"][4:])
+                change = f"RMS {rms[0]:.6f} → {rms[1]:.6f}" if rms else "unchanged"
+                print(
+                    f"#{fid}: {a.get('shared_channels', {}).get('note', 'all channels')}"
+                    f" | {cm.get('note', 'no tone correction')}"
+                    f" | shift ({delta[0]:+.5f}, {delta[1]:+.5f}) px | {change}"
+                )
+        print(
+            f"Total: {len(rows)} | Changed: {len(changed)} | Unchanged: {len(valid) - len(changed)}"
+            f" | Skipped: {sum('skip' in r for r in results.values())}"
+            f" | Errors: {sum('error' in r for r in results.values())}"
+        )
+        print(
+            f"Shared channels: {sum('shared_channels' in a for a in valid.values())}"
+            f" | Color match: {sum('color_match' in a for a in valid.values())}"
+            f" | Gamma: {sum('gamma' in a.get('color_match', {}) for a in valid.values())}"
+            f" | Subpixel polish: {sum(valid[i]['matrix'] != originals[i]['align']['matrix'] for i in changed)}"
+        )
+        if not args.apply:
+            print(f"Dry run: would update {len(changed)} rows")
+            updated = changed
+        else:
+            updated = []
+            with connect() as conn:
+                for start in range(0, len(changed), 50):
+                    with conn.transaction():
+                        conn.execute("SET LOCAL statement_timeout = '120s'")
+                        conn.execute("SELECT pg_advisory_xact_lock(99001)")
+                        for fid in changed[start:start + 50]:
+                            cursor = conn.execute(
+                                """
+                                UPDATE findings
+                                SET evidence_json = jsonb_set(evidence_json, '{reader_brief,image_compare,align}', %s::jsonb, false)
+                                WHERE id = %s AND evidence_json #> '{reader_brief,image_compare}' = %s::jsonb
+                                """,
+                                (json.dumps(valid[fid]), fid, json.dumps(originals[fid])),
+                            )
+                            if cursor.rowcount:
+                                updated.append(fid)
+                            else:
+                                print(f"#{fid}: skipped concurrent change")
+            print(f"Updated: {len(updated)} | Conflicts: {len(changed) - len(updated)}")
+        if updated:
+            before, after = np.mean([results[i]["rms"] for i in updated], axis=0)
+            print(f"Mean overlap RMS on changed rows: {before:.6f} → {after:.6f}")
+        return
 
     aligned_cnt = sum(1 for r in results.values() if r.get("ok"))
     hidden_cnt = sum(1 for r in results.values() if not r.get("ok") and not r.get("skip"))
@@ -407,7 +501,7 @@ def main() -> None:
                 cur.execute("SELECT pg_advisory_xact_lock(99001)")
                 updated = 0
                 for fid, res in sorted(results.items()):
-                    if res.get("skip"):
+                    if res.get("skip") or res.get("error"):
                         continue
                     if res.get("ok"):
                         cur.execute(

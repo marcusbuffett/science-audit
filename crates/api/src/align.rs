@@ -24,7 +24,22 @@ pub struct Rect {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct SharedChannels {
+    pub fe_color_matrix_a: Vec<f64>,
+    pub fe_color_matrix_b: Vec<f64>,
+    note: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GammaCurve {
+    pub r: [f64; 3],
+    pub g: [f64; 3],
+    pub b: [f64; 3],
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct ColorMatch {
+    pub gamma: Option<GammaCurve>,
     pub fe_color_matrix: Vec<f64>,
 }
 
@@ -36,7 +51,7 @@ pub struct AlignSpec {
     pub b_w: f64,
     pub b_h: f64,
     pub matrix: Mat,
-    #[serde(default)]
+    pub shared_channels: Option<SharedChannels>,
     pub color_match: Option<ColorMatch>,
 }
 
@@ -52,14 +67,32 @@ impl AlignSpec {
         if !m.iter().all(|v| v.is_finite()) || (m[0] * m[3] - m[1] * m[2]).abs() < 1e-6 {
             return None;
         }
-        if let Some(cm) = &spec.color_match {
-            let fe = &cm.fe_color_matrix;
-            if fe.len() != 20
-                || !fe
-                    .iter()
-                    .all(|v| v.is_finite() && v.abs() <= MAX_COLOR_COEFFICIENT)
+        let valid_matrix = |fe: &[f64]| {
+            fe.len() == 20 && fe.iter().all(|v| v.is_finite() && v.abs() <= MAX_COLOR_COEFFICIENT)
+        };
+        if raw.get("shared_channels").is_some() {
+            let sc = spec.shared_channels.as_ref()?;
+            if !valid_matrix(&sc.fe_color_matrix_a)
+                || !valid_matrix(&sc.fe_color_matrix_b)
+                || sc.note.chars().count() > 160
             {
                 return None;
+            }
+        }
+        if let Some(cm) = &spec.color_match {
+            if !valid_matrix(&cm.fe_color_matrix) {
+                return None;
+            }
+            if raw["color_match"].get("gamma").is_some() {
+                let gamma = cm.gamma.as_ref()?;
+                for [amp, exp, off] in [gamma.r, gamma.g, gamma.b] {
+                    if !(0.05..=6.0).contains(&amp)
+                        || !(0.25..=4.0).contains(&exp)
+                        || !(-0.5..=0.5).contains(&off)
+                    {
+                        return None;
+                    }
+                }
             }
         }
         Some(spec)
@@ -341,6 +374,9 @@ pub fn plan(spec: &AlignSpec) -> Option<AlignPlan> {
         }
         .into(),
     );
+    if spec.shared_channels.is_some() {
+        parts.push("channels isolated".into());
+    }
     if spec.color_match.is_some() {
         parts.push("tone matched".into());
     }
@@ -374,6 +410,7 @@ mod tests {
             b_w: b.0,
             b_h: b.1,
             matrix: m,
+            shared_channels: None,
             color_match: None,
         }
     }
@@ -385,6 +422,32 @@ mod tests {
         assert!((a - b).abs() <= eps, "{a} !≈ {b}");
     }
     const S10111: Mat = [0.98791, 0.1554, -0.1554, 0.98791, 137.74, -313.27];
+
+    #[test]
+    fn shared_channels_and_gamma() {
+        let fe = vec![16.0; 20];
+        let raw = json!({
+            "a_w":100,"a_h":100,"b_w":100,"b_h":100,"matrix":[1,0,0,1,0,0],
+            "shared_channels":{"fe_color_matrix_a":fe,"fe_color_matrix_b":fe,"note":"red"},
+            "color_match":{"fe_color_matrix":fe,"gamma":{"r":[0.05,4,-0.5],"g":[6,0.25,0.5],"b":[1,1,0]}}
+        });
+        let spec = AlignSpec::parse(&raw).unwrap();
+        assert_eq!(plan(&spec).unwrap().summary, "aligned, channels isolated, tone matched");
+        for (path, bad) in [
+            ("/shared_channels/fe_color_matrix_a", json!([1])),
+            ("/shared_channels/fe_color_matrix_b/0", json!(-16.01)),
+            ("/shared_channels/note", json!("a".repeat(161))),
+            ("/color_match/gamma", json!(null)),
+            ("/color_match/gamma/r", json!([0,1,0])),
+            ("/color_match/gamma/g", json!([1,4.1,0])),
+            ("/color_match/gamma/b", json!([1,1,-0.51])),
+            ("/color_match/gamma/b", json!([1,1])),
+        ] {
+            let mut invalid = raw.clone();
+            *invalid.pointer_mut(path).unwrap() = bad;
+            assert!(AlignSpec::parse(&invalid).is_none(), "{path}");
+        }
+    }
 
     #[test]
     fn parses_every_existing_shape_and_the_optional_color_match() {
@@ -533,6 +596,7 @@ mod tests {
         );
         let mut toned = spec([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], (10.0, 10.0), (10.0, 10.0));
         toned.color_match = Some(ColorMatch {
+            gamma: None,
             fe_color_matrix: vec![0.0; 20],
         });
         assert_eq!(plan(&toned).unwrap().summary, "aligned, tone matched");

@@ -38,7 +38,30 @@ export function AlignedStage({
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '')
   const { align } = plan
   const { a, b, merge } = frame
-  const filterId = `${uid}-tone`
+  const filterA = a.filterMatrix ? `url(#${uid}-a-tone)` : undefined
+  const filterB = b.channelMatrix || b.filterMatrix || b.gamma ? `url(#${uid}-b-tone)` : undefined
+  const filters = (
+    <>
+      {a.filterMatrix && (
+        <filter id={`${uid}-a-tone`} x="0" y="0" width="1" height="1" colorInterpolationFilters="sRGB">
+          <feColorMatrix type="matrix" values={a.filterMatrix.join(' ')} />
+        </filter>
+      )}
+      {filterB && (
+        <filter id={`${uid}-b-tone`} x="0" y="0" width="1" height="1" colorInterpolationFilters="sRGB">
+          {b.channelMatrix && <feColorMatrix type="matrix" values={b.channelMatrix.join(' ')} />}
+          {b.filterMatrix && <feColorMatrix type="matrix" values={b.filterMatrix.join(' ')} />}
+          {b.gamma && (
+            <feComponentTransfer>
+              <feFuncR type="gamma" amplitude={b.gamma.r[0]} exponent={b.gamma.r[1]} offset={b.gamma.r[2]} />
+              <feFuncG type="gamma" amplitude={b.gamma.g[0]} exponent={b.gamma.g[1]} offset={b.gamma.g[2]} />
+              <feFuncB type="gamma" amplitude={b.gamma.b[0]} exponent={b.gamma.b[1]} offset={b.gamma.b[2]} />
+            </feComponentTransfer>
+          )}
+        </filter>
+      )}
+    </>
+  )
   const outlineVisible = frame.outlineOpacity > 0.02
   const teal = '#076e66'
   const split = merge > 0.02 && frame.b.clip.x > frame.a.clip.x + 0.01 && frame.b.opacity > 0.99
@@ -99,11 +122,7 @@ export function AlignedStage({
           <clipPath id={`${uid}-b`}><rect x={b.clip.x} y={b.clip.y} width={b.clip.w} height={b.clip.h} /></clipPath>
           <clipPath id={`${uid}-ao`}><rect x={layout.a.x} y={layout.a.y} width={layout.a.w} height={layout.a.h} /></clipPath>
           <clipPath id={`${uid}-bo`}><rect x={layout.b.x} y={layout.b.y} width={layout.b.w} height={layout.b.h} /></clipPath>
-          {b.filterMatrix && (
-            <filter id={filterId} x="0" y="0" width="1" height="1" colorInterpolationFilters="sRGB">
-              <feColorMatrix type="matrix" values={b.filterMatrix.map(v => Math.round(v * 1e4) / 1e4).join(' ')} />
-            </filter>
-          )}
+          {filters}
         </defs>
 
         {labelNodes}
@@ -111,13 +130,13 @@ export function AlignedStage({
 
         <g clipPath={`url(#${uid}-a)`}>
           <image href={panelAUrl} x={0} y={0} width={align.a_w} height={align.a_h}
-            transform={matrixAttr(a.matrix)} preserveAspectRatio="none" onError={onError} />
+            transform={matrixAttr(a.matrix)} preserveAspectRatio="none" filter={filterA} onError={onError} />
         </g>
         {b.opacity > 0.005 && b.clip.w > 0.01 && (
           <g clipPath={`url(#${uid}-b)`} opacity={b.opacity}>
             <image href={panelBUrl} x={0} y={0} width={align.b_w} height={align.b_h}
               transform={matrixAttr(b.matrix)} preserveAspectRatio="none"
-              filter={b.filterMatrix ? `url(#${filterId})` : undefined} onError={onError} />
+              filter={filterB} onError={onError} />
           </g>
         )}
 
@@ -207,18 +226,12 @@ export function AlignedStage({
         fontSize={fontSize}
         fontWeight={600}
       >
-        {b.filterMatrix && (
-          <defs>
-            <filter id={filterId} x="0" y="0" width="1" height="1" colorInterpolationFilters="sRGB">
-              <feColorMatrix type="matrix" values={b.filterMatrix.map(v => Math.round(v * 1e4) / 1e4).join(' ')} />
-            </filter>
-          </defs>
-        )}
+        <defs>{filters}</defs>
         {labelNodes}
         {frameBg}
       </svg>
 
-      {renderPanel(panelAUrl, align.a_w, align.a_h, a.clip, a.matrix, a.opacity)}
+      {renderPanel(panelAUrl, align.a_w, align.a_h, a.clip, a.matrix, a.opacity, filterA)}
       {renderPanel(
         panelBUrl,
         align.b_w,
@@ -226,7 +239,7 @@ export function AlignedStage({
         b.clip,
         b.matrix,
         b.opacity,
-        b.filterMatrix ? `url(#${filterId})` : undefined,
+        filterB,
       )}
 
       <svg

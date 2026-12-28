@@ -1048,22 +1048,46 @@ fn compare_art(ic: &Value, a: &Panel, b: &Panel) -> CompareArt {
         let TileLayout { scale, w, h, top, ax, bx } = aligned_tile_layout(v, &disclosure);
         let (note, _) = note_svg(COMPARE_X, top + h + CAPTION_DROP + NOTE_DROP, &disclosure);
         let m = align::tile_matrix(&spec.matrix, v, scale);
-        let (filter_def, filter_attr) = match &spec.color_match {
-            Some(cm) => (
-                format!(
-                    r##"<filter id="cm-tone" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feColorMatrix type="matrix" values="{}"/></filter>"##,
-                    cm.fe_color_matrix.iter().map(|n| format!("{n:.4}")).collect::<Vec<_>>().join(" ")
-                ),
-                r##" filter="url(#cm-tone)""##,
-            ),
-            None => (String::new(), ""),
+        let matrix_filter = |fe: &[f64]| {
+            let values = fe.iter().map(f64::to_string).collect::<Vec<_>>().join(" ");
+            format!(r#"<feColorMatrix type="matrix" values="{values}"/>"#)
         };
+        let mut a_steps = String::new();
+        let mut b_steps = String::new();
+        if let Some(sc) = &spec.shared_channels {
+            a_steps = matrix_filter(&sc.fe_color_matrix_a);
+            b_steps = matrix_filter(&sc.fe_color_matrix_b);
+        }
+        if let Some(cm) = &spec.color_match {
+            b_steps.push_str(&matrix_filter(&cm.fe_color_matrix));
+            if let Some(g) = &cm.gamma {
+                b_steps.push_str("<feComponentTransfer>");
+                for (channel, [amp, exp, off]) in [("R", g.r), ("G", g.g), ("B", g.b)] {
+                    b_steps.push_str(&format!(
+                        r#"<feFunc{channel} type="gamma" amplitude="{amp}" exponent="{exp}" offset="{off}"/>"#
+                    ));
+                }
+                b_steps.push_str("</feComponentTransfer>");
+            }
+        }
+        let mut filter_def = String::new();
+        let mut filter = |id: &str, steps: String| {
+            if steps.is_empty() {
+                return String::new();
+            }
+            filter_def.push_str(&format!(
+                r#"<filter id="{id}" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">{steps}</filter>"#
+            ));
+            format!(r#" filter="url(#{id})""#)
+        };
+        let filter_a = filter("cm-a", a_steps);
+        let filter_b = filter("cm-b", b_steps);
         let a_matrix = [scale, 0.0, 0.0, scale, -v.x * scale, -v.y * scale];
         let tiles_svg = format!(
             r##"<defs><clipPath id="cm-clip"><rect x="0" y="0" width="{w:.2}" height="{h:.2}"/></clipPath>{filter_def}</defs>
   {frame_a}{frame_b}
-  <g transform="translate({ax:.2} {top:.2})"><g clip-path="url(#cm-clip)"><image x="0" y="0" width="{aw}" height="{ah}" preserveAspectRatio="none" transform="matrix({})" href="{uri_a}"/></g></g>
-  <g transform="translate({bx:.2} {top:.2})"><g clip-path="url(#cm-clip)"><image x="0" y="0" width="{bw}" height="{bh}" preserveAspectRatio="none" transform="matrix({})"{filter_attr} href="{uri_b}"/></g></g>
+  <g transform="translate({ax:.2} {top:.2})"><g clip-path="url(#cm-clip)"><image x="0" y="0" width="{aw}" height="{ah}" preserveAspectRatio="none" transform="matrix({})"{filter_a} href="{uri_a}"/></g></g>
+  <g transform="translate({bx:.2} {top:.2})"><g clip-path="url(#cm-clip)"><image x="0" y="0" width="{bw}" height="{bh}" preserveAspectRatio="none" transform="matrix({})"{filter_b} href="{uri_b}"/></g></g>
   {cap_a}{cap_b}{note}"##,
             matrix_attr(&a_matrix),
             matrix_attr(&m),
@@ -1538,6 +1562,31 @@ mod tests {
         let without = tile_difference(&render_card(Some(&plain)), &aligned_tile_layout(plan.viewport, &plain.disclosure));
         assert!(with < 18.0, "tone-matched tiles agree: {with}");
         assert!(without > 60.0, "without the filter the inverted panel clearly differs: {without}");
+    }
+
+    #[test]
+    fn isolated_channels_and_gamma_render_in_order() {
+        let m = [1., 0., 0., 1., 0., 0.];
+        let (a, b) = synthetic_pair(m, (300, 220), |rgb| rgb);
+        let mut ic = ic_json(m, (300, 220), None);
+        let constant = |v: f64| [0.,0.,0.,0.,v, 0.,0.,0.,0.,v, 0.,0.,0.,0.,v, 0.,0.,0.,1.,0.];
+        ic["align"]["shared_channels"] = serde_json::json!({
+            "fe_color_matrix_a":constant(0.25),"fe_color_matrix_b":constant(0.4),"note":"test"
+        });
+        ic["align"]["color_match"] = serde_json::json!({
+            "fe_color_matrix":[1,0,0,0,0.1, 0,1,0,0,0.1, 0,0,1,0,0.1, 0,0,0,1,0],
+            "gamma":{"r":[1,2,0],"g":[1,1,0],"b":[1,3,0]}
+        });
+        let art = compare_art(&ic, &a, &b);
+        let viewport = align::plan(&AlignSpec::parse(&ic["align"]).unwrap()).unwrap().viewport;
+        let l = aligned_tile_layout(viewport, &art.disclosure);
+        let img = render_card(Some(&art));
+        for (x, expected) in [(l.ax, [64,64,64]), (l.bx, [64,128,32])] {
+            let p = img.pixel((x + l.w / 2.) as u32, (l.top + l.h / 2.) as u32).unwrap();
+            for (actual, target) in [p.red(), p.green(), p.blue()].into_iter().zip(expected) {
+                assert!(actual.abs_diff(target) <= 2, "{p:?}");
+            }
+        }
     }
 
     #[test]

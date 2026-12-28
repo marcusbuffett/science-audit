@@ -35,20 +35,28 @@ MIN_PIXELS = 400
 MAX_SAMPLES = 80_000
 
 
-def _shared_pixels(img_a: np.ndarray, img_b: np.ndarray, matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
-    """RGB samples (N×3, 0–1) of A and of B warped into A, over their eroded common region."""
+def _warp(img_a, img_b, matrix):
     ah, aw = img_a.shape[:2]
     bh, bw = img_b.shape[:2]
     warped = cv2.warpAffine(img_b, matrix, (aw, ah), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
     mask = cv2.warpAffine(np.full((bh, bw), 255, np.uint8), matrix, (aw, ah), flags=cv2.INTER_NEAREST) > 127
     mask = cv2.erode(mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-    if int(mask.sum()) < MIN_PIXELS:
+    return warped, mask
+
+
+def _shared_pixels(img_a: np.ndarray, img_b: np.ndarray, matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """RGB samples (N×3, 0–1) of A and of B warped into A, over their eroded common region."""
+    warped, mask = _warp(img_a, img_b, matrix)
+    return _sample_overlap(img_a, warped, mask)
+
+
+def _sample_overlap(img_a, warped, mask):
+    indices = np.flatnonzero(mask)
+    if len(indices) < MIN_PIXELS:
         return None
-    a = img_a[mask][:, ::-1].astype(np.float64) / 255.0  # BGR → RGB
-    b = warped[mask][:, ::-1].astype(np.float64) / 255.0
-    if len(a) > MAX_SAMPLES:
-        idx = np.random.default_rng(0).choice(len(a), MAX_SAMPLES, replace=False)
-        a, b = a[idx], b[idx]
+    if len(indices) > MAX_SAMPLES:
+        indices = np.random.default_rng(0).choice(indices, MAX_SAMPLES, replace=False)
+    a, b = (img.reshape(-1, 3)[indices, ::-1] / 255.0 for img in (img_a, warped))
     return a, b
 
 
@@ -106,6 +114,119 @@ def _describe(name: str, model: np.ndarray) -> str:
     return "color channels remapped" if off > diag * 0.5 else "color tone matched"
 
 
+def _isolate(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, str] | None:
+    for pixels in (a, b):
+        luminance = pixels @ [0.2126, 0.7152, 0.0722]
+        if luminance.mean() > 0.45 or np.median(luminance) >= 0.35:
+            return None
+    sa, sb = a.std(axis=0), b.std(axis=0)
+    covariance = ((a - a.mean(axis=0)) * (b - b.mean(axis=0))).mean(axis=0)
+    correlation = np.divide(covariance, sa * sb, out=np.zeros(3), where=sa * sb > 0)
+    shared = (correlation >= 0.72) & (np.minimum(sa, sb) >= 0.03)
+    rms = np.sqrt(np.mean((a - b) ** 2, axis=0))
+    different = (correlation <= 0.58) & (np.maximum(sa, sb) >= 0.035) & (rms >= 0.035)
+    if not shared.any() or not different.any():
+        return None
+    names = np.array(["red", "green", "blue"])
+    model = np.zeros((3, 4))
+    if shared.sum() == 1:
+        model[:, :3] = shared
+        note = f"Isolate shared {names[shared][0]} channel"
+    else:
+        model[:, :3] = np.diag(shared)
+        note = f"Hide differing {names[different][0]} channel (compare shared {' + '.join(names[shared])})"
+    return model, note
+
+
+def _fit_gamma(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    from scipy.optimize import least_squares
+
+    def residual(params, x, y, weights):
+        amp, exp, off = params
+        return weights * (amp * x**exp + off - y)
+
+    curves = np.tile([1.0, 1.0, 0.0], (3, 1))
+    for c in range(3):
+        if b[:, c].std() < 0.02:
+            continue
+        levels = np.rint(b[:, c] * 255).astype(int)
+        counts = np.bincount(levels, minlength=256)
+        used = counts > 0
+        x = np.bincount(levels, weights=b[:, c], minlength=256)[used] / counts[used]
+        y = np.bincount(levels, weights=a[:, c], minlength=256)[used] / counts[used]
+        weights = np.sqrt(counts[used])
+
+        fit = least_squares(residual, curves[c], args=(x, y, weights), bounds=([0.05, 0.25, -0.5], [6, 4, 0.5]))
+        if fit.success:
+            curves[c] = fit.x.round(6)
+    amp, exp, off = curves.T
+    return curves, np.clip(amp * b**exp + off, 0, 1)
+
+
+def _tone(a: np.ndarray, b: np.ndarray, *, isolated: bool, nonlinear: bool) -> dict[str, Any] | None:
+    before = _rms(a, b)
+    if before < (0.01 if isolated else MIN_RMS_DIFFERENCE) or b.std() < 0.02 or a.std() < 0.02:
+        return None
+
+    active = a.std(axis=0) > 0 if isolated else np.ones(3, dtype=bool)
+    shared = _fit_shared(a[:, active], b[:, active])
+    shared[~active] = 0
+    candidates = [("shared", shared), ("channel", _fit_per_channel(a, b)), ("full", _fit_full(a, b))]
+    errors = [_rms(a, _apply(m, b)) for _, m in candidates]
+    best_error = min(errors)
+    for (name, model), error in zip(candidates, errors):
+        if error <= max(best_error * SIMPLER_TOLERANCE, best_error + 0.005):
+            break
+    note = _describe(name, model)
+    gamma = None
+    response = model[:, :3]
+    if nonlinear and best_error > 0.005:
+        for base in [np.eye(3, 4), *(m for _, m in candidates)]:
+            linear = _apply(base, b)
+            curves, corrected = _fit_gamma(a, linear)
+            score = _rms(a, corrected)
+            if score < error and score < best_error * 0.995:
+                model, error = base, score
+                gain = corrected.std(axis=0) / np.maximum(linear.std(axis=0), 1e-8)
+                response = gain[:, None] * base[:, :3]
+                gamma = dict(zip("rgb", curves.tolist()))
+                note = "contrast & gamma matched"
+    variance = float(a.var(axis=0).mean())
+    r2 = 1.0 - error**2 / variance if variance else 0.0
+    if before - error < (0.0005 if isolated else MIN_RMS_IMPROVEMENT) or r2 < MIN_R2:
+        return None
+    if np.abs(model).max() > MAX_COEFFICIENT:
+        return None
+    for c in range(3):
+        if b[:, c].std() >= MIN_SIGNAL_STD and np.linalg.norm(response[:, c]) < MIN_CHANNEL_RESPONSE:
+            return None
+    result = {"fe_color_matrix": _fe_matrix(model), "note": note}
+    if gamma:
+        result["gamma"] = gamma
+    return result
+
+
+def estimate_photometric_steps(img_a: np.ndarray, img_b: np.ndarray, matrix: np.ndarray) -> dict[str, Any]:
+    pixels = _shared_pixels(img_a, img_b, np.asarray(matrix, dtype=np.float64))
+    if pixels is None:
+        return {}
+    a, b = pixels
+    result = {}
+    isolation = _isolate(a, b)
+    if isolation is not None:
+        model, note = isolation
+        result["shared_channels"] = {
+            "fe_color_matrix_a": _fe_matrix(model),
+            "fe_color_matrix_b": _fe_matrix(model),
+            "note": note,
+        }
+        a, b = _apply(model, a), _apply(model, b)
+    color = _tone(a, b, isolated=isolation is not None, nonlinear=True)
+    if color:
+        result["color_match"] = color
+    return result
+
+
 def estimate_color_match(img_a: np.ndarray, img_b: np.ndarray, matrix: np.ndarray) -> dict[str, Any] | None:
     """Return ``{"fe_color_matrix": [20 floats], "note": str}`` or None when no correction is warranted.
 
@@ -114,25 +235,81 @@ def estimate_color_match(img_a: np.ndarray, img_b: np.ndarray, matrix: np.ndarra
     pixels = _shared_pixels(img_a, img_b, np.asarray(matrix, dtype=np.float64))
     if pixels is None:
         return None
-    a, b = pixels
-    before = _rms(a, b)
-    # Polarity is invisible to a plain difference when a flat region dominates, so also judge by contrast.
-    if before < MIN_RMS_DIFFERENCE or float(b.std()) < 0.02 or float(a.std()) < 0.02:
+    return _tone(*pixels, isolated=False, nonlinear=False)
+
+
+estimate_photometric_match = estimate_photometric_steps
+
+
+def refine_subpixel_translation(
+    img_a: np.ndarray, img_b: np.ndarray, matrix: np.ndarray, *, max_shift: float = 2.5, min_rms_gain: float = 0.002
+) -> tuple[np.ndarray, tuple[float, float]]:
+    unchanged = matrix, (0.0, 0.0)
+    if matrix.shape != (2, 3) or not np.isfinite(matrix).all() or abs(np.linalg.det(matrix[:, :2])) < 1e-6:
+        return unchanged
+    warped, mask = _warp(img_a, img_b, matrix)
+    samples = _sample_overlap(img_a, warped, mask)
+    if samples is None:
+        return unchanged
+    isolation = _isolate(*samples)
+    projection = isolation[0] if isolation else np.eye(3, 4)
+    weights = projection[:, :3].mean(axis=0)[::-1].astype(np.float32)
+    try:
+        _, shift = cv2.findTransformECC(
+            cv2.transform(warped.astype(np.float32), weights[None, :]),
+            cv2.transform(img_a.astype(np.float32), weights[None, :]),
+            np.eye(2, 3, dtype=np.float32),
+            cv2.MOTION_TRANSLATION,
+            (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 20, 1e-5),
+            mask.astype(np.uint8),
+        )
+    except cv2.error:
+        return unchanged
+    candidate = matrix.astype(np.float64)
+    candidate[:, 2] = (candidate[:, 2] + shift[:, 2]).round(5)
+    dx, dy = (candidate[:, 2] - matrix[:, 2]).tolist()
+    if not np.hypot(dx, dy) <= max_shift:
+        return unchanged
+    shifted, valid = _warp(img_a, img_b, candidate)
+    common = mask & valid
+    if common.sum() < MIN_PIXELS:
+        return unchanged
+    def project(img):
+        return cv2.transform(img, projection[:, :3][:, ::-1])
+
+    target = project(img_a)
+    region = common.astype(np.uint8)
+    before = cv2.norm(target, project(warped), cv2.NORM_L2, region)
+    after = cv2.norm(target, project(shifted), cv2.NORM_L2, region)
+    gain = (before - after) / (255 * np.sqrt(3 * common.sum()))
+    return (candidate, (dx, dy)) if gain > 0 and gain >= min_rms_gain else unchanged
+
+
+def overlap_rms_change(img_a, img_b, original, updated):
+    def warp(align):
+        matrix = np.asarray(align["matrix"], dtype=float).reshape(3, 2).T
+        return _warp(img_a, img_b, matrix)
+
+    before, mask = warp(original)
+    after, valid = warp(updated)
+    common = mask & valid
+    if common.sum() < MIN_PIXELS:
         return None
 
-    candidates = [("shared", _fit_shared(a, b)), ("channel", _fit_per_channel(a, b)), ("full", _fit_full(a, b))]
-    errors = [_rms(a, _apply(m, b)) for _, m in candidates]
-    best_error = min(errors)
-    for (name, model), error in zip(candidates, errors):
-        if error <= max(best_error * SIMPLER_TOLERANCE, best_error + 0.005):
-            break
-    sst = float(np.sum((a - a.mean(axis=0)) ** 2))
-    r2 = 1.0 - float(np.sum((a - _apply(model, b)) ** 2)) / sst if sst > 0 else 0.0
-    if before - error < MIN_RMS_IMPROVEMENT or r2 < MIN_R2:
-        return None
-    if np.abs(model).max() > MAX_COEFFICIENT:
-        return None
-    for c in range(3):
-        if b[:, c].std() >= MIN_SIGNAL_STD and np.linalg.norm(model[:, c]) < MIN_CHANNEL_RESPONSE:
-            return None
-    return {"fe_color_matrix": _fe_matrix(model), "note": _describe(name, model)}
+    def rendered_rms(align, warped):
+        def apply(values, pixels):
+            model = np.reshape(values, (4, 5))[:3, [0, 1, 2, 4]]
+            return _apply(model, pixels)
+
+        a, b = (img[common][:, ::-1] / 255.0 for img in (img_a, warped))
+        if sc := align.get("shared_channels"):
+            a = apply(sc["fe_color_matrix_a"], a)
+            b = apply(sc["fe_color_matrix_b"], b)
+        if cm := align.get("color_match"):
+            b = apply(cm["fe_color_matrix"], b)
+            if gamma := cm.get("gamma"):
+                amp, exp, off = np.array([gamma[c] for c in "rgb"]).T
+                b = np.clip(amp * b**exp + off, 0, 1)
+        return _rms(a, b)
+
+    return rendered_rms(original, before), rendered_rms(updated, after)

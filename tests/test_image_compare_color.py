@@ -8,7 +8,11 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts.image_compare_color import estimate_color_match  # noqa: E402
+from scripts.backfill_image_compare_align import attach_color_match
+from scripts.image_compare_color import (
+    estimate_color_match,
+    refine_subpixel_translation,
+)
 
 SIZE = 160
 IDENTITY_M = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
@@ -137,3 +141,38 @@ def test_no_overlap_returns_none():
     a = panel()
     far = np.array([[1.0, 0.0, 5000.0], [0.0, 1.0, 5000.0]])
     assert estimate_color_match(a, a, far) is None
+
+
+def test_refine_only_accepts_small_improving_translations():
+    a = panel()
+    m = IDENTITY_M.copy()
+    m[:, 2] = [1.25, -0.75]
+    refined, shift = refine_subpixel_translation(a, a, m)
+    np.testing.assert_allclose(shift, [-1.25, 0.75], atol=0.1)
+    np.testing.assert_allclose(refined, IDENTITY_M, atol=0.1)
+    for options in ({"max_shift": 1.0}, {"min_rms_gain": 0.5}):
+        original, shift = refine_subpixel_translation(a, a, m, **options)
+        assert original is m and shift == (0, 0)
+
+
+def test_refine_uses_only_shared_stain():
+    a = panel()
+    a[:, :, 1] = 0
+    a[:, :, 0] //= 2
+    b = a.copy()
+    b[:, :, 2] = panel(9)[:, :, 2]
+    m = IDENTITY_M.copy()
+    m[:, 2] = [1.25, -0.75]
+    refined, _ = refine_subpixel_translation(a, b, m)
+    np.testing.assert_allclose(refined, IDENTITY_M, atol=0.1)
+
+
+def test_refresh_preserves_geometry_and_removes_stale_filters():
+    a = panel()
+    geometry = dict.fromkeys(["a_w", "a_h", "b_w", "b_h"], SIZE)
+    geometry.update(matrix=[1, 0, 0, 1, 0, 0], note="same framing", overlay_aligned=True)
+    old = dict(geometry, shared_channels={"note": "old"}, color_match={"note": "old"})
+    result = {"ok": True, "align": old}
+    attach_color_match(result, a, a)
+    assert result["align"] == geometry
+    assert "shared_channels" in old and "color_match" in old

@@ -45,21 +45,36 @@ def validate_image_compare_align(align: Any) -> list[str]:
         errors.append("align.matrix: singular (zero determinant)")
     if "note" in align and not isinstance(align["note"], str):
         errors.append("align.note: must be a string")
-    if "color_match" in align:
-        errors.extend(_validate_color_match(align["color_match"]))
-    return errors
-
-
-def _validate_color_match(cm: Any) -> list[str]:
-    if not isinstance(cm, dict):
-        return ["align.color_match: must be an object"]
-    errors: list[str] = []
-    fe = cm.get("fe_color_matrix")
-    if not isinstance(fe, list) or len(fe) != 20:
-        errors.append("align.color_match.fe_color_matrix: must be 20 numbers (4x5 feColorMatrix)")
-    elif not all(_num(v) and abs(v) <= MAX_COLOR_COEFFICIENT for v in fe):
-        errors.append(f"align.color_match.fe_color_matrix: values must be finite with |v| <= {MAX_COLOR_COEFFICIENT:g}")
-    note = cm.get("note")
-    if "note" in cm and (not isinstance(note, str) or len(note) > MAX_COLOR_NOTE):
-        errors.append(f"align.color_match.note: must be a string of at most {MAX_COLOR_NOTE} characters")
+    for key in ("shared_channels", "color_match"):
+        if key not in align:
+            continue
+        step = align[key]
+        if not isinstance(step, dict):
+            errors.append(f"align.{key}: must be an object")
+            continue
+        matrices = ("fe_color_matrix_a", "fe_color_matrix_b") if key == "shared_channels" else ("fe_color_matrix",)
+        for field in matrices:
+            fe = step.get(field)
+            if (
+                not isinstance(fe, list)
+                or len(fe) != 20
+                or not all(_num(v) and abs(v) <= MAX_COLOR_COEFFICIENT for v in fe)
+            ):
+                errors.append(f"align.{key}.{field}: must be 20 finite numbers with |v| <= {MAX_COLOR_COEFFICIENT:g}")
+        note = step.get("note")
+        if (key == "shared_channels" or "note" in step) and (not isinstance(note, str) or len(note) > MAX_COLOR_NOTE):
+            errors.append(f"align.{key}.note: must be a string of at most {MAX_COLOR_NOTE} characters")
+        if key == "color_match" and "gamma" in step:
+            gamma = step["gamma"]
+            for channel in "rgb":
+                curve = gamma.get(channel) if isinstance(gamma, dict) else None
+                if not (
+                    isinstance(curve, list)
+                    and len(curve) == 3
+                    and all(map(_num, curve))
+                    and 0.05 <= curve[0] <= 6
+                    and 0.25 <= curve[1] <= 4
+                    and -0.5 <= curve[2] <= 0.5
+                ):
+                    errors.append(f"align.color_match.gamma.{channel}: invalid amplitude, exponent or offset")
     return errors
