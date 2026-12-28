@@ -52,6 +52,13 @@ from scripts.image_compare_align import validate_image_compare_align
 # Policy constants
 # ---------------------------------------------------------------------------
 
+CIRCUIT_BREAKER_EXEMPT_RULES: tuple[str, ...] = ()
+# Rules whose noisy FP bugs were recently fixed: evaluate auto-quarantine only on hits created after the fix.
+CIRCUIT_BREAKER_RESET_AFTER: dict[str, str] = {
+    "batch_v17/code_leakage_or_bug": "2026-12-27T23:45:00Z",
+    "batch_v18/social_science_replication_forensics": "2026-12-27T23:45:00Z",
+}
+
 ZERO_TP_RULES: tuple[str, ...] = (
     "batch_v10/symmetric_triplicate_progression",
     "batch_v14/pdf_whitebox_occluded_text",
@@ -76,6 +83,10 @@ ZERO_TP_RULES: tuple[str, ...] = (
 
 # High-EV rules prioritized first by claim-s1.
 GOLD_RULES: tuple[str, ...] = (
+    "batch_v19/lagged_piecewise_gain_cycling_noise",
+    "batch_v19/heatmap_single_sample_zscore_recovery",
+    "batch_v19/multi_endpoint_ordered_fraction_fingerprint",
+    "batch_v19/interior_cohort_and_dose_mosaic_reuse",
     "batch_v18/social_science_replication_forensics",
     "batch_v18/f1_single_component_ceiling",
     "batch_v18/complementary_proportion_sd_consistency",
@@ -789,6 +800,129 @@ def compute_script_sha256(script: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _rule_reviews(conn) -> dict[str, dict[str, Any]]:
+    reset_names = list(CIRCUIT_BREAKER_RESET_AFTER.keys())
+    reset_ts = [CIRCUIT_BREAKER_RESET_AFTER[k] for k in reset_names]
+    rows = conn.execute(
+        """
+        WITH resets AS (
+            SELECT unnest(%s::text[]) AS scanner_name,
+                   unnest(%s::timestamptz[]) AS reset_after
+        ),
+        reviewed AS (
+            SELECT sh.scanner_name, sh.status,
+                   CASE WHEN sh.created_at >= NOW() - INTERVAL '14 days' THEN TRUE
+                        ELSE COALESCE(
+                            CASE WHEN sh.status = 'dismissed'
+                                 THEN (sh.source_metadata->>'dismissed_at')::timestamptz
+                                 ELSE f.promoted_at END,
+                            sh.claimed_at, sh.created_at
+                        ) >= NOW() - INTERVAL '14 days'
+                   END AS recent
+            FROM scanner_hits sh
+            LEFT JOIN resets r ON r.scanner_name = sh.scanner_name
+            LEFT JOIN (
+                SELECT source_hit_id, MIN(created_at) AS promoted_at
+                FROM findings WHERE source_hit_id IS NOT NULL GROUP BY source_hit_id
+            ) f ON f.source_hit_id = sh.id
+            WHERE sh.status IN ('promoted', 'dismissed')
+              AND (r.reset_after IS NULL OR sh.created_at >= r.reset_after)
+        )
+        SELECT scanner_name, COUNT(*) AS reviewed,
+               COUNT(*) FILTER (WHERE status = 'promoted') AS promoted,
+               COUNT(*) FILTER (WHERE recent) AS reviewed_14d,
+               COUNT(*) FILTER (WHERE recent AND status = 'promoted') AS promoted_14d
+        FROM reviewed GROUP BY scanner_name ORDER BY scanner_name
+        """,
+        (reset_names, reset_ts),
+    )
+    reviews = {}
+    for row in rows:
+        name = row["scanner_name"]
+        recent = row["reviewed_14d"]
+        promoted = row["promoted_14d"]
+        reason = None
+        if name not in CIRCUIT_BREAKER_EXEMPT_RULES:
+            if row["reviewed"] >= 25 and not row["promoted"]:
+                reason = "No promotions in 25+ reviews overall"
+            elif recent >= 25 and not promoted:
+                reason = "No promotions in 25+ reviews over 14d"
+            elif recent >= 60 and promoted * 100 < recent * 3:
+                reason = "Below 3% in 60+ reviews over 14d"
+        reviews[name] = {**row, "reason": reason}
+    return reviews
+
+
+def _auto_quarantined_rules(conn) -> dict[str, dict[str, Any]]:
+    return {name: row for name, row in _rule_reviews(conn).items() if row["reason"]}
+
+
+def _yield_text(promoted: int, reviewed: int) -> str:
+    return f"{promoted}/{reviewed} ({promoted / reviewed:.2%})" if reviewed else "0/0 (—)"
+
+
+def cmd_rule_health(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        reviews = _rule_reviews(conn)
+        pending = {
+            r["scanner_name"]: r["n"]
+            for r in conn.execute(
+                "SELECT scanner_name, COUNT(*) AS n FROM scanner_hits WHERE status = 'new' GROUP BY 1"
+            )
+        }
+        confirmed = {
+            r["scanner_name"]: r["n"]
+            for r in conn.execute(
+                """
+                SELECT sh.scanner_name, COUNT(*) AS n
+                FROM findings f JOIN scanner_hits sh ON sh.id = f.source_hit_id
+                WHERE f.effective_verdict = 'confirmed' GROUP BY 1
+                """
+            )
+        }
+
+    rows = []
+    for name in sorted(reviews.keys() | pending.keys()):
+        row = reviews.get(name, {
+            "scanner_name": name, "reviewed": 0, "promoted": 0,
+            "reviewed_14d": 0, "promoted_14d": 0, "reason": None,
+        })
+        if not row["reviewed_14d"] and name not in pending:
+            continue
+        if name in ZERO_TP_RULES:
+            tier = "ZERO_TP"
+            row["reason"] = "Static exclusion"
+        elif row["reason"]:
+            tier = "AUTO_QUARANTINED"
+        elif name in GOLD_RULES:
+            tier = "GOLD"
+        elif name in MID_RULES:
+            tier = "MID"
+        else:
+            tier = "OTHER"
+        rows.append({
+            **row, "tier": tier, "confirmed": confirmed.get(name, 0), "pending": pending.get(name, 0),
+            "promotion_pct": round(100 * row["promoted"] / row["reviewed"], 2) if row["reviewed"] else None,
+            "promotion_pct_14d": round(100 * row["promoted_14d"] / row["reviewed_14d"], 2)
+            if row["reviewed_14d"] else None,
+        })
+
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+
+    width = max([len("Rule"), *(len(r["scanner_name"]) for r in rows)])
+    print(f"{'Rule':<{width}}  {'Tier':16}  {'14d promoted/reviewed':>22}  {'All promoted/reviewed':>22}  Confirmed  Pending  Reason")
+    for row in rows:
+        recent = _yield_text(row["promoted_14d"], row["reviewed_14d"])
+        overall = _yield_text(row["promoted"], row["reviewed"])
+        print(
+            f"{row['scanner_name']:<{width}}  {row['tier']:16}  {recent:>22}  {overall:>22}  "
+            f"{row['confirmed']:9}  {row['pending']:7}  {row['reason'] or ''}"
+        )
+    return 0
+
+
 def cmd_claim_s1(args: argparse.Namespace) -> int:
     limit = max(1, min(int(args.limit), 10))
     lease_min = max(5, int(args.lease_minutes))
@@ -823,7 +957,9 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 # Cell-line & wrong-gene-primer hits on standard venues <50c almost never meet the critical-only bar
                 f"(sh.scanner_name NOT IN ('batch_v14/misidentified_cell_line_claim', 'batch_v14/mouse_wrong_gene_primer_or_shrna') OR COALESCE(g.citations, p.citations, 0) >= 50 OR {prestigious})",
             ]
-            params: list[Any] = [list(ZERO_TP_RULES), PRESTIGIOUS_KEYS]
+            manual_rule = getattr(args, "rule", None)
+            excluded = [] if manual_rule else sorted(set(ZERO_TP_RULES).union(_auto_quarantined_rules(conn)))
+            params: list[Any] = [excluded, PRESTIGIOUS_KEYS]
 
             # Exclude tabular Physics/Geo/Climate/Astronomy/ML/Sustainability noise
             excl_sql = " AND ".join(
@@ -842,6 +978,8 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
             else:
                 where_clauses.append("NOT sh.is_private")
 
+            if manual_rule:
+                rules_filter = [manual_rule]
             if rules_filter:
                 where_clauses.append("sh.scanner_name = ANY(%s)")
                 params.append(rules_filter)
@@ -2358,19 +2496,25 @@ def cmd_status(_args: argparse.Namespace) -> int:
                 """
             )
             f_stats = dict(cur.fetchone())
+            auto = _auto_quarantined_rules(conn)
+            excluded = set(ZERO_TP_RULES).union(auto)
 
             cur.execute(
                 """
                 SELECT COUNT(*) FILTER (WHERE status = 'new' AND NOT is_private AND scanner_name = ANY(%s)) AS gold_new,
                        COUNT(*) FILTER (WHERE status = 'new' AND NOT is_private AND scanner_name = ANY(%s)) AS mid_new,
                        COUNT(*) FILTER (WHERE status = 'new' AND NOT is_private AND scanner_name = ANY(%s)) AS zero_tp_new,
-                       COUNT(*) FILTER (WHERE status = 'new' AND is_private) AS private_new,
+                       COUNT(*) FILTER (WHERE status = 'new' AND is_private AND NOT (scanner_name = ANY(%s))) AS private_new,
                        COUNT(*) FILTER (WHERE status = 'under_review' AND claimed_by LIKE 'pool-s1-%%') AS active_s1_leases
                 FROM scanner_hits
                 """,
-                (list(GOLD_RULES), list(MID_RULES), list(ZERO_TP_RULES)),
+                (sorted(set(GOLD_RULES) - excluded), sorted(set(MID_RULES) - excluded),
+                 list(ZERO_TP_RULES), sorted(excluded)),
             )
             h_stats = dict(cur.fetchone())
+            additional = {name: r["reason"] for name, r in auto.items() if name not in ZERO_TP_RULES}
+            if additional:
+                h_stats["auto_quarantined_rules"] = additional
 
             cur.execute(
                 """
@@ -2424,7 +2568,9 @@ def build_parser() -> argparse.ArgumentParser:
     c1.add_argument("--lease-minutes", type=int, default=30)
     c1.add_argument("--min-cites", type=int, default=0)
     c1.add_argument("--prestigious-only", action="store_true")
-    c1.add_argument("--rules", default="")
+    rules = c1.add_mutually_exclusive_group()
+    rules.add_argument("--rules", default="")
+    rules.add_argument("--rule", help="Manually claim one named rule, bypassing quarantine")
     c1.add_argument("--private-scope", default="", help="Claim only private hits matching this scope (e.g. public_biotech)")
     c1.set_defaults(func=cmd_claim_s1)
 
@@ -2510,6 +2656,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     ct = sub.add_parser("contract", help="Print payload fields, allowed values and explainer builder signatures")
     ct.set_defaults(func=cmd_contract)
+
+    health = sub.add_parser("rule-health", help="Show Stage-1 promotion rates and quarantines")
+    health.add_argument("--json", action="store_true")
+    health.set_defaults(func=cmd_rule_health)
 
     st = sub.add_parser("status")
     st.set_defaults(func=cmd_status)
