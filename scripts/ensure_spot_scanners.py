@@ -190,7 +190,7 @@ def queue_status(mode: str = "normal", *, pending_limit: int = 150000) -> dict[s
                 candidates = f"""
                     SELECT 1 FROM (VALUES ('pending'),('scanned_clean'),('flagged')) AS states(status)
                     CROSS JOIN LATERAL (
-                        {candidates} ORDER BY priority_score DESC,citations DESC LIMIT %(limit)s
+                        {candidates} LIMIT %(limit)s
                     ) candidates"""
             row = conn.execute(
                 f"SELECT count(*) AS pending FROM ({candidates} LIMIT %(limit)s) pending",
