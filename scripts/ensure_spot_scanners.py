@@ -47,6 +47,7 @@ ZONES = (
     "us-east1-d",
 )
 VM_PREFIX = "science-audit-spot-oa-"
+PAPERS_PER_VM = 5000
 MAX_VMS_PER_REGION = 8  # 8 * 16 = 128 vCPUs <= 200 N2_CPUS and <= 8 IN_USE_ADDRESSES
 STATE_DIR = Path.home() / ".cache/science-audit-scanner"
 STATE_FILE = STATE_DIR / "fleet_keeper_state.json"
@@ -131,31 +132,62 @@ def resolve_scanner_image(project: str) -> str:
     ).strip()
 
 
-def queue_status() -> dict[str, int]:
+def queue_status(mode: str = "normal", *, pending_limit: int = 150000) -> dict[str, int]:
+    status = dict.fromkeys((
+        "pmc_oa_pending", "europe_pmc_ft_pending", "nihms_pending", "oa_claimed",
+        "plos_one_pending", "plos_one_done", "v16_rescan_pending", "v16_rescan_done",
+        "panel_idx_pending", "panel_idx_done",
+    ), 0)
     with connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
+        conn.execute("SET LOCAL statement_timeout = '10000'")
+        if mode == "normal":
+            remaining = pending_limit
+            for source, key in (
+                ("pmc_oa", "pmc_oa_pending"),
+                ("europe_pmc_ft", "europe_pmc_ft_pending"),
+                ("nih_author_manuscript", "nihms_pending"),
+            ):
+                row = conn.execute(
+                    """
+                    SELECT count(*) AS pending FROM (
+                        SELECT 1 FROM grade_s_candidates
+                        WHERE scan_status = 'pending' AND corpus_source = %(source)s
+                        LIMIT %(limit)s OFFSET (
+                            SELECT count(*) FROM grade_s_candidates
+                            WHERE scan_status = 'pending' AND corpus_source = %(source)s AND is_private
+                        )
+                    ) pending
+                    """,
+                    {"source": source, "limit": max(1, remaining)},
+                ).fetchone()
+                status[key] = row["pending"]
+                remaining -= row["pending"]
+            status["oa_claimed"] = conn.execute(
                 """
-                SELECT
-                    count(*) FILTER (WHERE corpus_source='pmc_oa' AND scan_status='pending'
-                        AND COALESCE((impact_signals->>'scan_deferred_until')::timestamptz <= now(), true)) AS pmc_oa_pending,
-                    count(*) FILTER (WHERE corpus_source='europe_pmc_ft' AND scan_status='pending'
-                        AND COALESCE((impact_signals->>'scan_deferred_until')::timestamptz <= now(), true)) AS europe_pmc_ft_pending,
-                    count(*) FILTER (WHERE corpus_source='nih_author_manuscript' AND scan_status='pending'
-                        AND COALESCE((impact_signals->>'scan_deferred_until')::timestamptz <= now(), true)) AS nihms_pending,
-                    count(*) FILTER (WHERE corpus_source IN ('pmc_oa','europe_pmc_ft','nih_author_manuscript') AND scan_status='claimed') AS oa_claimed,
-                    count(*) FILTER (WHERE corpus_source='pmc_oa' AND journal='PLoS One' AND scan_status='pending') AS plos_one_pending,
-                    count(*) FILTER (WHERE corpus_source='pmc_oa' AND journal='PLoS One' AND scan_status IN ('scanned_clean','flagged')) AS plos_one_done,
-                    count(*) FILTER (WHERE scan_status IN ('scanned_clean','flagged') AND NOT (COALESCE(impact_signals, '{}'::jsonb) ? 'v16_done')
-                        AND COALESCE((impact_signals->>'v16_deferred_until')::timestamptz <= now(), true)) AS v16_rescan_pending,
-                    count(*) FILTER (WHERE COALESCE(impact_signals, '{}'::jsonb) ? 'v16_done') AS v16_rescan_done,
-                    count(*) FILTER (WHERE scan_status IN ('scanned_clean','flagged') AND NOT (COALESCE(impact_signals, '{}'::jsonb) ? 'panel_idx_done')
-                        AND COALESCE((impact_signals->>'panel_idx_deferred_until')::timestamptz <= now(), true)) AS panel_idx_pending,
-                    count(*) FILTER (WHERE COALESCE(impact_signals, '{}'::jsonb) ? 'panel_idx_done') AS panel_idx_done
-                FROM grade_s_candidates
+                SELECT count(*) AS claimed FROM grade_s_candidates
+                WHERE scan_status = 'claimed'
+                  AND corpus_source IN ('pmc_oa', 'europe_pmc_ft', 'nih_author_manuscript')
                 """
-            )
-            return dict(cur.fetchone())
+            ).fetchone()["claimed"]
+        else:
+            prefix, key = {
+                "v16_rescan": ("v16_rescan", "v16"),
+                "panel_index_backfill": ("panel_idx", "panel_idx"),
+            }[mode]
+            row = conn.execute(
+                """
+                SELECT count(*) AS pending FROM (
+                    SELECT 1 FROM grade_s_candidates
+                    WHERE scan_status IN ('scanned_clean', 'flagged')
+                      AND NOT (impact_signals ? %s)
+                      AND COALESCE((impact_signals->>%s)::timestamptz <= now(), true)
+                    LIMIT %s
+                ) pending
+                """,
+                (f"{key}_done", f"{key}_deferred_until", pending_limit),
+            ).fetchone()
+            status[f"{prefix}_pending"] = row["pending"]
+    return status
 
 
 def requeue_stale_oa_claims(stale_minutes: int = 75) -> int:
@@ -463,11 +495,11 @@ def main() -> None:
 
     state = load_state()
     requeued = requeue_stale_oa_claims(75)
-    status = queue_status()
-
-    if args.scan_mode == "normal" and args.auto_refill and not args.dry_run:
-        if maybe_refill_queue(state, status["pmc_oa_pending"], args.refill_threshold):
-            status = queue_status()
+    refill = args.scan_mode == "normal" and args.auto_refill and not args.dry_run
+    pending_limit = max(1, args.target_vms * PAPERS_PER_VM, args.refill_threshold if refill else 0)
+    status = queue_status(mode=args.scan_mode, pending_limit=pending_limit)
+    if refill and maybe_refill_queue(state, status["pmc_oa_pending"], args.refill_threshold):
+        status = queue_status(mode=args.scan_mode, pending_limit=pending_limit)
 
     active = list_active_spot_vms(args.project)
     pending_key = (
@@ -520,6 +552,7 @@ def main() -> None:
                 "cap_vms": cap_vms,
                 "active_vms": [vm["name"] for vm in active],
                 "cloud_run_spent_usd": round(state.get("cloud_run_spent_usd", 0.0), 2),
+                "pending_limit": pending_limit,
                 **status,
             }
         ),
@@ -531,7 +564,7 @@ def main() -> None:
         return
 
     # 1. Keep GCE Spot VMs at target capacity (auto-scales the instant CPUS_ALL_REGIONS increases)
-    desired = min(cap_vms, max(1, (pending_total + 4999) // 5000))
+    desired = min(cap_vms, max(1, (pending_total + PAPERS_PER_VM - 1) // PAPERS_PER_VM))
     need = desired - len(active)
     if need > 0:
         image = resolve_scanner_image(args.project)

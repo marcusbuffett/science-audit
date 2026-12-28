@@ -1,4 +1,6 @@
-use crate::{ApiError, AppState, RawJson, cache::get_or_load_swr, json_response_cached};
+use crate::{
+    ApiError, AppState, RawJson, cache::get_or_load_shared_snapshot, json_response_cached,
+};
 use axum::extract::State;
 use bytes::Bytes;
 use chrono::Utc;
@@ -867,28 +869,26 @@ fn build_scorecard(raw: RawScorecard) -> ScorecardResponse {
 
 pub async fn scorecard_bytes(state: &AppState) -> Result<Bytes, ApiError> {
     const KEY: &str = "rpc:analytics.scorecard";
-    let pool = state.pool.clone();
-    get_or_load_swr(
+    get_or_load_shared_snapshot(
+        &state.pool,
         &state.cache.core,
         KEY,
         Duration::from_secs(300),
         Duration::from_secs(1800),
-        move || async move {
-            let mut tx = pool.begin().await?;
-            sqlx::query("SET LOCAL TRANSACTION READ ONLY")
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("SET LOCAL statement_timeout = '30000'")
-                .execute(&mut *tx)
-                .await?;
-            let raw: RawScorecard = sqlx::query_as(include_str!("scorecard.sql"))
-                .fetch_one(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            let resp = build_scorecard(raw);
-            Ok(Bytes::from(
-                serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec()),
-            ))
+        Duration::from_secs(900),
+        |conn| {
+            Box::pin(async move {
+                sqlx::query("SET LOCAL statement_timeout = '30000'")
+                    .execute(&mut *conn)
+                    .await?;
+                let raw: RawScorecard = sqlx::query_as(include_str!("scorecard.sql"))
+                    .fetch_one(&mut *conn)
+                    .await?;
+                let resp = build_scorecard(raw);
+                Ok(Bytes::from(
+                    serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec()),
+                ))
+            })
         },
     )
     .await

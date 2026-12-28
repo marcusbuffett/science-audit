@@ -1,5 +1,7 @@
 use crate::{
-    ApiError, AppState, RawJson, cache::get_or_load_swr, json_response_cached,
+    ApiError, AppState, RawJson,
+    cache::{get_or_load_shared_snapshot, get_or_load_swr},
+    json_response_cached,
     ratelimit::extract_client_ip,
 };
 use axum::{
@@ -150,18 +152,21 @@ pub struct Overview {
 }
 
 pub async fn pipeline(State(state): State<AppState>) -> RawJson {
-    let pool = state.pool.clone();
     let ttl = Duration::from_secs(45);
-    let bytes = get_or_load_swr(
+    let bytes = get_or_load_shared_snapshot(
+        &state.pool,
         &state.cache.core,
         "rpc:stats.pipeline",
         ttl,
         ttl,
-        move || async move {
-            let json = sqlx::query_scalar::<_, String>(include_str!("pipeline.sql"))
-                .fetch_one(&pool)
-                .await?;
-            Ok::<Bytes, ApiError>(Bytes::from(json))
+        Duration::from_secs(600),
+        |conn| {
+            Box::pin(async move {
+                let json = sqlx::query_scalar::<_, String>(include_str!("pipeline.sql"))
+                    .fetch_one(conn)
+                    .await?;
+                Ok(Bytes::from(json))
+            })
         },
     )
     .await?;
@@ -170,17 +175,20 @@ pub async fn pipeline(State(state): State<AppState>) -> RawJson {
 
 pub async fn overview_bytes(state: &AppState) -> Result<Bytes, ApiError> {
     const KEY: &str = "rpc:stats.overview";
-    let pool = state.pool.clone();
-    get_or_load_swr(
+    get_or_load_shared_snapshot(
+        &state.pool,
         &state.cache.core,
         KEY,
         Duration::from_secs(120),
         Duration::from_secs(900),
-        move || async move {
-            let counts_fut =
-                sqlx::query_as::<_, Counts>(include_str!("overview.sql")).fetch_one(&pool);
-            let featured_sql = format!(
-                "SELECT * FROM (
+        Duration::from_secs(600),
+        |conn| {
+            Box::pin(async move {
+                let counts = sqlx::query_as::<_, Counts>(include_str!("overview.sql"))
+                    .fetch_one(&mut *conn)
+                    .await?;
+                let featured_sql = format!(
+                    "SELECT * FROM (
                     SELECT DISTINCT ON (f.paper_id)
                         {ITEM_COLUMNS}, {IMPACT_SCORE} AS _rank_score
                     {JOIN}{IMPACT_JOIN}
@@ -190,19 +198,21 @@ pub async fn overview_bytes(state: &AppState) -> Result<Bytes, ApiError> {
                     ORDER BY f.paper_id, _rank_score DESC, f.id DESC
                 ) AS featured
                 ORDER BY _rank_score DESC, citations DESC, id DESC LIMIT 6"
-            );
-            let featured_fut = sqlx::query_as::<_, Item>(&featured_sql).fetch_all(&pool);
-            let (counts, featured_findings) = tokio::try_join!(counts_fut, featured_fut)?;
-            Ok(Bytes::from(
-                serde_json::to_vec(&Overview {
-                    // The homepage and its social image share the same public total
-                    // of confirmed critical findings (critical + high in DB, excluding legacy cell lines).
-                    confirmed_findings: counts.confirmed_critical + counts.confirmed_high,
-                    counts,
-                    featured_findings,
-                })
-                .unwrap_or_else(|_| b"{}".to_vec()),
-            ))
+                );
+                let featured_findings = sqlx::query_as::<_, Item>(&featured_sql)
+                    .fetch_all(conn)
+                    .await?;
+                Ok(Bytes::from(
+                    serde_json::to_vec(&Overview {
+                        // The homepage and its social image share the same public total
+                        // of confirmed critical findings (critical + high in DB, excluding legacy cell lines).
+                        confirmed_findings: counts.confirmed_critical + counts.confirmed_high,
+                        counts,
+                        featured_findings,
+                    })
+                    .unwrap_or_else(|_| b"{}".to_vec()),
+                ))
+            })
         },
     )
     .await
@@ -1272,7 +1282,7 @@ pub async fn detail(
 ) -> RawJson {
     Ok(json_response_cached(
         detail_bytes(&state, id).await?,
-        CACHE_DETAIL_HEADER,
+        CACHE_CORE_HEADER,
     ))
 }
 
@@ -1291,7 +1301,7 @@ pub async fn detail_get(State(state): State<AppState>, RawQuery(raw): RawQuery) 
     let id = id.ok_or(ApiError::BadRequest("Missing id"))?;
     Ok(json_response_cached(
         detail_bytes(&state, id).await?,
-        CACHE_DETAIL_HEADER,
+        CACHE_CORE_HEADER,
     ))
 }
 
@@ -1443,9 +1453,10 @@ pub async fn related_findings_bytes(state: &AppState, id: i64) -> Result<Bytes, 
                     Err(e) => return Err(ApiError::Database(e)),
                 };
                 let sql = format!(
-                    "SELECT * FROM (
+                    "WITH ranked AS MATERIALIZED (
+                    SELECT * FROM (
                         SELECT DISTINCT ON (f.paper_id)
-                            {ITEM_COLUMNS},
+                            f.id,
                             CASE
                                 WHEN f.issue_type = $2 AND p.field_canonical = $3 AND $3 NOT IN ('', 'other') THEN 'same_issue_and_field'
                                 WHEN f.issue_type = $2 THEN 'same_issue'
@@ -1458,8 +1469,8 @@ pub async fn related_findings_bytes(state: &AppState, id: i64) -> Result<Bytes, 
                                 + CASE WHEN p.field_canonical = $3 AND $3 NOT IN ('', 'other') THEN 32.0 ELSE 0.0 END
                                 + CASE WHEN p.journal_canonical = $4 AND $4 <> '' THEN 20.0 ELSE 0.0 END
                                 + CASE
-                                    WHEN f.evidence_json #> '{{reader_brief,explainer_spec}}' IS NOT NULL
-                                      OR f.has_visual_proof THEN 14.0
+                                    WHEN f.has_visual_proof OR NOT f.has_catalog_explainer THEN 14.0
+                                    WHEN f.evidence_json #> '{{reader_brief,explainer_spec}}' IS NOT NULL THEN 14.0
                                     ELSE 0.0
                                   END
                                 + CASE WHEN f.conclusion_impact = 'changes_or_invalidates_outcome' THEN 8.0 ELSE 0.0 END
@@ -1478,7 +1489,11 @@ pub async fn related_findings_bytes(state: &AppState, id: i64) -> Result<Bytes, 
                         ORDER BY f.paper_id, _rel_score DESC, _rank_score DESC, f.id DESC
                     ) AS candidates
                     ORDER BY _rel_score DESC, _rank_score DESC, id DESC
-                    LIMIT 18"
+                    LIMIT 18
+                 )
+                 SELECT {ITEM_COLUMNS}, ranked.match_reason
+                 {JOIN} JOIN ranked ON ranked.id = f.id
+                 ORDER BY ranked._rel_score DESC, ranked._rank_score DESC, ranked.id DESC"
                 );
                 let items: Vec<RelatedItem> = sqlx::query_as(&sql)
                     .bind(id)
@@ -1503,7 +1518,7 @@ pub async fn related_findings(
 ) -> RawJson {
     Ok(json_response_cached(
         related_findings_bytes(&state, id).await?,
-        CACHE_DETAIL_HEADER,
+        CACHE_CORE_HEADER,
     ))
 }
 
@@ -1525,7 +1540,7 @@ pub async fn related_findings_get(
     let id = id.ok_or(ApiError::BadRequest("Missing id"))?;
     Ok(json_response_cached(
         related_findings_bytes(&state, id).await?,
-        CACHE_DETAIL_HEADER,
+        CACHE_CORE_HEADER,
     ))
 }
 
@@ -1549,16 +1564,21 @@ struct PoolResponse {
 
 pub async fn pool_bytes(state: &AppState) -> Result<Bytes, ApiError> {
     const KEY: &str = "rpc:findings.pool";
-    let pool = state.pool.clone();
-    get_or_load_swr(
+    get_or_load_shared_snapshot(
+        &state.pool,
         &state.cache.core,
         KEY,
         Duration::from_secs(300),
         Duration::from_secs(1800),
-        move || async move {
+        Duration::from_secs(600),
+        |conn| Box::pin(async move {
             let sql = format!(
                 "SELECT id, paper_id, issue_type, effective_severity,
-                        has_explainer_spec, has_visual_proof, has_image_compare,
+                        has_explainer_spec, has_visual_proof,
+                        CASE WHEN has_visual_proof THEN
+                            COALESCE(evidence_json #>> '{{reader_brief,image_compare,panel_a_url}}', '') <> ''
+                            AND COALESCE(evidence_json #>> '{{reader_brief,image_compare,panel_b_url}}', '') <> ''
+                        ELSE FALSE END AS has_image_compare,
                         outcome_changing, is_eligible_for_scene
                  FROM (
                      SELECT DISTINCT ON (f.paper_id)
@@ -1566,13 +1586,11 @@ pub async fn pool_bytes(state: &AppState) -> Result<Bytes, ApiError> {
                          f.paper_id,
                          f.issue_type,
                          f.effective_severity,
-                         (f.evidence_json #> '{{reader_brief,explainer_spec}}' IS NOT NULL) AS has_explainer_spec,
+                         CASE WHEN NOT f.has_catalog_explainer AND NOT f.has_visual_proof THEN TRUE
+                              ELSE f.evidence_json #> '{{reader_brief,explainer_spec}}' IS NOT NULL
+                         END AS has_explainer_spec,
                          f.has_visual_proof,
-                         (
-                             f.has_visual_proof
-                             AND COALESCE(f.evidence_json #>> '{{reader_brief,image_compare,panel_a_url}}', '') <> ''
-                             AND COALESCE(f.evidence_json #>> '{{reader_brief,image_compare,panel_b_url}}', '') <> ''
-                         ) AS has_image_compare,
+                         f.evidence_json,
                          (f.conclusion_impact = 'changes_or_invalidates_outcome') AS outcome_changing,
                          (
                              NOT p.is_retracted
@@ -1584,17 +1602,17 @@ pub async fn pool_bytes(state: &AppState) -> Result<Bytes, ApiError> {
                        AND NOT p.is_embargoed
                      ORDER BY
                          f.paper_id,
-                         (f.evidence_json #> '{{reader_brief,explainer_spec}}' IS NOT NULL) DESC,
+                         has_explainer_spec DESC,
                          _rank_score DESC,
                          f.id DESC
                  ) AS pool
                  ORDER BY _rank_score DESC, id DESC"
             );
-            let items: Vec<PoolEntry> = sqlx::query_as(&sql).fetch_all(&pool).await?;
+            let items: Vec<PoolEntry> = sqlx::query_as(&sql).fetch_all(conn).await?;
             Ok(Bytes::from(
                 serde_json::to_vec(&PoolResponse { items }).unwrap_or_else(|_| b"{}".to_vec()),
             ))
-        },
+        }),
     )
     .await
 }

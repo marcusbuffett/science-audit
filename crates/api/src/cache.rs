@@ -1,7 +1,9 @@
 use bytes::Bytes;
+use sqlx::{PgConnection, PgPool};
 use std::{
     collections::HashMap,
     future::Future,
+    pin::Pin,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
@@ -159,6 +161,19 @@ impl CacheBucket {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Bytes, E>>,
     {
+        self.singleflight(key, || async {
+            let bytes = loader().await?;
+            self.insert_swr(key.to_owned(), bytes.clone(), soft_ttl, hard_ttl);
+            Ok(bytes)
+        })
+        .await
+    }
+
+    async fn singleflight<E, F, Fut>(&self, key: &str, loader: F) -> Result<Bytes, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Bytes, E>>,
+    {
         if let Some(hit) = self.get(key) {
             return Ok(hit);
         }
@@ -207,9 +222,7 @@ impl CacheBucket {
                         tx,
                     };
                     let f = loader_opt.take().expect("loader invoked once");
-                    let bytes = f().await?;
-                    self.insert_swr(key.to_owned(), bytes.clone(), soft_ttl, hard_ttl);
-                    return Ok(bytes);
+                    return f().await;
                 }
             }
         }
@@ -339,22 +352,183 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = Result<Bytes, E>> + Send + 'static,
 {
+    load_swr(bucket, key, || {
+        let cache = Arc::clone(bucket);
+        let owned_key = key.to_owned();
+        async move {
+            let bytes = loader().await?;
+            cache.insert_swr(owned_key, bytes.clone(), soft_ttl, hard_ttl);
+            Ok(bytes)
+        }
+    })
+    .await
+}
+
+async fn load_swr<E, F, Fut>(bucket: &Arc<CacheBucket>, key: &str, loader: F) -> Result<Bytes, E>
+where
+    E: Send + 'static,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Bytes, E>> + Send + 'static,
+{
     match bucket.get_state(key) {
         Some(CacheHit::Fresh(b)) => Ok(b),
         Some(CacheHit::Stale(b)) => {
             if let Some(guard) = bucket.try_begin_refresh(key) {
-                let bucket_clone = Arc::clone(bucket);
-                let key_owned = key.to_owned();
+                let refresh = loader();
                 tokio::spawn(async move {
                     let _guard = guard;
-                    if let Ok(fresh) = loader().await {
-                        bucket_clone.insert_swr(key_owned, fresh, soft_ttl, hard_ttl);
-                    }
+                    let _ = refresh.await;
                 });
             }
             Ok(b)
         }
-        None => bucket.get_or_try_load(key, soft_ttl, hard_ttl, loader).await,
+        None => bucket.singleflight(key, loader).await,
+    }
+}
+
+type SnapshotLoader =
+    fn(&mut PgConnection) -> Pin<Box<dyn Future<Output = Result<Bytes, sqlx::Error>> + Send + '_>>;
+
+struct SharedSnapshot {
+    pool: PgPool,
+    bucket: Arc<CacheBucket>,
+    key: &'static str,
+    soft_ttl: Duration,
+    hard_ttl: Duration,
+    db_soft_ttl: Duration,
+    loader: SnapshotLoader,
+}
+
+pub async fn get_or_load_shared_snapshot(
+    pool: &PgPool,
+    bucket: &Arc<CacheBucket>,
+    key: &'static str,
+    soft_ttl: Duration,
+    hard_ttl: Duration,
+    db_soft_ttl: Duration,
+    loader: SnapshotLoader,
+) -> Result<Bytes, crate::ApiError> {
+    Ok(load_swr(bucket, key, || {
+        SharedSnapshot {
+            pool: pool.clone(),
+            bucket: Arc::clone(bucket),
+            key,
+            soft_ttl,
+            hard_ttl,
+            db_soft_ttl,
+            loader,
+        }
+        .load()
+    })
+    .await?)
+}
+
+fn snapshot_remaining(ttl: Duration, age_secs: f64) -> Duration {
+    ttl.saturating_sub(Duration::from_secs_f64(
+        age_secs.clamp(0.0, ttl.as_secs_f64()),
+    ))
+}
+
+impl SharedSnapshot {
+    fn remember(&self, bytes: Bytes, remaining: Duration) -> Bytes {
+        self.bucket.insert_swr(
+            self.key.to_owned(),
+            bytes.clone(),
+            self.soft_ttl.min(remaining),
+            self.hard_ttl,
+        );
+        bytes
+    }
+
+    async fn read(
+        &self,
+        conn: impl sqlx::PgExecutor<'_>,
+    ) -> Result<Option<(Bytes, Duration)>, sqlx::Error> {
+        let row = sqlx::query_as::<_, (Vec<u8>, f64)>(
+            "SELECT payload, EXTRACT(EPOCH FROM (statement_timestamp() - updated_at))::float8
+             FROM public.api_cached_snapshots WHERE cache_key = $1",
+        )
+        .bind(self.key)
+        .fetch_optional(conn)
+        .await?;
+        Ok(row.map(|(payload, age)| {
+            (
+                Bytes::from(payload),
+                snapshot_remaining(self.db_soft_ttl, age),
+            )
+        }))
+    }
+
+    async fn load(self) -> Result<Bytes, sqlx::Error> {
+        let row = self.read(&self.pool).await;
+        match row {
+            Ok(Some((bytes, remaining))) if !remaining.is_zero() => {
+                Ok(self.remember(bytes, remaining))
+            }
+            Ok(Some((bytes, _))) => {
+                let stale = self.remember(bytes, Duration::from_secs(30));
+                let fallback = stale.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = self.refresh(Some(fallback)).await {
+                        tracing::warn!(key = self.key, %error, "snapshot refresh failed");
+                    }
+                });
+                Ok(stale)
+            }
+            Ok(None) => self.refresh(None).await,
+            Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42P01") => {
+                let mut tx = self.pool.begin().await?;
+                let bytes = (self.loader)(&mut tx).await?;
+                tx.commit().await?;
+                Ok(self.remember(bytes, self.soft_ttl))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn refresh(&self, stale: Option<Bytes>) -> Result<Bytes, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(stale) = stale {
+            let locked = sqlx::query_scalar::<_, bool>(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+            )
+            .bind(self.key)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !locked {
+                return Ok(stale);
+            }
+        } else {
+            sqlx::query("SET LOCAL statement_timeout = '40s'")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(self.key)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SET LOCAL statement_timeout = DEFAULT")
+                .execute(&mut *tx)
+                .await?;
+        }
+        if let Some((bytes, remaining)) = self.read(&mut *tx).await? {
+            if !remaining.is_zero() {
+                tx.commit().await?;
+                return Ok(self.remember(bytes, remaining));
+            }
+        }
+        let bytes = (self.loader)(&mut tx).await?;
+        sqlx::query(
+            "INSERT INTO public.api_cached_snapshots (cache_key, payload, updated_at)
+             VALUES ($1, $2, statement_timestamp())
+             ON CONFLICT (cache_key) DO UPDATE
+             SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(self.key)
+        .bind(bytes.as_ref())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(self.remember(bytes, self.db_soft_ttl))
     }
 }
 
@@ -362,6 +536,36 @@ where
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn snapshot_freshness_ends_at_the_database_ttl() {
+        let ttl = Duration::from_secs(600);
+        assert_eq!(snapshot_remaining(ttl, -1.0), ttl);
+        assert_eq!(snapshot_remaining(ttl, 599.75), Duration::from_millis(250));
+        assert_eq!(snapshot_remaining(ttl, 600.0), Duration::ZERO);
+        assert_eq!(snapshot_remaining(ttl, 901.0), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn shared_snapshot_serves_local_hits_without_waiting_for_postgres() {
+        let pool = PgPool::connect_lazy("postgres://localhost/test").unwrap();
+        pool.close().await;
+        let cache = AppCache::new();
+        let ttl = Duration::from_secs(60);
+        for soft in [ttl, Duration::ZERO] {
+            cache
+                .core
+                .insert_swr("key".into(), Bytes::from_static(b"cached"), soft, ttl);
+            tokio::task::yield_now().await;
+            let bytes =
+                get_or_load_shared_snapshot(&pool, &cache.core, "key", ttl, ttl, ttl, |_| {
+                    panic!("local hits should not run the heavy query")
+                })
+                .await
+                .unwrap();
+            assert_eq!(bytes, "cached");
+        }
+    }
 
     #[tokio::test]
     async fn singleflight_coalesces_concurrent_misses() {

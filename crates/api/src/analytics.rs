@@ -1,5 +1,7 @@
 use crate::{
-    ApiError, AppState, RawJson, cache::get_or_load_swr, findings::severities,
+    ApiError, AppState, RawJson,
+    cache::{get_or_load_shared_snapshot, get_or_load_swr},
+    findings::severities,
     json_response_cached,
 };
 use axum::{
@@ -269,19 +271,22 @@ pub struct Facets {
 
 pub async fn options_bytes(state: &AppState) -> Result<Bytes, ApiError> {
     const KEY: &str = "rpc:filters.options";
-    let pool = state.pool.clone();
-    get_or_load_swr(
+    get_or_load_shared_snapshot(
+        &state.pool,
         &state.cache.core,
         KEY,
         Duration::from_secs(300),
         Duration::from_secs(1800),
-        move || async move {
-            let row: Facets = sqlx::query_as(include_str!("options.sql"))
-                .fetch_one(&pool)
-                .await?;
-            Ok(Bytes::from(
-                serde_json::to_vec(&row).unwrap_or_else(|_| b"{}".to_vec()),
-            ))
+        Duration::from_secs(900),
+        |conn| {
+            Box::pin(async move {
+                let row: Facets = sqlx::query_as(include_str!("options.sql"))
+                    .fetch_one(conn)
+                    .await?;
+                Ok(Bytes::from(
+                    serde_json::to_vec(&row).unwrap_or_else(|_| b"{}".to_vec()),
+                ))
+            })
         },
     )
     .await
