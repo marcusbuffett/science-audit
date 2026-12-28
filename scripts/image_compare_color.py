@@ -115,6 +115,66 @@ def _describe(name: str, model: np.ndarray) -> str:
     return "color channels remapped" if off > diag * 0.5 else "color tone matched"
 
 
+def _unmix_single_channel(a: np.ndarray, b: np.ndarray, ch: int) -> np.ndarray | None:
+    """Estimate a symmetric linear stain-unmixing vector for non-primary fluorescence LUTs.
+
+    When differing stains use non-primary RGB colors (e.g. sky-blue DAPI or magenta),
+    they bleed into the shared RGB channel. Subtracting ``w1 * o1 + w2 * o2`` identically
+    from both panels removes that bleed without touching the shared stain.
+    """
+    from scipy.optimize import minimize
+
+    others = [i for i in range(3) if i != ch]
+    ac, bc = a[:, ch], b[:, ch]
+    ao1, ao2 = a[:, others[0]], a[:, others[1]]
+    bo1, bo2 = b[:, others[0]], b[:, others[1]]
+    sa0, sb0 = float(ac.std()), float(bc.std())
+    if min(sa0, sb0) < 0.03:
+        return None
+    corr0 = float(np.corrcoef(ac, bc)[0, 1])
+
+    def norm_rms(x: np.ndarray, y: np.ndarray) -> float:
+        sx, sy = float(x.std()), float(y.std())
+        if sx < 0.02 or sy < 0.02:
+            return 1e6
+        c = float(np.mean((x - x.mean()) * (y - y.mean()))) / (sx * sy)
+        return float(np.sqrt(max(0.0, 1.0 - c * c)))
+
+    raw_nrms = norm_rms(ac, bc)
+
+    def objective(params: np.ndarray) -> float:
+        w1, w2 = float(params[0]), float(params[1])
+        ua = np.clip(ac - w1 * ao1 - w2 * ao2, 0.0, 1.0)
+        ub = np.clip(bc - w1 * bo1 - w2 * bo2, 0.0, 1.0)
+        if ua.std() < 0.55 * sa0 or ub.std() < 0.55 * sb0:
+            return 1e6
+        return norm_rms(ua, ub)
+
+    res = minimize(objective, np.array([0.2, 0.2]), bounds=[(0.0, 0.85), (0.0, 0.85)], method="L-BFGS-B")
+    if not res.success:
+        return None
+    w1, w2 = float(res.x[0]), float(res.x[1])
+    if max(w1, w2) < 0.08:
+        return None
+    ua = np.clip(ac - w1 * ao1 - w2 * ao2, 0.0, 1.0)
+    ub = np.clip(bc - w1 * bo1 - w2 * bo2, 0.0, 1.0)
+    if ua.std() < 0.55 * sa0 or ub.std() < 0.55 * sb0:
+        return None
+    corr1 = float(np.corrcoef(ua, ub)[0, 1])
+    new_nrms = norm_rms(ua, ub)
+    if corr1 < corr0 + 0.04 or new_nrms > 0.85 * raw_nrms:
+        return None
+    peak = max(float(np.percentile(ua, 99.5)), float(np.percentile(ub, 99.5)), 0.15)
+    gain = min(2.0, 0.92 / peak)
+    row = np.zeros(3)
+    row[ch] = gain
+    row[others[0]] = -gain * w1
+    row[others[1]] = -gain * w2
+    model = np.zeros((3, 4))
+    model[:, :3] = row
+    return model
+
+
 def _isolate(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, str] | None:
     for pixels in (a, b):
         luminance = pixels @ [0.2126, 0.7152, 0.0722]
@@ -131,8 +191,12 @@ def _isolate(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, str] | None:
     names = np.array(["red", "green", "blue"])
     model = np.zeros((3, 4))
     if shared.sum() == 1:
+        ch = int(np.flatnonzero(shared)[0])
+        unmixed = _unmix_single_channel(a, b, ch)
+        if unmixed is not None:
+            return unmixed, f"Unmix shared {names[ch]} stain"
         model[:, :3] = shared
-        note = f"Isolate shared {names[shared][0]} channel"
+        note = f"Isolate shared {names[ch]} channel"
     else:
         model[:, :3] = np.diag(shared)
         note = f"Hide differing {names[different][0]} channel (compare shared {' + '.join(names[shared])})"
