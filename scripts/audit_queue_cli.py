@@ -83,6 +83,17 @@ ZERO_TP_RULES: tuple[str, ...] = (
 
 # High-EV rules prioritized first by claim-s1.
 GOLD_RULES: tuple[str, ...] = (
+    "batch_v20/cross_sheet_repeated_timepoint_consistency",
+    "batch_v20/hematology_subset_conservation",
+    "batch_v20/sd_from_mean_only_and_proportional_clusters",
+    "batch_v20/longitudinal_fixed_shift_rows",
+    "batch_v20/paired_signed_rank_dual_floor",
+    "batch_v20/cochran_q_as_i_squared_percent",
+    "batch_v20/bh_label_bonferroni_fingerprint",
+    "batch_v20/adjusted_column_raw_test_fingerprint",
+    "batch_v20/gsea_hit_strip_concordance",
+    "batch_v20/geo_distinct_donor_matrix_barcode_identity",
+    "batch_v20/geo_fpkm_cyclic_factor_recycling",
     "batch_v19/lagged_piecewise_gain_cycling_noise",
     "batch_v19/heatmap_single_sample_zscore_recovery",
     "batch_v19/multi_endpoint_ordered_fraction_fingerprint",
@@ -949,7 +960,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 f"({FETCHABLE_SOURCE_SQL} OR sh.scanner_name = 'batch_v18/social_science_replication_forensics' OR COALESCE(sh.evidence_json::text, '') ~* 'osf:|zenodo:|github:|osf\\.io|zenodo\\.org|github\\.com')",
                 "sh.status = 'new'",
                 "NOT (sh.scanner_name = ANY(%s))",
-                "(sh.scanner_name = 'batch_v15/sibling_escalation' OR NOT EXISTS (SELECT 1 FROM findings f WHERE f.paper_id = sh.paper_id))",
+                "(sh.scanner_name = 'batch_v15/sibling_escalation' OR (sh.scanner_name = 'batch_v19/heatmap_single_sample_zscore_recovery' AND NOT EXISTS (SELECT 1 FROM findings f2 JOIN scanner_hits sh0 ON sh0.id = f2.source_hit_id WHERE f2.paper_id = sh.paper_id AND sh0.scanner_name = sh.scanner_name)) OR NOT EXISTS (SELECT 1 FROM findings f WHERE f.paper_id = sh.paper_id))",
                 # Prevent two concurrent S1 workers from claiming sibling hits on the same paper simultaneously
                 "NOT EXISTS (SELECT 1 FROM scanner_hits sh2 WHERE sh2.paper_id = sh.paper_id AND sh2.status = 'under_review' AND sh2.claimed_by LIKE 'pool-s1-%%')",
                 # Avoid coarse integer-grid replicate_equals_mean hits

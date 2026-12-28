@@ -1,7 +1,9 @@
 import argparse
 import csv
 import gzip
+import hashlib
 import io
+import itertools
 import json
 import re
 import sys
@@ -14,15 +16,20 @@ from dataclasses import dataclass, field
 from datetime import date
 from itertools import batched
 from pathlib import Path
+from urllib.parse import unquote
 
 import numpy as np
+import pandas as pd
 import requests
 from audit_db import connect
+from scipy.spatial import cKDTree
 
 SCANNER = "batch_v17/geo_sra_genomics_anomaly"
 RUN_RULE = "sra_cross_paper_run_or_flowcell_reuse"
 SEX_RULE = "geo_sex_label_mismatch"
 CLONE_RULE = "geo_expression_column_clone"
+DONOR_RULE = "geo_distinct_donor_matrix_barcode_identity"
+FPKM_RULE = "geo_fpkm_cyclic_factor_recycling"
 JOURNALS = [
     "Nature",
     "Science",
@@ -125,12 +132,20 @@ class Sources:
         )
         self.stats = stats
         self.next_ncbi = 0
+        self.supplement_bytes = 0
 
     def get(self, source, url, params=None, cap=25_000_000):
         for attempt in range(2):
-            if url.startswith(EUTILS):
+            supplement = source.startswith("supplement")
+            if url.startswith(EUTILS) or supplement:
+                if supplement:
+                    cap = min(cap, 500_000_000 - self.supplement_bytes)
+                    if cap <= 0:
+                        self.stats["supplement_budget"] += 1
+                        return
                 time.sleep(max(0, self.next_ncbi - time.monotonic()))
-                self.next_ncbi = time.monotonic() + 0.4
+                started = time.monotonic()
+                self.next_ncbi = started + 0.4
             try:
                 with self.http.get(
                     url, params=params, stream=True, timeout=20
@@ -148,6 +163,11 @@ class Sources:
                         return None
                     buf = io.BytesIO()
                     for chunk in response.iter_content(65536):
+                        if supplement:
+                            self.supplement_bytes += len(chunk)
+                            if time.monotonic() - started > 120:
+                                self.stats["supplement_timeout"] += 1
+                                return
                         if buf.tell() + len(chunk) > cap:
                             self.stats[source + "_oversize"] += 1
                             return None
@@ -157,6 +177,12 @@ class Sources:
             except (requests.RequestException, ValueError) as exc:
                 self.stats[f"{source}_{type(exc).__name__}"] += 1
                 return None
+
+    def supplement(self, url, cap=8_000_000):
+        data = self.get("supplement", url, cap=cap)
+        if not data:
+            raise ValueError("missing supplement")
+        return data
 
     def ncbi(self, endpoint, **params):
         raw = self.get(
@@ -464,7 +490,7 @@ class Matrix:
     projects: set
 
 
-def parse_matrix(raw, url):
+def parse_matrix(raw, url, processing):
     labels = defaultdict(list)
     projects = set()
     samples = []
@@ -482,6 +508,8 @@ def parse_matrix(raw, url):
                 projects.update(
                     ACCESSION.findall(line.decode(errors="replace").upper())
                 )
+            if line.startswith(b"!Sample_data_processing"):
+                processing.update(v.strip('" ') for v in line.decode(errors="replace").rstrip().split("\t")[1:])
             if not samples and not line.startswith(
                 (b"!Sample_", b'"ID_REF"', b"ID_REF")
             ):
@@ -561,8 +589,8 @@ def parse_matrix(raw, url):
     )
 
 
-def matrices(sources, gse):
-    directory = f"https://ftp.ncbi.nlm.nih.gov/geo/series/{gse[:-3]}nnn/{gse}/matrix/"
+def matrices(sources, gse, processing):
+    directory = base(gse) + "matrix/"
     listing = sources.get("geo_index", directory)
     if not listing:
         return
@@ -582,7 +610,7 @@ def matrices(sources, gse):
         if raw is None:
             continue
         try:
-            matrix = parse_matrix(raw, url)
+            matrix = parse_matrix(raw, url, processing)
         except (OSError, EOFError, ValueError, zlib.error, OverflowError) as exc:
             sources.stats["geo_parse_" + type(exc).__name__] += 1
             continue
@@ -751,17 +779,454 @@ def clone_hits(left, right):
                 )
 
 
+def unpack(raw, limit=80_000_000):
+    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as z:
+        data = z.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("expanded size limit")
+        return data
+
+
+def base(gse):
+    return f"https://ftp.ncbi.nlm.nih.gov/geo/series/{gse[:-3]}nnn/{gse}/"
+
+
+def triplets(sources, gse):
+    listing = sources.supplement(base(gse) + "suppl/filelist.txt").decode().splitlines()
+    if not any(line.startswith("Archive\t" + gse + "_RAW.tar\t") for line in listing):
+        return {}
+    groups = defaultdict(dict)
+    for line in listing:
+        fields = line.split("\t")
+        if len(fields) < 4 or fields[0] != "File":
+            continue
+        name = fields[1]
+        m = re.fullmatch(
+            r"(GSM\d+.*?)(matrix\.mtx|features\.tsv|barcodes\.tsv)\.gz",
+            name,
+            re.IGNORECASE,
+        )
+        if m:
+            groups[m[1]][m[2].lower().split(".")[0]] = [name, int(fields[3])]
+    return {k: v for k, v in groups.items() if len(v) == 3}
+
+
+def sample_info(section):
+    def field(pattern):
+        match = re.search(pattern, section, re.IGNORECASE | re.MULTILINE)
+        return match[1].strip().casefold() if match else None
+
+    return {
+        "biosample": field(r"BioSample: .*?/(SAM[NED]\w+)\s*$"),
+        "donor": field(
+            r"^!Sample_characteristics_ch1 = (?:donor|patient|individual|subject)(?:[ _-]?id)?:\s*([\w.-]+)\s*$"
+        ),
+        "age": field(
+            r"^!Sample_characteristics_ch1 = age(?: \(years\))?: (\d+)(?: years?(?: old)?)?\s*$"
+        ),
+        "title": field(r"^!Sample_title = (.+)$"),
+    }
+
+
+def conflict(a, b):
+    def differs(key):
+        return a[key] and b[key] and a[key] != b[key]
+
+    return differs("biosample") and (differs("donor") or differs("age"))
+
+
+def verify_triplet(sources, urls, sizes):
+    digests = {}
+    dimensions = {}
+    for kind in ("barcodes", "features", "matrix"):
+        u, v = urls[kind]
+        data = sources.supplement(u, sizes[kind][0])
+        other = sources.supplement(v, sizes[kind][1])
+        if [len(data), len(other)] != sizes[kind]:
+            raise ValueError("archive size mismatch")
+        raw = unpack(data, 900_000_000)
+        if data != other and raw != unpack(other, 900_000_000):
+            return {"excluded": kind + " differs"}
+        digests[kind] = hashlib.sha256(raw).hexdigest()
+        if kind != "matrix":
+            dimensions[kind] = len(raw.splitlines())
+            if kind == "barcodes" and dimensions[kind] < 100:
+                return {"excluded": "few barcodes"}
+            continue
+        stream = io.BytesIO(raw)
+        if (
+            not stream.readline()
+            .lower()
+            .startswith(b"%%matrixmarket matrix coordinate integer general")
+        ):
+            return {"excluded": "not integer coordinates"}
+        header = stream.readline()
+        while header.startswith(b"%"):
+            header = stream.readline()
+        genes, cells, entries = map(int, header.split())
+        if (genes, cells) != (dimensions["features"], dimensions["barcodes"]):
+            raise ValueError("inconsistent dimensions")
+        offset = stream.tell()
+        if raw.count(b"\n", offset) + int(not raw.endswith(b"\n")) != entries:
+            raise ValueError("inconsistent entry count")
+        nonzero = 0
+        for line in stream:
+            i, j, value = map(int, line.split())
+            if not (1 <= i <= genes and 1 <= j <= cells and value >= 0):
+                raise ValueError("invalid matrix entry")
+            nonzero += value > 0
+            if nonzero >= 10000:
+                break
+        if nonzero < 10000:
+            return {"excluded": "few counts"}
+        digests["coordinates"] = hashlib.sha256(memoryview(raw)[offset:]).hexdigest()
+        return {
+            "sha256": digests,
+            "dimensions": dimensions,
+            "entries": entries,
+            "urls": urls,
+        }
+
+
+def donor_scan(sources, gse):
+    groups = triplets(sources, gse)
+    by_size = defaultdict(list)
+    for label, fileset in groups.items():
+        by_size[fileset["matrix"][1]].append(label)
+    pairs = []
+    for group in by_size.values():
+        if len(group) > 51:
+            raise ValueError("collision budget")
+        for pair in itertools.combinations(group, 2):
+            if re.match(r"GSM\d+", pair[0])[0] != re.match(r"GSM\d+", pair[1])[0]:
+                pairs.append(pair)
+                if len(pairs) > 50:
+                    raise ValueError("collision budget")
+    sources.stats["geo_triplets"] += len(groups)
+    sources.stats["geo_size_collisions"] += len(pairs)
+    if not pairs:
+        return
+    text = unpack(sources.supplement(base(gse) + f"soft/{gse}_family.soft.gz")).decode()
+    series = "\n".join(
+        line for line in text.splitlines() if line.startswith("!Series_")
+    )
+    samples = {k: v for k, v in re.findall(r"\^SAMPLE = (GSM\d+)\n([^\^]+)", text)}
+    for pair in pairs:
+        ids = [re.match(r"GSM\d+", k)[0] for k in pair]
+        sections = [samples[k] for k in ids]
+        donors = list(map(sample_info, sections))
+        record = {"samples": ids, "donors": donors}
+        combined = "\n".join([series, *sections])
+        if TECH.search(combined) or re.search(
+            r"\b(?:pool(?:ed|ing)?|multiplexed|demultiplex\w*|technical replicate\w*|re-?run\w*|aliase?s?|(?:joint|merged|combined|shared) (?:count |expression )?(?:matri\w+|librar\w+))\b",
+            combined,
+            re.IGNORECASE,
+        ):
+            continue
+        if not conflict(*donors):
+            continue
+        if not re.search(r"10[xX]|cell ?ranger|chromium", combined, re.IGNORECASE):
+            continue
+        urls = defaultdict(list)
+        sizes = defaultdict(list)
+        for k, gsm, section in zip(pair, ids, sections):
+            for kind, (name, size) in groups[k].items():
+                url = (
+                    f"ftp.ncbi.nlm.nih.gov/geo/samples/{gsm[:-3]}nnn/{gsm}/suppl/{name}"
+                )
+                if not re.search(
+                    r"^!Sample_supplementary_file\w* = (?:ftp|https)://"
+                    + re.escape(url)
+                    + r"$",
+                    section,
+                    re.MULTILINE,
+                ):
+                    raise ValueError("SOFT/manifest disagreement")
+                if text.count(url) != 1:
+                    record["excluded"] = "shared URL"
+                sizes[kind].append(size)
+                urls[kind].append("https://" + url)
+        if "excluded" in record or any(
+            size <= 0 or size > 160_000_000
+            for pair_sizes in sizes.values()
+            for size in pair_sizes
+        ):
+            continue
+        verified = verify_triplet(sources, urls, sizes)
+        if "excluded" not in verified:
+            yield {"rule": DONOR_RULE, "series": gse, **record, **verified}
+
+
+def cyclic(counts, fpkm):
+    if (
+        counts.shape != fpkm.shape
+        or counts.shape[1] < 3
+        or np.any(counts < 0)
+        or not np.isfinite(counts + fpkm).all()
+    ):
+        raise ValueError("invalid count and FPKM blocks")
+    valid = (counts > 0).all(1) & ((fpkm > 0).all(1) | (fpkm < 0).all(1))
+    n = int(valid.sum())
+    neg = (fpkm < 0) & (counts > 0)
+    ratios = Counter((fpkm[neg] / counts[neg]).round(5).tolist())
+    out = {
+        "rows": len(counts),
+        "eligible": n,
+        "samples": counts.shape[1],
+        "negative_cells": int((fpkm < 0).sum()),
+        "negative_rows": int((fpkm < 0).any(1).sum()),
+        "distinct_negative_ratios": len(ratios),
+        "negative_ratios": ratios.most_common(10),
+        "hits": [],
+    }
+    if n < 200:
+        out["excluded"] = "few complete rows"
+        return out
+    values = np.abs(fpkm[valid])
+    if np.allclose(values, np.round(values, 3), atol=1e-10, rtol=0):
+        out["excluded"] = "coarsely rounded FPKM"
+        return out
+    vectors = np.log(values) - np.log(counts[valid])
+    vectors -= vectors.mean(1, keepdims=True)
+    if np.count_nonzero(np.ptp(vectors, axis=1) >= 0.0098) < 0.95 * n:
+        return out
+    ordered = np.sort(vectors, axis=1)
+    middle = np.median(ordered, axis=0)
+    if (np.max(abs(ordered - middle), axis=1) <= 2e-4).sum() < 0.95 * n:
+        return out
+    tree = cKDTree(vectors)
+    remaining = np.ones(n, dtype=bool)
+    for _ in range(12):
+        if remaining.sum() < n * 0.1:
+            break
+        available = np.flatnonzero(remaining)
+        sample = vectors[
+            available[
+                np.linspace(0, len(available) - 1, min(len(available), 256), dtype=int)
+            ]
+        ]
+        seed = sample[
+            np.argmax(tree.query_ball_point(sample, 2e-4, p=np.inf, return_length=True))
+        ]
+        neighborhood = tree.query_ball_point(seed, 2e-4, p=np.inf)
+        remaining[neighborhood] = False
+        center = np.median(vectors[neighborhood], axis=0)
+        rotations = []
+        shifts = {}
+        for i in range(len(center)):
+            rolled = np.roll(center, i)
+            if any(np.max(abs(rolled - prev)) < 0.01 for prev in rotations):
+                continue
+            size = tree.query_ball_point(rolled, 1e-4, p=np.inf, return_length=True)
+            if size:
+                rotations.append(rolled)
+                shifts[i] = int(size)
+        covered = sum(shifts.values())
+        if (
+            covered >= max(200, 0.95 * n)
+            and sum(s >= n * 0.1 for s in shifts.values()) >= 3
+        ):
+            out["hits"].append(
+                {
+                    "log_vector": center.tolist(),
+                    "shifts": shifts,
+                    "covered": covered,
+                    "share": covered / n,
+                }
+            )
+            break
+    return out
+
+
+EXCLUDE = r"logged|log[ _.-]?scale|centred|log(?:2|10)?[(_ .-]*(?:transformed|fpkm|count)|(?:fpkm|count)s?[_ .-]*log|centered|imput|residual|rounded|z[_ .-]?score|normalized[_ .-]*counts?"
+ANNOTATION = r"(?:gene[_. -]?(?:id|name|symbol|type|biotype|length|start|end|chr|strand|description)|symbol|length|chr|chromosome|start|end|strand|description|biotype|tf_family|entrezid|transcript_id|go|kegg|ko_entry|ec|trans_type|do|reactome|tf|tfamily|tf family|family|gene_Dbxref|coding_type|(?:go|reactome|wiki)_(?:id|term)|pathway(?:_description)?)"
+COUNT = r"(?:(?:raw|expected|read)[ ._-]*)?counts?"
+FPKM = r"fpkm"
+
+
+def pair_files(names):
+    def key(name):
+        return re.sub(
+            r"[^a-z0-9]", "", re.sub(COUNT + "|" + FPKM, "", unquote(name).lower())
+        )
+
+    count = [
+        n
+        for n in names
+        if re.search(COUNT, n, re.IGNORECASE)
+        and not re.search(EXCLUDE, n, re.IGNORECASE)
+    ]
+    expr = [
+        n
+        for n in names
+        if re.search(FPKM, n, re.IGNORECASE)
+        and not re.search(EXCLUDE, n, re.IGNORECASE)
+    ]
+    for c, f in itertools.product(count, expr):
+        if key(c) == key(f) or len(count) == len(expr) == 1:
+            return c, f
+    return None
+
+
+def table(sources, url, ranges=None):
+    data = sources.supplement(url, 20_000_000)
+    if url.endswith(".gz"):
+        data = unpack(data, 120_000_000)
+    first = io.BytesIO(data).readline(1_000_001).decode("utf-8-sig")
+    if len(first) > 1_000_000 or re.search(EXCLUDE, first, re.IGNORECASE):
+        raise ValueError("oversized or transformed header")
+    sep = "\t" if "\t" in first else ","
+    header = next(csv.reader([first], delimiter=sep), [])
+    if not header:
+        raise ValueError("empty header")
+    if ranges:
+        c, d, f, g = [ord(letter.upper()) - ord("A") for letter in ranges]
+        if (
+            not (0 < c <= d < f <= g < len(header))
+            or header[c : d + 1] != header[f : g + 1]
+        ):
+            raise ValueError("unmatched declared sample blocks")
+        header = (
+            [header[0]]
+            + ["count_" + k for k in header[c : d + 1]]
+            + ["fpkm_" + k for k in header[f : g + 1]]
+        )
+        if len(set(header)) != len(header):
+            raise ValueError("duplicate samples")
+        frame = pd.read_csv(
+            io.BytesIO(data),
+            sep=sep,
+            index_col=0,
+            usecols=[0, *range(c, d + 1), *range(f, g + 1)],
+            low_memory=False,
+        )
+        frame.columns = header[1:]
+        return frame
+    if len(set(header)) != len(header):
+        raise ValueError("duplicate or transformed columns")
+    return pd.read_csv(io.BytesIO(data), sep=sep, index_col=0, low_memory=False)
+
+
+def block(frame, kind, combined):
+    pattern = rf"^(?:{kind})[ ._-]+|[ ._-]+(?:{kind})$"
+    columns = {
+        k: re.sub(pattern, "", k, flags=re.IGNORECASE)
+        for k in frame.columns
+        if not re.fullmatch(ANNOTATION, k, re.IGNORECASE)
+    }
+    marked = {k: v for k, v in columns.items() if k != v}
+    if combined and not marked:
+        raise ValueError("unlabeled columns")
+    columns = marked or columns
+    if (
+        len(set(columns.values())) != len(columns)
+        or len(columns) < 3
+        or not frame.index.is_unique
+        or frame.index.hasnans
+    ):
+        raise ValueError("ambiguous genes or samples")
+    return frame[list(columns)].rename(columns=columns)
+
+
+def fpkm_scan(sources, gse, names, processing):
+    if not names:
+        return
+    if not any("fpkm" in line.lower() for line in processing):
+        meta = unpack(
+            sources.supplement(base(gse) + f"soft/{gse}_family.soft.gz")
+        ).decode(errors="replace")
+        processing = processing | {
+            line
+            for line in meta.splitlines()
+            if line.startswith("!Sample_data_processing")
+        }
+    lines = sorted(
+        line for line in processing if re.search(r"fpkm|count", line, re.IGNORECASE)
+    )
+    if any(re.search(EXCLUDE, line, re.IGNORECASE) for line in lines):
+        return
+    info = next((line for line in lines if "fpkm" in line.lower()), None)
+    if not info:
+        return
+    ranges = re.search(
+        r"counts? \(columns? ([A-Z])-([A-Z])\) and FPKM(?: values)? \(columns? ([A-Z])-([A-Z])\)",
+        " ".join(lines),
+        re.IGNORECASE,
+    )
+    if ranges and len(names) == 1 and not re.search(EXCLUDE, names[0], re.IGNORECASE):
+        c = f = names[0]
+    else:
+        pair = pair_files(names)
+        if not pair:
+            return
+        c, f = pair
+        ranges = None
+    urls = [base(gse) + "suppl/" + n for n in (c, f)]
+    raw = table(sources, urls[0], ranges.groups() if ranges else None)
+    counts = block(raw, COUNT, c == f)
+    expr = block(raw if c == f else table(sources, urls[1]), FPKM, c == f)
+    if set(counts.columns) != set(expr.columns) or set(counts.index) != set(expr.index):
+        raise ValueError("unmatched genes or samples")
+    expr = expr.loc[counts.index, counts.columns]
+    result = cyclic(counts.to_numpy(dtype=float), expr.to_numpy(dtype=float))
+    sources.stats["geo_fpkm_pairs"] += 1
+    for hit in result.pop("hits"):
+        yield {
+            "rule": FPKM_RULE,
+            "series": gse,
+            "urls": urls,
+            "annotation": (ranges[0] if ranges else info[:300]),
+            "sample_names": list(counts.columns),
+            **result,
+            **hit,
+        }
+
+
+def supplement_hits(sources, gse, processing):
+    listing = sources.get("supplement_index", base(gse) + "suppl/", cap=1_000_000)
+    if not listing:
+        return
+    files = re.findall(r'href="([^"/]+)"', listing.decode(errors="replace"))
+    scans = []
+    if "filelist.txt" in files:
+        scans.append(donor_scan(sources, gse))
+    names = [
+        name
+        for name in files
+        if re.search(r"\.(?:csv|txt|tab|tsv)(?:\.gz)?$", name, re.IGNORECASE)
+        and name != "filelist.txt"
+    ]
+    if any(re.search(FPKM, name, re.IGNORECASE) for name in names) or any(
+        "fpkm" in line.lower() for line in processing
+    ):
+        scans.append(fpkm_scan(sources, gse, names, processing))
+    for scan in scans:
+        try:
+            yield from scan
+        except (
+            OSError,
+            EOFError,
+            ValueError,
+            zlib.error,
+            OverflowError,
+            KeyError,
+            csv.Error,
+        ) as exc:
+            sources.stats["geo_supplement_" + type(exc).__name__] += 1
+
+
 def geo_hits(papers, sources, limit):
     previous = []
     targets = owners(papers, ("GSE",), limit, sources.stats)
     sources.stats["geo_series"] = len(targets)
     for gse, linked in sorted(targets.items()):
-        for matrix in matrices(sources, gse):
+        owners_for_review = [paper for paper in linked if gse not in paper.reused]
+        processing = set()
+        for matrix in matrices(sources, gse, processing):
             for paper in linked:
                 paper.accessions.update(matrix.projects)
                 if gse in paper.reused:
                     paper.reused.update(matrix.projects)
-            owners_for_review = [paper for paper in linked if gse not in paper.reused]
             if not owners_for_review:
                 sources.stats["reused_matrices"] += 1
                 continue
@@ -784,6 +1249,11 @@ def geo_hits(papers, sources, limit):
                     for paper in owners_for_review:
                         yield paper.pmcid, hit
 
+        if owners_for_review:
+            for hit in supplement_hits(sources, gse, processing):
+                for paper in owners_for_review:
+                    yield paper.pmcid, hit
+
 
 def enqueue(records):
     inserted = {}
@@ -801,24 +1271,29 @@ def enqueue(records):
             """,
                 (
                     pid,
-                    SCANNER,
+                    record["scanner_name"],
                     record["score"],
                     record["summary"],
                     json.dumps(record["evidence_json"]),
                     pid,
                     pid,
-                    SCANNER,
+                    record["scanner_name"],
                 ),
             ).fetchone()
             if row:
-                inserted[row["id"]] = json.loads(json.dumps(record["evidence_json"]))
+                inserted[row["id"]] = (
+                    record["scanner_name"],
+                    json.loads(json.dumps(record["evidence_json"])),
+                )
     if inserted:
         with connect() as db:
             rows = db.execute(
-                "SELECT id, evidence_json FROM scanner_hits WHERE id = ANY(%s) AND scanner_name = %s",
-                (list(inserted), SCANNER),
+                "SELECT id, scanner_name, evidence_json FROM scanner_hits WHERE id = ANY(%s)",
+                (list(inserted),),
             ).fetchall()
-            if {r["id"]: r["evidence_json"] for r in rows} != inserted:
+            if {
+                r["id"]: (r["scanner_name"], r["evidence_json"]) for r in rows
+            } != inserted:
                 raise RuntimeError("Scanner hit readback failed")
     return len(inserted)
 
@@ -838,7 +1313,7 @@ def main():
     parser.add_argument(
         "--out",
         type=Path,
-        help="Write one JSONL record per flagged paper (default stdout)",
+        help="Write one JSONL record per flagged paper and scanner (default stdout)",
     )
     parser.add_argument(
         "--checked-file",
@@ -867,20 +1342,26 @@ def main():
     for scan in (geo_hits, run_hits):
         for pid, evidence in scan(papers, sources, args.max_links):
             stats[evidence["rule"]] += 1
-            hits[pid].append(evidence)
+            rule = evidence["rule"]
+            scanner = (
+                f"batch_v20/{rule}" if rule in (DONOR_RULE, FPKM_RULE) else SCANNER
+            )
+            hits[pid, scanner].append(evidence)
     sources.http.close()
     records = []
-    for pid, events in hits.items():
+    for (pid, scanner), events in hits.items():
         p = papers[pid]
         counts = Counter(e["rule"] for e in events)
         names = {
+            DONOR_RULE: "identical GEO matrices and barcodes across distinct donors",
+            FPKM_RULE: "GEO matrices with cyclic FPKM factors",
             SEX_RULE: "GEO sex-label discrepancies",
             CLONE_RULE: "matching GEO expression pairs",
             RUN_RULE: "SRA run matches or release-date discrepancies",
         }
         summary = ", ".join(f"{n} {names[rule]}" for rule, n in counts.items())
         evidence = {
-            "rule": "geo_sra_genomics_anomaly",
+            "rule": scanner.split("/")[1],
             "title": p.title,
             "journal": p.journal,
             "year": p.year,
@@ -891,7 +1372,7 @@ def main():
         records.append(
             {
                 "paper_id": pid,
-                "scanner_name": SCANNER,
+                "scanner_name": scanner,
                 "score": 0.95,
                 "summary": summary,
                 "evidence_json": evidence,
@@ -904,7 +1385,8 @@ def main():
     finally:
         if args.out:
             output.close()
-    stats["flagged_papers"] = len(records)
+    stats["flagged_papers"] = len({pid for pid, _ in hits})
+    stats["supplement_bytes"] = sources.supplement_bytes
     stats["enqueued"] = enqueue(records) if args.enqueue and records else 0
     _append_checked(args.checked_file, list(papers.keys()))
     print(json.dumps(dict(stats), sort_keys=True), file=sys.stderr)

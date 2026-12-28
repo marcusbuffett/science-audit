@@ -26,6 +26,7 @@ from .detectors import (
     blot_splice_forensics,
     clinical_diag_forensics,
     clinical_omics_registry,
+    closures_v20,
     container_hidden_history,
     cross_modal_closure,
     discovery_flywheel_v18,
@@ -141,6 +142,7 @@ V16_MODULES = {
 V17_RULES = fcs_raw_forensics.V17_RULES | km_hr_forensics.V17_RULES
 V18_RULES = discovery_flywheel_v18.V18_RULES
 V19_RULES = high_prec_v19.V19_RULES
+V20_RULES = closures_v20.V20_RULES
 FILTERS = {
     "all": "NOT is_private",
     "pmc_oa": "NOT is_private AND corpus_source='pmc_oa'",
@@ -325,6 +327,8 @@ def panel_index_backfill_mode():
 
 
 def scanner_name(hit):
+    if hit["rule"] in V20_RULES:
+        return "batch_v20/" + hit["rule"]
     if hit["rule"] in V19_RULES:
         return "batch_v19/" + hit["rule"]
     if hit.get("scanner_name", "").startswith("batch_v18/") or hit["rule"] in V18_RULES:
@@ -816,7 +820,7 @@ def reserved_leads(hits, labels):
     # Group first so a prolific rule cannot exhaust the paper budget.
     grouped = list(leads(hits, labels))
     if len(grouped) > 256:
-        priority_rules = V19_RULES | V18_RULES | V17_RULES | V16_RULES | V15_RULES | V14_RULES | V13_RULES | V11_RULES | V10_RULES | source_data_forensics_v9.V9_RULES
+        priority_rules = V20_RULES | V19_RULES | V18_RULES | V17_RULES | V16_RULES | V15_RULES | V14_RULES | V13_RULES | V11_RULES | V10_RULES | source_data_forensics_v9.V9_RULES
         grouped.sort(key=lambda h: h["rule"] not in priority_rules)
         print(f"paper hit cap dropped {len(grouped)-256} rules", flush=True)
     return grouped[:256]
@@ -1269,6 +1273,14 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
         if v16_books:
             with suppress(Exception):
                 hits.extend(high_prec_v19.scan_paper(workbook_paths=v16_books))
+        with suppress(Exception):
+            hits.extend(
+                closures_v20.scan_paper(
+                    xml_paths=v16_xml,
+                    workbook_paths=v16_books,
+                    image_paths=([root / name for name in images] if not fast else ()),
+                )
+            )
         if v16_only and v16_xml:
             for xf in v16_xml:
                 try:
