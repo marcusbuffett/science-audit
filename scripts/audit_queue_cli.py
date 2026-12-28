@@ -81,8 +81,7 @@ ZERO_TP_RULES: tuple[str, ...] = (
     "batch_v18/bh_rank_inversion",
 )
 
-# High-EV rules prioritized first by claim-s1.
-GOLD_RULES: tuple[str, ...] = (
+IMAGE_PRIORITY_RULES: tuple[str, ...] = (
     "batch_v21/single_band_blot_reuse",
     "batch_v21/small_patch_cross_panel_clone",
     "batch_v21/asift_stretched_reuse",
@@ -90,6 +89,16 @@ GOLD_RULES: tuple[str, ...] = (
     "batch_v21/perspective_and_specimen_rephoto",
     "batch_v21/stain_lut_invariant_reuse",
     "batch_v21/partial_edit_and_liquify_tampering",
+    "batch_v12/dapi_channel_mismatch",
+    "batch_v12/mirror_affine_overlap",
+    "batch_v12/sift_overlap",
+    "batch_v13/intra_panel_clone_stamp",
+    "batch_v17/cross_paper_image_reuse",
+)
+
+# High-EV rules prioritized first by claim-s1.
+GOLD_RULES: tuple[str, ...] = (
+    *IMAGE_PRIORITY_RULES,
     "batch_v20/cross_sheet_repeated_timepoint_consistency",
     "batch_v20/hematology_subset_conservation",
     "batch_v20/sd_from_mean_only_and_proportional_clusters",
@@ -1022,6 +1031,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                            COALESCE(NULLIF(g.journal, ''), p.journal_canonical, '') AS journal,
                            COALESCE(g.citations, p.citations, 0) AS cites,
                            CASE
+                               WHEN sh.scanner_name = ANY(%s) THEN 0
                                WHEN sh.scanner_name = ANY(%s) THEN 3
                                WHEN sh.scanner_name = %s THEN
                                    CASE WHEN sh.evidence_json->'a'->>0 = sh.evidence_json->'b'->>0
@@ -1063,7 +1073,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 + params
                 + [max(limit * 20, 60), limit, args.worker]
             )
-            full_params = [list(LOW_YIELD_RULES), OFFSET_CLONE_RULE, *full_params]
+            full_params = [list(IMAGE_PRIORITY_RULES), list(LOW_YIELD_RULES), OFFSET_CLONE_RULE, *full_params]
             cur.execute(sql, full_params)
             claimed = [dict(r) for r in cur.fetchall()]
 
@@ -1543,6 +1553,16 @@ def cmd_claim_s2(args: argparse.Namespace) -> int:
                           OR (f.source_metadata->'s2_lease'->>'claimed_at')::timestamptz < NOW() - (%s * INTERVAL '1 minute')
                       )
                     ORDER BY
+                        CASE
+                            WHEN f.issue_type IN ('unexplained_image_duplication', 'image_duplication')
+                                 OR f.has_image_compare
+                                 OR EXISTS (
+                                     SELECT 1 FROM scanner_hits sh
+                                     WHERE sh.id = f.source_hit_id
+                                       AND (sh.scanner_name LIKE 'batch_v21/%%' OR sh.scanner_name = ANY(%s))
+                                 )
+                            THEN 0 ELSE 1
+                        END,
                         CASE WHEN {prestigious_sql("p.journal_canonical")} THEN 1 ELSE 2 END,
                         CASE f.effective_severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 ELSE 3 END,
                         COALESCE(p.citations, 0) DESC,
@@ -1553,7 +1573,7 @@ def cmd_claim_s2(args: argparse.Namespace) -> int:
                 SELECT id, s1_model, n_reviews
                 FROM eligible
                 """,
-                (lease_min, PRESTIGIOUS_KEYS),
+                (lease_min, list(IMAGE_PRIORITY_RULES), PRESTIGIOUS_KEYS),
             )
             picked_id = None
             picked_s1_model = None
@@ -2123,7 +2143,8 @@ def cmd_claim_explainer(args: argparse.Namespace) -> int:
                               AND COALESCE(f.evidence_json->'reader_brief'->'image_compare'->>'panel_b_url', '') <> ''
                           )
                       )
-                    ORDER BY f.cross_model_verified DESC,
+                    ORDER BY (f.issue_type IN ('unexplained_image_duplication', 'image_duplication') OR f.has_image_compare) DESC,
+                             f.cross_model_verified DESC,
                              (f.effective_severity = 'critical') DESC,
                              COALESCE(p.citations, 0) DESC,
                              f.id DESC
