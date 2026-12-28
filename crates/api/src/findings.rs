@@ -1470,7 +1470,7 @@ pub async fn related_findings_bytes(state: &AppState, id: i64) -> Result<Bytes, 
                                 + CASE WHEN p.journal_canonical = $4 AND $4 <> '' THEN 20.0 ELSE 0.0 END
                                 + CASE
                                     WHEN f.has_visual_proof OR NOT f.has_catalog_explainer THEN 14.0
-                                    WHEN f.evidence_json #> '{{reader_brief,explainer_spec}}' IS NOT NULL THEN 14.0
+                                    WHEN f.has_explainer_spec THEN 14.0
                                     ELSE 0.0
                                   END
                                 + CASE WHEN f.conclusion_impact = 'changes_or_invalidates_outcome' THEN 8.0 ELSE 0.0 END
@@ -1575,10 +1575,7 @@ pub async fn pool_bytes(state: &AppState) -> Result<Bytes, ApiError> {
             let sql = format!(
                 "SELECT id, paper_id, issue_type, effective_severity,
                         has_explainer_spec, has_visual_proof,
-                        CASE WHEN has_visual_proof THEN
-                            COALESCE(evidence_json #>> '{{reader_brief,image_compare,panel_a_url}}', '') <> ''
-                            AND COALESCE(evidence_json #>> '{{reader_brief,image_compare,panel_b_url}}', '') <> ''
-                        ELSE FALSE END AS has_image_compare,
+                        has_image_compare,
                         outcome_changing, is_eligible_for_scene
                  FROM (
                      SELECT DISTINCT ON (f.paper_id)
@@ -1587,10 +1584,10 @@ pub async fn pool_bytes(state: &AppState) -> Result<Bytes, ApiError> {
                          f.issue_type,
                          f.effective_severity,
                          CASE WHEN NOT f.has_catalog_explainer AND NOT f.has_visual_proof THEN TRUE
-                              ELSE f.evidence_json #> '{{reader_brief,explainer_spec}}' IS NOT NULL
+                              ELSE f.has_explainer_spec
                          END AS has_explainer_spec,
                          f.has_visual_proof,
-                         f.evidence_json,
+                         f.has_image_compare,
                          (f.conclusion_impact = 'changes_or_invalidates_outcome') AS outcome_changing,
                          (
                              NOT p.is_retracted

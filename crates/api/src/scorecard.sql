@@ -42,17 +42,8 @@ rule_agg AS (
             WHERE sh.status IN ('promoted', 'dismissed')
               AND (dh.source_hit_id IS NOT NULL OR (sh.status = 'promoted' AND cp.paper_id IS NOT NULL))
         ) AS confirmed_hits,
-        COUNT(*) FILTER (
-            WHERE sh.source_metadata IS NOT NULL
-              AND sh.source_metadata ? 'scorecard_random_sample'
-              AND sh.status IN ('promoted', 'dismissed')
-        ) AS random_decided_hits,
-        COUNT(*) FILTER (
-            WHERE sh.source_metadata IS NOT NULL
-              AND sh.source_metadata ? 'scorecard_random_sample'
-              AND sh.status IN ('promoted', 'dismissed')
-              AND (dh.source_hit_id IS NOT NULL OR (sh.status = 'promoted' AND cp.paper_id IS NOT NULL))
-        ) AS random_confirmed_hits
+        0::bigint AS random_decided_hits,
+        0::bigint AS random_confirmed_hits
     FROM scanner_hits sh
     JOIN grade_s_candidates g ON g.pmcid = sh.paper_id
     LEFT JOIN direct_hits dh ON dh.source_hit_id = sh.id

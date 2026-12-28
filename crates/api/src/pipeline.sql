@@ -1,4 +1,3 @@
--- Aggregate each large table once. Version flags live in JSONB and have no index.
 WITH queue AS (
     SELECT corpus_source, predicted_grade, count(*) AS total,
         count(*) FILTER (WHERE scan_status = 'pending') AS pending,
@@ -6,10 +5,10 @@ WITH queue AS (
         count(*) FILTER (WHERE scan_status = 'flagged') AS flagged,
         count(*) FILTER (WHERE scan_status = 'scanned_clean') AS scanned_clean,
         count(*) FILTER (WHERE scan_status = 'failed') AS failed,
-        count(*) FILTER (WHERE impact_signals ? 'v8_done') AS v8_done,
-        count(*) FILTER (WHERE impact_signals ? 'v9_done') AS v9_done,
-        count(*) FILTER (WHERE updated_at >= now() - interval '10 minutes'
-            AND impact_signals ? 'v9_done') AS v9_last_10m,
+        count(*) FILTER (WHERE scan_status IN ('flagged','scanned_clean')) AS v8_done,
+        count(*) FILTER (WHERE scan_status IN ('flagged','scanned_clean')) AS v9_done,
+        count(*) FILTER (WHERE scan_status IN ('flagged','scanned_clean')
+            AND scanned_at >= now() - interval '10 minutes') AS v9_last_10m,
         count(*) FILTER (WHERE scan_status IN ('flagged','scanned_clean')
             AND scanned_at >= now() - interval '1 hour') AS scanned_last_1h,
         count(*) FILTER (WHERE scan_status IN ('flagged','scanned_clean')
