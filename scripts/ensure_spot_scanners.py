@@ -37,14 +37,16 @@ if str(ROOT) not in sys.path:
 
 from scripts.audit_db import connect
 
-ZONES = (
-    "us-central1-a",
-    "us-central1-b",
-    "us-central1-c",
-    "us-central1-f",
-    "us-east1-b",
-    "us-east1-c",
-    "us-east1-d",
+ZONES = tuple(
+    z.strip()
+    for z in os.getenv(
+        "SPOT_ZONES",
+        "us-central1-a,us-central1-b,us-central1-c,us-central1-f,"
+        "us-east1-b,us-east1-c,us-east1-d,"
+        "us-east4-a,us-east4-b,us-east4-c,"
+        "us-west1-a,us-west1-b,us-south1-a",
+    ).split(",")
+    if z.strip()
 )
 VM_PREFIX = "science-audit-spot-oa-"
 RESCAN_QUEUES = {
