@@ -1,11 +1,139 @@
-import { useId } from 'react'
+import { useEffect, useId, useState } from 'react'
 import type { ReactNode } from 'react'
-import type { Frame, Rect, StageLayout, TransformPlan } from './imageTransform'
+import type { Frame, Gamma, Rect, StageLayout, TransformPlan } from './imageTransform'
 
 const f2 = (n: number) => String(Math.round(n * 100) / 100)
 const f5 = (n: number) => Math.round(n * 1e5) / 1e5
 const matrixAttr = (m: readonly number[]) => `matrix(${m.map(f5).join(' ')})`
 const points = (poly: [number, number][]) => poly.map(([x, y]) => f2(x) + ',' + f2(y)).join(' ')
+
+const BAKED_CACHE_LIMIT = 120
+const bakedFilterCache = new Map<string, string>()
+
+function clamp01(v: number) {
+  return v <= 0 ? 0 : v >= 1 ? 1 : v
+}
+
+function applyMatrix(m: readonly number[], r: number, g: number, b: number, a: number): [number, number, number] {
+  return [
+    clamp01(m[0] * r + m[1] * g + m[2] * b + m[3] * a + m[4]),
+    clamp01(m[5] * r + m[6] * g + m[7] * b + m[8] * a + m[9]),
+    clamp01(m[10] * r + m[11] * g + m[12] * b + m[13] * a + m[14]),
+  ]
+}
+
+function renderFilteredCanvas(
+  source: CanvasImageSource,
+  w: number,
+  h: number,
+  channelMatrix: readonly number[] | null,
+  colorMatrix: readonly number[] | null,
+  gamma: Gamma | null,
+): string | null {
+  if (!w || !h || typeof document === 'undefined') return null
+  const canvas = document.createElement('canvas')
+  canvas.width = w
+  canvas.height = h
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return null
+  ctx.drawImage(source, 0, 0, w, h)
+  let imageData: ImageData
+  try {
+    imageData = ctx.getImageData(0, 0, w, h)
+  } catch {
+    return null
+  }
+  const d = imageData.data
+  for (let i = 0; i < d.length; i += 4) {
+    let r = d[i] / 255
+    let g = d[i + 1] / 255
+    let b = d[i + 2] / 255
+    const a = d[i + 3] / 255
+    if (channelMatrix) [r, g, b] = applyMatrix(channelMatrix, r, g, b, a)
+    if (colorMatrix) [r, g, b] = applyMatrix(colorMatrix, r, g, b, a)
+    if (gamma) {
+      r = clamp01(gamma.r[0] * Math.pow(r, gamma.r[1]) + gamma.r[2])
+      g = clamp01(gamma.g[0] * Math.pow(g, gamma.g[1]) + gamma.g[2])
+      b = clamp01(gamma.b[0] * Math.pow(b, gamma.b[1]) + gamma.b[2])
+    }
+    d[i] = Math.round(r * 255)
+    d[i + 1] = Math.round(g * 255)
+    d[i + 2] = Math.round(b * 255)
+  }
+  ctx.putImageData(imageData, 0, 0)
+  return canvas.toDataURL('image/png')
+}
+
+function useBakedFilteredUrls(
+  enabled: boolean,
+  url: string,
+  channelMatrix: readonly number[] | null,
+  colorMatrix: readonly number[] | null,
+  gamma: Gamma | null,
+): { isolatedUrl: string | null; finalUrl: string | null } {
+  const hasChannel = Boolean(channelMatrix)
+  const hasColor = Boolean(colorMatrix || gamma)
+  const isoKey = hasChannel ? `${url}|c:${channelMatrix!.join(',')}` : null
+  const finKey = hasColor
+    ? `${url}|c:${channelMatrix ? channelMatrix.join(',') : ''}|m:${colorMatrix ? colorMatrix.join(',') : ''}|g:${gamma ? [...gamma.r, ...gamma.g, ...gamma.b].join(',') : ''}`
+    : null
+
+  const [baked, setBaked] = useState<{ iso: string | null; fin: string | null }>(() => ({
+    iso: isoKey ? (bakedFilterCache.get(isoKey) ?? null) : null,
+    fin: finKey ? (bakedFilterCache.get(finKey) ?? null) : null,
+  }))
+
+  useEffect(() => {
+    if (!enabled || (!isoKey && !finKey) || typeof fetch === 'undefined' || typeof createImageBitmap === 'undefined') {
+      setBaked({ iso: null, fin: null })
+      return
+    }
+    const cachedIso = isoKey ? (bakedFilterCache.get(isoKey) ?? null) : null
+    const cachedFin = finKey ? (bakedFilterCache.get(finKey) ?? null) : null
+    if ((!isoKey || cachedIso) && (!finKey || cachedFin)) {
+      setBaked({ iso: cachedIso, fin: cachedFin })
+      return
+    }
+    const ac = new AbortController()
+    let cancelled = false
+    ;(async () => {
+      try {
+        const res = await fetch(url, { mode: 'cors', credentials: 'omit', signal: ac.signal })
+        if (!res.ok) return
+        const blob = await res.blob()
+        const bitmap = await createImageBitmap(blob)
+        try {
+          if (cancelled) return
+          const nextIso = isoKey
+            ? (bakedFilterCache.get(isoKey) ?? renderFilteredCanvas(bitmap, bitmap.width, bitmap.height, channelMatrix, null, null))
+            : null
+          const nextFin = finKey
+            ? (bakedFilterCache.get(finKey) ?? renderFilteredCanvas(bitmap, bitmap.width, bitmap.height, channelMatrix, colorMatrix, gamma))
+            : null
+          if (isoKey && nextIso) {
+            if (bakedFilterCache.size >= BAKED_CACHE_LIMIT) bakedFilterCache.clear()
+            bakedFilterCache.set(isoKey, nextIso)
+          }
+          if (finKey && nextFin) {
+            if (bakedFilterCache.size >= BAKED_CACHE_LIMIT) bakedFilterCache.clear()
+            bakedFilterCache.set(finKey, nextFin)
+          }
+          setBaked({ iso: nextIso, fin: nextFin })
+        } finally {
+          bitmap.close()
+        }
+      } catch {
+        if (!cancelled) setBaked({ iso: null, fin: null })
+      }
+    })()
+    return () => {
+      cancelled = true
+      ac.abort()
+    }
+  }, [enabled, url, isoKey, finKey])
+
+  return { isolatedUrl: baked.iso, finalUrl: baked.fin }
+}
 
 /**
  * Draws one `computeFrame` result: panel A, the transformed panel B, the dashed overlap outlines and the
@@ -38,6 +166,14 @@ export function AlignedStage({
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '')
   const { align } = plan
   const { a, b, merge } = frame
+  const bakedA = useBakedFilteredUrls(!nested, panelAUrl, plan.sharedChannels?.fe_color_matrix_a ?? null, null, null)
+  const bakedB = useBakedFilteredUrls(
+    !nested,
+    panelBUrl,
+    plan.sharedChannels?.fe_color_matrix_b ?? null,
+    plan.colorMatch?.fe_color_matrix ?? null,
+    plan.colorMatch?.gamma ?? null,
+  )
   const filterA = a.filterMatrix ? `url(#${uid}-a-tone)` : undefined
   const filterB = b.channelMatrix || b.filterMatrix || b.gamma ? `url(#${uid}-b-tone)` : undefined
   const filters = (
@@ -152,9 +288,58 @@ export function AlignedStage({
     clip: Rect,
     matrix: readonly number[],
     opacity: number,
-    filter?: string,
+    filter: string | undefined,
+    baked: { isolatedUrl: string | null; finalUrl: string | null },
+    channelT: number,
+    colorT: number,
   ) => {
     if (opacity <= 0.005 || clip.w <= 0.01 || clip.h <= 0.01) return null
+    const imgStyle = (extraFilter?: string, layerOpacity?: number) => ({
+      position: 'absolute' as const,
+      display: 'block',
+      left: `${((matrix[4] - clip.x) / clip.w) * 100}%`,
+      top: `${((matrix[5] - clip.y) / clip.h) * 100}%`,
+      width: `${(natW / clip.w) * 100}%`,
+      height: `${(natH / clip.h) * 100}%`,
+      maxWidth: 'none',
+      maxHeight: 'none',
+      transformOrigin: '0 0',
+      transform: `matrix(${f5(matrix[0])}, ${f5(matrix[1])}, ${f5(matrix[2])}, ${f5(matrix[3])}, 0, 0)`,
+      filter: extraFilter,
+      opacity: layerOpacity,
+    })
+
+    const needsChannel = channelT > 0.001
+    const needsColor = colorT > 0.001
+    const useBaked =
+      (!needsChannel || Boolean(baked.isolatedUrl)) && (!needsColor || Boolean(baked.finalUrl))
+
+    let layers: Array<{ key: string; src: string; opacity?: number; filter?: string }>
+    if (!useBaked) {
+      layers = [{ key: url, src: url, filter }]
+    } else if (needsColor && baked.finalUrl) {
+      if (colorT >= 0.999) {
+        layers = [{ key: `${url}-fin`, src: baked.finalUrl }]
+      } else {
+        const under = needsChannel && baked.isolatedUrl ? baked.isolatedUrl : url
+        layers = [
+          { key: `${url}-under`, src: under },
+          { key: `${url}-fin`, src: baked.finalUrl, opacity: colorT },
+        ]
+      }
+    } else if (needsChannel && baked.isolatedUrl) {
+      if (channelT >= 0.999) {
+        layers = [{ key: `${url}-iso`, src: baked.isolatedUrl }]
+      } else {
+        layers = [
+          { key: url, src: url },
+          { key: `${url}-iso`, src: baked.isolatedUrl, opacity: channelT },
+        ]
+      }
+    } else {
+      layers = [{ key: url, src: url }]
+    }
+
     return (
       <div
         style={{
@@ -168,27 +353,17 @@ export function AlignedStage({
           opacity,
         }}
       >
-        <img
-          key={url}
-          src={url}
-          alt=""
-          draggable={false}
-          decoding="async"
-          onError={onError}
-          style={{
-            position: 'absolute',
-            display: 'block',
-            left: `${((matrix[4] - clip.x) / clip.w) * 100}%`,
-            top: `${((matrix[5] - clip.y) / clip.h) * 100}%`,
-            width: `${(natW / clip.w) * 100}%`,
-            height: `${(natH / clip.h) * 100}%`,
-            maxWidth: 'none',
-            maxHeight: 'none',
-            transformOrigin: '0 0',
-            transform: `matrix(${f5(matrix[0])}, ${f5(matrix[1])}, ${f5(matrix[2])}, ${f5(matrix[3])}, 0, 0)`,
-            filter,
-          }}
-        />
+        {layers.map((layer) => (
+          <img
+            key={layer.key}
+            src={layer.src}
+            alt=""
+            draggable={false}
+            decoding="async"
+            onError={layer.src === url ? onError : undefined}
+            style={imgStyle(layer.filter, layer.opacity)}
+          />
+        ))}
       </div>
     )
   }
@@ -231,7 +406,18 @@ export function AlignedStage({
         {frameBg}
       </svg>
 
-      {renderPanel(panelAUrl, align.a_w, align.a_h, a.clip, a.matrix, a.opacity, filterA)}
+      {renderPanel(
+        panelAUrl,
+        align.a_w,
+        align.a_h,
+        a.clip,
+        a.matrix,
+        a.opacity,
+        filterA,
+        bakedA,
+        plan.sharedChannels ? frame.channelT : 0,
+        0,
+      )}
       {renderPanel(
         panelBUrl,
         align.b_w,
@@ -240,6 +426,9 @@ export function AlignedStage({
         b.matrix,
         b.opacity,
         filterB,
+        bakedB,
+        plan.sharedChannels ? frame.channelT : 0,
+        plan.colorMatch ? frame.colorT : 0,
       )}
 
       <svg

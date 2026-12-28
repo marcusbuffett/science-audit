@@ -13,7 +13,7 @@ export type Mat6 = [number, number, number, number, number, number]
 export interface Rect { x: number; y: number; w: number; h: number }
 
 type GammaCurve = [amplitude: number, exponent: number, offset: number]
-type Gamma = Record<'r' | 'g' | 'b', GammaCurve>
+export type Gamma = Record<'r' | 'g' | 'b', GammaCurve>
 
 interface SharedChannels {
   fe_color_matrix_a: number[]
@@ -470,6 +470,9 @@ export interface Frame {
   outlineOpacity: number
   /** 0 while the panels sit in separate slots, 1 once merged into the single wipe frame. */
   merge: number
+  /** 0→1 progress of symmetric shared-channel isolation and panel-B tone/gamma matching. */
+  channelT: number
+  colorT: number
   /** Stage x of the wipe divider (only meaningful when merge > 0). */
   splitX: number
   /** The merged frame (stage coordinates) the wipe divider travels across. */
@@ -598,6 +601,8 @@ export function computeFrame(
     outlineB: overlap ? mapPoly(bM, overlap.polyB) : [],
     outlineOpacity: (1 - tc) * (1 - m),
     merge: m,
+    channelT: tchan,
+    colorT: tcol,
     splitX,
     curtain: full,
   }

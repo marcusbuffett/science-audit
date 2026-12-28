@@ -268,6 +268,7 @@ p {
 }
 .scene {
   position: relative;
+  width: 100%;
   border: 1px solid var(--line);
   background: #fffcf4;
   border-radius: 5px;
@@ -996,7 +997,7 @@ dialog p {
     column-gap: 20px;
     align-content: center;
   }
-  .scene {
+  .feature-grid .scene {
     grid-row: 1 / 4;
     align-self: center;
   }
@@ -3041,6 +3042,7 @@ dialog p {
   gap: 10px;
 }
 .fd-explainer-scene {
+  width: 100%;
   cursor: pointer;
 }
 .fd-player {
