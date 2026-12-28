@@ -43,6 +43,7 @@ from .detectors import (
     omics_deg_forensics,
     preprint_registry_text_forensics,
     qpcr_pharma_forensics,
+    ratio_ci_v22,
     reagent_bio_forensics,
     source_data_forensics,
     source_data_forensics_v8,
@@ -145,6 +146,7 @@ V18_RULES = discovery_flywheel_v18.V18_RULES
 V19_RULES = high_prec_v19.V19_RULES
 V20_RULES = closures_v20.V20_RULES
 V21_RULES = visual_transforms_v21.V21_RULES
+V22_RULES = ratio_ci_v22.V22_RULES
 FILTERS = {
     "all": "NOT is_private",
     "pmc_oa": "NOT is_private AND corpus_source='pmc_oa'",
@@ -329,6 +331,8 @@ def panel_index_backfill_mode():
 
 
 def scanner_name(hit):
+    if hit["rule"] in V22_RULES:
+        return "batch_v22/" + hit["rule"]
     if hit["rule"] in V21_RULES:
         return "batch_v21/" + hit["rule"]
     if hit["rule"] in V20_RULES:
@@ -827,7 +831,7 @@ def reserved_leads(hits, labels):
     # Group first so a prolific rule cannot exhaust the paper budget.
     grouped = list(leads(hits, labels))
     if len(grouped) > 256:
-        priority_rules = V21_RULES | V20_RULES | V19_RULES | V18_RULES | V17_RULES | V16_RULES | V15_RULES | V14_RULES | V13_RULES | V11_RULES | V10_RULES | source_data_forensics_v9.V9_RULES
+        priority_rules = V22_RULES | V21_RULES | V20_RULES | V19_RULES | V18_RULES | V17_RULES | V16_RULES | V15_RULES | V14_RULES | V13_RULES | V11_RULES | V10_RULES | source_data_forensics_v9.V9_RULES
         grouped.sort(key=lambda h: h["rule"] not in priority_rules)
         print(f"paper hit cap dropped {len(grouped)-256} rules", flush=True)
     return grouped[:256]
@@ -1290,6 +1294,8 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
                     image_paths=([root / name for name in images] if not fast else ()),
                 )
             )
+        with suppress(Exception):
+            hits.extend(ratio_ci_v22.scan_paper(xml_paths=v16_xml))
         if v16_only and v16_xml:
             for xf in v16_xml:
                 try:
