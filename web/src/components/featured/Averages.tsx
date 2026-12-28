@@ -2773,13 +2773,13 @@ const deriveds: Record<number, Derived> = {
 }
 
 export function DerivedScene({ item, progress }: { item: Derived; progress: number }) {
-  const { title, source, rows, partition, result } = item
+  const { title, source, rows, partition, detail, result } = item
   const scan = ease(progress, 0.36, 0.54)
   return (
     <g>
       <text x="18" y="24" fontWeight="650" fontSize="15">{title}</text>
       <text x="342" y="24" textAnchor="end" fill={muted}>{source}</text>
-      <path d="M18 34H342 M18 115H342 M18 198H342" stroke={rule} />
+      <path d="M18 34H342 M18 115H342 M18 196H342" stroke={rule} />
       {rows.map(([label, how, value], i) => {
         const y = 57 + i * 24
         const show = i ? ease(progress, 0.06 + (i - 1) * 0.14, 0.14) : 1
@@ -2793,9 +2793,20 @@ export function DerivedScene({ item, progress }: { item: Derived; progress: numb
         )
       })}
       <PartitionBar partition={partition} scan={scan} />
-      <text x="18" y="224" fill={teal} fontSize="14" fontWeight="600">
-        {scan === 1 ? result : 'How often does this repeat?'}
-      </text>
+      {detail ? (
+        <>
+          <text x="18" y="214" fill={teal} fontSize="13.5" fontWeight="600">
+            {scan === 1 ? result : 'Checking all rows…'}
+          </text>
+          <text x="18" y="231" fill={muted} fontSize="11.5" opacity={scan}>
+            {detail}
+          </text>
+        </>
+      ) : (
+        <text x="18" y="224" fill={teal} fontSize="14" fontWeight="600">
+          {scan === 1 ? result : 'Checking all rows…'}
+        </text>
+      )}
     </g>
   )
 }

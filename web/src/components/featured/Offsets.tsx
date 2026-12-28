@@ -3647,7 +3647,7 @@ export type OffsetFrame = {
   colA: string
   colB: string
   shiftUnit?: string
-  rows: [a: string, b: string, delta: string, sharedTail: string][]
+  rows: [a: string, b: string, delta: string, sharedTail: string, label?: string][]
   // Full result line, e.g. "9 of 9 pairs differ by exactly 1 cycle".
   caption: string
   // Fraction of the tally bar to fill, 0 to 1.
@@ -3673,11 +3673,13 @@ export function OffsetScene({ frame, progress }: { frame: OffsetFrame; progress:
         ? 13
         : 16
   const cw = monoSize * 0.6 // IBM Plex Mono
-  const colAx = allExact ? 86 : 76
-  const colBx = allExact ? 274 : 284
+  const hasLabels = rows.some(r => Boolean(r[4]))
+  const colAx = hasLabels ? 122 : (allExact ? 86 : 76)
+  const colBx = hasLabels ? 298 : (allExact ? 274 : 284)
+  const midX = hasLabels ? 210 : 180
   const ariaSummary = allExact
     ? `${colA} and ${colB} match identically across all shown rows`
-    : `${colA} to ${colB}: ${rows.map(([a, b, d]) => (isZeroShift(a, b, d) ? 'exact match' : d)).join(', ')} ${frame.shiftUnit ?? 'points'}`
+    : `${colA} to ${colB}: ${rows.map(([a, b, d, , lbl]) => `${lbl ? lbl + ' ' : ''}${isZeroShift(a, b, d) ? 'exact match' : d}`).join(', ')} ${frame.shiftUnit ?? 'points'}`
   return (
     <svg viewBox="0 0 360 240" width="100%" display="block" role="img"
       aria-label={`${title}, ${source}. ${ariaSummary}. ${caption}. ${scope}`}
@@ -3687,16 +3689,21 @@ export function OffsetScene({ frame, progress }: { frame: OffsetFrame; progress:
       <path d="M20 36H340" stroke="#d4cdbc" />
       <g textAnchor="middle" fontWeight="600">
         <text x={colAx} y="56">{colA}</text>
-        <text x="180" y="56" fill={muted}>{allExact ? 'Match' : 'Shift'}</text>
+        <text x={midX} y="56" fill={muted}>{allExact ? 'Match' : 'Shift'}</text>
         <text x={colBx} y="56">{colB}</text>
       </g>
       <g fontFamily="IBM Plex Mono, monospace" fontSize={monoSize}>
-        {rows.map(([a, b, delta, tail], i) => {
+        {rows.map(([a, b, delta, tail, rowLabel], i) => {
           const reveal = ease(progress, 0.15 + i * 0.11, 0.14)
           const y = 80 + 25 * i
           const exact = isZeroShift(a, b, delta)
           return (
             <g key={i}>
+              {hasLabels && rowLabel && (
+                <text x="20" y={y} fontFamily="DM Sans, sans-serif" fontSize="12.5" fontWeight="600" fill={muted}>
+                  {rowLabel}
+                </text>
+              )}
               {[a, b].map((value, j) => {
                 if (allExact) {
                   const cx = j ? colBx : colAx
@@ -3712,8 +3719,8 @@ export function OffsetScene({ frame, progress }: { frame: OffsetFrame; progress:
                   )
                 }
                 if (exact) {
-                  if (!tail) {
-                    const cx = j ? 284 : 76
+                  if (!tail || hasLabels) {
+                    const cx = j ? colBx : colAx
                     const fullW = cw * value.length
                     const pad = 2
                     const rectX = Math.max(18, cx - fullW / 2 - pad)
@@ -3740,9 +3747,9 @@ export function OffsetScene({ frame, progress }: { frame: OffsetFrame; progress:
                   )
                 }
                 if (!tail) {
-                  return <text key={j} x={j ? 284 : 76} y={y} textAnchor="middle">{value}</text>
+                  return <text key={j} x={j ? colBx : colAx} y={y} textAnchor="middle">{value}</text>
                 }
-                const x = longTail ? (j ? 250 : 52) : (j ? 264 : 56)
+                const x = hasLabels ? (j ? 290 : 114) : (longTail ? (j ? 250 : 52) : (j ? 264 : 56))
                 const prefix = value.slice(0, -tail.length)
                 const suffix = value.slice(-tail.length)
                 return (
@@ -3755,10 +3762,10 @@ export function OffsetScene({ frame, progress }: { frame: OffsetFrame; progress:
                 )
               })}
               {exact ? (
-                <text x={allExact ? 180 : 168 + 12 * reveal} y={y} textAnchor="middle" fill={teal}
+                <text x={allExact ? midX : midX - 12 + 12 * reveal} y={y} textAnchor="middle" fill={teal}
                   fontWeight="700" fontSize={Math.max(monoSize + 2, 16)} opacity={reveal}>=</text>
               ) : (
-                <text x={168 + 12 * reveal} y={y} textAnchor="middle" fill="#cb3916"
+                <text x={midX - 12 + 12 * reveal} y={y} textAnchor="middle" fill="#cb3916"
                   fontWeight="600" opacity={reveal}>{delta}</text>
               )}
             </g>

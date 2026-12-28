@@ -25,10 +25,15 @@ import math
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable, Sequence
 
-KINDS = ("offsets", "averages", "streams", "paired_crops", "series", "volatile_formula", "code_proof")
+KINDS = (
+    "offsets", "averages", "streams", "paired_crops", "series", "volatile_formula",
+    "code_proof", "bound_check", "reagent_target", "table_check",
+)
 AVERAGES_VARIANTS = ("midpoint", "imputed", "derived")
 SERIES_VARIANTS = ("curve_check", "recordings", "scaled", "overlay")
 CODE_PROOF_VARIANTS = ("value_shift", "split_leak")
+BOUND_CHECK_VARIANTS = ("limit", "paired_bars")
+TABLE_CHECK_VARIANTS = ("swap", "breakdown")
 PARTITION_COLORS = ("teal", "tealMid", "tealLight")
 
 # Plot geometry (SVG units) shared with the renderer.
@@ -171,6 +176,12 @@ def validate_explainer_spec(spec: Any) -> list[str]:
         _volatile_formula(c, root)
     elif kind == "code_proof":
         _code_proof(c, root)
+    elif kind == "bound_check":
+        _bound_check(c, root)
+    elif kind == "reagent_target":
+        _reagent_target(c, root)
+    elif kind == "table_check":
+        _table_check(c, root)
     else:
         c.err("spec.kind", f"must be one of {', '.join(KINDS)}")
     return c.errors
@@ -615,6 +626,117 @@ def _code_proof(c: _Checker, root: dict) -> None:
                     c.err(f"{where}.actual[{j}]", "must be 0 or 1")
 
 
+def _bound_check(c: _Checker, root: dict) -> None:
+    path = "spec"
+    _header(c, root, path, 324)
+    variant = root.get("variant")
+    if variant not in BOUND_CHECK_VARIANTS:
+        c.err(f"{path}.variant", f"must be one of {BOUND_CHECK_VARIANTS}")
+        return
+    max_val = c.number(root.get("maxValue"), f"{path}.maxValue", 1e-9, 1e12)
+    c.text(root, "result", path, 14, 324, 700)
+    c.text(root, "detail", path, 12, 324)
+    if variant == "limit":
+        c.text(root, "boundLabel", path, 11.5, 240, 600)
+        c.text(root, "actualLabel", path, 11.5, 240, 600)
+        rows = c.array(root.get("rows"), f"{path}.rows", 1, 4)
+        for i, row in enumerate(rows or []):
+            where = f"{path}.rows[{i}]"
+            r = c.obj(row, where)
+            if r is None:
+                continue
+            c.text(r, "label", where, 12, 92, 600)
+            c.text(r, "boundText", where, 9.5, 78, mono=True)
+            c.text(r, "actualText", where, 11.5, 82, 700, mono=True)
+            if r.get("direction") not in ("exceeds", "below"):
+                c.err(f"{where}.direction", "must be 'exceeds' or 'below'")
+            if max_val is not None:
+                c.number(r.get("bound"), f"{where}.bound", 0, max_val * 1.01)
+                c.number(r.get("actual"), f"{where}.actual", 0, max_val * 1.01)
+    elif variant == "paired_bars":
+        c.text(root, "seriesA", path, 11, 92, 600)
+        c.text(root, "seriesB", path, 11, 92, 600)
+        c.text(root, "note", path, 10, 124, optional=True)
+        rows = c.array(root.get("rows"), f"{path}.rows", 2, 4)
+        for i, row in enumerate(rows or []):
+            where = f"{path}.rows[{i}]"
+            r = c.obj(row, where)
+            if r is None:
+                continue
+            c.text(r, "label", where, 12, 84, 600)
+            c.text(r, "aText", where, 11, 66, 700, mono=True)
+            c.text(r, "bText", where, 11, 66, 600, mono=True)
+            if max_val is not None:
+                c.number(r.get("a"), f"{where}.a", 0, max_val * 1.01)
+                c.number(r.get("b"), f"{where}.b", 0, max_val * 1.01)
+
+
+def _reagent_target(c: _Checker, root: dict) -> None:
+    path = "spec"
+    _header(c, root, path, 324)
+    reagent = c.text(root, "reagent", path, 11.5, 240, 600)
+    span = c.text(root, "span", path, 10.5, 110, mono=True, optional=True)
+    if reagent and span and text_width(reagent, 11.5, 600) + text_width(span, 10.5, 400, True) + 12 > 308:
+        c.err(path, "reagent and span overlap")
+    c.text(root, "claimedGene", path, 15, 218, 700)
+    c.text(root, "claimedNote", path, 10, 160, 700)
+    c.text(root, "claimedMatch", path, 12, 74, 700, mono=True)
+    c.text(root, "actualGene", path, 15, 218, 700)
+    c.text(root, "actualNote", path, 10, 165, 700)
+    c.text(root, "actualMatch", path, 12, 74, 700, mono=True)
+    c.text(root, "result", path, 14, 324, 700)
+    c.text(root, "detail", path, 12, 324)
+
+
+def _table_check(c: _Checker, root: dict) -> None:
+    path = "spec"
+    _header(c, root, path, 324)
+    variant = root.get("variant")
+    if variant not in TABLE_CHECK_VARIANTS:
+        c.err(f"{path}.variant", f"must be one of {TABLE_CHECK_VARIANTS}")
+        return
+    c.text(root, "result", path, 14, 324, 700)
+    c.text(root, "detail", path, 12, 324)
+    if variant == "swap":
+        c.text(root, "leftCol", path, 12, 116, 600)
+        c.text(root, "rightCol", path, 12, 116, 600)
+        c.text(root, "labelA", path, 13, 56, 700)
+        c.text(root, "labelB", path, 13, 56, 700)
+        for key in ("leftA", "rightA", "leftB", "rightB"):
+            c.text(root, key, path, 13, 76, 700, mono=True)
+    elif variant == "breakdown":
+        headers = c.array(root.get("headers"), f"{path}.headers", 3, 3)
+        if headers and len(headers) == 3:
+            c.text({"v": headers[0]}, "v", f"{path}.headers[0]", 11, 124, 600)
+            c.text({"v": headers[1]}, "v", f"{path}.headers[1]", 11, 96, 600)
+            c.text({"v": headers[2]}, "v", f"{path}.headers[2]", 11, 108, 600)
+        rows = c.array(root.get("rows"), f"{path}.rows", 2, 3)
+        for i, row in enumerate(rows or []):
+            where = f"{path}.rows[{i}]"
+            r = c.obj(row, where)
+            if r is None:
+                continue
+            c.text(r, "c1", where, 12.5, 132, 600)
+            c.text(r, "c2", where, 12, 92, mono=True)
+            c.text(r, "c3", where, 12.5, 108, 700, mono=True)
+            if r.get("tone") not in (None, "crimson", "teal", "muted"):
+                c.err(f"{where}.tone", "must be 'crimson', 'teal', or 'muted'")
+        scope = root.get("scope")
+        if scope is not None:
+            sc = c.obj(scope, f"{path}.scope")
+            if sc is not None:
+                lbl = c.text(sc, "label", f"{path}.scope", 12, 220)
+                txt = c.text(sc, "text", f"{path}.scope", 12, 150, 700, mono=True)
+                if lbl and txt and text_width(lbl, 12) + text_width(txt, 12, 700, True) + 8 > 324:
+                    c.err(f"{path}.scope", "scope label and text overlap")
+                tot = c.integer(sc.get("total"), f"{path}.scope.total", 1, 10**9)
+                aff = c.integer(sc.get("affected"), f"{path}.scope.affected", 0, 10**9)
+                if tot is not None and aff is not None and aff > tot:
+                    c.err(f"{path}.scope.affected", "must not exceed total")
+                if sc.get("tone") not in (None, "crimson", "teal"):
+                    c.err(f"{path}.scope.tone", "must be 'crimson' or 'teal'")
+
+
 def _overlay(c: _Checker, d: dict) -> None:
     path = "spec.data"
     c.text(d, "title", path, 15, 320, 650)
@@ -958,6 +1080,206 @@ def build_code_split_leak_spec(
     })
 
 
+def build_bound_limit_spec(
+    title: str,
+    source: str,
+    bound_label: str,
+    actual_label: str,
+    max_value: float,
+    rows: Sequence[dict[str, Any]],
+    result: str,
+    detail: str,
+) -> dict:
+    """Claimed value vs mathematical/physical/cohort ceiling or floor (bound_check/limit).
+
+    Each row is ``{label, bound, actual, boundText, actualText, direction}`` where
+    ``direction`` is ``"exceeds"`` (actual bursts past ceiling) or ``"below"`` (actual falls below floor).
+    """
+    out_rows = [
+        {
+            "label": str(r["label"]),
+            "bound": float(r["bound"]),
+            "actual": float(r["actual"]),
+            "boundText": str(r["boundText"]),
+            "actualText": str(r["actualText"]),
+            "direction": str(r["direction"]),
+        }
+        for r in rows
+    ]
+    return _finish({
+        "kind": "bound_check",
+        "variant": "limit",
+        "title": title,
+        "source": source,
+        "boundLabel": bound_label,
+        "actualLabel": actual_label,
+        "maxValue": float(max_value),
+        "rows": out_rows,
+        "result": result,
+        "detail": detail,
+    })
+
+
+def build_paired_bars_spec(
+    title: str,
+    source: str,
+    series_a: str,
+    series_b: str,
+    max_value: float,
+    rows: Sequence[dict[str, Any]],
+    result: str,
+    detail: str,
+    *,
+    note: str | None = None,
+) -> dict:
+    """Two-group direct bar comparison (bound_check/paired_bars) for reversed advantages or unequal inputs.
+
+    ``series_a`` is crimson (contradicting/advantaged group), ``series_b`` is teal (baseline/control).
+    Each row is ``{label, a, b, aText, bText}``.
+    """
+    spec: dict[str, Any] = {
+        "kind": "bound_check",
+        "variant": "paired_bars",
+        "title": title,
+        "source": source,
+        "seriesA": series_a,
+        "seriesB": series_b,
+        "maxValue": float(max_value),
+        "rows": [
+            {
+                "label": str(r["label"]),
+                "a": float(r["a"]),
+                "b": float(r["b"]),
+                "aText": str(r["aText"]),
+                "bText": str(r["bText"]),
+            }
+            for r in rows
+        ],
+        "result": result,
+        "detail": detail,
+    }
+    if note:
+        spec["note"] = note
+    return _finish(spec)
+
+
+def build_reagent_target_spec(
+    title: str,
+    source: str,
+    reagent: str,
+    claimed_gene: str,
+    claimed_note: str,
+    claimed_match: str,
+    actual_gene: str,
+    actual_note: str,
+    actual_match: str,
+    result: str,
+    detail: str,
+    *,
+    span: str | None = None,
+) -> dict:
+    """Wrong-target primer, siRNA, shRNA, or probe explainer (reagent_target)."""
+    spec: dict[str, Any] = {
+        "kind": "reagent_target",
+        "title": title,
+        "source": source,
+        "reagent": reagent,
+        "claimedGene": claimed_gene,
+        "claimedNote": claimed_note,
+        "claimedMatch": claimed_match,
+        "actualGene": actual_gene,
+        "actualNote": actual_note,
+        "actualMatch": actual_match,
+        "result": result,
+        "detail": detail,
+    }
+    if span:
+        spec["span"] = span
+    return _finish(spec)
+
+
+def build_table_swap_spec(
+    title: str,
+    source: str,
+    left_col: str,
+    right_col: str,
+    label_a: str,
+    left_a: str,
+    right_a: str,
+    label_b: str,
+    left_b: str,
+    right_b: str,
+    result: str,
+    detail: str,
+) -> dict:
+    """Swapped two-item comparison between figure and source table (table_check/swap)."""
+    return _finish({
+        "kind": "table_check",
+        "variant": "swap",
+        "title": title,
+        "source": source,
+        "leftCol": left_col,
+        "rightCol": right_col,
+        "labelA": label_a,
+        "leftA": left_a,
+        "rightA": right_a,
+        "labelB": label_b,
+        "leftB": left_b,
+        "rightB": right_b,
+        "result": result,
+        "detail": detail,
+    })
+
+
+def build_table_breakdown_spec(
+    title: str,
+    source: str,
+    headers: Sequence[str],
+    rows: Sequence[dict[str, Any] | Sequence[str]],
+    result: str,
+    detail: str,
+    *,
+    scope: dict[str, Any] | None = None,
+) -> dict:
+    """Labeled 3-column discrepancy table with optional proportional scope bar (table_check/breakdown).
+
+    Each row is ``{c1, c2, c3, tone?}`` or ``(c1, c2, c3[, tone])`` with tone in ``crimson|teal|muted``.
+    ``scope`` is ``{label, affected, total, text, tone?}``.
+    """
+    out_rows = []
+    for r in rows:
+        if isinstance(r, dict):
+            item: dict[str, Any] = {"c1": str(r["c1"]), "c2": str(r["c2"]), "c3": str(r["c3"])}
+            if r.get("tone"):
+                item["tone"] = str(r["tone"])
+        else:
+            item = {"c1": str(r[0]), "c2": str(r[1]), "c3": str(r[2])}
+            if len(r) > 3 and r[3]:
+                item["tone"] = str(r[3])
+        out_rows.append(item)
+    spec: dict[str, Any] = {
+        "kind": "table_check",
+        "variant": "breakdown",
+        "title": title,
+        "source": source,
+        "headers": [str(h) for h in headers],
+        "rows": out_rows,
+        "result": result,
+        "detail": detail,
+    }
+    if scope is not None:
+        sc: dict[str, Any] = {
+            "label": str(scope["label"]),
+            "affected": int(scope["affected"]),
+            "total": int(scope["total"]),
+            "text": str(scope["text"]),
+        }
+        if scope.get("tone"):
+            sc["tone"] = str(scope["tone"])
+        spec["scope"] = sc
+    return _finish(spec)
+
+
 def build_paired_crops_spec(label_a: str, label_b: str, aligned_fade: bool = False) -> dict:
     """Panels come from ``reader_brief.image_compare``; this only names the two crops."""
     spec: dict[str, Any] = {"kind": "paired_crops", "labelA": label_a, "labelB": label_b}
@@ -1204,6 +1526,56 @@ def sample_specs() -> dict[str, dict]:
             ],
             "Every slide leaks into train & test",
             "Overlapping 2x–32x crops split 43,899 / 18,814",
+        ),
+        "bound_check_limit": build_bound_limit_spec(
+            "FDCA mass balance", "Figs. 3f, 5d, 5f",
+            "Max possible from HMF feed", "Reported mass exceeds ceiling", 1300.0,
+            [{"label": "Isolated FDCA", "bound": 878.9, "actual": 1170.0,
+              "boundText": "878.9 g", "actualText": "1,170 g", "direction": "exceeds"}],
+            "1,170 g exceeds the 879 g limit by 291 g",
+            "5.63 mol HMF feed yields at most 878.9 g at 100% yield",
+        ),
+        "bound_check_paired_bars": build_paired_bars_spec(
+            "Eye fluid inflammation", "Fig. 6b · pg/mL",
+            "TrExoCap", "TA steroid", 1450.0,
+            [
+                {"label": "IL-1β", "a": 345.5, "b": 86.38, "aText": "345.5", "bText": "86.4"},
+                {"label": "IL-6", "a": 1353.43, "b": 263.45, "aText": "1,353", "bText": "263.5"},
+                {"label": "IL-8", "a": 357.1, "b": 14.32, "aText": "357.1", "bText": "14.3"},
+                {"label": "TNF", "a": 87.5, "b": 38.27, "aText": "87.5", "bText": "38.3"},
+            ],
+            "Capsules exceed steroid on all 4 markers",
+            "Source labels reverse the reported advantage over TA",
+            note="Paper claims lower",
+        ),
+        "reagent_target": build_reagent_target_spec(
+            "Listed Bcl2 primers", "Table 1 · Fig. 6D",
+            "2 qPCR primers (Fwd + Rev)",
+            "Bcl2", "Mouse RefSeq (2 isoforms)", "0 / 2 ✗",
+            "Bag1", "Mouse RefSeq · exact pair", "2 / 2 ✓",
+            "Both listed primers target Bag1, not Bcl2",
+            "Neither matches Bcl2; pair spans 274 bp of Bag1",
+            span="274 bp",
+        ),
+        "table_check_swap": build_table_swap_spec(
+            "PMS binding (eV)", "Fig. 5a vs Table S2",
+            "Figure 5a", "Table S2 min",
+            "ST", "−3.44", "−4.428",
+            "STLC", "−4.43", "−3.436",
+            "ST and STLC trade places after rounding",
+            "Reverses which surface binds PMS more tightly",
+        ),
+        "table_check_breakdown": build_table_breakdown_spec(
+            "Repeated 3D molecules", "Figshare v2 · S1",
+            ["Database check", "Count", "Share"],
+            [
+                ("All valid records", "341,838", "100%", "muted"),
+                ("Distinct structures", "139,101", "40.7%", "teal"),
+                ("Exact repeats", "202,737", "59.3%", "crimson"),
+            ],
+            "59.3% repeat an earlier 3D structure",
+            "Includes two verbatim 15,965-row runs",
+            scope={"label": "Repeated rows", "affected": 202737, "total": 341838, "text": "202,737 / 341,838"},
         ),
     }
 
