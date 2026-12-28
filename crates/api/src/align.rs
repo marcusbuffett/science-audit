@@ -38,7 +38,24 @@ pub struct GammaCurve {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct ToneTable {
+    pub r: Vec<f64>,
+    pub g: Vec<f64>,
+    pub b: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiffBox {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    label: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct ColorMatch {
+    pub table: Option<ToneTable>,
     pub gamma: Option<GammaCurve>,
     pub fe_color_matrix: Vec<f64>,
 }
@@ -51,6 +68,8 @@ pub struct AlignSpec {
     pub b_w: f64,
     pub b_h: f64,
     pub matrix: Mat,
+    pub homography: Option<[f64; 9]>,
+    pub diff_boxes: Option<Vec<DiffBox>>,
     pub shared_channels: Option<SharedChannels>,
     pub color_match: Option<ColorMatch>,
 }
@@ -67,6 +86,25 @@ impl AlignSpec {
         if !m.iter().all(|v| v.is_finite()) || (m[0] * m[3] - m[1] * m[2]).abs() < 1e-6 {
             return None;
         }
+        if raw.get("homography").is_some() {
+            let [a,b,c,d,e,f,g,h,i] = spec.homography?;
+            let det = a*(e*i-f*h)-b*(d*i-f*g)+c*(d*h-e*g);
+            if !det.is_finite() || det.abs() < 1e-6 || (i-1.).abs() >= 1e-6
+                || 1. + (g*spec.b_w).min(0.) + (h*spec.b_h).min(0.) <= 0.1 {
+                return None;
+            }
+        }
+        if let Some(raw_boxes) = raw.get("diff_boxes") {
+            let boxes = spec.diff_boxes.as_ref()?;
+            if !(1..=8).contains(&boxes.len()) { return None; }
+            for (index, b) in boxes.iter().enumerate() {
+                if b.x < 0. || b.y < 0. || b.w <= 0. || b.h <= 0.
+                    || b.x+b.w > spec.a_w || b.y+b.h > spec.a_h
+                    || (raw_boxes[index].get("label").is_some() && b.label.as_ref()?.chars().count() > 40) {
+                    return None;
+                }
+            }
+        }
         let valid_matrix = |fe: &[f64]| {
             fe.len() == 20 && fe.iter().all(|v| v.is_finite() && v.abs() <= MAX_COLOR_COEFFICIENT)
         };
@@ -82,6 +120,14 @@ impl AlignSpec {
         if let Some(cm) = &spec.color_match {
             if !valid_matrix(&cm.fe_color_matrix) {
                 return None;
+            }
+            if raw["color_match"].get("table").is_some() {
+                let table = cm.table.as_ref()?;
+                for values in [&table.r, &table.g, &table.b] {
+                    if !(2..=32).contains(&values.len()) || !values.iter().all(|v| (0.0..=1.0).contains(v)) {
+                        return None;
+                    }
+                }
             }
             if raw["color_match"].get("gamma").is_some() {
                 let gamma = cm.gamma.as_ref()?;
@@ -410,6 +456,8 @@ mod tests {
             b_w: b.0,
             b_h: b.1,
             matrix: m,
+            homography: None,
+            diff_boxes: None,
             shared_channels: None,
             color_match: None,
         }
@@ -597,6 +645,7 @@ mod tests {
         let mut toned = spec([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], (10.0, 10.0), (10.0, 10.0));
         toned.color_match = Some(ColorMatch {
             gamma: None,
+            table: None,
             fe_color_matrix: vec![0.0; 20],
         });
         assert_eq!(plan(&toned).unwrap().summary, "aligned, tone matched");
@@ -672,5 +721,23 @@ mod tests {
         };
         let t = tile_matrix(&[1.0, 0.0, 0.0, 1.0, 50.0, 30.0], v, 2.0);
         assert_eq!(t, [2.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn validates_projective_and_photometric_extensions() {
+        let mut row = serde_json::json!({
+            "a_w":100,"a_h":100,"b_w":100,"b_h":100,"matrix":[1,0,0,1,0,0],
+            "homography":[1,0,0,0,1,0,0.002,0,1],
+            "diff_boxes":[{"x":0,"y":0,"w":20,"h":30}],
+            "color_match":{"fe_color_matrix":vec![0.;20],"table":{"r":[0,1,0],"g":[0,1],"b":[1,0]}}
+        });
+        assert!(AlignSpec::parse(&row).is_some());
+        for (path, value) in [("/homography/6",-0.01), ("/homography/0",0.), ("/diff_boxes/0/w",101.), ("/color_match/table/r/0",1.1)] {
+            let mut invalid = row.clone();
+            *invalid.pointer_mut(path).unwrap() = value.into();
+            assert!(AlignSpec::parse(&invalid).is_none());
+        }
+        row["diff_boxes"] = serde_json::json!([]);
+        assert!(AlignSpec::parse(&row).is_none());
     }
 }

@@ -368,3 +368,36 @@ test('compose and invert are consistent', () => {
   const id = compose(m, invert(m))
   near(id[0], 1, 1e-9); near(id[3], 1, 1e-9); near(id[4], 0, 1e-6); near(id[5], 0, 1e-6)
 })
+
+test('projective stage maps B onto A and rejects horizons and singular maps', () => {
+  const homography = [1,0,5,0,1,7,0.001,0.002,1]
+  const row = align([1,0,0,1,5,7], { homography })
+  const plan = buildTransformPlan(parseImageCompareAlign(row))
+  assert.deepEqual(kinds(row), ['original', 'perspective', 'crop', 'compare'])
+  assert.equal(plan.steps[1].label, 'Tilt perspective')
+  const layout = stageLayout(800, 400)
+  const frame = computeFrame(plan, 3, layout)
+  const H = frame.b.homography
+  const [x,y] = apply(frame.a.matrix, [105/1.2,57/1.2])
+  near((100*H[0]+50*H[1]+H[2])/1.2, x)
+  near((100*H[3]+50*H[4]+H[5])/1.2, y)
+  assert.equal(T.cssMatrix3d(homography), 'matrix3d(1, 0, 0, 0.001, 0, 1, 0, 0.002, 0, 0, 1, 0, 5, 7, 0, 1)')
+  for (const H of [homography.slice(1), homography.with(6,-0.005), homography.with(8,2), Array(9).fill(1)]) {
+    assert.equal(parseImageCompareAlign({ ...row, homography: H }), null)
+  }
+})
+
+test('tone table interpolation and panel A callout bounds', () => {
+  const table = { r:[0,1,0], g:[1,0], b:[0,1] }
+  const box = { x:10, y:0, w:190, h:10, label:'Patch' }
+  const row = align([1,0,0,1,0,0], { color_match:{ fe_color_matrix:IDENTITY_COLOR, table }, diff_boxes:[box] })
+  assert.ok(parseImageCompareAlign(row))
+  near(T.sampleTable(table.r, 0.625), 0.75)
+  near(T.sampleTable(table.g, 1), 0)
+  for (const r of [[0], [0,NaN], [0,1.01], Array(33).fill(1)]) {
+    assert.equal(parseImageCompareAlign({...row, color_match:{...row.color_match, table:{...table,r}}}), null)
+  }
+  for (const diff_boxes of [[], Array(9).fill(box), [{...box,w:191}], [{...box,label:'a'.repeat(41)}]]) {
+    assert.equal(parseImageCompareAlign({...row,diff_boxes}), null)
+  }
+})

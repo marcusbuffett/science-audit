@@ -8,9 +8,12 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts.backfill_image_compare_align import attach_color_match
+from scripts.backfill_image_compare_align import attach_color_match, estimate_alignment
+from scripts.image_compare_align import validate_image_compare_align
 from scripts.image_compare_color import (
     estimate_color_match,
+    estimate_photometric_steps,
+    overlap_rms_change,
     refine_subpixel_translation,
 )
 
@@ -176,3 +179,58 @@ def test_refresh_preserves_geometry_and_removes_stale_filters():
     attach_color_match(result, a, a)
     assert result["align"] == geometry
     assert "shared_channels" in old and "color_match" in old
+
+
+def texture():
+    noise = np.random.default_rng(4).integers(0, 256, (320, 320, 3), dtype=np.uint8)
+    return cv2.GaussianBlur(noise, (0, 0), 1.5)
+
+
+def test_stretched_and_blurred_panel():
+    a = texture()
+    stretched = estimate_alignment(a, cv2.resize(a, (704, 320))[:, 44:660])
+    assert stretched["ok"] and stretched["zncc"] >= 0.72
+    np.testing.assert_allclose(stretched["align"]["matrix"], [1/2.2, 0, 0, 1, 20, 0], atol=0.6)
+    blurred = estimate_alignment(a, cv2.GaussianBlur(a, (0, 0), 3))
+    assert blurred["ok"] and "homography" not in blurred["align"]
+    np.testing.assert_allclose(blurred["align"]["matrix"], [1, 0, 0, 1, 0, 0], atol=0.3)
+
+
+def test_projective_alignment():
+    a = texture()
+    tilt = np.array([[1., 0, 0], [0, 1, 0], [0.0008, 0, 1]])
+    b = cv2.warpPerspective(a, tilt, (320, 320))
+    result = estimate_alignment(a, b)
+    assert result["ok"] and result["zncc"] > 0.95
+    attach_color_match(result, a, b)
+    align = result["align"]
+    assert not validate_image_compare_align(align)
+    corners = np.float32([[[0, 0], [319, 0], [0, 319], [319, 319]]])
+    recovered = np.reshape(align["homography"], (3, 3))
+    np.testing.assert_allclose(cv2.perspectiveTransform(corners, recovered @ tilt), corners, atol=0.6)
+
+
+def test_false_color_transfer():
+    gray = cv2.normalize(texture()[:, :, 0], None, 0, 255, cv2.NORM_MINMAX)
+    a, b = (cv2.applyColorMap(gray, c) for c in (cv2.COLORMAP_JET, cv2.COLORMAP_VIRIDIS))
+    result = estimate_alignment(a, b)
+    assert result["ok"]
+    align = result["align"]
+    steps = estimate_photometric_steps(a, b, np.reshape(align["matrix"], (3, 2)).T)
+    table = steps["color_match"]["table"]
+    assert all(len(table[c]) == 16 for c in "rgb")
+    assert max(table["g"]) > max(table["g"][0], table["g"][-1])
+    assert not validate_image_compare_align(align | steps)
+    before, after = overlap_rms_change(a, b, align, align | steps)
+    assert after < 0.08 and after < before * 0.4
+
+
+def test_invalid_alignment_extensions():
+    row = {"a_w": 100, "a_h": 100, "b_w": 100, "b_h": 100, "matrix": [1, 0, 0, 1, 0, 0]}
+    box = {"x": 0, "y": 10, "w": 20, "h": 30}
+    assert not validate_image_compare_align(row | {"diff_boxes": [box]})
+    for boxes in ([], [box]*9, [box | {"label": "a"*41}], [box | {"h": 91}]):
+        assert validate_image_compare_align(row | {"diff_boxes": boxes})
+    assert validate_image_compare_align(row | {"homography": [1, 0, 0, 0, 1, 0, -0.01, 0, 1]})
+    color = {"fe_color_matrix": [0]*20, "table": {"r": [0, 1], "g": [1, 0], "b": [-1, 2]}}
+    assert validate_image_compare_align(row | {"color_match": color})

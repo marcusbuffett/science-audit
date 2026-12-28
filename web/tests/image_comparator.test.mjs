@@ -145,3 +145,25 @@ test('all web image views (ImageComparator, DetailExplainer & feed PairedCrops) 
   assert.match(detailExplainer, /<img[^>]+src="\/b\.png"/)
   assert.doesNotMatch(detailExplainer, /<image\b/, 'DetailExplainer PairedCrops must not emit inline SVG <image>')
 })
+
+test('stage renders perspective, tone tables and final callouts in the appropriate layers', async () => {
+  const { module: { AlignedStage } } = await runnerImport('./src/components/AlignedStage.tsx')
+  const { module: T } = await runnerImport('./src/components/imageTransform.ts')
+  const plan = buildTransformPlan({
+    ...align10111, homography:[1,0,0,0,1,0,0.0001,0,1],
+    color_match:{ fe_color_matrix:T.IDENTITY_COLOR, table:{r:[0,1,0],g:[1,0],b:[0,1]} },
+    diff_boxes:[{x:0.1,y:0.2,w:0.3,h:0.4,label:'Patch'}],
+  })
+  const layout = T.stageLayout(800,400)
+  const render = (nested,pos) => renderToStaticMarkup(createElement(AlignedStage, {
+    plan, layout, nested, frame:T.computeFrame(plan,pos,layout), panelAUrl:'/a', panelBUrl:'/b', ariaLabel:'Panels',
+  }))
+  assert.doesNotMatch(render(false,0), /matrix3d|Patch/)
+  const final = render(false,plan.steps.length-1)
+  assert.match(final,/matrix3d\(/)
+  assert.match(final,/stroke-dasharray="5 3"/)
+  const video = render(true,plan.steps.length-1)
+  assert.match(video,/<feFuncR type="table" tableValues="0 1 0"/)
+  assert.match(video,/Patch/)
+  assert.doesNotMatch(video,/matrix3d/)
+})

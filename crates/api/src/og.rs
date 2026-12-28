@@ -1069,6 +1069,14 @@ fn compare_art(ic: &Value, a: &Panel, b: &Panel) -> CompareArt {
                 }
                 b_steps.push_str("</feComponentTransfer>");
             }
+            if let Some(table) = &cm.table {
+                b_steps.push_str("<feComponentTransfer>");
+                for (channel, values) in [("R", &table.r), ("G", &table.g), ("B", &table.b)] {
+                    let knots = values.iter().map(f64::to_string).collect::<Vec<_>>().join(" ");
+                    b_steps.push_str(&format!(r#"<feFunc{channel} type="table" tableValues="{knots}"/>"#));
+                }
+                b_steps.push_str("</feComponentTransfer>");
+            }
         }
         let mut filter_def = String::new();
         let mut filter = |id: &str, steps: String| {
@@ -1586,6 +1594,25 @@ mod tests {
             for (actual, target) in [p.red(), p.green(), p.blue()].into_iter().zip(expected) {
                 assert!(actual.abs_diff(target) <= 2, "{p:?}");
             }
+        }
+    }
+
+    #[test]
+    fn tone_table_interpolates_in_resvg() {
+        let m = [1., 0., 0., 1., 0., 0.];
+        let (a, b) = synthetic_pair(m, (300, 220), |rgb| rgb);
+        let mut ic = ic_json(m, (300, 220), None);
+        ic["align"]["color_match"] = serde_json::json!({
+            "fe_color_matrix":[0,0,0,0,0.25, 0,0,0,0,0.25, 0,0,0,0,0.25, 0,0,0,1,0],
+            "table":{"r":[0,1,0],"g":[1,0],"b":[0,1]}
+        });
+        let art = compare_art(&ic, &a, &b);
+        let viewport = align::plan(&AlignSpec::parse(&ic["align"]).unwrap()).unwrap().viewport;
+        let l = aligned_tile_layout(viewport, &art.disclosure);
+        let img = render_card(Some(&art));
+        let p = img.pixel((l.bx + l.w / 2.) as u32, (l.top + l.h / 2.) as u32).unwrap();
+        for (actual, target) in [p.red(), p.green(), p.blue()].into_iter().zip([128,191,64]) {
+            assert!(actual.abs_diff(target) <= 2, "{p:?}");
         }
     }
 

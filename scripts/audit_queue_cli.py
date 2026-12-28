@@ -83,6 +83,13 @@ ZERO_TP_RULES: tuple[str, ...] = (
 
 # High-EV rules prioritized first by claim-s1.
 GOLD_RULES: tuple[str, ...] = (
+    "batch_v21/single_band_blot_reuse",
+    "batch_v21/small_patch_cross_panel_clone",
+    "batch_v21/asift_stretched_reuse",
+    "batch_v21/blurred_or_noisy_reuse",
+    "batch_v21/perspective_and_specimen_rephoto",
+    "batch_v21/stain_lut_invariant_reuse",
+    "batch_v21/partial_edit_and_liquify_tampering",
     "batch_v20/cross_sheet_repeated_timepoint_consistency",
     "batch_v20/hematology_subset_conservation",
     "batch_v20/sd_from_mean_only_and_proportional_clusters",

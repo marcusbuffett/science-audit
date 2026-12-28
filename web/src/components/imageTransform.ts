@@ -21,10 +21,19 @@ interface SharedChannels {
   note: string
 }
 
+export type ToneTable = Record<'r' | 'g' | 'b', number[]>
+
+export function sampleTable(knots: number[], value: number) {
+  const x = Math.max(0, Math.min(1, value)) * (knots.length - 1)
+  const i = Math.min(Math.floor(x), knots.length - 2)
+  return lerp(knots[i], knots[i + 1], x - i)
+}
+
 export interface ColorMatch {
   /** 4×5 SVG feColorMatrix (row-major, offsets in the 5th column on a 0–1 scale), mapping B's sRGB to A's. */
   fe_color_matrix: number[]
   gamma?: Gamma
+  table?: ToneTable
   note?: string
 }
 
@@ -34,6 +43,8 @@ export interface ImageCompareAlign {
   b_w: number
   b_h: number
   matrix: Mat6
+  homography?: number[]
+  diff_boxes?: (Rect & { label?: string })[]
   /** Human-readable alignment disclosure, e.g. "Aligned for overlay · scale 0.91× · shift (−38, +4 px)" */
   note?: string
   shared_channels?: SharedChannels
@@ -62,6 +73,23 @@ export function parseImageCompareAlign(raw: unknown): ImageCompareAlign | null {
   const m = o.matrix
   if (!Array.isArray(m) || m.length !== 6 || !m.every(finite)) return null
   if (Math.abs(m[0] * m[3] - m[1] * m[2]) < 1e-6) return null
+  if (o.homography !== undefined) {
+    const H = o.homography
+    if (!Array.isArray(H) || H.length !== 9 || !H.every(finite)) return null
+    const [a,b,c,d,e,f,g,h,i] = H
+    const det = a*(e*i-f*h) - b*(d*i-f*g) + c*(d*h-e*g)
+    if (!finite(det) || Math.abs(det) < 1e-6 || Math.abs(i-1) >= 1e-6 ||
+        1 + Math.min(0, g * Number(o.b_w)) + Math.min(0, h * Number(o.b_h)) <= 0.1) return null
+  }
+  if (o.diff_boxes !== undefined) {
+    const boxes = o.diff_boxes
+    if (!Array.isArray(boxes) || boxes.length < 1 || boxes.length > 8) return null
+    for (const box of boxes) {
+      if (!box || ![box.x, box.y, box.w, box.h].every(finite) || box.x < 0 || box.y < 0 ||
+          box.w <= 0 || box.h <= 0 || box.x + box.w > Number(o.a_w) || box.y + box.h > Number(o.a_h) ||
+          (box.label !== undefined && (typeof box.label !== 'string' || [...box.label].length > 40))) return null
+    }
+  }
   if (o.note !== undefined && typeof o.note !== 'string') return null
   if (o.shared_channels !== undefined) {
     const shared = o.shared_channels as Record<string, unknown> | null
@@ -72,6 +100,14 @@ export function parseImageCompareAlign(raw: unknown): ImageCompareAlign | null {
     const cm = o.color_match as Record<string, unknown> | null
     if (!cm || typeof cm !== 'object' || Array.isArray(cm)) return null
     if (!validMatrix(cm.fe_color_matrix)) return null
+    if (cm.table !== undefined) {
+      const table = cm.table as Record<string, unknown> | null
+      for (const c of ['r', 'g', 'b']) {
+        const knots = table?.[c]
+        if (!Array.isArray(knots) || knots.length < 2 || knots.length > 32 ||
+            !knots.every(v => finite(v) && v >= 0 && v <= 1)) return null
+      }
+    }
     if (cm.gamma !== undefined) {
       const gamma = cm.gamma as Record<string, unknown> | null
       if (!gamma || !['r', 'g', 'b'].every(c => validCurve(gamma[c]))) return null
@@ -253,7 +289,7 @@ export function decompose(m: Mat6): Decomposition {
 
 // ── steps & plan ─────────────────────────────────────────────────────────────
 
-export type TransformStepKind = 'original' | 'flip' | 'rotate' | 'scale' | 'crop' | 'channels' | 'color' | 'compare'
+export type TransformStepKind = 'original' | 'flip' | 'rotate' | 'scale' | 'perspective' | 'crop' | 'channels' | 'color' | 'compare'
 export interface TransformStep { kind: TransformStepKind; label: string; detail: string }
 
 export interface Overlap {
@@ -317,6 +353,30 @@ function describeScale(sx: number, sy: number, shear: number) {
   return { label: `Scale ${fmt(s)}×`, detail: `Resize panel B ${fmt(s)}× to match panel A's scale` }
 }
 
+function project([a,b,c,d,e,f,g,h,i]: number[], [x,y]: Pt): Pt {
+  const w = g*x + h*y + i
+  return [(a*x+b*y+c)/w, (d*x+e*y+f)/w]
+}
+
+function inverseProjective([a,b,c,d,e,f,g,h,i]: number[]) {
+  return [e*i-f*h,c*h-b*i,b*f-c*e, f*g-d*i,a*i-c*g,c*d-a*f, d*h-e*g,b*g-a*h,a*e-b*d]
+}
+
+function stageProjective([a,b,c,d,e,f]: Mat6, H: number[]) {
+  const row = (x: number, y: number, z: number) =>
+    [0,1,2].map(i => (x*H[i] + y*H[i+3] + z*H[i+6]) / H[8])
+  return [...row(a,c,e), ...row(b,d,f), ...row(0,0,1)]
+}
+
+export function cssMatrix3d([a,b,c,d,e,f,g,h]: number[]) {
+  return `matrix3d(${[a,d,0,g,b,e,0,h,0,0,1,0,c,f,0,1].join(', ')})`
+}
+
+function perspective(align: ImageCompareAlign) {
+  const H = align.homography
+  return H && Math.abs(H[6])*align.b_w + Math.abs(H[7])*align.b_h > 1e-6 ? H : undefined
+}
+
 export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
   const M = align.matrix
   const decomposition = decompose(M)
@@ -330,11 +390,14 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
   if (needScale) Object.assign(used, { sx: decomposition.sx, sy: decomposition.sy, h: decomposition.h })
 
   const cornersB: Pt[] = [[0, 0], [align.b_w, 0], [align.b_w, align.b_h], [0, align.b_h]]
-  const polyA = clipToRect(cornersB.map(p => apply(M, p)), 0, 0, align.a_w, align.a_h)
+  const H = perspective(align)
+  const polyA = clipToRect(cornersB.map(p => H ? project(H, p) : apply(M, p)), 0, 0, align.a_w, align.a_h)
   const area = polygonArea(polyA)
   let overlap: Overlap | null = null
   if (polyA.length >= 3 && area > 1e-6) {
     const inv = invert(M)
+    const inverseH = H && inverseProjective(H)
+    const polyB = polyA.map(p => inverseH ? project(inverseH, p) : apply(inv, p))
     const xs = polyA.map(p => p[0]), ys = polyA.map(p => p[1])
     const bbox = { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) }
     const rectangular = area >= bbox.w * bbox.h * (1 - 1e-6)
@@ -344,9 +407,9 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
       const inset = Math.min(0.75, viewport.w / 8, viewport.h / 8)
       if (!rectangular) viewport = { x: viewport.x + inset, y: viewport.y + inset, w: viewport.w - 2 * inset, h: viewport.h - 2 * inset }
       overlap = {
-        polyA, polyB: polyA.map(p => apply(inv, p)), bbox, viewport,
+        polyA, polyB, bbox, viewport,
         fracA: area / (align.a_w * align.a_h),
-        fracB: area / (Math.abs(M[0] * M[3] - M[1] * M[2]) * align.b_w * align.b_h),
+        fracB: H ? polygonArea(polyB) / (align.b_w * align.b_h) : area / (Math.abs(M[0] * M[3] - M[1] * M[2]) * align.b_w * align.b_h),
         rectangular,
       }
     }
@@ -375,6 +438,7 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
     const s = describeScale(decomposition.sx, decomposition.sy, decomposition.shear)
     steps.push({ kind: 'scale', label: s.label, detail: s.detail })
   }
+  if (H) steps.push({ kind: 'perspective', label: 'Tilt perspective', detail: 'Adjust the viewing angle of panel B to match panel A' })
   const cropNeeded = overlap.fracA < CROP_MAX_FRACTION || overlap.fracB < CROP_MAX_FRACTION
   steps.push({
     kind: 'crop',
@@ -415,6 +479,7 @@ export function summarizeAlignment(plan: TransformPlan): string {
       else if (Math.abs(Math.abs(deg) - 90) <= 1.5) parts.push(`rotated 90° ${turn}`)
       else parts.push(`rotated ${fmtAngle(deg)}° ${turn}`)
     } else if (s.kind === 'scale') parts.push(s.label.startsWith('Stretch') ? 'stretched' : 'scaled')
+    else if (s.kind === 'perspective') parts.push('perspective corrected')
     else if (s.kind === 'crop') parts.push(s.label === 'Crop overlap' ? 'cropped to overlap' : 'aligned')
     else if (s.kind === 'channels') parts.push('shared channels isolated')
     else if (s.kind === 'color') parts.push('tone matched')
@@ -463,7 +528,7 @@ export interface Frame {
   pos: number
   activeIndex: number
   a: PanelDraw & { filterMatrix: number[] | null }
-  b: PanelDraw & { channelMatrix: number[] | null; filterMatrix: number[] | null; gamma: Gamma | null }
+  b: PanelDraw & { channelMatrix: number[] | null; filterMatrix: number[] | null; gamma: Gamma | null; table?: ToneTable; homography?: number[] }
   /** Dashed overlap outlines in stage coordinates. */
   outlineA: Pt[]
   outlineB: Pt[]
@@ -591,14 +656,32 @@ export function computeFrame(
     ? { r: blendCurve(curves.r), g: blendCurve(curves.g), b: blendCurve(curves.b) }
     : null
 
+  const knots = plan.colorMatch?.table
+  const blend = (values: number[]) => values.map((v, i) => lerp(i / (values.length - 1), v, tcol))
+  const table = knots && tcol > 0 ? { r: blend(knots.r), g: blend(knots.g), b: blend(knots.b) } : undefined
+  const H = perspective(align)
+  const tilt = stepT(plan, 'perspective', pos)
+  let homography: number[] | undefined
+  if (H && tilt > 0) {
+    const corners: Pt[] = [[0,0], [align.b_w,0], [0,align.b_h], [align.b_w,align.b_h]]
+    const projected = corners.map(p => project(H, p))
+    const xs = projected.map(p => p[0]), ys = projected.map(p => p[1])
+    const x = Math.min(...xs), y = Math.min(...ys)
+    const w = Math.max(...xs) - x, h = Math.max(...ys) - y
+    const r = Math.min(k, layout.b.w / w, layout.b.h / h)
+    const stage: Mat6 = [r,0,0,r,cSB[0]-r*(x+w/2),cSB[1]-r*(y+h/2)]
+    const target = stageProjective(lerpMat(lerpMat(stage, toFrame(frameB), tc), A6, m), H)
+    const start = [B4[0], B4[2], B4[4], B4[1], B4[3], B4[5], 0, 0, 1]
+    homography = target.map((v, i) => lerp(start[i], v, tilt))
+  }
   const overlap = plan.overlap
   return {
     pos,
     activeIndex: Math.min(last, Math.max(0, Math.round(pos))),
     a: { matrix: aM, clip: aClip, opacity: 1, filterMatrix: filterMatrixA },
-    b: { matrix: bM, clip: bClip, opacity: opacityB, channelMatrix, filterMatrix, gamma },
+    b: { matrix: bM, clip: bClip, opacity: opacityB, channelMatrix, filterMatrix, gamma, table, homography },
     outlineA: overlap ? mapPoly(aM, overlap.polyA) : [],
-    outlineB: overlap ? mapPoly(bM, overlap.polyB) : [],
+    outlineB: overlap ? overlap.polyB.map(p => homography ? project(homography, p) : apply(bM, p)) : [],
     outlineOpacity: (1 - tc) * (1 - m),
     merge: m,
     channelT: tchan,

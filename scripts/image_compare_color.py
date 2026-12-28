@@ -38,8 +38,9 @@ MAX_SAMPLES = 80_000
 def _warp(img_a, img_b, matrix):
     ah, aw = img_a.shape[:2]
     bh, bw = img_b.shape[:2]
-    warped = cv2.warpAffine(img_b, matrix, (aw, ah), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-    mask = cv2.warpAffine(np.full((bh, bw), 255, np.uint8), matrix, (aw, ah), flags=cv2.INTER_NEAREST) > 127
+    warp = cv2.warpPerspective if matrix.shape == (3, 3) else cv2.warpAffine
+    warped = warp(img_b, matrix, (aw, ah), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+    mask = warp(np.full((bh, bw), 255, np.uint8), matrix, (aw, ah), flags=cv2.INTER_NEAREST) > 127
     mask = cv2.erode(mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
     return warped, mask
 
@@ -163,6 +164,29 @@ def _fit_gamma(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return curves, np.clip(amp * b**exp + off, 0, 1)
 
 
+def _fit_table(a, b):
+    curves = {}
+    corrected = np.empty_like(b)
+    penalty = np.diff(np.eye(16), n=2, axis=0)
+    for c, name in enumerate("rgb"):
+        x = b[:, c] * 15
+        lo = np.minimum(x.astype(int), 14)
+        t = x - lo
+
+        def bins(weights, lo=lo):
+            return np.bincount(lo, weights, minlength=15)
+
+        diag = np.r_[bins((1-t)**2), 0] + np.r_[0, bins(t*t)]
+        cross = bins(t*(1-t))
+        gram = np.diag(diag) + np.diag(cross, 1) + np.diag(cross, -1)
+        rhs = np.r_[bins((1-t)*a[:, c]), 0] + np.r_[0, bins(t*a[:, c])]
+        knots = np.linalg.solve(gram + len(x)*0.0002*(penalty.T @ penalty) + 1e-7*np.eye(16), rhs)
+        knots = knots.clip(0, 1).round(6)
+        curves[name] = knots.tolist()
+        corrected[:, c] = knots[lo]*(1-t) + knots[lo+1]*t
+    return curves, corrected
+
+
 def _tone(a: np.ndarray, b: np.ndarray, *, isolated: bool, nonlinear: bool) -> dict[str, Any] | None:
     before = _rms(a, b)
     if before < (0.01 if isolated else MIN_RMS_DIFFERENCE) or b.std() < 0.02 or a.std() < 0.02:
@@ -191,6 +215,26 @@ def _tone(a: np.ndarray, b: np.ndarray, *, isolated: bool, nonlinear: bool) -> d
                 response = gain[:, None] * base[:, :3]
                 gamma = dict(zip("rgb", curves.tolist()))
                 note = "contrast & gamma matched"
+    table = None
+    baseline = min(error, best_error)
+    if nonlinear and baseline > 0.025:
+        bases = [np.eye(3, 4), model]
+        if not isolated:
+            for weights in ([0.213, 0.715, 0.072], [0.45, 0.1, -0.45]):
+                signal = b @ weights
+                low, high = np.percentile(signal, [0.1, 99.9])
+                if high - low > 0.15:
+                    bases.append(np.tile(np.r_[weights, -low] / (high - low), (3, 1)))
+        for base in bases:
+            linear = _apply(base, b)
+            knots, corrected = _fit_table(a, linear)
+            score = _rms(a, corrected)
+            if score >= error or baseline - score < max(0.015, 0.12 * baseline):
+                continue
+            gain = corrected.std(axis=0) / np.maximum(linear.std(axis=0), 1e-8)
+            response = gain[:, None] * base[:, :3]
+            model, error, table, gamma = base, score, knots, None
+            note = "tone curves matched"
     variance = float(a.var(axis=0).mean())
     r2 = 1.0 - error**2 / variance if variance else 0.0
     if before - error < (0.0005 if isolated else MIN_RMS_IMPROVEMENT) or r2 < MIN_R2:
@@ -201,6 +245,8 @@ def _tone(a: np.ndarray, b: np.ndarray, *, isolated: bool, nonlinear: bool) -> d
         if b[:, c].std() >= MIN_SIGNAL_STD and np.linalg.norm(response[:, c]) < MIN_CHANNEL_RESPONSE:
             return None
     result = {"fe_color_matrix": _fe_matrix(model), "note": note}
+    if table:
+        result["table"] = table
     if gamma:
         result["gamma"] = gamma
     return result
@@ -288,6 +334,8 @@ def refine_subpixel_translation(
 def overlap_rms_change(img_a, img_b, original, updated):
     def warp(align):
         matrix = np.asarray(align["matrix"], dtype=float).reshape(3, 2).T
+        if "homography" in align:
+            matrix = np.reshape(align["homography"], (3, 3))
         return _warp(img_a, img_b, matrix)
 
     before, mask = warp(original)
@@ -310,6 +358,9 @@ def overlap_rms_change(img_a, img_b, original, updated):
             if gamma := cm.get("gamma"):
                 amp, exp, off = np.array([gamma[c] for c in "rgb"]).T
                 b = np.clip(amp * b**exp + off, 0, 1)
+            if table := cm.get("table"):
+                for i, c in enumerate("rgb"):
+                    b[:, i] = np.interp(b[:, i], np.linspace(0, 1, len(table[c])), table[c])
         return _rms(a, b)
 
     return rendered_rms(original, before), rendered_rms(updated, after)

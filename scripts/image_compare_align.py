@@ -29,6 +29,15 @@ def _num(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+def valid_homography(values, width, height):
+    if not isinstance(values, list) or len(values) != 9 or not all(map(_num, values)):
+        return False
+    a, b, c, d, e, f, g, h, i = values
+    det = a*(e*i-f*h) - b*(d*i-f*g) + c*(d*h-e*g)
+    return (math.isfinite(det) and abs(det) >= 1e-6 and abs(i-1) < 1e-6
+            and 1 + min(0, g*width) + min(0, h*height) > 0.1)
+
+
 def validate_image_compare_align(align: Any) -> list[str]:
     """Return error strings for an ``align`` object; an empty list means it is valid."""
     if not isinstance(align, dict):
@@ -38,6 +47,21 @@ def validate_image_compare_align(align: Any) -> list[str]:
         v = align.get(key)
         if not _num(v) or v <= 0:
             errors.append(f"align.{key}: must be a positive number")
+    if not errors:
+        if "homography" in align and not valid_homography(align["homography"], align["b_w"], align["b_h"]):
+            errors.append("align.homography: invalid projective map")
+        if "diff_boxes" in align:
+            boxes = align["diff_boxes"]
+            if not isinstance(boxes, list) or not 1 <= len(boxes) <= 8:
+                errors.append("align.diff_boxes: expected 1 to 8 boxes")
+            else:
+                for box in boxes:
+                    if not (isinstance(box, dict) and all(_num(box.get(k)) for k in "xywh")
+                            and box["w"] > 0 and box["h"] > 0
+                            and 0 <= box["x"] <= align["a_w"] - box["w"]
+                            and 0 <= box["y"] <= align["a_h"] - box["h"]
+                            and isinstance(box.get("label", ""), str) and len(box.get("label", "")) <= 40):
+                        errors.append("align.diff_boxes: invalid panel A box")
     m = align.get("matrix")
     if not isinstance(m, list) or len(m) != 6 or not all(_num(v) for v in m):
         errors.append("align.matrix: must be 6 finite numbers [a, b, c, d, e, f]")
@@ -64,6 +88,13 @@ def validate_image_compare_align(align: Any) -> list[str]:
         note = step.get("note")
         if (key == "shared_channels" or "note" in step) and (not isinstance(note, str) or len(note) > MAX_COLOR_NOTE):
             errors.append(f"align.{key}.note: must be a string of at most {MAX_COLOR_NOTE} characters")
+        if key == "color_match" and "table" in step:
+            table = step["table"]
+            for channel in "rgb":
+                knots = table.get(channel) if isinstance(table, dict) else None
+                if not (isinstance(knots, list) and 2 <= len(knots) <= 32
+                        and all(_num(v) and 0 <= v <= 1 for v in knots)):
+                    errors.append(f"align.color_match.table.{channel}: invalid knots")
         if key == "color_match" and "gamma" in step:
             gamma = step["gamma"]
             for channel in "rgb":

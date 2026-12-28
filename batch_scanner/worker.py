@@ -55,6 +55,7 @@ from .detectors import (
     visual_forensics_v12,
     visual_forensics_v13,
     visual_sift_forensics,
+    visual_transforms_v21,
     xml_forensics_v4,
     xml_forensics_v5,
     xml_forensics_v7,
@@ -143,6 +144,7 @@ V17_RULES = fcs_raw_forensics.V17_RULES | km_hr_forensics.V17_RULES
 V18_RULES = discovery_flywheel_v18.V18_RULES
 V19_RULES = high_prec_v19.V19_RULES
 V20_RULES = closures_v20.V20_RULES
+V21_RULES = visual_transforms_v21.V21_RULES
 FILTERS = {
     "all": "NOT is_private",
     "pmc_oa": "NOT is_private AND corpus_source='pmc_oa'",
@@ -327,6 +329,8 @@ def panel_index_backfill_mode():
 
 
 def scanner_name(hit):
+    if hit["rule"] in V21_RULES:
+        return "batch_v21/" + hit["rule"]
     if hit["rule"] in V20_RULES:
         return "batch_v20/" + hit["rule"]
     if hit["rule"] in V19_RULES:
@@ -820,7 +824,7 @@ def reserved_leads(hits, labels):
     # Group first so a prolific rule cannot exhaust the paper budget.
     grouped = list(leads(hits, labels))
     if len(grouped) > 256:
-        priority_rules = V20_RULES | V19_RULES | V18_RULES | V17_RULES | V16_RULES | V15_RULES | V14_RULES | V13_RULES | V11_RULES | V10_RULES | source_data_forensics_v9.V9_RULES
+        priority_rules = V21_RULES | V20_RULES | V19_RULES | V18_RULES | V17_RULES | V16_RULES | V15_RULES | V14_RULES | V13_RULES | V11_RULES | V10_RULES | source_data_forensics_v9.V9_RULES
         grouped.sort(key=lambda h: h["rule"] not in priority_rules)
         print(f"paper hit cap dropped {len(grouped)-256} rules", flush=True)
     return grouped[:256]
@@ -1018,6 +1022,8 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
                         )
                     except Exception:
                         pass
+                if not rescan:
+                    hits.extend(visual_transforms_v21.scan_paper(eligible_images))
                 if panel_emitter is not None:
                     try:
                         meta = dict(paper_meta or {"paper_id": Path(root).name})

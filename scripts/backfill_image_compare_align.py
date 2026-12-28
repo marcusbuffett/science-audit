@@ -29,7 +29,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.audit_db import connect
-from scripts.image_compare_align import validate_image_compare_align
+from scripts.image_compare_align import valid_homography, validate_image_compare_align
 from scripts.image_compare_color import (
     estimate_photometric_steps,
     overlap_rms_change,
@@ -56,8 +56,9 @@ def compute_overlap_zncc(img_a: np.ndarray, img_b: np.ndarray, M: np.ndarray) ->
     """Warp img_b into img_a frame via 2x3 matrix M and compute best ZNCC + overlap fraction."""
     ah, aw = img_a.shape[:2]
     bh, bw = img_b.shape[:2]
-    warped = cv2.warpAffine(img_b, M, (aw, ah), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
-    mask = cv2.warpAffine(np.full((bh, bw), 255, dtype=np.uint8), M, (aw, ah), flags=cv2.INTER_NEAREST) > 127
+    warp = cv2.warpPerspective if M.shape == (3, 3) else cv2.warpAffine
+    warped = warp(img_b, M, (aw, ah))
+    mask = warp(np.full((bh, bw), 255, dtype=np.uint8), M, (aw, ah), flags=cv2.INTER_NEAREST) > 127
     # Erode 2px to avoid border interpolation artifacts
     if mask.sum() < 200:
         return 0.0, 0.0
@@ -102,7 +103,31 @@ def matrix_sanity(M: np.ndarray, aw: int, ah: int, bw: int, bh: int) -> bool:
     sy = math.hypot(float(M[0, 1]), float(M[1, 1]))
     if min(sx, sy) < 0.25 or max(sx, sy) > 4.0:
         return False
-    return max(sx, sy) / min(sx, sy) <= 1.85
+    return max(sx, sy) / min(sx, sy) <= 3.0
+
+
+def _minimum_correlation(matrix):
+    sx, sy = np.linalg.norm(matrix[:, :2], axis=0)
+    return 0.72 if max(sx, sy) > 1.85 * min(sx, sy) else 0.62
+
+
+def _fallback_views(a, b):
+    for fx, fy in [(1/1.75, 1.), (1., 1/1.75)]:
+        squeezed = cv2.resize(b, None, fx=fx, fy=fy, interpolation=cv2.INTER_AREA)
+        yield a, squeezed, np.diag([fx, fy, 1.])
+    coarse_a, coarse_b = (cv2.GaussianBlur(img, (0, 0), 2.5) for img in (a, b))
+    yield coarse_a, coarse_b, np.eye(3)
+
+    def gradients(img):
+        dx = cv2.Sobel(img, cv2.CV_32F, 1, 0)
+        dy = cv2.Sobel(img, cv2.CV_32F, 0, 1)
+        magnitude = cv2.magnitude(dx, dy)
+        orientation = (dx*dx - dy*dy) / (magnitude + 1e-6)
+        return (cv2.normalize(channel, None, 0, 255, cv2.NORM_MINMAX, cv2.CV_8U)
+                for channel in (magnitude, orientation))
+
+    for left, right in zip(gradients(coarse_a), gradients(coarse_b)):
+        yield left, right, np.eye(3)
 
 
 def estimate_alignment(img_a: np.ndarray, img_b: np.ndarray) -> dict[str, Any]:
@@ -134,15 +159,18 @@ def estimate_alignment(img_a: np.ndarray, img_b: np.ndarray) -> dict[str, Any]:
         ("vflip", 0, np.array([[1.0, 0.0, 0.0], [0.0, -1.0, float(bh)], [0.0, 0.0, 1.0]])),
     ]
 
-    # Try gray + CLAHE first; only fall back to individual RGB channels if needed
-    for chan_idx in (0, 1, 2, 3, 4):
-        if best_cand and best_cand["zncc"] >= 0.80 and best_cand["inliers"] >= 25:
-            break
-        kp_a, des_a = sift.detectAndCompute(a_chans[chan_idx], None)
+    matches = []
+    best_affine = 0.0
+    diagnostics = {"zncc": 0.0, "inliers": 0, "overlap_frac": 0.0}
+
+    def try_view(a_view, b_view, squeeze):
+        nonlocal best_cand, best_affine
+        kp_a, des_a = sift.detectAndCompute(a_view, None)
         if des_a is None or len(kp_a) < 8:
-            continue
+            return
         for flip_name, flip_code, F_mat in flips:
-            b_img_c = b_chans[chan_idx] if flip_code is None else cv2.flip(b_chans[chan_idx], flip_code)
+            F_mat = squeeze @ F_mat
+            b_img_c = b_view if flip_code is None else cv2.flip(b_view, flip_code)
             kp_b, des_b = sift.detectAndCompute(b_img_c, None)
             if des_b is None or len(kp_b) < 8:
                 continue
@@ -153,6 +181,10 @@ def estimate_alignment(img_a: np.ndarray, img_b: np.ndarray) -> dict[str, Any]:
             pts_b = np.float32([kp_b[m.queryIdx].pt for m in good])
             pts_a = np.float32([kp_a[m.trainIdx].pt for m in good])
 
+            if len(good) >= 12:
+                original = cv2.perspectiveTransform(pts_b[:, None], np.linalg.inv(F_mat))[:, 0]
+                matches.append((original, pts_a, flip_name))
+
             for fn_name, est_fn in (
                 ("sim", cv2.estimateAffinePartial2D),
                 ("aff", cv2.estimateAffine2D),
@@ -161,13 +193,20 @@ def estimate_alignment(img_a: np.ndarray, img_b: np.ndarray) -> dict[str, Any]:
                 if M_flip is None or inl is None:
                     continue
                 n_inl = int(inl.sum())
-                if n_inl < 10:
+                if n_inl < 12:
                     continue
                 M3 = np.vstack([M_flip, [0.0, 0.0, 1.0]]) @ F_mat
                 M = M3[:2, :]
                 if not matrix_sanity(M, aw, ah, bw, bh):
                     continue
                 zncc, overlap_frac = compute_overlap_zncc(img_a, img_b, M)
+                if zncc > diagnostics["zncc"]:
+                    diagnostics.update(zncc=round(zncc, 4), inliers=n_inl, overlap_frac=round(overlap_frac, 3))
+                if overlap_frac < 0.12:
+                    continue
+                best_affine = max(best_affine, zncc)
+                if zncc < _minimum_correlation(M):
+                    continue
                 score = zncc + min(n_inl, 150) * 0.001 + (0.015 if fn_name == "sim" else 0.0)
                 if best_cand is None or score > best_cand["score"]:
                     best_cand = {
@@ -180,8 +219,46 @@ def estimate_alignment(img_a: np.ndarray, img_b: np.ndarray) -> dict[str, Any]:
                         "score": score,
                     }
 
-    # Decide if best SIFT transform is rock-solid
-    if best_cand and best_cand["zncc"] >= 0.62 and best_cand["inliers"] >= 12 and best_cand["overlap_frac"] >= 0.12:
+    for a_view, b_view in zip(a_chans, b_chans):
+        try_view(a_view, b_view, np.eye(3))
+        if best_cand and best_cand["zncc"] >= 0.80 and best_cand["inliers"] >= 25:
+            break
+
+    if best_affine < 0.78:
+        for view in _fallback_views(a_chans[0], b_chans[0]):
+            try_view(*view)
+            if best_affine >= 0.78:
+                break
+
+    if best_affine < 0.78:
+        for src, dst, flip in sorted(matches, key=lambda pair: -len(pair[0])):
+            H, mask = cv2.findHomography(src, dst, cv2.RANSAC, 3.5, maxIters=1200)
+            if H is None or mask.sum() < 12 or not valid_homography(H.ravel().tolist(), bw, bh):
+                continue
+            if abs(H[2, 0])*bw + abs(H[2, 1])*bh < 1e-6:
+                continue
+            keep = mask.ravel().astype(bool)
+            x, y = src[keep], dst[keep]
+            design = np.column_stack((x, np.ones(len(x))))
+            coeff, _, rank, _ = np.linalg.lstsq(design, y, rcond=None)
+            M = coeff.T
+            if rank < 3 or not matrix_sanity(M, aw, ah, bw, bh):
+                continue
+            projected = cv2.perspectiveTransform(x[:, None], H)[:, 0]
+            improvement = np.linalg.norm(design @ coeff - y, axis=1) - np.linalg.norm(projected - y, axis=1)
+            if improvement.mean() < 1.5:
+                continue
+            zncc, overlap = compute_overlap_zncc(img_a, img_b, H)
+            if overlap < 0.12 or zncc < _minimum_correlation(M):
+                continue
+            affine_corr, _ = compute_overlap_zncc(img_a, img_b, M)
+            if zncc - max(affine_corr, best_affine, id_zncc) < 0.04:
+                continue
+            if not best_cand or zncc > best_cand["zncc"]:
+                best_cand = {"M": M, "H": H.ravel().tolist(), "zncc": zncc, "inliers": len(x),
+                             "overlap_frac": overlap, "flip": flip, "kind": "perspective"}
+
+    if best_cand:
         M = best_cand["M"]
         # Decompose for human-readable note
         det = float(M[0, 0] * M[1, 1] - M[0, 1] * M[1, 0])
@@ -199,12 +276,14 @@ def estimate_alignment(img_a: np.ndarray, img_b: np.ndarray) -> dict[str, Any]:
         while angle > 180:
             angle -= 360
         tx, ty = float(M[0, 2]), float(M[1, 2])
-        parts = []
+        parts = ["perspective corrected"] if "H" in best_cand else []
         if det < 0:
             parts.append("mirrored")
         if abs(angle) >= 2.0:
             parts.append(f"rot {angle:+.0f}°")
-        if abs(scale - 1.0) >= 0.03:
+        if max(sx, sy) > 1.03 * min(sx, sy):
+            parts.append(f"stretch {sx:.2f}× horizontally, {sy:.2f}× vertically")
+        elif abs(scale - 1.0) >= 0.03:
             parts.append(f"scale {scale:.2f}×")
         if abs(tx) >= 3.0 or abs(ty) >= 3.0:
             parts.append(f"shift ({tx:+.0f}, {ty:+.0f} px)")
@@ -232,11 +311,12 @@ def estimate_alignment(img_a: np.ndarray, img_b: np.ndarray) -> dict[str, Any]:
                 "b_h": bh,
                 "matrix": svg_matrix,
                 "note": note,
+                **({"homography": best_cand["H"]} if "H" in best_cand else {}),
             },
         }
 
     # If SIFT didn't find a strong match, only allow raw overlay if identity ZNCC is genuinely high (>= 0.72)
-    if id_zncc >= 0.72 and abs((aw / float(ah)) - (bw / float(bh))) < 0.08:
+    if id_zncc >= 0.72 and matrix_sanity(M_id, aw, ah, bw, bh):
         svg_matrix = [round(aw / float(bw), 5), 0.0, 0.0, round(ah / float(bh), 5), 0.0, 0.0]
         return {
             "ok": True,
@@ -256,10 +336,8 @@ def estimate_alignment(img_a: np.ndarray, img_b: np.ndarray) -> dict[str, Any]:
 
     return {
         "ok": False,
-        "zncc": round(best_cand["zncc"], 4) if best_cand else 0.0,
+        **diagnostics,
         "id_zncc": round(id_zncc, 4),
-        "inliers": best_cand["inliers"] if best_cand else 0,
-        "overlap_frac": round(best_cand["overlap_frac"], 3) if best_cand else 0.0,
     }
 
 
@@ -268,8 +346,12 @@ def attach_color_match(res: dict[str, Any], img_a: np.ndarray, img_b: np.ndarray
         return
     m = res["align"]["matrix"]
     M = np.array([[m[0], m[2], m[4]], [m[1], m[3], m[5]]], dtype=np.float64)
-    M, shift = refine_subpixel_translation(img_a, img_b, M)
     align = res["align"].copy()
+    if "homography" in align:
+        M = np.reshape(align["homography"], (3, 3))
+        shift = (0.0, 0.0)
+    else:
+        M, shift = refine_subpixel_translation(img_a, img_b, M)
     if shift != (0.0, 0.0):
         align["matrix"] = [*m[:4], *M[:, 2].tolist()]
     align.pop("shared_channels", None)
@@ -341,7 +423,10 @@ def process_row(row: dict[str, Any], save_preview_dir: Path | None = None, photo
             m = res["align"]["matrix"]
             M = np.array([[m[0], m[2], m[4]], [m[1], m[3], m[5]]], dtype=np.float64)
             ah, aw = img_a.shape[:2]
-            warped = cv2.warpAffine(img_b, M, (aw, ah), flags=cv2.INTER_LINEAR)
+            if "homography" in res["align"]:
+                warped = cv2.warpPerspective(img_b, np.reshape(res["align"]["homography"], (3, 3)), (aw, ah))
+            else:
+                warped = cv2.warpAffine(img_b, M, (aw, ah))
             blend = cv2.addWeighted(img_a, 0.5, warped, 0.5, 0)
             cv2.imwrite(str(save_preview_dir / f"blend_{fid}.png"), blend)
         return fid, res

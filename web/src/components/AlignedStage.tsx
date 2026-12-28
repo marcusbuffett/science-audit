@@ -1,6 +1,8 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import type { Frame, Gamma, Rect, StageLayout, TransformPlan } from './imageTransform'
+import type { Frame, Gamma, ToneTable, Rect, StageLayout, TransformPlan } from './imageTransform'
+
+import { cssMatrix3d, sampleTable } from './imageTransform'
 
 const f2 = (n: number) => String(Math.round(n * 100) / 100)
 const f5 = (n: number) => Math.round(n * 1e5) / 1e5
@@ -29,6 +31,7 @@ function renderFilteredCanvas(
   channelMatrix: readonly number[] | null,
   colorMatrix: readonly number[] | null,
   gamma: Gamma | null,
+  table?: ToneTable,
 ): string | null {
   if (!w || !h || typeof document === 'undefined') return null
   const canvas = document.createElement('canvas')
@@ -56,6 +59,11 @@ function renderFilteredCanvas(
       g = clamp01(gamma.g[0] * Math.pow(g, gamma.g[1]) + gamma.g[2])
       b = clamp01(gamma.b[0] * Math.pow(b, gamma.b[1]) + gamma.b[2])
     }
+    if (table) {
+      r = sampleTable(table.r, r)
+      g = sampleTable(table.g, g)
+      b = sampleTable(table.b, b)
+    }
     d[i] = Math.round(r * 255)
     d[i + 1] = Math.round(g * 255)
     d[i + 2] = Math.round(b * 255)
@@ -70,12 +78,13 @@ function useBakedFilteredUrls(
   channelMatrix: readonly number[] | null,
   colorMatrix: readonly number[] | null,
   gamma: Gamma | null,
+  table?: ToneTable,
 ): { isolatedUrl: string | null; finalUrl: string | null } {
   const hasChannel = Boolean(channelMatrix)
-  const hasColor = Boolean(colorMatrix || gamma)
+  const hasColor = Boolean(colorMatrix || gamma || table)
   const isoKey = hasChannel ? `${url}|c:${channelMatrix!.join(',')}` : null
   const finKey = hasColor
-    ? `${url}|c:${channelMatrix ? channelMatrix.join(',') : ''}|m:${colorMatrix ? colorMatrix.join(',') : ''}|g:${gamma ? [...gamma.r, ...gamma.g, ...gamma.b].join(',') : ''}`
+    ? `${url}|c:${channelMatrix ? channelMatrix.join(',') : ''}|m:${colorMatrix ? colorMatrix.join(',') : ''}|t:${JSON.stringify(table)}|g:${gamma ? [...gamma.r, ...gamma.g, ...gamma.b].join(',') : ''}`
     : null
 
   const [baked, setBaked] = useState<{ iso: string | null; fin: string | null }>(() => ({
@@ -108,7 +117,7 @@ function useBakedFilteredUrls(
             ? (bakedFilterCache.get(isoKey) ?? renderFilteredCanvas(bitmap, bitmap.width, bitmap.height, channelMatrix, null, null))
             : null
           const nextFin = finKey
-            ? (bakedFilterCache.get(finKey) ?? renderFilteredCanvas(bitmap, bitmap.width, bitmap.height, channelMatrix, colorMatrix, gamma))
+            ? (bakedFilterCache.get(finKey) ?? renderFilteredCanvas(bitmap, bitmap.width, bitmap.height, channelMatrix, colorMatrix, gamma, table))
             : null
           if (isoKey && nextIso) {
             if (bakedFilterCache.size >= BAKED_CACHE_LIMIT) bakedFilterCache.clear()
@@ -173,9 +182,10 @@ export function AlignedStage({
     plan.sharedChannels?.fe_color_matrix_b ?? null,
     plan.colorMatch?.fe_color_matrix ?? null,
     plan.colorMatch?.gamma ?? null,
+    plan.colorMatch?.table,
   )
   const filterA = a.filterMatrix ? `url(#${uid}-a-tone)` : undefined
-  const filterB = b.channelMatrix || b.filterMatrix || b.gamma ? `url(#${uid}-b-tone)` : undefined
+  const filterB = b.channelMatrix || b.filterMatrix || b.gamma || b.table ? `url(#${uid}-b-tone)` : undefined
   const filters = (
     <>
       {a.filterMatrix && (
@@ -192,6 +202,13 @@ export function AlignedStage({
               <feFuncR type="gamma" amplitude={b.gamma.r[0]} exponent={b.gamma.r[1]} offset={b.gamma.r[2]} />
               <feFuncG type="gamma" amplitude={b.gamma.g[0]} exponent={b.gamma.g[1]} offset={b.gamma.g[2]} />
               <feFuncB type="gamma" amplitude={b.gamma.b[0]} exponent={b.gamma.b[1]} offset={b.gamma.b[2]} />
+            </feComponentTransfer>
+          )}
+          {b.table && (
+            <feComponentTransfer>
+              <feFuncR type="table" tableValues={b.table.r.join(' ')} />
+              <feFuncG type="table" tableValues={b.table.g.join(' ')} />
+              <feFuncB type="table" tableValues={b.table.b.join(' ')} />
             </feComponentTransfer>
           )}
         </filter>
@@ -226,8 +243,33 @@ export function AlignedStage({
     </g>
   )
 
+  const stage = useRef<HTMLDivElement>(null)
+  const [stageWidth, setStageWidth] = useState(layout.width)
+  useEffect(() => {
+    if (!stage.current || !align.homography || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(([entry]) => setStageWidth(entry.contentRect.width))
+    observer.observe(stage.current)
+    return () => observer.disconnect()
+  }, [align.homography, nested])
+
   const vectorOverlay = (
     <>
+      {merge === 1 && align.diff_boxes && (
+        <g pointerEvents="none">
+          <clipPath id={`${uid}-diff`}><rect x={a.clip.x} y={a.clip.y} width={a.clip.w} height={a.clip.h} /></clipPath>
+          <g clipPath={`url(#${uid}-diff)`}>
+            {align.diff_boxes.map(({ x, y, w, h, label }, i) => {
+              const normalized = x+w <= 1 && y+h <= 1
+              const sx = a.matrix[0] * (normalized ? align.a_w : 1)
+              const sy = a.matrix[3] * (normalized ? align.a_h : 1)
+              return <rect key={i} x={a.matrix[4]+sx*x} y={a.matrix[5]+sy*y} width={sx*w} height={sy*h}
+                stroke="#d97706" strokeWidth="1.8" strokeDasharray="5 3" fill="none">
+                {label && <title>{label}</title>}
+              </rect>
+            })}
+          </g>
+        </g>
+      )}
       {outlineVisible && [frame.outlineA, frame.outlineB].map((poly, i) => poly.length > 2 && (
         <g key={i} opacity={frame.outlineOpacity} fill="none" pointerEvents="none" clipPath={`url(#${uid}-${i ? 'bo' : 'ao'})`}>
           <polygon points={points(poly)} stroke="#fffcf4" strokeWidth="3.4" strokeLinejoin="round" opacity="0.85" />
@@ -292,6 +334,7 @@ export function AlignedStage({
     baked: { isolatedUrl: string | null; finalUrl: string | null },
     channelT: number,
     colorT: number,
+    H?: number[],
   ) => {
     if (opacity <= 0.005 || clip.w <= 0.01 || clip.h <= 0.01) return null
     const imgStyle = (extraFilter?: string, layerOpacity?: number) => ({
@@ -305,6 +348,13 @@ export function AlignedStage({
       maxHeight: 'none',
       transformOrigin: '0 0',
       transform: `matrix(${f5(matrix[0])}, ${f5(matrix[1])}, ${f5(matrix[2])}, ${f5(matrix[3])}, 0, 0)`,
+      ...(H && {
+        left: `${-100 * clip.x / clip.w}%`,
+        top: `${-100 * clip.y / clip.h}%`,
+        width: natW,
+        height: natH,
+        transform: `scale(${stageWidth / layout.width}) ${cssMatrix3d(H)}`,
+      }),
       filter: extraFilter,
       opacity: layerOpacity,
     })
@@ -379,6 +429,7 @@ export function AlignedStage({
 
   return (
     <div
+      ref={stage}
       role="img"
       aria-label={ariaLabel}
       className={className}
@@ -429,6 +480,7 @@ export function AlignedStage({
         bakedB,
         plan.sharedChannels ? frame.channelT : 0,
         plan.colorMatch ? frame.colorT : 0,
+        b.homography,
       )}
 
       <svg
