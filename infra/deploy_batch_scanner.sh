@@ -20,7 +20,7 @@ GCS_CORPUS_BUCKET="${GCS_CORPUS_BUCKET:-mbuffett-science-audit-corpus}"
 region="${GCP_REGION:-us-central1}"
 job="${BATCH_SCANNER_JOB:-science-audit-batch-scanner}"
 registry="$region-docker.pkg.dev/$GCP_PROJECT/cloud-run-source-deploy"
-image="$registry/$job:v14-$(date -u +%Y%m%d%H%M%S)"
+image="$registry/$job:sscd-v14-$(date -u +%Y%m%d%H%M%S)"
 base="$registry/science-audit-batch-scanner-base"
 
 dry_run=false
@@ -77,14 +77,14 @@ submit() {
 }
 
 if "$rebuild"; then
-  echo "Building patched Rust scanner, Python dependencies and GENCODE references"
+  echo "Building patched Rust scanner, Python dependencies, GENCODE references and SSCD model"
   bash infra/stage_batch_scanner.sh "$stage/base"
   cp infra/Dockerfile.batch-scanner-base "$stage/base/Dockerfile"
   cp --parents batch_scanner/requirements.txt "$stage/base/"
   cat >"$stage/base/build.yaml" <<'YAML'
 steps:
 - name: gcr.io/cloud-builders/gsutil
-  args: [cp, 'gs://${_CORPUS_BUCKET}/reference/gencode.v47.transcripts.fa.gz', 'gs://${_CORPUS_BUCKET}/reference/gencode.vM36.transcripts.fa.gz', .]
+  args: [cp, 'gs://${_CORPUS_BUCKET}/reference/gencode.v47.transcripts.fa.gz', 'gs://${_CORPUS_BUCKET}/reference/gencode.vM36.transcripts.fa.gz', 'gs://${_CORPUS_BUCKET}/models/sscd_disc_mixup_fp32.onnx', .]
 - name: gcr.io/cloud-builders/docker
   args: [build, -t, '${_BASE_IMAGE}', -t, '${_LATEST}', .]
 images: ['${_BASE_IMAGE}', '${_LATEST}']

@@ -7,7 +7,30 @@ from tempfile import TemporaryDirectory
 from .worker import scan, scanner_name
 
 
+def check_sscd():
+    import numpy as np
+
+    from .panel_index import SSCD_FP32_EMBEDDER_VERSION, VisualEmbedder
+
+    emb = VisualEmbedder(allow_fallback=False)
+    assert not emb.is_fallback
+    assert emb.embedder_version == SSCD_FP32_EMBEDDER_VERSION
+    image = np.zeros((224, 224, 3), dtype=np.uint8)
+    image[32:160, 64:192] = (30, 150, 240)
+    vectors = emb.embed_batch([image, image.copy()])
+    assert vectors.shape == (2, 512)
+    assert vectors.dtype == np.int8
+    a, b = vectors.astype(np.float32)
+    norm_a, norm_b = np.linalg.norm(a), np.linalg.norm(b)
+    assert norm_a > 0 and norm_b > 0
+    assert np.dot(a, b) / (norm_a * norm_b) >= 0.999
+    print(f"SSCD offline embedding check passed ({emb.embedder_version})")
+
+
 def main():
+    if os.environ.get("SSCD_ONNX_PATH"):
+        check_sscd()
+
     with TemporaryDirectory() as directory:
         root = Path(directory)
         ref = root / "ref.fa"

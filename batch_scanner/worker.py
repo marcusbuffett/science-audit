@@ -1418,13 +1418,21 @@ def main():
     panel_emitter = None
     panel_index_target = env.get("BATCH_EMIT_PANEL_INDEX_GCS") or env.get("BATCH_EMIT_PANEL_INDEX_DIR")
     if panel_index_target:
-        from .panel_index import PanelIndexEmitter
+        from .panel_index import PanelIndexEmitter, VisualEmbedder
 
+        embedder = VisualEmbedder(allow_fallback=not bool(env.get("SSCD_ONNX_PATH")))
         panel_emitter = PanelIndexEmitter(
             panel_index_target,
+            embedder=embedder,
             flush_every_papers=int(env.get("BATCH_PANEL_INDEX_FLUSH_PAPERS", 50)),
             flush_interval_sec=float(env.get("BATCH_PANEL_INDEX_FLUSH_SEC", 300)),
             worker_id=f"{job}_{index}",
+        )
+        log(
+            panel_index_ready=True,
+            panel_index_target=panel_index_target,
+            embedder_version=embedder.embedder_version,
+            is_fallback=embedder.is_fallback,
         )
 
     numeric_emitter = None

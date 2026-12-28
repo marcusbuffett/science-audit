@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import psycopg
@@ -442,26 +442,35 @@ def _run_v17_external_sweeps(work_dir: Path) -> dict[str, str]:
             tok = subprocess.check_output(["gh", "auth", "token"], text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
             if tok:
                 env["GITHUB_TOKEN"] = tok
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError):
+            print("[corpus-sweeps] GitHub CLI token unavailable", flush=True)
     sweeps = []
     if _available_ram_gb() >= 48.0:
-        sweeps.append(
-            (
-                "panel_index_gcs",
-                [
-                    PYTHON_BIN,
-                    str(ROOT / "scripts" / "sweep_panel_index_gcs.py"),
-                    "--work-dir",
-                    str(ROOT / "data_tmp" / "panel_index_sweep"),
-                    "--verify-sift",
-                    "--max-pairs",
-                    "100",
-                    "--enqueue",
-                ],
-                600,
+        bucket = os.getenv("GCS_CORPUS_BUCKET", "mbuffett-science-audit-corpus")
+        for name, directory, prefix, modes in (
+            ("panel_index_sscd", "panel_index_sscd", "shards_sscd", "auto"),
+            ("panel_index_legacy_hashes_blots", "panel_index_legacy", "shards", "hashes,blots"),
+        ):
+            sweeps.append(
+                (
+                    name,
+                    [
+                        PYTHON_BIN,
+                        str(ROOT / "scripts" / "sweep_panel_index_gcs.py"),
+                        "--work-dir",
+                        str(work_dir / directory),
+                        "--gcs-uri",
+                        f"gs://{bucket}/panel_index/{prefix}",
+                        "--modes",
+                        modes,
+                        "--verify-sift",
+                        "--max-pairs",
+                        "150",
+                        "--enqueue",
+                    ],
+                    2400,
+                )
             )
-        )
     sweeps.extend(
         [
             (
@@ -581,7 +590,7 @@ def _run_v17_external_sweeps(work_dir: Path) -> dict[str, str]:
         try:
             subprocess.run(cmd, cwd=str(ROOT), env=env, timeout=timeout_sec, check=True)
             results[name] = "ok"
-        except Exception as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             print(f"[corpus-sweeps] WARN v17/{name} failed: {exc}", flush=True)
             results[name] = f"err:{type(exc).__name__}"
     return results
@@ -633,7 +642,7 @@ def main() -> None:
         return
 
     t0 = time.time()
-    sweep_tag = f"auto_sweep_{cur_done // 1000}k_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}"
+    sweep_tag = f"auto_sweep_{cur_done // 1000}k_{datetime.now(UTC).strftime('%Y%m%d_%H%M')}"
     shards_dir = work_dir / "shards"
     shards_dir.mkdir(parents=True, exist_ok=True)
     prng_dir = work_dir / "prng_corpus"
@@ -807,7 +816,7 @@ def main() -> None:
             "last_sedivy_enqueued": sedivy_added,
             "last_cross_paper_enqueued": cp_added,
             "last_elapsed_sec": round(time.time() - t0, 1),
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(UTC).isoformat(),
         }
     )
     state_path.write_text(json.dumps(state, indent=2) + "\n")

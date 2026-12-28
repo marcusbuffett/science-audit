@@ -454,7 +454,13 @@ def launch_vm(
                 else {}
             ),
             **(
-                {"BATCH_EMIT_PANEL_INDEX_GCS": "gs://mbuffett-science-audit-corpus/panel_index/shards"}
+                {
+                    "BATCH_EMIT_PANEL_INDEX_GCS": (
+                        "gs://mbuffett-science-audit-corpus/panel_index/shards_sscd"
+                        if ":sscd-" in image
+                        else "gs://mbuffett-science-audit-corpus/panel_index/shards"
+                    )
+                }
                 if scan_mode in ("normal", "panel_index_backfill")
                 else {}
             ),

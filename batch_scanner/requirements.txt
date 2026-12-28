@@ -1,5 +1,6 @@
 opencv-python-headless>=4.10,<5
 numpy>=2,<3
+onnxruntime>=1.19,<2
 scipy>=1.14,<2
 openpyxl>=3.1,<4
 PyMuPDF>=1.24,<2

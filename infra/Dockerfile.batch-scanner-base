@@ -15,5 +15,8 @@ COPY batch_scanner/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY --from=builder /build/target/release/science-audit-scanners /usr/local/bin/
 COPY gencode.v47.transcripts.fa.gz gencode.vM36.transcripts.fa.gz ./
+COPY sscd_disc_mixup_fp32.onnx /app/models/sscd_disc_mixup_fp32.onnx
+ENV SSCD_ONNX_PATH=/app/models/sscd_disc_mixup_fp32.onnx
 RUN echo "cffa0e4c05569bc7741f8c2f9cf3147ae4962151173ab5ee45abc07c52659060  $GENCODE" | sha256sum -c - \
- && echo "ff41fcc246732018ad6b28245175905c2b88c3f561642141b35e26301a08c401  $GENCODE_MOUSE" | sha256sum -c -
+ && echo "ff41fcc246732018ad6b28245175905c2b88c3f561642141b35e26301a08c401  $GENCODE_MOUSE" | sha256sum -c - \
+ && echo "84e9ca3564c4805db02072fb47611f5503cfa8e51be9117990e08a6686f51437  $SSCD_ONNX_PATH" | sha256sum -c -

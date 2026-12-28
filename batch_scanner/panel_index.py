@@ -10,7 +10,7 @@ zero extra figure downloads:
   low-entropy panels (``entropy < 3.5``), and bilevel vector art.
 - Computes 512-D L2-normalized ``int8`` (SQ8) visual embeddings via a pluggable
   ``VisualEmbedder``:
-    - Primary backend: SSCD-ResNet50 INT8 ONNX (``sscd_disc_mixup_int8_v1``)
+    - Primary backend: SSCD-ResNet50 FP32 ONNX (``sscd_disc_mixup_fp32_v1``)
     - Deterministic lightweight fallback: ``MultiScaleDctColorEmbedder``
       (``dct_fallback_v1``) when ONNX weights are not locally available.
 - Emits active single-channel CLAHE views (``R``, ``G``, ``B``) for dark
@@ -46,6 +46,7 @@ from .detectors import visual_forensics_v12 as v12
 
 SCHEMA_VERSION = "panel_index_v1"
 SSCD_EMBEDDER_VERSION = "sscd_disc_mixup_int8_v1"
+SSCD_FP32_EMBEDDER_VERSION = "sscd_disc_mixup_fp32_v1"
 DCT_FALLBACK_EMBEDDER_VERSION = "dct_fallback_v1"
 EMBED_DIM = 512
 BLOT_DCT_DIM = 216
@@ -443,13 +444,30 @@ class MultiScaleDctColorEmbedder:
 
 
 class SscdOnnxEmbedder:
-    """Lazy CPU ONNXRuntime backend for SSCD-ResNet50 (``sscd_disc_mixup_int8.onnx``)."""
+    """Lazy CPU ONNXRuntime backend for SSCD-ResNet50."""
 
-    embedder_version: str = SSCD_EMBEDDER_VERSION
     dim: int = EMBED_DIM
 
-    def __init__(self, model_path: str | Path, *, input_size: int = 224, num_threads: int = 1):
+    def __init__(
+        self,
+        model_path: str | Path,
+        *,
+        input_size: int = 224,
+        num_threads: int = 1,
+        max_batch_size: int | None = None,
+        embedder_version: str | None = None,
+    ):
         self.model_path = Path(model_path)
+        if embedder_version is None:
+            embedder_version = (
+                SSCD_FP32_EMBEDDER_VERSION
+                if "fp32" in self.model_path.name.lower()
+                else SSCD_EMBEDDER_VERSION
+            )
+        self.embedder_version = embedder_version
+        if max_batch_size is None:
+            max_batch_size = int(os.environ.get("SSCD_MAX_BATCH_SIZE", "16"))
+        self.max_batch_size = max(1, max_batch_size)
         self.input_size = int(input_size)
         self.num_threads = int(num_threads)
         self._session = None
@@ -466,6 +484,7 @@ class SscdOnnxEmbedder:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = self.num_threads
         opts.inter_op_num_threads = 1
+        opts.enable_cpu_mem_arena = False
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         self._session = ort.InferenceSession(
             str(self.model_path),
@@ -498,21 +517,17 @@ class SscdOnnxEmbedder:
             return np.empty((0, self.dim), dtype=np.int8)
         self._ensure_session()
         assert self._session is not None and self._input_name is not None
-        tensors = np.stack([self._preprocess(im) for im in images], axis=0).astype(np.float32)
-        if self._dynamic_batch or len(images) == 1:
+        batch_size = self.max_batch_size if self._dynamic_batch else 1
+        vectors = np.empty((len(images), self.dim), dtype=np.int8)
+        for start in range(0, len(images), batch_size):
+            batch = images[start : start + batch_size]
+            tensors = np.stack([self._preprocess(im) for im in batch])
             out = self._session.run(None, {self._input_name: tensors})[0]
-        else:
-            outs = [
-                self._session.run(None, {self._input_name: tensors[i : i + 1]})[0][0]
-                for i in range(len(images))
-            ]
-            out = np.stack(outs, axis=0)
-        out = np.asarray(out, dtype=np.float32)
-        if out.ndim == 1:
-            out = out[None, :]
-        if out.shape[1] != self.dim:
-            raise ValueError(f"Expected {self.dim}-D SSCD output, got {out.shape}")
-        return quantize_l2_int8(out)
+            out = np.atleast_2d(out)
+            if out.shape != (len(batch), self.dim):
+                raise ValueError(f"Expected {len(batch)} × {self.dim} SSCD output, got {out.shape}")
+            vectors[start : start + len(batch)] = quantize_l2_int8(out)
+        return vectors
 
     def embed(self, image: np.ndarray) -> np.ndarray:
         return self.embed_batch([image])[0]
@@ -539,6 +554,8 @@ class VisualEmbedder:
                 import onnxruntime  # noqa: F401
 
                 self._backend = SscdOnnxEmbedder(resolved_path, num_threads=num_threads)
+                if not allow_fallback:
+                    self._backend._ensure_session()
             except ImportError as exc:
                 if not allow_fallback:
                     raise RuntimeError(
@@ -1191,6 +1208,7 @@ def read_parquet_shards(
     uri_or_dir: str | Path | Sequence[str | Path],
     *,
     expected_embedder_version: str | None = None,
+    embedder_version_filter: str | None = None,
 ):
     """Read one or more Parquet panel shards from local paths or ``gs://`` prefixes.
 
@@ -1202,7 +1220,15 @@ def read_parquet_shards(
     tables = []
     seen_versions: set[str] = set()
 
-    def _collect_table(table) -> None:
+    def _collect_shard(source) -> None:
+        if embedder_version_filter is None:
+            table = pq.read_table(source)
+        else:
+            with pq.ParquetFile(source) as shard:
+                meta = shard.schema_arrow.metadata or {}
+                if meta.get(b"embedder_version") != embedder_version_filter.encode():
+                    return
+                table = shard.read()
         meta = table.schema.metadata or {}
         if b"embedder_version" in meta:
             seen_versions.add(meta[b"embedder_version"].decode("utf-8"))
@@ -1239,15 +1265,18 @@ def read_parquet_shards(
                     key=lambda b: b.name,
                 )
             for blob in blobs:
-                data = blob.download_as_bytes()
-                _collect_table(pq.read_table(pa.BufferReader(data)))
+                if embedder_version_filter is None:
+                    _collect_shard(pa.BufferReader(blob.download_as_bytes()))
+                else:
+                    with blob.open("rb") as stream:
+                        _collect_shard(stream)
         else:
             p = Path(s)
             if p.is_file():
-                _collect_table(pq.read_table(str(p)))
+                _collect_shard(str(p))
             elif p.is_dir():
                 for shard in sorted(p.rglob("*.parquet")):
-                    _collect_table(pq.read_table(str(shard)))
+                    _collect_shard(str(shard))
             else:
                 raise FileNotFoundError(f"Parquet shard path not found: {p}")
 
