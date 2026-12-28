@@ -1037,7 +1037,10 @@ fn compare_art(ic: &Value, a: &Panel, b: &Panel) -> CompareArt {
     let aligned = ic
         .get("align")
         .and_then(AlignSpec::parse)
-        .and_then(|spec| align::plan(&spec).map(|plan| (spec, plan)));
+        .and_then(|mut spec| {
+            spec.local_warp = None;
+            align::plan(&spec).map(|plan| (spec, plan))
+        });
 
     if let Some((spec, plan)) = aligned {
         let v: Rect = plan.viewport;
@@ -1054,9 +1057,13 @@ fn compare_art(ic: &Value, a: &Panel, b: &Panel) -> CompareArt {
         };
         let mut a_steps = String::new();
         let mut b_steps = String::new();
+        if let Some(blur) = &spec.blur_match {
+            let steps = if blur.target == "a" { &mut a_steps } else { &mut b_steps };
+            steps.push_str(&format!(r#"<feGaussianBlur stdDeviation="{:.2}"/>"#, blur.sigma));
+        }
         if let Some(sc) = &spec.shared_channels {
-            a_steps = matrix_filter(&sc.fe_color_matrix_a);
-            b_steps = matrix_filter(&sc.fe_color_matrix_b);
+            a_steps.push_str(&matrix_filter(&sc.fe_color_matrix_a));
+            b_steps.push_str(&matrix_filter(&sc.fe_color_matrix_b));
         }
         if let Some(cm) = &spec.color_match {
             b_steps.push_str(&matrix_filter(&cm.fe_color_matrix));
@@ -1595,6 +1602,20 @@ mod tests {
                 assert!(actual.abs_diff(target) <= 2, "{p:?}");
             }
         }
+    }
+
+    #[test]
+    fn blur_softens_only_target_in_resvg() {
+        let panel = panel_from(300, 220, |x, _| if x < 150. { [0; 3] } else { [255; 3] });
+        let mut ic = ic_json([1., 0., 0., 1., 0., 0.], (300, 220), None);
+        ic["align"]["blur_match"] = serde_json::json!({"target":"a","sigma":6});
+        let art = compare_art(&ic, &panel, &panel);
+        let viewport = align::plan(&AlignSpec::parse(&ic["align"]).unwrap()).unwrap().viewport;
+        let l = aligned_tile_layout(viewport, &art.disclosure);
+        let img = render_card(Some(&art));
+        let edge = |x: f64| img.pixel((x + l.w / 2. - 3.) as u32, (l.top + l.h / 2.) as u32).unwrap().red();
+        assert!((20..140).contains(&edge(l.ax)));
+        assert!(edge(l.bx) < 5);
     }
 
     #[test]

@@ -60,6 +60,21 @@ pub struct ColorMatch {
     pub fe_color_matrix: Vec<f64>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct BlurMatch {
+    pub target: String,
+    pub sigma: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LocalWarp {
+    pub grid_w: usize,
+    pub grid_h: usize,
+    pub dx: Vec<f64>,
+    pub dy: Vec<f64>,
+    pub peak_px: f64,
+}
+
 /// Rows written before `color_match` existed carry only the first six keys and stay valid.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AlignSpec {
@@ -70,6 +85,8 @@ pub struct AlignSpec {
     pub matrix: Mat,
     pub homography: Option<[f64; 9]>,
     pub diff_boxes: Option<Vec<DiffBox>>,
+    pub blur_match: Option<BlurMatch>,
+    pub local_warp: Option<LocalWarp>,
     pub shared_channels: Option<SharedChannels>,
     pub color_match: Option<ColorMatch>,
 }
@@ -103,6 +120,26 @@ impl AlignSpec {
                     || (raw_boxes[index].get("label").is_some() && b.label.as_ref()?.chars().count() > 40) {
                     return None;
                 }
+            }
+        }
+        for key in ["blur_match", "local_warp"] {
+            if let Some(step) = raw.get(key) {
+                if !step.is_object() || step.get("note").is_some() && step["note"].as_str()?.chars().count() > 160 {
+                    return None;
+                }
+            }
+        }
+        if let Some(blur) = &spec.blur_match {
+            if !matches!(blur.target.as_str(), "a" | "b") || !(0.3..=8.).contains(&blur.sigma) {
+                return None;
+            }
+        }
+        if let Some(grid) = &spec.local_warp {
+            if !(2..=24).contains(&grid.grid_w) || !(2..=24).contains(&grid.grid_h)
+                || !(1.5..=40.).contains(&grid.peak_px)
+                || [&grid.dx, &grid.dy].iter().any(|v| v.len() != grid.grid_w * grid.grid_h
+                    || v.iter().any(|x| !x.is_finite() || x.abs() > 40.)) {
+                return None;
             }
         }
         let valid_matrix = |fe: &[f64]| {
@@ -420,6 +457,12 @@ pub fn plan(spec: &AlignSpec) -> Option<AlignPlan> {
         }
         .into(),
     );
+    if spec.local_warp.is_some() {
+        parts.push("local warp reversed".into());
+    }
+    if spec.blur_match.is_some() {
+        parts.push("blur matched".into());
+    }
     if spec.shared_channels.is_some() {
         parts.push("channels isolated".into());
     }
@@ -458,6 +501,8 @@ mod tests {
             matrix: m,
             homography: None,
             diff_boxes: None,
+            blur_match: None,
+            local_warp: None,
             shared_channels: None,
             color_match: None,
         }
@@ -470,6 +515,20 @@ mod tests {
         assert!((a - b).abs() <= eps, "{a} !≈ {b}");
     }
     const S10111: Mat = [0.98791, 0.1554, -0.1554, 0.98791, 137.74, -313.27];
+
+    #[test]
+    fn local_warp_and_blur() {
+        let mut raw = serde_json::json!({"a_w":100,"a_h":100,"b_w":100,"b_h":100,"matrix":[1,0,0,1,0,0],
+            "local_warp":{"grid_w":2,"grid_h":2,"peak_px":4,"dx":[0,4,0,0],"dy":[0,0,0,0]},
+            "blur_match":{"target":"b","sigma":2}});
+        let summary = plan(&AlignSpec::parse(&raw).unwrap()).unwrap().summary;
+        assert!(summary.contains("local warp reversed, blur matched"));
+        raw["local_warp"]["grid_w"] = 3.into();
+        assert!(AlignSpec::parse(&raw).is_none());
+        raw["local_warp"]["grid_w"] = 2.into();
+        raw["blur_match"]["sigma"] = 9.into();
+        assert!(AlignSpec::parse(&raw).is_none());
+    }
 
     #[test]
     fn shared_channels_and_gamma() {

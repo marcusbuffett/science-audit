@@ -1,8 +1,8 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useLayoutEffect, useEffect, useId, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { Frame, Gamma, ToneTable, Rect, StageLayout, TransformPlan } from './imageTransform'
 
-import { cssMatrix3d, sampleTable } from './imageTransform'
+import { inverseProjective, cssMatrix3d, sampleTable } from './imageTransform'
 
 const f2 = (n: number) => String(Math.round(n * 100) / 100)
 const f5 = (n: number) => Math.round(n * 1e5) / 1e5
@@ -46,6 +46,14 @@ function renderFilteredCanvas(
   } catch {
     return null
   }
+  colorPixels(imageData, channelMatrix, colorMatrix, gamma, table)
+  ctx.putImageData(imageData, 0, 0)
+  return canvas.toDataURL('image/png')
+}
+
+function colorPixels(imageData: ImageData, channelMatrix: readonly number[] | null,
+  colorMatrix: readonly number[] | null, gamma: Gamma | null, table?: ToneTable) {
+  if (!channelMatrix && !colorMatrix && !gamma && !table) return
   const d = imageData.data
   for (let i = 0; i < d.length; i += 4) {
     let r = d[i] / 255
@@ -68,8 +76,91 @@ function renderFilteredCanvas(
     d[i + 1] = Math.round(g * 255)
     d[i + 2] = Math.round(b * 255)
   }
-  ctx.putImageData(imageData, 0, 0)
-  return canvas.toDataURL('image/png')
+}
+
+function prepareWarp(plan: TransformPlan, img: HTMLImageElement) {
+  const { align, viewport: v, localWarp: grid } = plan
+  if (!grid) return
+  const source = document.createElement('canvas')
+  source.width = align.b_w
+  source.height = align.b_h
+  const ctx = source.getContext('2d')!
+  ctx.drawImage(img, 0, 0, source.width, source.height)
+  const pixels = ctx.getImageData(0, 0, source.width, source.height).data
+  const [a,b,c,d,e,f] = align.matrix
+  const [xx,xy,tx,yx,yy,ty,g,h,z] = inverseProjective(align.homography ?? [a,c,e,b,d,f,0,0,1])
+  const w = Math.ceil(v.w), height = Math.ceil(v.h)
+  const output = new ImageData(w, height)
+  const map = new Float32Array(w * height * 4)
+  const stride = grid.grid_w
+  for (let y = 0, i = 0; y < height; y++) {
+    for (let x = 0; x < w; x++, i += 4) {
+      const ax = v.x + (x + 0.5) * v.w / w
+      const ay = v.y + (y + 0.5) * v.h / height
+      const u = ax * (stride - 1) / align.a_w, t = ay * (grid.grid_h - 1) / align.a_h
+      const k = Math.floor(t) * stride + Math.floor(u)
+      const fx = u % 1, fy = t % 1
+      const sample = (p: number[]) => (1-fy) * ((1-fx)*p[k] + fx*p[k+1]) +
+        fy * ((1-fx)*p[k+stride] + fx*p[k+stride+1])
+      map[i] = ax
+      map[i+1] = ay
+      map[i+2] = sample(grid.dx)
+      map[i+3] = sample(grid.dy)
+    }
+  }
+  let finished = false
+  return (frame: Frame) => {
+    const final = frame.warpT === 1 && (!plan.sharedChannels || frame.channelT === 1) &&
+      (!plan.colorMatch || frame.colorT === 1)
+    if (finished && final) return output
+    finished = final
+    const dst = output.data
+    const stride = source.width
+    for (let i = 0; i < dst.length; i += 4) {
+      const x = map[i] + frame.warpT * map[i+2], y = map[i+1] + frame.warpT * map[i+3]
+      const scale = 1 / (g*x + h*y + z)
+      const u = (xx*x + xy*y + tx)*scale - 0.5, v = (yx*x + yy*y + ty)*scale - 0.5
+      if (!(u >= 0 && v >= 0 && u < stride-1 && v < source.height-1)) {
+        dst[i+3] = 0
+        continue
+      }
+      const ix = Math.floor(u), iy = Math.floor(v)
+      const fx = u-ix, fy = v-iy
+      const top = 4*(iy*stride+ix), bottom = top + 4*stride
+      for (let k = 0; k < 4; k++) {
+        dst[i+k] = (1-fy)*((1-fx)*pixels[top+k] + fx*pixels[top+k+4]) +
+          fy*((1-fx)*pixels[bottom+k] + fx*pixels[bottom+k+4])
+      }
+    }
+    const { channelMatrix, filterMatrix, gamma, table } = frame.b
+    colorPixels(output, channelMatrix, filterMatrix, gamma, table)
+    return output
+  }
+}
+
+function useWarpCanvas(plan: TransformPlan, url: string, frame: Frame, enabled: boolean, onError?: () => void) {
+  const ref = useRef<HTMLCanvasElement>(null)
+  const [cache, setCache] = useState<{ url: string; plan: TransformPlan; draw: ReturnType<typeof prepareWarp> }>()
+  useEffect(() => {
+    if (!enabled || !plan.localWarp) return
+    const img = new Image()
+    img.crossOrigin = 'anonymous'
+    img.onload = () => {
+      try {
+        setCache({ url, plan, draw: prepareWarp(plan, img) })
+      } catch {
+        onError?.()
+      }
+    }
+    img.onerror = () => onError?.()
+    img.src = url
+    return () => { img.onload = img.onerror = null }
+  }, [enabled, plan, url])
+  const draw = cache?.url === url && cache.plan === plan ? cache.draw : undefined
+  useLayoutEffect(() => {
+    if (ref.current && draw) ref.current.getContext('2d')?.putImageData(draw(frame), 0, 0)
+  }, [draw, frame])
+  return draw && frame.warpT > 0.001 ? ref : null
 }
 
 function useBakedFilteredUrls(
@@ -175,26 +266,32 @@ export function AlignedStage({
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '')
   const { align } = plan
   const { a, b, merge } = frame
+  const warpCanvas = useWarpCanvas(plan, panelBUrl, frame, !nested, onError)
+  const sigma = (plan.blurMatch?.sigma ?? 0) * frame.blurT
+  const blurA = plan.blurMatch?.target === 'a' ? sigma : 0
+  const blurB = plan.blurMatch?.target === 'b' ? sigma : 0
   const bakedA = useBakedFilteredUrls(!nested, panelAUrl, plan.sharedChannels?.fe_color_matrix_a ?? null, null, null)
   const bakedB = useBakedFilteredUrls(
-    !nested,
+    !nested && !plan.localWarp,
     panelBUrl,
     plan.sharedChannels?.fe_color_matrix_b ?? null,
     plan.colorMatch?.fe_color_matrix ?? null,
     plan.colorMatch?.gamma ?? null,
     plan.colorMatch?.table,
   )
-  const filterA = a.filterMatrix ? `url(#${uid}-a-tone)` : undefined
-  const filterB = b.channelMatrix || b.filterMatrix || b.gamma || b.table ? `url(#${uid}-b-tone)` : undefined
+  const filterA = a.filterMatrix || (nested && blurA) ? `url(#${uid}-a-tone)` : undefined
+  const filterB = b.channelMatrix || b.filterMatrix || b.gamma || b.table || (nested && blurB) ? `url(#${uid}-b-tone)` : undefined
   const filters = (
     <>
-      {a.filterMatrix && (
+      {filterA && (
         <filter id={`${uid}-a-tone`} x="0" y="0" width="1" height="1" colorInterpolationFilters="sRGB">
-          <feColorMatrix type="matrix" values={a.filterMatrix.join(' ')} />
+          {nested && blurA > 0 && <feGaussianBlur stdDeviation={blurA} />}
+          {a.filterMatrix && <feColorMatrix type="matrix" values={a.filterMatrix.join(' ')} />}
         </filter>
       )}
       {filterB && (
         <filter id={`${uid}-b-tone`} x="0" y="0" width="1" height="1" colorInterpolationFilters="sRGB">
+          {nested && blurB > 0 && <feGaussianBlur stdDeviation={blurB} />}
           {b.channelMatrix && <feColorMatrix type="matrix" values={b.channelMatrix.join(' ')} />}
           {b.filterMatrix && <feColorMatrix type="matrix" values={b.filterMatrix.join(' ')} />}
           {b.gamma && (
@@ -246,14 +343,36 @@ export function AlignedStage({
   const stage = useRef<HTMLDivElement>(null)
   const [stageWidth, setStageWidth] = useState(layout.width)
   useEffect(() => {
-    if (!stage.current || !align.homography || typeof ResizeObserver === 'undefined') return
+    if (!stage.current || (!align.homography && !plan.blurMatch) || typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(([entry]) => setStageWidth(entry.contentRect.width))
     observer.observe(stage.current)
     return () => observer.disconnect()
-  }, [align.homography, nested])
+  }, [align.homography, plan.blurMatch, nested])
 
   const vectorOverlay = (
     <>
+      {warpCanvas && frame.warpT > 0.04 && frame.warpT < 0.96 && plan.localWarp && (
+        <g pointerEvents="none" fill="none" stroke="#076e66" strokeWidth="1.8" strokeLinecap="round"
+          opacity={Math.min(0.85, (frame.warpT-0.04)*5, (0.96-frame.warpT)*5)}>
+          <clipPath id={`${uid}-flow`}><rect x={b.clip.x} y={b.clip.y} width={b.clip.w} height={b.clip.h} /></clipPath>
+          <g clipPath={`url(#${uid}-flow)`}>
+            {plan.localWarp.dx.map((dx, i) => {
+              const { dy, grid_w, grid_h } = plan.localWarp!
+              const length = Math.hypot(dx, dy[i])
+              if (length < 2) return null
+              const [s, , , , tx, ty] = frame.alignedB
+              const x = tx + s * (i % grid_w) * align.a_w / (grid_w-1)
+              const y = ty + s * Math.floor(i/grid_w) * align.a_h / (grid_h-1)
+              const head = Math.min(5, length*s/2)
+              const path = `M${length*s} 0H0 M${head} ${-head*.65}L0 0L${head} ${head*.65}`
+              return <g key={i} transform={`translate(${x} ${y}) rotate(${Math.atan2(dy[i],dx)*180/Math.PI})`}>
+                <path d={path} stroke="white" strokeWidth="3.6" opacity="0.7" />
+                <path d={path} />
+              </g>
+            })}
+          </g>
+        </g>
+      )}
       {merge === 1 && align.diff_boxes && (
         <g pointerEvents="none">
           <clipPath id={`${uid}-diff`}><rect x={a.clip.x} y={a.clip.y} width={a.clip.w} height={a.clip.h} /></clipPath>
@@ -324,6 +443,7 @@ export function AlignedStage({
   }
 
   const renderPanel = (
+    side: 'a' | 'b',
     url: string,
     natW: number,
     natH: number,
@@ -337,6 +457,9 @@ export function AlignedStage({
     H?: number[],
   ) => {
     if (opacity <= 0.005 || clip.w <= 0.01 || clip.h <= 0.01) return null
+    const blur = side === 'a' ? blurA : blurB
+    const displayScale = stageWidth / layout.width
+    const cssBlur = blur ? `blur(${(blur * displayScale).toFixed(2)}px)` : undefined
     const imgStyle = (extraFilter?: string, layerOpacity?: number) => ({
       position: 'absolute' as const,
       display: 'block',
@@ -355,7 +478,7 @@ export function AlignedStage({
         height: natH,
         transform: `scale(${stageWidth / layout.width}) ${cssMatrix3d(H)}`,
       }),
-      filter: extraFilter,
+      filter: [H && blur ? `blur(${blur}px)` : cssBlur, extraFilter].filter(Boolean).join(' ') || undefined,
       opacity: layerOpacity,
     })
 
@@ -403,7 +526,11 @@ export function AlignedStage({
           opacity,
         }}
       >
-        {layers.map((layer) => (
+        {side === 'b' && warpCanvas ? (
+          <canvas ref={warpCanvas} width={Math.ceil(plan.viewport.w)} height={Math.ceil(plan.viewport.h)}
+            style={{ position: 'absolute', width: `${100 * plan.viewport.w * frame.alignedB[0] / clip.w}%`,
+              height: '100%', right: 0, top: 0, filter: blurB ? `blur(${blurB * frame.alignedB[0] * displayScale}px)` : undefined }} />
+        ) : layers.map((layer) => (
           <img
             key={layer.key}
             src={layer.src}
@@ -458,7 +585,7 @@ export function AlignedStage({
       </svg>
 
       {renderPanel(
-        panelAUrl,
+        'a', panelAUrl,
         align.a_w,
         align.a_h,
         a.clip,
@@ -470,7 +597,7 @@ export function AlignedStage({
         0,
       )}
       {renderPanel(
-        panelBUrl,
+        'b', panelBUrl,
         align.b_w,
         align.b_h,
         b.clip,

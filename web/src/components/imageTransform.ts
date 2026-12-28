@@ -37,6 +37,9 @@ export interface ColorMatch {
   note?: string
 }
 
+export type BlurMatch = { target: 'a' | 'b'; sigma: number; note?: string }
+export type LocalWarp = { grid_w: number; grid_h: number; dx: number[]; dy: number[]; peak_px: number; note?: string }
+
 export interface ImageCompareAlign {
   a_w: number
   a_h: number
@@ -47,6 +50,8 @@ export interface ImageCompareAlign {
   diff_boxes?: (Rect & { label?: string })[]
   /** Human-readable alignment disclosure, e.g. "Aligned for overlay · scale 0.91× · shift (−38, +4 px)" */
   note?: string
+  local_warp?: LocalWarp
+  blur_match?: BlurMatch
   shared_channels?: SharedChannels
   color_match?: ColorMatch
 }
@@ -91,6 +96,19 @@ export function parseImageCompareAlign(raw: unknown): ImageCompareAlign | null {
     }
   }
   if (o.note !== undefined && typeof o.note !== 'string') return null
+  const validNote = (v: unknown) => v === undefined || (typeof v === 'string' && [...v].length <= 160)
+  if (o.blur_match !== undefined) {
+    const blur = o.blur_match as BlurMatch
+    if (!blur || !['a', 'b'].includes(blur.target) || !finite(blur.sigma) ||
+        blur.sigma < 0.3 || blur.sigma > 8 || !validNote(blur.note)) return null
+  }
+  if (o.local_warp !== undefined) {
+    const grid = o.local_warp as LocalWarp
+    if (!grid || ![grid.grid_w, grid.grid_h].every(n => Number.isInteger(n) && n >= 2 && n <= 24) ||
+        !finite(grid.peak_px) || grid.peak_px < 1.5 || grid.peak_px > 40 || !validNote(grid.note) ||
+        ![grid.dx, grid.dy].every(v => Array.isArray(v) && v.length === grid.grid_w * grid.grid_h &&
+          v.every(x => finite(x) && Math.abs(x) <= 40))) return null
+  }
   if (o.shared_channels !== undefined) {
     const shared = o.shared_channels as Record<string, unknown> | null
     if (!shared || !validMatrix(shared.fe_color_matrix_a) || !validMatrix(shared.fe_color_matrix_b)) return null
@@ -289,7 +307,7 @@ export function decompose(m: Mat6): Decomposition {
 
 // ── steps & plan ─────────────────────────────────────────────────────────────
 
-export type TransformStepKind = 'original' | 'flip' | 'rotate' | 'scale' | 'perspective' | 'crop' | 'channels' | 'color' | 'compare'
+export type TransformStepKind = 'original' | 'flip' | 'rotate' | 'scale' | 'perspective' | 'crop' | 'warp' | 'blur' | 'channels' | 'color' | 'compare'
 export interface TransformStep { kind: TransformStepKind; label: string; detail: string }
 
 export interface Overlap {
@@ -314,6 +332,8 @@ export interface TransformPlan {
   overlap: Overlap | null
   /** Framing shown in the crop/compare stages, in panel A pixels. */
   viewport: Rect
+  localWarp: LocalWarp | null
+  blurMatch: BlurMatch | null
   sharedChannels: SharedChannels | null
   colorMatch: ColorMatch | null
   steps: TransformStep[]
@@ -345,7 +365,7 @@ function describeScale(sx: number, sy: number, shear: number) {
   if (Math.abs(sx - sy) > 0.04 || Math.abs(shear) >= SCALE_MIN) {
     const dims = `${fmt(sx)}× wide, ${fmt(sy)}× tall`
     return {
-      label: `Stretch ${fmt(sx)}× × ${fmt(sy)}×`,
+      label: Math.abs(sx - 1) < 0.005 ? `Stretch ${sy.toFixed(1)}×` : `Stretch ${fmt(sx)}× × ${fmt(sy)}×`,
       detail: `Stretch panel B (${dims}${Math.abs(shear) >= SCALE_MIN ? ', slightly sheared' : ''}) to match panel A's proportions`,
     }
   }
@@ -358,7 +378,7 @@ function project([a,b,c,d,e,f,g,h,i]: number[], [x,y]: Pt): Pt {
   return [(a*x+b*y+c)/w, (d*x+e*y+f)/w]
 }
 
-function inverseProjective([a,b,c,d,e,f,g,h,i]: number[]) {
+export function inverseProjective([a,b,c,d,e,f,g,h,i]: number[]) {
   return [e*i-f*h,c*h-b*i,b*f-c*e, f*g-d*i,a*i-c*g,c*d-a*f, d*h-e*g,b*g-a*h,a*e-b*d]
 }
 
@@ -380,17 +400,17 @@ function perspective(align: ImageCompareAlign) {
 export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
   const M = align.matrix
   const decomposition = decompose(M)
+  const H = perspective(align)
   const used = {
     flip: decomposition.flip,
-    angleDeg: Math.abs(decomposition.angleDeg) >= ANGLE_MIN ? decomposition.angleDeg : 0,
+    angleDeg: !H && Math.abs(decomposition.angleDeg) >= ANGLE_MIN ? decomposition.angleDeg : 0,
     sx: 1, sy: 1, h: 0,
   }
-  const needScale = Math.max(Math.abs(decomposition.sx - 1), Math.abs(decomposition.sy - 1)) >= SCALE_MIN ||
-    Math.abs(decomposition.shear) >= SCALE_MIN
+  const needScale = !H && (Math.max(Math.abs(decomposition.sx - 1), Math.abs(decomposition.sy - 1)) >= SCALE_MIN ||
+    Math.abs(decomposition.shear) >= SCALE_MIN)
   if (needScale) Object.assign(used, { sx: decomposition.sx, sy: decomposition.sy, h: decomposition.h })
 
   const cornersB: Pt[] = [[0, 0], [align.b_w, 0], [align.b_w, align.b_h], [0, align.b_h]]
-  const H = perspective(align)
   const polyA = clipToRect(cornersB.map(p => H ? project(H, p) : apply(M, p)), 0, 0, align.a_w, align.a_h)
   const area = polygonArea(polyA)
   let overlap: Overlap | null = null
@@ -415,6 +435,8 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
     }
   }
 
+  const localWarp = align.local_warp ?? null
+  const blurMatch = align.blur_match ?? null
   const sharedChannels = align.shared_channels ?? null
   const colorMatch = align.color_match ?? null
   const steps: TransformStep[] = [{
@@ -422,7 +444,7 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
     detail: 'Both panels as published, with the region they share outlined',
   }]
   if (!overlap) {
-    return { align, decomposition, used, overlap, viewport: { x: 0, y: 0, w: align.a_w, h: align.a_h }, sharedChannels, colorMatch, steps }
+    return { align, decomposition, used, overlap, viewport: { x: 0, y: 0, w: align.a_w, h: align.a_h }, localWarp, blurMatch, sharedChannels, colorMatch, steps }
   }
   if (used.flip !== 'none') {
     steps.push({
@@ -447,20 +469,28 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
       ? `Frame both panels on the region they share (${Math.round(overlap.fracA * 100)}% of panel A)`
       : 'Lay panel B onto panel A so both share the same frame',
   })
+  if (localWarp) steps.push({
+    kind: 'warp', label: 'Reverse local warp',
+    detail: localWarp.note || `Undo local shifts of up to ${localWarp.peak_px} px in panel B`,
+  })
+  if (blurMatch) steps.push({
+    kind: 'blur', label: 'Match blur',
+    detail: blurMatch.note || `Soften panel ${blurMatch.target.toUpperCase()} (σ = ${blurMatch.sigma} px)`,
+  })
   if (sharedChannels) {
     steps.push({ kind: 'channels', label: 'Isolate channels', detail: sharedChannels.note })
   }
   if (colorMatch) {
     steps.push({
-      kind: 'color', label: colorMatch.gamma ? 'Match contrast / tone' : 'Match tone',
+      kind: 'color', label: colorMatch.gamma || colorMatch.table ? 'Match contrast / tone' : 'Match tone',
       detail: colorMatch.note ? `Adjust panel B: ${colorMatch.note}` : "Match panel B's brightness and colour to panel A",
     })
   }
   steps.push({
     kind: 'compare', label: 'Slide to compare',
-    detail: 'Drag the divider: every structure stays locked across the split line',
+    detail: 'Drag the divider to check which structures line up and which differ',
   })
-  return { align, decomposition, used, overlap, viewport: overlap.viewport, sharedChannels, colorMatch, steps }
+  return { align, decomposition, used, overlap, viewport: overlap.viewport, localWarp, blurMatch, sharedChannels, colorMatch, steps }
 }
 
 export function buildTransformSteps(align: ImageCompareAlign): TransformStep[] {
@@ -481,6 +511,8 @@ export function summarizeAlignment(plan: TransformPlan): string {
     } else if (s.kind === 'scale') parts.push(s.label.startsWith('Stretch') ? 'stretched' : 'scaled')
     else if (s.kind === 'perspective') parts.push('perspective corrected')
     else if (s.kind === 'crop') parts.push(s.label === 'Crop overlap' ? 'cropped to overlap' : 'aligned')
+    else if (s.kind === 'warp') parts.push('local warp reversed')
+    else if (s.kind === 'blur') parts.push('blur matched')
     else if (s.kind === 'channels') parts.push('shared channels isolated')
     else if (s.kind === 'color') parts.push('tone matched')
   }
@@ -535,7 +567,9 @@ export interface Frame {
   outlineOpacity: number
   /** 0 while the panels sit in separate slots, 1 once merged into the single wipe frame. */
   merge: number
-  /** 0→1 progress of symmetric shared-channel isolation and panel-B tone/gamma matching. */
+  warpT: number
+  blurT: number
+  alignedB: Mat6
   channelT: number
   colorT: number
   /** Stage x of the wipe divider (only meaningful when merge > 0). */
@@ -684,6 +718,9 @@ export function computeFrame(
     outlineB: overlap ? overlap.polyB.map(p => homography ? project(homography, p) : apply(bM, p)) : [],
     outlineOpacity: (1 - tc) * (1 - m),
     merge: m,
+    warpT: stepT(plan, 'warp', pos),
+    blurT: stepT(plan, 'blur', pos),
+    alignedB: lerpMat(toFrame(frameB), A6, m),
     channelT: tchan,
     colorT: tcol,
     splitX,

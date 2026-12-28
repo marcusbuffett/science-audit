@@ -401,3 +401,18 @@ test('tone table interpolation and panel A callout bounds', () => {
     assert.equal(parseImageCompareAlign({...row,diff_boxes}), null)
   }
 })
+
+test('local reversal precedes blur and rejects invalid measurements', () => {
+  const warp = { grid_w: 2, grid_h: 2, dx: [0,2,0,0], dy: [0,0,0,0], peak_px: 2 }
+  const blur = { target: 'b', sigma: 2.5 }
+  const row = align([1,0,0,1,0,0], { local_warp: warp, blur_match: blur })
+  const plan = buildTransformPlan(parseImageCompareAlign(row))
+  assert.deepEqual(kinds(row), ['original','crop','warp','blur','compare'])
+  const frame = computeFrame(plan, 2.5, stageLayout(600,300))
+  near(frame.warpT, 1)
+  near(frame.blurT, 0.5)
+  for (const field of [{ dx: [] }, { grid_h: 2.1 }, { peak_px: 41 }, { dy: [0, Infinity, 0, 0] }])
+    assert.equal(parseImageCompareAlign({ ...row, local_warp: { ...warp, ...field } }), null)
+  for (const field of [{ sigma: 0.29 }, { sigma: NaN }, { target: 'both' }, { note: 'x'.repeat(161) }])
+    assert.equal(parseImageCompareAlign({ ...row, blur_match: { ...blur, ...field } }), null)
+})

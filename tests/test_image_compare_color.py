@@ -234,3 +234,32 @@ def test_invalid_alignment_extensions():
     assert validate_image_compare_align(row | {"homography": [1, 0, 0, 0, 1, 0, -0.01, 0, 1]})
     color = {"fe_color_matrix": [0]*20, "table": {"r": [0, 1], "g": [1, 0], "b": [-1, 2]}}
     assert validate_image_compare_align(row | {"color_match": color})
+
+
+def test_blur_is_symmetric_and_warp_grid_is_validated():
+    sharp = np.random.default_rng(42).integers(0, 256, (SIZE, SIZE, 3), dtype=np.uint8)
+    soft = cv2.GaussianBlur(sharp, (0, 0), 2.5)
+    for a, b, target in [(sharp, soft, "a"), (soft, sharp, "b")]:
+        blur = estimate_photometric_steps(a, b, IDENTITY_M)["blur_match"]
+        assert blur["target"] == target and blur["sigma"] == 2.5
+    assert not estimate_photometric_steps(sharp, sharp, IDENTITY_M)
+    grid = {"grid_w": 2, "grid_h": 2, "dx": [0, 2, 0, 0], "dy": [0]*4, "peak_px": 2}
+    row = {"a_w": SIZE, "a_h": SIZE, "b_w": SIZE, "b_h": SIZE, "matrix": [1, 0, 0, 1, 0, 0],
+               "local_warp": grid, "blur_match": blur}
+    assert not validate_image_compare_align(row)
+    for change in ({"grid_w": 1}, {"dx": [0]}, {"peak_px": 41}, {"dy": [float("nan")]*4}):
+        assert validate_image_compare_align(dict(row, local_warp=grid | change))
+    for change in ({"target": "c"}, {"sigma": 0.2}, {"note": "a"*161}):
+        assert validate_image_compare_align(dict(row, blur_match=blur | change))
+
+
+def test_local_warp_recovers_direction_on_a_locked_background():
+    y, x = np.indices((200, 200), dtype=np.float32)
+    noise = np.random.default_rng(1).integers(0, 256, (200, 200, 3), dtype=np.uint8)
+    a = cv2.GaussianBlur(noise, (0, 0), 1.2)
+    dx = 6 * np.exp(-((x-95)**2 + (y-100)**2) / (2 * 24**2))
+    b = cv2.remap(a, x-dx, y, cv2.INTER_LINEAR)
+    grid = estimate_photometric_steps(a, b, IDENTITY_M)["local_warp"]
+    assert grid["grid_w"] == grid["grid_h"] == 10
+    assert max(grid["dx"]) > 4 and max(map(abs, grid["dy"])) < 1
+    assert "local_warp" not in estimate_photometric_steps(a, np.roll(a, 4, axis=1), IDENTITY_M)

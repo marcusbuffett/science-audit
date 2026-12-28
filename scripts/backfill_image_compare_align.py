@@ -354,8 +354,8 @@ def attach_color_match(res: dict[str, Any], img_a: np.ndarray, img_b: np.ndarray
         M, shift = refine_subpixel_translation(img_a, img_b, M)
     if shift != (0.0, 0.0):
         align["matrix"] = [*m[:4], *M[:, 2].tolist()]
-    align.pop("shared_channels", None)
-    align.pop("color_match", None)
+    for key in ("local_warp", "blur_match", "shared_channels", "color_match"):
+        align.pop(key, None)
     align.update(estimate_photometric_steps(img_a, img_b, M))
     if errors := validate_image_compare_align(align):
         raise ValueError(", ".join(errors))
@@ -530,6 +530,8 @@ def main() -> None:
         )
         print(
             f"Shared channels: {sum('shared_channels' in a for a in valid.values())}"
+            f" | Local warp: {sum('local_warp' in a for a in valid.values())}"
+            f" | Blur match: {sum('blur_match' in a for a in valid.values())}"
             f" | Color match: {sum('color_match' in a for a in valid.values())}"
             f" | Gamma: {sum('gamma' in a.get('color_match', {}) for a in valid.values())}"
             f" | Subpixel polish: {sum(valid[i]['matrix'] != originals[i]['align']['matrix'] for i in changed)}"

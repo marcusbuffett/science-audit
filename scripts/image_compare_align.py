@@ -62,6 +62,27 @@ def validate_image_compare_align(align: Any) -> list[str]:
                             and 0 <= box["y"] <= align["a_h"] - box["h"]
                             and isinstance(box.get("label", ""), str) and len(box.get("label", "")) <= 40):
                         errors.append("align.diff_boxes: invalid panel A box")
+    for key in ("blur_match", "local_warp"):
+        if key not in align:
+            continue
+        step = align[key]
+        if not isinstance(step, dict):
+            errors.append(f"align.{key}: expected object")
+            continue
+        note = step.get("note", "")
+        if not isinstance(note, str) or len(note) > 160:
+            errors.append(f"align.{key}: invalid note")
+        if key == "blur_match":
+            sigma = step.get("sigma")
+            if step.get("target") not in ("a", "b") or not _num(sigma) or not 0.3 <= sigma <= 8:
+                errors.append("align.blur_match: invalid target or sigma")
+        else:
+            w, h, peak = (step.get(k) for k in ("grid_w", "grid_h", "peak_px"))
+            if not (all(isinstance(n, int) and 2 <= n <= 24 for n in (w, h))
+                    and _num(peak) and 1.5 <= peak <= 40
+                    and all(isinstance(v, list) and len(v) == w * h and all(_num(x) and abs(x) <= 40 for x in v)
+                            for v in (step.get("dx"), step.get("dy")))):
+                errors.append("align.local_warp: invalid grid or displacement")
     m = align.get("matrix")
     if not isinstance(m, list) or len(m) != 6 or not all(_num(v) for v in m):
         errors.append("align.matrix: must be 6 finite numbers [a, b, c, d, e, f]")

@@ -167,3 +167,11 @@ test('stage renders perspective, tone tables and final callouts in the appropria
   assert.match(video,/Patch/)
   assert.doesNotMatch(video,/matrix3d/)
 })
+
+test('the comparison rail discloses local warp and blur', () => {
+  const out = html({ ...base, align: { ...align10111,
+    local_warp: { grid_w: 2, grid_h: 2, dx: [0,2,0,0], dy: [0,0,0,0], peak_px: 2 },
+    blur_match: { target: 'a', sigma: 2.5 },
+  } })
+  assert.match(out, /Reverse local warp.*Match blur/s)
+})

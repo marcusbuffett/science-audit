@@ -252,11 +252,139 @@ def _tone(a: np.ndarray, b: np.ndarray, *, isolated: bool, nonlinear: bool) -> d
     return result
 
 
+def _detail(img):
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    return gray - cv2.GaussianBlur(gray, (0, 0), 2)
+
+
+def _blur_match(a, b, mask):
+    region = cv2.erode(mask.astype(np.uint8), np.ones((37, 37), np.uint8))
+    count = region.sum()
+    if count < MIN_PIXELS:
+        return None
+    sa, sb = (_detail(img)[region > 0].std() for img in (a, b))
+    if max(sa, sb) < 1.55 * min(sa, sb) or max(sa, sb) == 0:
+        return None
+    target, sharp, soft = ("a", a, b) if sa > sb else ("b", b, a)
+
+    def rms(img):
+        return cv2.norm(img, soft, cv2.NORM_L2, region) / (255 * np.sqrt(3 * count))
+
+    before = rms(sharp)
+
+    def score(i):
+        return rms(cv2.GaussianBlur(sharp, (0, 0), i / 10)), i
+
+    _, coarse = min(map(score, range(6, 61, 6)))
+    error, best = min(map(score, range(max(6, coarse-5), min(61, coarse+6))))
+    sigma = best / 10
+    if before - error < max(0.008, 0.1 * before):
+        return None
+    other = "B" if target == "a" else "A"
+    return {"target": target, "sigma": sigma,
+            "note": f"Soften panel {target.upper()} (σ = {sigma:g} px) to match panel {other}'s blur"}
+
+
+def estimate_blur_match(img_a, img_b, matrix, *, homography=None):
+    transform = np.asarray(matrix) if homography is None else np.reshape(homography, (3, 3))
+    return _blur_match(img_a, *_warp(img_a, img_b, transform))
+
+
+def _remap(img, grid):
+    h, w = img.shape[:2]
+    y, x = np.indices((h, w), dtype=np.float32)
+    field = np.stack([grid[k] for k in ("dx", "dy")], axis=-1).astype(np.float32)
+    field = field.reshape(grid["grid_h"], grid["grid_w"], 2)
+    flow = cv2.remap(field, x * (field.shape[1]-1) / w, y * (field.shape[0]-1) / h, cv2.INTER_LINEAR)
+    return cv2.remap(img, x + flow[..., 0], y + flow[..., 1], cv2.INTER_LINEAR)
+
+
+def estimate_local_warp(img_a, img_b, matrix):
+    b, mask = _warp(img_a, img_b, np.asarray(matrix))
+    if mask.sum() < MIN_PIXELS:
+        return None
+    a_gray, b_gray = (cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) for img in (img_a, b))
+    b_gray[~mask] = a_gray[~mask]
+    flow = cv2.calcOpticalFlowFarneback(a_gray, b_gray, None, 0.5, 5, 23, 5, 7, 1.5, 0)
+    flow = cv2.GaussianBlur(flow, (0, 0), 2.0)
+    flow[~mask] = 0
+    magnitude = np.linalg.norm(flow, axis=2)
+    peak = float(magnitude.max())
+    active = magnitude >= 1.5
+    if not (2 <= peak <= 28 and np.median(magnitude[mask]) < 0.7
+            and 100 <= active.sum() < 0.45 * mask.sum()):
+        return None
+    h, w = mask.shape
+    gx, gy = np.meshgrid(np.linspace(0, w, 10, dtype=np.float32), np.linspace(0, h, 10, dtype=np.float32))
+    sampled = cv2.remap(flow, gx, gy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    grid = {"grid_w": 10, "grid_h": 10, "peak_px": round(peak, 2),
+            "note": f"Undo local warp (up to {peak:.0f} px shift) on panel B"}
+    for k, values in zip(("dx", "dy"), sampled.transpose(2, 0, 1)):
+        grid[k] = values.ravel().astype(float).round(2).tolist()
+    corrected = _remap(b, grid)
+    active &= _remap(mask.astype(np.uint8), grid) > 0
+    ref = _detail(img_a)[active]
+    if ref.size < 100 or ref.std() == 0:
+        return None
+
+    def correlation(img):
+        signal = _detail(img)[active]
+        return np.corrcoef(ref, signal)[0, 1] if signal.std() else 0
+
+    return grid if correlation(b) < 0.55 and correlation(corrected) >= 0.80 else None
+
+
+def _soften(a, b, blur):
+    if not blur:
+        return a, b
+    if blur["target"] == "a":
+        return cv2.GaussianBlur(a, (0, 0), blur["sigma"]), b
+    return a, cv2.GaussianBlur(b, (0, 0), blur["sigma"])
+
+
 def estimate_photometric_steps(img_a: np.ndarray, img_b: np.ndarray, matrix: np.ndarray) -> dict[str, Any]:
-    pixels = _shared_pixels(img_a, img_b, np.asarray(matrix, dtype=np.float64))
+    result = {}
+    matrix = np.asarray(matrix, dtype=np.float64)
+    warped, mask = _warp(img_a, img_b, matrix)
+    if matrix.shape == (2, 3) and (grid := estimate_local_warp(img_a, img_b, matrix)):
+        result["local_warp"] = grid
+        warped = _remap(warped, grid)
+        mask &= _remap(mask.astype(np.uint8), grid) > 0
+    pixels = _sample_overlap(img_a, warped, mask)
     if pixels is None:
         return {}
-    a, b = pixels
+    color = _color_steps(*pixels)
+    blur = _blur_match(img_a, warped, mask) if result else estimate_blur_match(img_a, img_b, matrix)
+    if blur:
+        softened = _sample_overlap(*_soften(img_a, warped, blur), mask)
+        combined = _color_steps(*softened)
+        before = _color_rms(color, *pixels)
+        after = _color_rms(combined, *softened)
+        if before - after >= max(0.008, 0.1 * before):
+            return result | {"blur_match": blur} | combined
+    return result | color
+
+
+def _color_rms(align, a, b):
+    def apply(values, pixels):
+        model = np.reshape(values, (4, 5))[:3, [0, 1, 2, 4]]
+        return _apply(model, pixels)
+
+    if sc := align.get("shared_channels"):
+        a = apply(sc["fe_color_matrix_a"], a)
+        b = apply(sc["fe_color_matrix_b"], b)
+    if cm := align.get("color_match"):
+        b = apply(cm["fe_color_matrix"], b)
+        if gamma := cm.get("gamma"):
+            amp, exp, off = np.array([gamma[c] for c in "rgb"]).T
+            b = np.clip(amp * b**exp + off, 0, 1)
+        if table := cm.get("table"):
+            for i, c in enumerate("rgb"):
+                b[:, i] = np.interp(b[:, i], np.linspace(0, 1, len(table[c])), table[c])
+    return _rms(a, b)
+
+
+def _color_steps(a, b):
     result = {}
     isolation = _isolate(a, b)
     if isolation is not None:
@@ -336,7 +464,11 @@ def overlap_rms_change(img_a, img_b, original, updated):
         matrix = np.asarray(align["matrix"], dtype=float).reshape(3, 2).T
         if "homography" in align:
             matrix = np.reshape(align["homography"], (3, 3))
-        return _warp(img_a, img_b, matrix)
+        warped, mask = _warp(img_a, img_b, matrix)
+        if grid := align.get("local_warp"):
+            warped = _remap(warped, grid)
+            mask &= _remap(mask.astype(np.uint8), grid) > 0
+        return warped, mask
 
     before, mask = warp(original)
     after, valid = warp(updated)
@@ -345,22 +477,7 @@ def overlap_rms_change(img_a, img_b, original, updated):
         return None
 
     def rendered_rms(align, warped):
-        def apply(values, pixels):
-            model = np.reshape(values, (4, 5))[:3, [0, 1, 2, 4]]
-            return _apply(model, pixels)
-
-        a, b = (img[common][:, ::-1] / 255.0 for img in (img_a, warped))
-        if sc := align.get("shared_channels"):
-            a = apply(sc["fe_color_matrix_a"], a)
-            b = apply(sc["fe_color_matrix_b"], b)
-        if cm := align.get("color_match"):
-            b = apply(cm["fe_color_matrix"], b)
-            if gamma := cm.get("gamma"):
-                amp, exp, off = np.array([gamma[c] for c in "rgb"]).T
-                b = np.clip(amp * b**exp + off, 0, 1)
-            if table := cm.get("table"):
-                for i, c in enumerate("rgb"):
-                    b[:, i] = np.interp(b[:, i], np.linspace(0, 1, len(table[c])), table[c])
-        return _rms(a, b)
+        pixels = (img[common][:, ::-1] / 255.0 for img in _soften(img_a, warped, align.get("blur_match")))
+        return _color_rms(align, *pixels)
 
     return rendered_rms(original, before), rendered_rms(updated, after)
