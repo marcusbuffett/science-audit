@@ -47,6 +47,11 @@ ZONES = (
     "us-east1-d",
 )
 VM_PREFIX = "science-audit-spot-oa-"
+RESCAN_QUEUES = {
+    "v16_rescan": ("v16_rescan", "v16"),
+    "panel_index_backfill": ("panel_idx", "panel_idx"),
+    "images_only": ("images_only", "v21_img"),
+}
 PAPERS_PER_VM = 5000
 MAX_VMS_PER_REGION = 8  # 8 * 16 = 128 vCPUs <= 200 N2_CPUS and <= 8 IN_USE_ADDRESSES
 STATE_DIR = Path.home() / ".cache/science-audit-scanner"
@@ -136,7 +141,7 @@ def queue_status(mode: str = "normal", *, pending_limit: int = 150000) -> dict[s
     status = dict.fromkeys((
         "pmc_oa_pending", "europe_pmc_ft_pending", "nihms_pending", "oa_claimed",
         "plos_one_pending", "plos_one_done", "v16_rescan_pending", "v16_rescan_done",
-        "panel_idx_pending", "panel_idx_done",
+        "panel_idx_pending", "panel_idx_done", "images_only_pending",
     ), 0)
     with connect() as conn:
         conn.execute("SET LOCAL statement_timeout = '10000'")
@@ -170,21 +175,26 @@ def queue_status(mode: str = "normal", *, pending_limit: int = 150000) -> dict[s
                 """
             ).fetchone()["claimed"]
         else:
-            prefix, key = {
-                "v16_rescan": ("v16_rescan", "v16"),
-                "panel_index_backfill": ("panel_idx", "panel_idx"),
-            }[mode]
+            prefix, key = RESCAN_QUEUES[mode]
+            scope = "scan_status IN ('scanned_clean', 'flagged')"
+            if mode == "images_only":
+                scope = """scan_status=states.status AND NOT is_private
+                    AND corpus_source='pmc_oa' AND priority_score >= 70
+                    AND (NOT (impact_signals ? 'v21_img_claimed')
+                         OR (impact_signals->>'v21_img_claimed')::timestamptz < now()-interval '65 minutes')"""
+            candidates = f"""
+                SELECT 1 FROM grade_s_candidates
+                WHERE {scope} AND NOT (impact_signals ? %(done)s)
+                  AND COALESCE((impact_signals->>%(deferred)s)::timestamptz <= now(), true)"""
+            if mode == "images_only":
+                candidates = f"""
+                    SELECT 1 FROM (VALUES ('pending'),('scanned_clean'),('flagged')) AS states(status)
+                    CROSS JOIN LATERAL (
+                        {candidates} ORDER BY priority_score DESC,citations DESC LIMIT %(limit)s
+                    ) candidates"""
             row = conn.execute(
-                """
-                SELECT count(*) AS pending FROM (
-                    SELECT 1 FROM grade_s_candidates
-                    WHERE scan_status IN ('scanned_clean', 'flagged')
-                      AND NOT (impact_signals ? %s)
-                      AND COALESCE((impact_signals->>%s)::timestamptz <= now(), true)
-                    LIMIT %s
-                ) pending
-                """,
-                (f"{key}_done", f"{key}_deferred_until", pending_limit),
+                f"SELECT count(*) AS pending FROM ({candidates} LIMIT %(limit)s) pending",
+                {"done": f"{key}_done", "deferred": f"{key}_deferred_until", "limit": pending_limit},
             ).fetchone()
             status[f"{prefix}_pending"] = row["pending"]
     return status
@@ -434,6 +444,8 @@ def launch_vm(
     max_papers: int,
 ) -> bool:
     env = os.environ.copy()
+    if scan_mode == "images_only":
+        env.pop("BATCH_EMIT_NUMERIC_INDEX_GCS", None)
     env.update(
         {
             "GCP_PROJECT": project,
@@ -450,18 +462,18 @@ def launch_vm(
             "PUBLISHER_MIN_INTERVAL_SEC": "0",
             **(
                 {"BATCH_EMIT_NUMERIC_INDEX_GCS": "gs://mbuffett-science-audit-corpus/numeric_index/shards"}
-                if scan_mode != "panel_index_backfill"
+                if scan_mode not in ("panel_index_backfill", "images_only")
                 else {}
             ),
             **(
                 {
                     "BATCH_EMIT_PANEL_INDEX_GCS": (
                         "gs://mbuffett-science-audit-corpus/panel_index/shards_sscd"
-                        if ":sscd-" in image
+                        if ":sscd-" in image or scan_mode == "images_only"
                         else "gs://mbuffett-science-audit-corpus/panel_index/shards"
                     )
                 }
-                if scan_mode in ("normal", "panel_index_backfill")
+                if scan_mode in ("normal", "panel_index_backfill", "images_only")
                 else {}
             ),
         }
@@ -483,7 +495,7 @@ def launch_vm(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", default="mbuffett-personal")
-    parser.add_argument("--scan-mode", default="normal", choices=("normal", "v16_rescan", "panel_index_backfill"))
+    parser.add_argument("--scan-mode", default="normal", choices=("normal", *RESCAN_QUEUES))
     parser.add_argument("--target-vms", type=int, default=12)
     parser.add_argument("--auto-scale-to-quota", action="store_true")
     parser.add_argument("--machine-type", default="n2-highcpu-32")
@@ -500,7 +512,7 @@ def main() -> None:
     args = parser.parse_args()
 
     state = load_state()
-    requeued = requeue_stale_oa_claims(75)
+    requeued = requeue_stale_oa_claims(75) if not args.dry_run and args.scan_mode != "images_only" else 0
     refill = args.scan_mode == "normal" and args.auto_refill and not args.dry_run
     pending_limit = max(1, args.target_vms * PAPERS_PER_VM, args.refill_threshold if refill else 0)
     status = queue_status(mode=args.scan_mode, pending_limit=pending_limit)
@@ -508,14 +520,19 @@ def main() -> None:
         status = queue_status(mode=args.scan_mode, pending_limit=pending_limit)
 
     active = list_active_spot_vms(args.project)
-    pending_key = (
-        ("v16_rescan_pending",)
-        if args.scan_mode == "v16_rescan"
-        else ("panel_idx_pending",)
-        if args.scan_mode == "panel_index_backfill"
-        else ("pmc_oa_pending", "europe_pmc_ft_pending", "nihms_pending")
-    )
-    if sum(status[k] for k in pending_key) > 0:
+    if args.scan_mode in RESCAN_QUEUES:
+        prefix, _ = RESCAN_QUEUES[args.scan_mode]
+        pending_total = status[f"{prefix}_pending"]
+        corpus_filter = "all" if args.scan_mode == "v16_rescan" else "pmc_oa"
+    else:
+        pending_total = status["pmc_oa_pending"] + status["europe_pmc_ft_pending"] + status["nihms_pending"]
+        if status["pmc_oa_pending"] > 0:
+            corpus_filter = "pmc_oa"
+        elif status["europe_pmc_ft_pending"] > 0:
+            corpus_filter = "europe_pmc_ft"
+        else:
+            corpus_filter = "nih_author_manuscript"
+    if pending_total > 0:
         active = replace_degraded_vms(
             args.project, active, args.workers, state, dry_run=args.dry_run
         )
@@ -529,23 +546,9 @@ def main() -> None:
         zone_counts[z] += 1
         region_counts[z.rsplit("-", 1)[0]] += 1
 
-    if args.scan_mode == "v16_rescan":
-        pending_total = status["v16_rescan_pending"]
-        corpus_filter = "all"
-    elif args.scan_mode == "panel_index_backfill":
-        pending_total = status["panel_idx_pending"]
-        corpus_filter = "pmc_oa"
-    else:
-        pending_total = status["pmc_oa_pending"] + status["europe_pmc_ft_pending"] + status["nihms_pending"]
-        if status["pmc_oa_pending"] > 0:
-            corpus_filter = "pmc_oa"
-        elif status["europe_pmc_ft_pending"] > 0:
-            corpus_filter = "europe_pmc_ft"
-        else:
-            corpus_filter = "nih_author_manuscript"
     free_vcpus = max(0, cpu_limit - cpu_usage)
     quota_max_vms = len(active) + (free_vcpus // vcpus_per_vm)
-    cap_vms = min(args.target_vms, quota_max_vms) if args.auto_scale_to_quota else args.target_vms
+    cap_vms = min(args.target_vms, quota_max_vms) if args.auto_scale_to_quota or args.scan_mode == "images_only" else args.target_vms
 
     print(
         json.dumps(
@@ -585,7 +588,10 @@ def main() -> None:
             eligible_zones.sort(key=lambda z: (region_counts[z.rsplit("-", 1)[0]], zone_counts[z]))
             vm_name = f"{VM_PREFIX}{stamp}-{idx + 1}"
             if args.dry_run:
-                print(f"[dry-run] would launch {vm_name} in {eligible_zones[0]}", flush=True)
+                zone = eligible_zones[0]
+                zone_counts[zone] += 1
+                region_counts[zone.rsplit("-", 1)[0]] += 1
+                print(f"[dry-run] would launch {vm_name} in {zone}", flush=True)
                 launched += 1
                 continue
             ok = False
@@ -613,7 +619,7 @@ def main() -> None:
         print(f"Spot cycle: launched {launched}/{need} VMs.", flush=True)
 
     # 2. Budget-capped Cloud Run burst ONLY while GCE quota is still capped at <= 32 vCPUs
-    if args.cloud_run_tasks > 0 and cpu_limit <= 32:
+    if args.cloud_run_tasks > 0 and cpu_limit <= 32 and args.scan_mode != "images_only":
         exec_cost = round(args.cloud_run_tasks * USD_PER_CR_TASK_HOUR, 2)
         spent = float(state.get("cloud_run_spent_usd", 0.0))
         running_cr = list_running_cloud_run_executions(args.project)

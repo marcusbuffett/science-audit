@@ -3,11 +3,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from itertools import combinations, islice, product
+from typing import NamedTuple
 
 import cv2 as cv
 import numpy as np
 from scipy.cluster.hierarchy import DisjointSet
 from scipy.stats import rankdata
+from threadpoolctl import threadpool_limits
 
 from . import visual_sift_forensics as sharp
 from .visual_sift_forensics import channel_merge, overlay_mask, sift, text_panel
@@ -1333,6 +1335,55 @@ def prepare(images, deadline):
         yield name, im
 
 
+def ranked_pairs(tiles, deadline):
+    if len(tiles) <= 10:
+        yield from combinations(tiles, 2)
+        return
+    views = np.stack([p.normalized for p in tiles])
+    flat = views.reshape(len(tiles), -1)
+    scores = np.maximum.reduce(
+        [
+            abs(
+                move(views.transpose(1, 2, 0), k).transpose(2, 0, 1).reshape(flat.shape)
+                @ flat.T
+            )
+            for k in range(6)
+        ]
+    )
+    check(deadline)
+    features = [p.preview.desc for p in tiles]
+    ids = np.repeat(np.arange(len(tiles)), [len(f) for f in features])
+    if len(ids) >= 4:
+        desc = np.concatenate(features)
+        cv.setRNGSeed(21)
+        index = cv.flann_Index(desc, {"algorithm": 1, "trees": 2})
+        for query in (desc, sift.reflect(desc)):
+            matches, dist = index.knnSearch(query, 4, params={"checks": 16})
+            rows, cols = np.where((dist < 0.22) & (ids[:, None] != ids[matches]))
+            votes = np.zeros_like(scores)
+            np.add.at(votes, (ids[rows], ids[matches[rows, cols]]), 1)
+            scores += np.minimum(1, (votes + votes.T) / 20)
+    pairs = list(combinations(range(len(tiles)), 2))
+    for i, j in sorted(pairs, key=lambda pair: -scores[pair])[:50]:
+        yield tiles[i], tiles[j]
+
+
+def aligned_fluorescence(a, b, hit, panels):
+    if a.path != b.path or hit.get("mirror") or "matrix" not in hit:
+        return False
+    mat = np.asarray(hit["matrix"])
+    if np.max(abs(mat[:2, :2] - np.eye(2))) > 0.07 or max(abs(mat[:2, 2])) > 12:
+        return False
+    return any(
+        p is not a
+        and p is not b
+        and p.path == a.path
+        and max(abs(i - j) for i, j in zip(a.gray.shape, p.gray.shape)) <= 12
+        and (abs(p.box[0] - a.box[0]) <= 12 or abs(p.box[1] - a.box[1]) <= 12)
+        for p in panels
+    )
+
+
 def panel_hits(tiles, deadline):
     arrays = []
     selected = []
@@ -1342,7 +1393,7 @@ def panel_hits(tiles, deadline):
             arrays.append((p, group))
         if cv.meanStdDev(p.gray)[1].item() >= 7 and not p.text:
             selected.append(p)
-        if len(selected) >= 6:
+        if len(selected) >= 40:
             break
     for (a, left), (b, right) in combinations(arrays, 2):
         check(deadline)
@@ -1350,18 +1401,25 @@ def panel_hits(tiles, deadline):
             continue
         if hit := isolated(rearrange, left, right, deadline):
             yield a, b, hit
-    for a, b in combinations(selected, 2):
+    checked = 0
+    for a, b in ranked_pairs(selected, deadline):
         check(deadline)
         if a.path == b.path and not separate(a.box, b.box):
             continue
         if not isolated(candidate, a, b):
             continue
-        if hit := isolated(detect, a, b, deadline):
+        checked += 1
+        if checked > 12:
+            break
+        if (hit := isolated(detect, a, b, deadline)) and not aligned_fluorescence(
+            a, b, hit, selected
+        ):
             yield a, b, hit
         if (
             isolated(getattr, a, "specimen")
             and isolated(getattr, b, "specimen")
             and (hit := isolated(compare, a, b, selected))
+            and not aligned_fluorescence(a, b, hit, selected)
         ):
             yield a, b, hit
 
@@ -1388,8 +1446,8 @@ def aligned_patch(hit, tiles):
     (a, x, y), (b, u, v) = offsets
     return (
         a is not b
-        and abs(x - u) <= 3
-        and abs(y - v) <= 3
+        and abs(x - u) <= 12
+        and abs(y - v) <= 12
         and all(abs(i - j) <= 0.06 * max(i, j) for i, j in zip(a.box[2:], b.box[2:]))
     )
 
@@ -1404,6 +1462,7 @@ def channel_evidence(hit, colors):
         if min(x.std(), y.std()) >= 12:
             active.append(scores[name])
     hit["channel_scores"] = scores
+    hit["channel_corr"] = {k.upper(): v for k, v in scores.items()}
     active.sort(reverse=True)
     if len(active) >= 2 and active[0] >= 0.85 and active[1] <= 0.35:
         hit["single_channel_stamp"] = True
@@ -1484,7 +1543,9 @@ def cluster_one_to_many(hits):
         anchor = min(group, key=lambda n: (-len(graph[n]), position(n)))
         best = max(
             (h for h, (src, dst) in zip(hits, edges) if src in group),
-            key=lambda h: h["score"],
+            key=lambda h: (
+                h["score"] + (h["evidence_json"].get("reverse_channel_corr") or 0)
+            ),
         )
         derived = []
         queue = [anchor]
@@ -1511,6 +1572,22 @@ def cluster_one_to_many(hits):
                                 "transform",
                                 "matrix",
                                 "channel_scores",
+                                "a",
+                                "b",
+                                "panel_a",
+                                "panel_b",
+                                "channel_corr",
+                                "reverse_channel_corr",
+                                "channel",
+                                "target_channel",
+                                "mirror",
+                                "rotation",
+                                "scale",
+                                "inliers",
+                                "inlier_area",
+                                "margin",
+                                "zncc",
+                                "highpass",
                                 "single_channel_stamp",
                                 "invert",
                             )
@@ -1535,6 +1612,684 @@ def cluster_one_to_many(hits):
             )
         )
     return result
+
+
+def fluorescence_panels(images, deadline):
+    groups = []
+    for name, im in images.items():
+        check(deadline)
+        if im.ndim != 3 or im.shape[2] != 3 or im.size > 18_000_000:
+            continue
+        sample = im[::5, ::5]
+        if (sharp.pixels.channel_spread(sample) > 25).mean() < 0.015:
+            continue
+        tiles = []
+        ink = cv.inRange(im, (145,) * 3, (255,) * 3)
+        mask = cv.morphologyEx(255 - ink, cv.MORPH_OPEN, np.ones((5, 5), "B"))
+        for contour in cv.findContours(mask, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)[
+            0
+        ]:
+            _, _, w, h = box = cv.boundingRect(contour)
+            if (
+                min(w, h) < 60
+                or max(w, h) > 1200
+                or cv.contourArea(contour) < 0.85 * w * h
+            ):
+                continue
+            tile = crop(im, box)
+            thumb = tile[::3, ::3]
+            if (thumb.max(2) < 90).mean() < 0.5 or (
+                sharp.pixels.channel_spread(thumb) > 25
+            ).mean() < 0.055:
+                continue
+            strength = cv.meanStdDev(thumb)[1].ravel()
+            if strength.max() < 5:
+                continue
+            tiles.append((np.minimum(strength, 40).sum(), Panel(tile, name, box)))
+        groups.extend(
+            (rank, -score, p)
+            for rank, (score, p) in enumerate(sorted(tiles, key=lambda row: -row[0]))
+        )
+    return [p for _, _, p in sorted(groups, key=lambda row: row[:2])[:40]]
+
+
+def flat_fill(p):
+    kernel = np.ones((5, 5), "B")
+    delta = cv.dilate(p.im, kernel) - cv.erode(p.im, kernel)
+    flat = cv.dilate(cv.inRange(delta, (0,) * 3, (2,) * 3), kernel)
+    _, labels, stats, _ = cv.connectedComponentsWithStats(flat)
+    h, w = flat.shape
+    noise = None
+    for i, (x, y, s, t, area) in enumerate(stats[1:].tolist(), 1):
+        if (
+            area < 200
+            or area < 0.35 * s * t
+            or min(x, y, w - x - s, h - y - t) < 6
+            or min(s, t) < 9
+        ):
+            continue
+        if noise is None:
+            noise = hp(p.im)
+            if cv.meanStdDev(noise)[1].max() < 2.5:
+                return
+        l, r = max(x - 20, 0), min(x + s + 20, w)
+        u, b = max(y - 20, 0), min(y + t + 20, h)
+        m = labels[u:b, l:r] == i
+        if (p.mask[u:b, l:r][m] == 0).mean() > 0.05:
+            continue
+        im = p.im[u:b, l:r]
+        pixels = im[m]
+        color = np.median(pixels, axis=0)
+        if color.max() > 100 or (np.abs(pixels - color).max(1) <= 1).mean() < 0.9:
+            continue
+        dist = cv.distanceTransform((~m).astype("B"), cv.DIST_L2, 5)
+        ring = (dist >= 6) & (dist <= 18) & (p.mask[u:b, l:r] > 0)
+        if ring.sum() < 200:
+            continue
+        residual = noise[u:b, l:r]
+        sigma = residual[ring].std(0)
+        channel = int(sigma.argmax())
+        if sigma[channel] < 4 or im[ring].mean(0)[channel] <= 10:
+            continue
+        yy, xx = np.indices(ring.shape)
+        sides = [
+            ring & side
+            for side in (xx < x - l, xx >= x - l + s, yy < y - u, yy >= y - u + t)
+        ]
+        if any(
+            zone.sum() < 30
+            or residual[:, :, channel][zone].std() < 3
+            or im[:, :, channel][zone].mean() <= 10
+            for zone in sides
+        ):
+            continue
+        boundary = (dist > 0) & (dist <= 2)
+        if (np.abs(im[boundary] - color).max(1) > 5).mean() < 0.75:
+            continue
+        if np.median(np.abs(residual[:, :, channel][ring])) < 3 or any(
+            np.median(np.abs(residual[:, :, channel][zone])) < 2 for zone in sides
+        ):
+            continue
+        if (flat > 0).mean() > 0.15 or (
+            np.abs(im[ring] - color).max(1) <= 3
+        ).mean() > 0.12:
+            continue
+        if not color.any() and any(
+            (im[:, :, channel][zone] > 20).mean() < 0.8 for zone in sides
+        ):
+            continue
+        yield (
+            [x + p.box[0], y + p.box[1], s, t],
+            {
+                "rule": PARTIAL,
+                "kind": "flat_fill_erasure",
+                "area": area,
+                "color_rgb": color[::-1].tolist(),
+                "ring_noise": float(sigma[channel]),
+                "ring_mean": float(im[ring].mean(0)[channel]),
+            },
+        )
+
+
+def fluorescence_features(p, deadline):
+    if time.monotonic() >= deadline:
+        return []
+    mask = p.mask.copy()
+    mask[:5] = mask[-5:] = mask[:, :5] = mask[:, -5:] = 0
+    detector = cv.SIFT_create(800, 3, 0.025, 10, 1.3)
+    planes = []
+    for i, g in enumerate(cv.split(p.im)):
+        if cv.meanStdDev(g)[1].item() < 9 or time.monotonic() >= deadline:
+            continue
+        normalized = cv.createCLAHE(2, (6, 6)).apply(g)
+        keys, desc = detector.detectAndCompute(normalized, mask)
+        if desc is None or len(desc) < 6:
+            continue
+        order = np.argsort([-k.response for k in keys])
+        xy = np.float32([k.pt for k in keys])[order] - 0.25
+        planes.append((p, i, xy, desc[order]))
+    return planes
+
+
+def channel_pairs(planes, deadline):
+    counts = [min(len(xy), 155) for _, _, xy, _ in planes]
+    ids = np.repeat(np.arange(len(planes)), counts)
+    desc = np.concatenate([row[3][:n] for n, row in zip(counts, planes)])
+    xy = np.concatenate([row[2][:n] for n, row in zip(counts, planes)])
+    cv.setRNGSeed(21)
+    index = cv.flann_Index(desc, {"algorithm": 1, "trees": 3})
+    for mirror in (False, True):
+        check(deadline)
+        indices, dist = index.knnSearch(
+            sift.reflect(desc) if mirror else desc, 4, params={"checks": 22}
+        )
+        l, j = np.where((dist < 245**2) & (ids[:, None] < ids[indices]))
+        r = indices[l, j]
+        group = ids[l] * len(planes) + ids[r]
+        order = np.argsort(group)
+        keys, starts, sizes = np.unique(
+            group[order], return_index=True, return_counts=True
+        )
+        for n in sizes.argsort()[::-1]:
+            if sizes[n] < 4:
+                break
+            a, b = divmod(int(keys[n]), len(planes))
+            p, i = planes[a][:2]
+            q, k = planes[b][:2]
+            if p is q:
+                continue
+            take = order[starts[n] : starts[n] + sizes[n]]
+            yield p, i, q, k, xy[l[take]], xy[r[take]], mirror
+        for a, (p, i, points, v) in enumerate(planes):
+            check(deadline)
+            for q, j, targets, w in planes[a:]:
+                if p.path != q.path or i != j:
+                    continue
+                if p is not q and (
+                    mirror
+                    or max(abs(k / l - 1) for k, l in zip(p.box[2:], q.box[2:])) > 0.2
+                ):
+                    continue
+                limit = len(v) if p is q else 400
+                u = v[:limit]
+                similarity = (sift.reflect(u) if mirror else u) @ w[:limit].T
+                if p is q:
+                    np.fill_diagonal(similarity, 0)
+                l = np.arange(len(u))
+                r = similarity.argmax(1)
+                score = similarity[l, r]
+                keep = score > 512**2 - 300**2 / 2
+                if p is q:
+                    keep &= (np.max(abs(points[l] - targets[r]), axis=1) >= 22) & (
+                        points[l, 0] < targets[r, 0]
+                    )
+                top = np.flatnonzero(keep)
+                if len(top) >= 3:
+                    top = top[score[top].argsort()[::-1][:65]]
+                    yield p, i, q, j, points[top], targets[r[top]], mirror
+
+
+class ChannelMatch(NamedTuple):
+    matrix: np.ndarray
+    target: np.ndarray
+    inliers: int = 0
+    area: float = 0
+    rotation: float = 0
+    scale: float = 1
+
+    @property
+    def distributed(self):
+        return self.inliers >= 10 and self.area >= 400
+
+
+def channel_models(p, i, q, j, x, y, mirror):
+    if p is q and not mirror and len(x) >= 3:
+        delta = y - x
+        neighbors = np.max(abs(delta[:, None] - delta), axis=2) < 1.25
+        best = neighbors[neighbors.sum(1).argmax()]
+        if best.sum() >= 3 and len(np.unique(x[best].round(), axis=0)) >= 3:
+            shift = np.rint(np.median(delta[best], axis=0))
+            yield ChannelMatch(np.column_stack((np.eye(2), shift)), y[best])
+    sign = np.float32([-1 if mirror else 1, 1])
+    for _ in range(3):
+        if len(x) < 4:
+            return
+        fit, inliers = cv.estimateAffinePartial2D(
+            x * sign, y, ransacReprojThreshold=1.8, maxIters=350
+        )
+        if fit is None:
+            return
+        fit[:, :2] *= sign
+        keep = inliers.ravel() > 0
+        src, dst = x[keep], y[keep]
+        x, y = x[~keep], y[~keep]
+        scale = float(np.linalg.norm(fit[:, 1]))
+        rotation = float(np.degrees(np.arctan2(-fit[0, 1], fit[1, 1])))
+        if not 0.55 < scale < 1.85:
+            continue
+        if (
+            p.path == q.path
+            and not mirror
+            and abs(rotation) <= 4
+            and abs(scale - 1) < 0.06
+            and max(abs(fit[:, 2])) <= 12
+        ):
+            return
+        count = min(len(np.unique(a.round(), axis=0)) for a in (src, dst))
+        area = min(cv.contourArea(cv.convexHull(a)) for a in (src, dst))
+        if count < 4 or (i != j and (count < 10 or area < 400)):
+            continue
+        yield ChannelMatch(fit, dst, count, area, rotation, scale)
+
+
+def patch_texture(im, plane, minimum=3.5):
+    hist = np.bincount(plane.ravel()) / plane.size
+    hist = hist[hist > 0]
+    extremes = (im.min(2) >= 245) | (im.max(2) <= 5)
+    return (
+        -hist @ np.log2(hist) >= minimum and extremes.mean() < 0.5 and plane.std() >= 9
+    )
+
+
+def zncc_map(left, right, side):
+    def avg(a):
+        return cv.blur(a, (side, side))
+
+    mx, my = avg(left), avg(right)
+    vx, vy = avg(left * left) - mx * mx, avg(right * right) - my * my
+    return (avg(left * right) - mx * my) / np.sqrt(
+        np.maximum(vx, 16) * np.maximum(vy, 16)
+    )
+
+
+def template_support(images, channel, box, scores, detail_std, density, robust, score):
+    shared = min(scores.values()) >= 0.74
+    other = max(v for k, v in scores.items() if k != "BGR"[channel])
+    if shared:
+        if not 5 <= detail_std <= 10 or robust < 0.74 or density < 0.45:
+            return False
+    elif detail_std >= 14:
+        if other >= 0.5 or density < 0.55:
+            return False
+    elif detail_std < 10 or robust < 0.68 or score < 0.8 or density < 0.6:
+        return False
+    for image in images:
+        patch = crop(image, box)
+        plane = patch[:, :, channel]
+        if (
+            not patch_texture(patch, plane, 6.1 if shared else 5.8)
+            or (plane < 8).mean() > 0.25
+        ):
+            return False
+        if shared:
+            if np.median(plane) > 90:
+                return False
+        elif (
+            hp(plane).std() < 0.28 * plane.std()
+            or sorted(cv.meanStdDev(crop(hp(image), box))[1].ravel())[-2] < 7
+        ):
+            return False
+        energy = hp(plane) ** 2
+        if (
+            cv.boxFilter(
+                energy, -1, (8, 8), normalize=False, borderType=cv.BORDER_CONSTANT
+            ).max()
+            > 0.5 * energy.sum()
+        ):
+            return False
+        gradients = np.float32(np.gradient(plane.astype("f"))).reshape(2, -1)
+        energy = np.linalg.eigvalsh(gradients @ gradients.T)
+        if energy[0] < 0.3 * energy[1]:
+            return False
+    return True
+
+
+def verify_channel(p, i, q, j, mirror, model, repeated=False):
+    mat, dst, count, area, rotation, scale = model
+    geometric = model.distributed
+    swap = i != j and not repeated
+    x, y, w, h = cv.boundingRect(dst)
+    if count and min(y + 0.5 * h, q.im.shape[0] - y - 0.5 * h) < min(
+        36, 0.15 * q.im.shape[0]
+    ):
+        return
+    if (
+        not repeated
+        and p is not q
+        and i == j
+        and (
+            not geometric
+            or area > 0.2 * min(p.gray.size, q.gray.size)
+            or (
+                abs(rotation) < 5
+                and not mirror
+                and abs(scale - 1) < 0.08
+                and max(abs(mat[:, 2])) <= 12
+            )
+        )
+    ):
+        return
+    if (
+        i != j
+        and p.path == q.path
+        and not mirror
+        and abs(scale - 1) < 0.08
+        and abs(rotation) < 5
+        and np.max(abs(np.array(p.gray.shape) - q.gray.shape)) <= 12
+    ):
+        return
+    if (
+        count
+        and not geometric
+        and (count < 5 or (mirror and (count < 6 or area < 400)))
+    ):
+        return
+    l, u = max(x - 18, 0), max(y - 18, 0)
+    r, b = min(x + w + 18, q.im.shape[1]), min(y + h + 18, q.im.shape[0])
+    local = mat.copy()
+    local[:, 2] -= (l, u)
+    size = (r - l, b - u)
+    a = cv.warpAffine(p.im, local, size)
+    z = q.im[u:b, l:r]
+    valid = (cv.warpAffine(p.mask, local, size) > 240) & (q.mask[u:b, l:r] > 0)
+    f, g = a[:, :, i], z[:, :, j]
+
+    def detail(plane):
+        plane = plane.astype("f")
+        return plane - cv.GaussianBlur(plane, (0, 0), 2.5)
+
+    left, right = detail(f), detail(g)
+    if swap:
+        support = np.zeros(valid.shape, "B")
+        cv.fillConvexPoly(support, cv.convexHull(np.int32(dst - (l, u))), 1)
+        valid &= support > 0
+        if valid.sum() < 400:
+            return
+        box = (x - l, y - u, w, h)
+    else:
+        side = max(22, int(np.ceil(22 * scale)))
+        if min(size) < side:
+            return
+        scores = zncc_map(left, right, side)
+        if not count:
+            if scores.max() < 0.45:
+                return
+            raw_map = zncc_map(f.astype("f"), g.astype("f"), side)
+            scores[raw_map < 0.78] = 0
+
+        scores[cv.blur(valid.astype("f"), (side, side)) < 0.8] = 0
+        _, peak, _, (cx, cy) = cv.minMaxLoc(
+            scores[
+                side // 2 : size[1] - side + side // 2 + 1,
+                side // 2 : size[0] - side + side // 2 + 1,
+            ]
+        )
+        if peak < 0.5:
+            return
+        box = (cx, cy, side, side)
+        if (
+            count
+            and np.min(
+                np.linalg.norm(dst - (l + cx + side / 2, u + cy + side / 2), axis=1)
+            )
+            > 16
+        ):
+            return
+        if (
+            geometric
+            and min(w, h) >= 22
+            and max(w, h) <= 120
+            and max(w / h, h / w) <= 4.5
+        ):
+            full = (x - l, y - u, w, h)
+            if corr(crop(left, full), crop(right, full)) >= 0.62:
+                box = full
+    m = crop(valid, box)
+    minimum = 5.8 if repeated else 3.5
+    if (
+        m.mean() <= 0.5
+        or not patch_texture(crop(a, box), crop(f, box), minimum)
+        or not patch_texture(crop(z, box), crop(g, box), minimum)
+    ):
+        return
+    raw = corr(crop(f, box)[m], crop(g, box)[m])
+    score, gap = margin(crop(left, box), crop(right, box), m, 5)
+    if (
+        raw < (0.62 if geometric else 0.78)
+        or score < (0.45 if repeated else 0.62 if geometric else 0.70)
+        or gap < 0.32
+    ):
+        return
+    cx, cy, w, h = box
+    corners = np.float32(
+        [[cx, cy], [cx + w - 1, cy], [cx, cy + h - 1], [cx + w - 1, cy + h - 1]]
+    )
+    ax, ay, aw, ah = cv.boundingRect(
+        cv.transform(corners[None], cv.invertAffineTransform(local))[0]
+    )
+    if (
+        min(aw, ah, w, h) < 22
+        or max(w / h, h / w, aw / ah, ah / aw) > 4.5
+        or ax < 0
+        or ay < 0
+        or ax + aw > p.im.shape[1]
+        or ay + ah > p.im.shape[0]
+    ):
+        return
+    if i == j:
+        for panel, px, py, pw, ph in ((p, ax, ay, aw, ah), (q, l + cx, u + cy, w, h)):
+            center = py + ph / 2
+            if (
+                min(center, panel.im.shape[0] - center)
+                < min(35, panel.im.shape[0] * 0.15)
+                and p is not q
+                and not geometric
+            ):
+                return
+            if (crop(panel.im, (px, py, pw, ph)).min(2) > 120).mean() > 0.035:
+                return
+    first = [ax + p.box[0], ay + p.box[1], aw, ah]
+    second = [l + cx + q.box[0], u + cy + q.box[1], w, h]
+    if p is q and not separate(first, second):
+        return
+    scores = {
+        k: corr(crop(a[:, :, ch], box)[m], crop(z[:, :, ch], box)[m])
+        for ch, k in enumerate("BGR")
+    }
+    detail_std = 0
+    if i == j and not repeated:
+        fine = [crop(hp(plane), box)[m] for plane in (f, g)]
+        robust = corr(*[np.clip(z, -7, 7) for z in fine])
+        other = max(v for k, v in scores.items() if k != "BGR"[i])
+        if p is not q and (other > 0.45 or min(w, h) < 22 or area > 1.5 * w * h):
+            return
+        if count and not geometric and min(scores.values()) > 0.55:
+            return
+        if count and p is q and not mirror and abs(rotation) < 5:
+            dx, dy = sorted(abs(mat[:, 2]))
+            if (
+                other > 0.8
+                or dx < 0.02 * min(p.gray.shape)
+                or (dy > 0.4 * max(p.gray.shape) and dx < 0.08 * min(p.gray.shape))
+            ):
+                return
+        if mirror and not geometric and other > 0.75 and min(scores.values()) > 0.35:
+            return
+        detail_std = min(z.std() for z in fine)
+        density = min((abs(z) > 4).mean() for z in fine)
+        if count and (detail_std < 5 or robust < (0.52 if geometric else 0.62)):
+            return
+        if (
+            count
+            and not geometric
+            and not mirror
+            and (density < 0.4 or other > 0.65)
+            and score < 0.93
+        ):
+            return
+        if not count:
+            if (
+                score < 0.75
+                or gap < 0.45
+                or min(abs(mat[:, 2])) < 4
+                or corr(*fine) < 0.65
+            ):
+                return
+            if not template_support(
+                (a, z), i, box, scores, detail_std, density, robust, score
+            ):
+                return
+
+    reverse = corr(crop(a[:, :, j], box)[m], crop(z[:, :, i], box)[m]) if swap else None
+    if swap:
+        if (
+            p.path == q.path
+            and reverse < 0.3
+            and max(abs(k - l) for k, l in zip(p.gray.shape, q.gray.shape)) <= 12
+        ):
+            return
+        if max(scores["BGR"[i]], scores["BGR"[j]]) >= raw - 0.08:
+            return
+        first, second = list(p.box), list(q.box)
+    return {
+        "reverse_channel_corr": reverse,
+        "detail_std": float(detail_std),
+        "a": p.path,
+        "b": q.path,
+        "box_a": first,
+        "box_b": second,
+        "rule": RECOLOR if swap else PATCH,
+        "kind": "cross_channel_swap" if swap else "channel_patch",
+        "channel": "BGR"[i],
+        "target_channel": "BGR"[j],
+        "channel_corr": scores,
+        "channel_scores": {k.lower(): v for k, v in scores.items()},
+        "single_channel_stamp": i == j
+        and max(v for k, v in scores.items() if k != "BGR"[i]) < 0.4,
+        "transform": "similarity",
+        "matrix": mat.tolist(),
+        "mirror": mirror,
+        "rotation": rotation,
+        "scale": scale,
+        "inliers": count,
+        "inlier_area": area,
+        "zncc": raw,
+        "highpass": score,
+        "margin": gap,
+        "panel_a": list(p.box),
+        "panel_b": list(q.box),
+    }
+
+
+def channel_templates(p, i):
+    g = p.im[:, :, i]
+    z = cv.GaussianBlur(g.astype("f"), (5, 5), 0.9)
+    v = z - cv.GaussianBlur(z, (0, 0), 2.5)
+    mag = np.abs(v)
+    y, x = np.where(
+        (mag == cv.dilate(mag, np.ones((7, 7), "B"))) & (mag > 6) & (p.mask > 0)
+    )
+    edge = max(13, min(16, int(0.14 * g.shape[0])))
+    k = (x >= 13) & (x < g.shape[1] - 13) & (y >= edge) & (y < g.shape[0] - edge)
+    y, x = y[k], x[k]
+    if len(x) < 2:
+        return
+    top = mag[y, x].argsort()[-400:]
+    x, y = x[top], y[top]
+    off = np.arange(-9, 10, 3)
+    desc = unit(v[y[:, None, None] + off[:, None], x[:, None, None] + off])
+    sim = desc @ desc.T
+    l, r = np.where(np.triu(sim > 0.55, 1))
+    k = np.maximum(abs(x[l] - x[r]), abs(y[l] - y[r])) >= 22
+    l, r = l[k], r[k]
+    top = sim[l, r].argsort()[::-1][:80]
+    if not len(top):
+        return
+    off = np.arange(-7, 8)
+
+    def samples(indices):
+        return unit(
+            v[y[indices, None, None] + off[:, None], x[indices, None, None] + off]
+        )
+
+    strength = (samples(l[top]) * samples(r[top])).sum(1)
+    for n in top[strength.argsort()[::-1][:8]]:
+        a, b = l[n], r[n]
+        src = np.float32([[x[a], y[a]]])
+        dst = np.float32([[x[b], y[b]]])
+        ax, ay = x[a], y[a]
+        bx, by = x[b], y[b]
+        _, peak, _, (dx, dy) = cv.minMaxLoc(
+            cv.matchTemplate(
+                v[by - 8 : by + 9, bx - 8 : bx + 9],
+                v[ay - 7 : ay + 8, ax - 7 : ax + 8],
+                cv.TM_CCOEFF_NORMED,
+            )
+        )
+        if peak < 0.72:
+            continue
+        dst += np.float32([dx - 1, dy - 1])
+        mat = np.column_stack((np.eye(2), (dst - src)[0]))
+        yield ChannelMatch(mat, dst)
+
+
+def fluorescence_hits(tiles, deadline):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        planes = [
+            row
+            for group in pool.map(lambda p: fluorescence_features(p, deadline), tiles)
+            for row in group
+        ]
+    if not planes:
+        return
+    for args in channel_pairs(planes, deadline):
+        check(deadline)
+        p, i, q, j, _, _, mirror = args
+        for model in channel_models(*args):
+            if (hit := verify_channel(p, i, q, j, mirror, model)) and (
+                hit["inliers"] or hit["detail_std"] >= 14
+            ):
+                yield hit
+    seeds = []
+    for p, i, _, _ in planes:
+        check(deadline)
+        for model in channel_templates(p, i):
+            if hit := verify_channel(p, i, p, i, False, model):
+                if 10 <= hit["detail_std"] < 14:
+                    seeds.append((p, i, hit))
+                if hit["detail_std"] >= 14 or min(hit["channel_corr"].values()) >= 0.74:
+                    yield hit
+    yield from repeated_patches(planes, seeds, deadline)
+
+
+def repeated_patches(planes, seeds, deadline):
+    for p, i, hit in sorted(seeds, key=lambda row: -row[2]["highpass"])[:3]:
+        x, y = hit["box_a"][0] - p.box[0], hit["box_a"][1] - p.box[1]
+        template = hp(p.im[:, :, i])[y : y + 22, x : x + 22]
+        matches = 0
+        for q, j, _, _ in sorted(planes, key=lambda row: row[0] is not p):
+            check(deadline)
+            if q is p and j != i:
+                continue
+            if q is not p and matches < 1:
+                break
+            if p is not q and p.path == q.path:
+                continue
+            detail = hp(q.im[:, :, j])
+            scores = cv.matchTemplate(detail, template, cv.TM_CCOEFF_NORMED)
+            scores[cv.blur(detail**2, (22, 22))[11:-10, 11:-10] < 16] = 0
+            for _ in range(12):
+                _, peak, _, (u, v) = cv.minMaxLoc(scores)
+                if peak < 0.5:
+                    break
+                scores[max(v - 16, 0) : v + 17, max(u - 16, 0) : u + 17] = 0
+                if q is p and any(
+                    not separate([u + p.box[0], v + p.box[1], 22, 22], hit[key])
+                    for key in ("box_a", "box_b")
+                ):
+                    continue
+                mat = np.float64([[1, 0, u - x], [0, 1, v - y]])
+                model = ChannelMatch(mat, np.float32([[u + 11, v + 11]]))
+                if found := verify_channel(p, i, q, j, False, model, True):
+                    if matches == 0:
+                        yield hit
+                    yield found
+                    matches += 1
+
+
+def scan_channels(native, deadline):
+    found = []
+    try:
+        for p in native:
+            check(deadline)
+            for box, data in flat_fill(p):
+                found.append(
+                    dict(data, a=p.path, b=p.path, box_a=list(p.box), box_b=box)
+                )
+        found.extend(fluorescence_hits(native, deadline))
+    except TimeoutError:
+        logger.warning("Fluorescence scan reached its time budget")
+    return found
 
 
 def scan_paper(images: dict[str, np.ndarray], *, time_budget_s: float = 3.5):
@@ -1590,7 +2345,12 @@ def scan_paper(images: dict[str, np.ndarray], *, time_budget_s: float = 3.5):
             )
         if not gray:
             return hits
-        with ThreadPoolExecutor(max_workers=1) as pool:
+        native = fluorescence_panels({name: images[name] for name in gray}, deadline)
+        with (
+            threadpool_limits(limits=1, user_api="blas"),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            fluorescence = pool.submit(scan_channels, native, deadline)
             pending = pool.submit(patch_hits, gray, colors, tiles, deadline)
             items = []
             for name, g in gray.items():
@@ -1614,9 +2374,18 @@ def scan_paper(images: dict[str, np.ndarray], *, time_budget_s: float = 3.5):
             for a, b, hit in panel_hits(tiles, deadline):
                 emit(location(a.path, a.box), location(b.path, b.box), hit)
             patches = pending.result()
-        for hit in sorted(patches, key=lambda h: -np.prod(h["box_a"][2:])):
-            a, b = [location(hit[k], hit.pop("box_" + k)) for k in "ab"]
-            if not any(
+            channels = fluorescence.result()
+        pairs = set()
+        for hit in patches:
+            for k in "ab":
+                hit["box_" + k] = location(hit[k], hit["box_" + k])[1]
+        channels.sort(key=lambda h: (-h.get("inliers", 0), -h.get("highpass", 0)))
+        for hit in channels + sorted(patches, key=lambda h: -np.prod(h["box_a"][2:])):
+            a, b = [[hit[k], hit["box_" + k]] for k in "ab"]
+            key = (a[0], tuple(a[1]), b[0], tuple(b[1]))
+            if key in pairs:
+                continue
+            if hit["rule"] == PATCH and any(
                 a[0] == x[0]
                 and b[0] == y[0]
                 and not separate(a[1], x[1])
@@ -1625,7 +2394,21 @@ def scan_paper(images: dict[str, np.ndarray], *, time_budget_s: float = 3.5):
                 if other["rule"] == PATCH
                 for x, y in ((other["a"], other["b"]), (other["b"], other["a"]))
             ):
-                emit(a, b, hit)
+                continue
+            pairs.add(key)
+            if hit.get("kind") == "cross_channel_swap":
+                hits[:] = [
+                    old
+                    for old in hits
+                    if not (
+                        old["rule"] == RECOLOR
+                        and (
+                            (old["a"] == a and old["b"] == b)
+                            or (old["a"] == b and old["b"] == a)
+                        )
+                    )
+                ]
+            emit(a, b, hit)
     except TimeoutError:
         logger.warning("Visual scan reached its time budget")
     except Exception:

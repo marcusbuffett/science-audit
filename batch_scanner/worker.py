@@ -269,6 +269,7 @@ def rescan_mode():
         "v16_rescan",
         "v16_numeric_index",
         "panel_index_backfill",
+        "images_only",
     )
 
 
@@ -326,6 +327,14 @@ def v16_numeric_index_mode():
 
 def panel_index_backfill_mode():
     return os.getenv("BATCH_SCAN_MODE") == "panel_index_backfill"
+
+
+def images_only_mode():
+    return os.getenv("BATCH_SCAN_MODE") == "images_only"
+
+
+def figures_only_mode():
+    return panel_index_backfill_mode() or images_only_mode()
 
 
 def scanner_name(hit):
@@ -408,9 +417,12 @@ def claim_rescan(db, job, count):
         or v16_rescan_mode()
         or v16_numeric_index_mode()
         or panel_index_backfill_mode()
+        or images_only_mode()
     ):
         kind = (
-            "panel_idx"
+            "v21_img"
+            if images_only_mode()
+            else "panel_idx"
             if panel_index_backfill_mode()
             else "v16_numeric"
             if v16_numeric_index_mode()
@@ -436,23 +448,33 @@ def claim_rescan(db, job, count):
             if v7_rescan_mode()
             else "v6"
         )
-        filt = FILTERS[os.getenv("BATCH_CORPUS_FILTER", "all")]
+        if images_only_mode():
+            scope = "NOT is_private AND corpus_source='pmc_oa' AND priority_score >= 70 AND scan_status=states.status"
+        else:
+            filt = FILTERS[os.getenv("BATCH_CORPUS_FILTER", "all")]
+            scope = f"{filt} AND scan_status IN ('scanned_clean','flagged')"
+        candidates = f"""
+            SELECT pmcid,priority_score,citations FROM grade_s_candidates
+            WHERE {scope}
+            AND NOT (impact_signals ? '{kind}_done')
+            AND {_not_deferred(kind)}
+            AND (NOT (impact_signals ? '{kind}_claimed')
+                 OR (impact_signals->>'{kind}_claimed')::timestamptz < now()-interval '65 minutes')
+            ORDER BY priority_score DESC,citations DESC,pmcid
+            FOR UPDATE SKIP LOCKED LIMIT %(count)s"""
+        if images_only_mode():
+            candidates = f"""
+                SELECT candidates.pmcid FROM (VALUES ('pending'),('scanned_clean'),('flagged')) AS states(status)
+                CROSS JOIN LATERAL ({candidates}) candidates
+                ORDER BY priority_score DESC,citations DESC,pmcid LIMIT %(count)s"""
         with db.transaction():
             return db.execute(
                 f"""UPDATE grade_s_candidates SET impact_signals = impact_signals ||
                     jsonb_build_object('{kind}_claimed', now()), updated_at=now()
-                WHERE pmcid IN (
-                    SELECT pmcid FROM grade_s_candidates
-                    WHERE {filt} AND scan_status IN ('scanned_clean','flagged')
-                    AND NOT (impact_signals ? '{kind}_done')
-                    AND {_not_deferred(kind)}
-                    AND (NOT (impact_signals ? '{kind}_claimed')
-                         OR (impact_signals->>'{kind}_claimed')::timestamptz < now()-interval '65 minutes')
-                    ORDER BY priority_score DESC,citations DESC,pmcid
-                    FOR UPDATE SKIP LOCKED LIMIT %s)
-                RETURNING *, %s::text AS rescan_job, impact_signals->>'{kind}_claimed' AS lease,
+                WHERE pmcid IN (SELECT pmcid FROM ({candidates}) queue)
+                RETURNING *, %(job)s::text AS rescan_job, impact_signals->>'{kind}_claimed' AS lease,
                     '{kind}'::text AS rescan_kind""",
-                (count, job),
+                {"count": count, "job": job},
             ).fetchall()
     if v5_rescan_mode():
         grade_clause = (
@@ -552,22 +574,13 @@ def finish(db, paper, hits, error, *, assets=None):
     ids = []
     has_wb, asset_patch = _asset_update_payload(
         assets,
-        xml_only=fast_mode()
-        and not v5_rescan_mode()
-        and not v6_rescan_mode()
-        and not v7_rescan_mode()
-        and not v8_rescan_mode()
-        and not v9_rescan_mode()
-        and not v10_rescan_mode()
-        and not v10b_rescan_mode()
-        and not v16_rescan_mode()
-        and not v16_numeric_index_mode(),
+        xml_only=paper.get("rescan_kind") == "v21_img" or xml_only_mode(),
     )
     with db.transaction():
         if rescan:
             if error:
                 return "failed", []
-            if paper.get("rescan_kind") in ("v6", "v7", "v8", "v9", "v10", "v10b", "v12", "v13", "v14", "v15", "v16", "v16_numeric", "panel_idx"):
+            if paper.get("rescan_kind") in ("v6", "v7", "v8", "v9", "v10", "v10b", "v12", "v13", "v14", "v15", "v16", "v16_numeric", "panel_idx", "v21_img"):
                 kind = paper["rescan_kind"]
                 patch = {f"{kind}_done": True, **asset_patch}
                 result = db.execute(
@@ -788,7 +801,11 @@ def skip_high_fp():
 
 def include_zero_tp():
     return os.getenv("BATCH_INCLUDE_ZERO_TP", "0") == "1"
+
+
 def fast_mode():
+    if images_only_mode():
+        return False
     # v12_rescan, v13_rescan, v14_rescan, and panel_index_backfill need images/PDFs.
     return (
         rescan_mode()
@@ -797,6 +814,21 @@ def fast_mode():
         and not v14_rescan_mode()
         and not panel_index_backfill_mode()
     ) or os.getenv("BATCH_FAST_CLINICAL_ONLY", "0") == "1"
+
+
+def xml_only_mode():
+    return (
+        fast_mode()
+        and not v5_rescan_mode()
+        and not v6_rescan_mode()
+        and not v7_rescan_mode()
+        and not v8_rescan_mode()
+        and not v9_rescan_mode()
+        and not v10_rescan_mode()
+        and not v10b_rescan_mode()
+        and not v16_rescan_mode()
+        and not v16_numeric_index_mode()
+    )
 
 
 def _dedup_by_sha256(paths, max_bytes=100 << 20):
@@ -849,12 +881,13 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
     v15_only = v15_rescan_mode()
     v16_only = v16_rescan_mode()
     v16_idx_only = v16_numeric_index_mode()
-    panel_idx_only = panel_index_backfill_mode()
+    images_only = images_only_mode()
+    figures_only = figures_only_mode()
     fast = fast_mode()
     files = sorted(
         f
         for f in root.iterdir()
-        if not fast
+        if (not fast and (not figures_only or f.suffix.lower() in FIGURES))
         or f.suffix.lower() in XML
         or (
             (v5_only or v6_only or v7_only or v8_only or v9_only or v10_only or v10b_only or v15_only or v16_only or v16_idx_only)
@@ -876,7 +909,7 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
                 if min(image.shape[:2]) >= 12:
                     images[f.name] = image
     has_docs = any(f.suffix.lower() in XML | {".pdf"} for f in files)
-    if v6_only or v7_only or v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or v14_only or v15_only or v16_only or v16_idx_only or panel_idx_only or not has_docs:
+    if v6_only or v7_only or v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or v14_only or v15_only or v16_only or v16_idx_only or figures_only or not has_docs:
         hits = []
     elif v5_only:
         hits = [
@@ -895,7 +928,7 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
             numeric_emitter.add_paper(meta, _dedup_by_sha256(books), xml_paths=xml_for_idx or None)
         except Exception:
             pass
-    if books and not v12_only and not v13_only and not v14_only and not v16_only and not v16_idx_only and not panel_idx_only:
+    if books and not v12_only and not v13_only and not v14_only and not v16_only and not v16_idx_only and not figures_only:
         disclosed = source_data_forensics_v8.disclosed_books(
             books, (f for f in files if f.suffix.lower() in XML)
         )
@@ -943,7 +976,7 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
         else:
             hits.extend(book_hits)
     for f in files:
-        if v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or v14_only or v15_only or v16_only or v16_idx_only or panel_idx_only:
+        if v8_only or v9_only or v10_only or v10b_only or v12_only or v13_only or v14_only or v15_only or v16_only or v16_idx_only or figures_only:
             continue
         if not v5_only and not v6_only and not v7_only and f.suffix.lower() in XML | {".pdf"}:
             hits.extend(clinical_diag_forensics.scan(f, segmentation_only=rescan))
@@ -953,7 +986,7 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
             hits.extend(xml_forensics_v5.scan_xml(f))
         if f.suffix.lower() in XML and (v7_only or not rescan):
             hits.extend(xml_forensics_v7.scan_xml(f))
-    if not fast and not v12_only and not v13_only and not v14_only and not v15_only and not v16_only and not v16_idx_only and not panel_idx_only:
+    if not fast and not v12_only and not v13_only and not v14_only and not v15_only and not v16_only and not v16_idx_only and not figures_only:
         if skip_high_fp():
             hits.extend(visual_sift_forensics.scan(images))
             polar_fn = getattr(facs_colony_forensics, "scan_polar", facs_colony_forensics.scan)
@@ -994,14 +1027,15 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
             for f in files:
                 if f.suffix.lower() not in FIGURES or f.name not in images:
                     continue
-                fig_caption = xml_fig_captions.get(f.name, "") or xml_fig_captions.get(f.stem, "")
-                if visual_forensics_v12.is_reprint_or_abstract_figure(f.name, fig_caption):
+                name = re.sub(r"^\d+-", "", f.name) if images_only else f.name
+                fig_caption = xml_fig_captions.get(name, "") or xml_fig_captions.get(Path(name).stem, "")
+                if visual_forensics_v12.is_reprint_or_abstract_figure(name, fig_caption):
                     continue
                 eligible_images[f.name] = images[f.name]
                 if fig_caption:
                     eligible_captions[f.name] = fig_caption
             if eligible_images:
-                if not v13_only and not panel_idx_only:
+                if not v13_only and not figures_only:
                     try:
                         hits.extend(
                             visual_forensics_v12.scan_paper_v12(
@@ -1013,7 +1047,7 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
                         )
                     except Exception:
                         pass
-                if not v12_only and not panel_idx_only:
+                if not v12_only and not figures_only:
                     try:
                         hits.extend(
                             visual_forensics_v13.scan_paper_v13(
@@ -1025,7 +1059,9 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
                         )
                     except Exception:
                         pass
-                if not rescan:
+                if images_only:
+                    hits.extend(visual_sift_forensics.scan(eligible_images))
+                if images_only or not rescan:
                     hits.extend(visual_transforms_v21.scan_paper(eligible_images))
                 if panel_emitter is not None:
                     try:
@@ -1033,7 +1069,8 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
                         meta.setdefault("paper_id", Path(root).name)
                         panel_emitter.add_paper(meta, eligible_images, eligible_captions)
                     except Exception:
-                        pass
+                        if images_only:
+                            raise
     if v14_only or not rescan:
         dedup_files = _dedup_by_sha256(files)
         xml_files = [f for f in dedup_files if f.suffix.lower() in XML]
@@ -1348,23 +1385,14 @@ def process(paper, *, panel_emitter=None, numeric_emitter=None):
     root.mkdir(parents=True, exist_ok=False)
     try:
         tables_only = v16_rescan_mode() or v16_numeric_index_mode()
-        figs_only = panel_index_backfill_mode()
+        figs_only = figures_only_mode()
+        if images_only_mode() and (paper.get("s3_key") or "").endswith((".tar.gz", ".tgz")):
+            paper = {**paper, "s3_key": None}
         provider = Package(root).fetch(
             paper,
             workbooks_and_xml_only=tables_only,
-            figures_and_xml_only=figs_only,
-            fetch_publisher_books=not figs_only,
-            xml_only=fast_mode()
-            and not v5_rescan_mode()
-            and not v6_rescan_mode()
-            and not v7_rescan_mode()
-            and not v8_rescan_mode()
-            and not v9_rescan_mode()
-            and not v10_rescan_mode()
-            and not v10b_rescan_mode()
-            and not v16_rescan_mode()
-            and not v16_numeric_index_mode()
-            and not panel_index_backfill_mode(),
+            xml_only=xml_only_mode() and not figs_only,
+            **({"figures_and_xml_only": True, "fetch_publisher_books": False} if figs_only else {}),
         )
         extensions = [f.suffix.lower() for f in root.iterdir()]
         assets = {
@@ -1417,10 +1445,12 @@ def main():
 
     panel_emitter = None
     panel_index_target = env.get("BATCH_EMIT_PANEL_INDEX_GCS") or env.get("BATCH_EMIT_PANEL_INDEX_DIR")
+    if images_only_mode() and not panel_index_target:
+        raise ValueError("images_only requires a panel index destination")
     if panel_index_target:
         from .panel_index import PanelIndexEmitter, VisualEmbedder
 
-        embedder = VisualEmbedder(allow_fallback=not bool(env.get("SSCD_ONNX_PATH")))
+        embedder = VisualEmbedder(allow_fallback=not images_only_mode() and not env.get("SSCD_ONNX_PATH"))
         panel_emitter = PanelIndexEmitter(
             panel_index_target,
             embedder=embedder,
@@ -1437,7 +1467,7 @@ def main():
 
     numeric_emitter = None
     numeric_index_target = env.get("BATCH_EMIT_NUMERIC_INDEX_GCS") or env.get("BATCH_EMIT_NUMERIC_INDEX_DIR")
-    if numeric_index_target:
+    if numeric_index_target and not images_only_mode():
         from .numeric_index import NumericIndexEmitter
 
         numeric_emitter = NumericIndexEmitter(
@@ -1539,7 +1569,7 @@ def main():
                 done = (paper, hits, error, assets, report)
                 if (
                     (numeric_emitter is not None and (assets or {}).get("workbooks"))
-                    or (panel_index_backfill_mode() and panel_emitter is not None and (assets or {}).get("figures"))
+                    or (figures_only_mode() and panel_emitter is not None and (assets or {}).get("figures"))
                 ):
                     held.append(done)
                 else:

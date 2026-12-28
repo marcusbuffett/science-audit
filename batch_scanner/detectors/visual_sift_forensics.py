@@ -4,10 +4,10 @@ from itertools import combinations
 
 import cv2 as cv
 import numpy as np
-from tools.scanners import pixels
 from tools.scanners import (
     multiscale_rotation_sift_microscopy_zoom_forensics_scanner as sift,
 )
+from tools.scanners import pixels
 from tools.scanners.matching import ratio_matches
 
 
@@ -114,60 +114,90 @@ def text_panel(image):
     )
 
 
+def aligned_frames(a, b, matrix):
+    x, y, w, h = a.box
+    u, v, s, t = b.box
+    width, height = min(w, s), min(h, t)
+    corners = np.float32([[[0, 0], [s, 0], [s, t], [0, t]]])
+    projected = cv.perspectiveTransform(corners, matrix)[0]
+    edges = np.roll(projected, -1, axis=0) - projected
+    lengths = np.linalg.norm(edges, axis=1)
+    scale = lengths / [s, t, s, t]
+    if not np.all((scale >= 0.94) & (scale <= 1.06)):
+        return False
+    along = np.array([edges[0, 0], edges[1, 1], -edges[2, 0], -edges[3, 1]])
+    if np.any(along / lengths < np.cos(np.deg2rad(3.5))):
+        return False
+    dx, dy = projected[0]
+    near_x = abs(dx) <= min(0.08 * width, 6 + abs(w - s))
+    near_y = abs(dy) <= min(0.08 * height, 6 + abs(h - t))
+    row = abs(y + dy - v) <= 3 and abs(h - t) > 0.08 * height
+    column = abs(x + dx - u) <= 3 and abs(w - s) > 0.08 * width
+    if not ((near_x and near_y) or (near_x and row) or (near_y and column)):
+        return False
+    frame = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+    overlap, _ = cv.intersectConvexConvex(frame, projected)
+    return overlap >= 0.85 * min(w * h, cv.contourArea(projected))
+
+
 def channel_merge(a, b, left, right, hit):
     if a.path != b.path or hit["mirror"]:
         return False
-    x, y, w, h = a.box
-    u, v, s, t = b.box
-    if abs(w - s) > max(2, w * 0.03) or abs(h - t) > max(2, h * 0.03):
-        return False
-    grid = (abs(x - u) <= 0.08 * w and abs(y - v) >= 0.9 * h) or (
-        abs(y - v) <= 0.08 * h and abs(x - u) >= 0.9 * w
-    )
-    matrix = np.array(hit["matrix"])
-    corners = np.float32([[[0, 0], [s, 0], [0, t], [s, t]]])
-    shift = cv.perspectiveTransform(corners, matrix) - corners
-    if np.max(abs(shift)) > 3.5 or np.max(abs(shift.mean(axis=1))) > 2.5:
+    matrix = np.asarray(hit["matrix"], dtype=float)
+    if not aligned_frames(a, b, matrix) or np.array_equal(left, right):
         return False
 
-    aligned = cv.warpPerspective(right, matrix, (w, h))
-    left, right = (im[5:-5, 5:-5].astype("f") for im in (left, aligned))
+    size = left.shape[:2][::-1]
+    inside = np.zeros(right.shape[:2], dtype="B")
+    inside[5:-5, 5:-5] = 255
+    mask = cv.warpPerspective(inside, matrix, size) == 255
+    mask[:5] = mask[-5:] = False
+    mask[:, :5] = mask[:, -5:] = False
+    if mask.sum() < 1600:
+        return False
+    p = left[mask].astype("f")
+    q = cv.warpPerspective(right, matrix, size)[mask].astype("f")
+    chroma = np.array([(im - im.min(axis=1, keepdims=True)).std(axis=0) for im in (p, q)])
+    gray = chroma.max(axis=1) < 8
+    if gray.all() or np.any((np.array([p.mean(), q.mean()]) >= 110) & ~gray):
+        return False
+    active = chroma >= np.maximum(8, 0.25 * chroma.max(axis=1, keepdims=True))
+    if gray.any():
+        mono, color = (p, q) if gray[0] else (q, p)
+        channels = np.flatnonzero(active[~gray][0])
+        plane = mono.mean(axis=1)
+        if len(channels) < 2 or plane.std() < 10:
+            return False
+        return any(np.corrcoef(plane, color[:, k])[0, 1] >= 0.90 for k in channels)
 
-    def projections(im):
-        # White lettering is not fluorescence. Keep grayscale phase contrast
-        # as a single plane so it can also match a pseudocolored projection.
-        color = (im - im.min(axis=2, keepdims=True)).std(axis=(0, 1))
-        if color.max() < 8:
-            return ("gray",), [im.mean(axis=2)]
-        channels = tuple(np.flatnonzero(color >= max(8, 0.25 * color.max())))
-        return channels, [im[:, :, c] for c in channels]
+    common = active.all(axis=0)
+    if not common.any():
+        return False
+    centered = [im - im.mean(axis=0) for im in (p, q)]
+    x, y = [im / np.maximum(np.linalg.norm(im, axis=0), 1) for im in centered]
+    correlations = x.T @ y
+    shared = np.diag(correlations)[common]
+    relative = chroma / chroma.max(axis=1, keepdims=True)
+    missing = (relative.min(axis=0) < 0.15) & (relative.max(axis=0) >= 0.30)
+    if missing.any():
+        return shared.max() >= 0.70
 
-    ca, planes_a = projections(left)
-    cb, planes_b = projections(right)
-    sa, sb = set(ca), set(cb)
-    is_gray_vs_merge = (
-        (ca == ("gray",) and len(sb) >= 2)
-        or (cb == ("gray",) and len(sa) >= 2)
+    power = relative**2
+    if np.max(abs(power[0] - power[1])) < 0.20 or common.sum() < 2:
+        return False
+    excess = []
+    for im in (p, q):
+        second = np.partition(im, 1, axis=1)[:, 1:2]
+        energy = np.maximum(im - second, 0).var(axis=0)
+        excess.append(energy / max(energy.max(), 1))
+    excess = np.array(excess)
+    distinct = (excess.min(axis=0) < 0.15) & (excess.max(axis=0) > 0.35)
+    if not distinct.any():
+        return False
+    cross_color = correlations[~np.eye(3, dtype=bool)].max()
+    return cross_color >= 0.85 or (
+        (shared >= 0.80).sum() >= 2 and np.any(distinct & (power.min(axis=0) < 0.15))
     )
-    is_proper_subset = (
-        "gray" not in sa
-        and "gray" not in sb
-        and (sa < sb or sb < sa)
-    )
-    if not (is_proper_subset or is_gray_vs_merge):
-        return False  # Never suppress same-channel copies or disjoint single-channel recoloring.
-    for p in planes_a:
-        for q in planes_b:
-            if min(p.std(), q.std()) < 10:
-                continue
-            if grid and np.corrcoef(p.ravel(), q.ravel())[0, 1] >= 0.90:
-                return True
-            # Permit nonlinear contrast in a common nuclear mask. Ignore
-            # nearly empty or solid masks and require near-identical support.
-            m, n = (plane > plane.mean() + plane.std() for plane in (p, q))
-            if 0.02 < m.mean() < 0.45 and (m & n).sum() >= 0.95 * (m | n).sum():
-                return True
-    return False
 
 
 def compare(a, b, ia, ib, va=None, vb=None):
