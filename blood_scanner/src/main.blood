@@ -93,6 +93,27 @@ pub struct VerifyModelReport {
     pub states_explored: u64
 }
 
+@derive(std.Json, Eq, Show)
+pub struct PanelShardExport {
+    pub embedder_version: str
+    pub panels: Vec<PanelExport>
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct PostingExport {
+    pub hash: u64
+    pub col_idx: u32
+    pub kind: u8
+    pub offset: u32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NumericShardExport {
+    pub genealogies: Vec<WorkbookGenealogy>
+    pub cols: Vec<NumericColExport>
+    pub postings: Vec<PostingExport>
+}
+
 priv struct NamedBlob {
     name: str
     data: Vec<u8>
@@ -170,6 +191,54 @@ priv fn is_workbook_name(name: str) -> bool {
 
 priv fn is_xml_name(name: str) -> bool {
     ends_with_ci(name, ".xml") || ends_with_ci(name, ".nxml")
+}
+
+priv fn is_main_article_pdf(name: str, paper_id: str) -> bool {
+    let base = std.text.ascii_lower_str(basename_of(name))
+    if !base.ends_with(".pdf") {
+        return false
+    }
+    let pid = std.text.ascii_lower_str(paper_id)
+    if base == "${pid}.pdf" || base.starts_with("${pid}.") {
+        return true
+    }
+    let raw: [u8] = base
+    let i: u64 = 0u64
+    while i < raw.len() && raw[i] >= 48u8 && raw[i] <= 57u8 {
+        i += 1u64
+    }
+    let stripped = if i > 0u64 && i < raw.len() && raw[i] == 45u8 {
+        base[i + 1u64..base.len()].clone()
+    } else {
+        base.clone()
+    }
+    if stripped == "${pid}.pdf" || stripped.starts_with("${pid}.") {
+        return true
+    }
+    if !stripped.starts_with("pmc") {
+        return false
+    }
+    let sb: [u8] = stripped
+    let j: u64 = 3u64
+    while j < sb.len() && sb[j] >= 48u8 && sb[j] <= 57u8 {
+        j += 1u64
+    }
+    if j == 3u64 {
+        return false
+    }
+    if j + 4u64 == sb.len() && stripped[j..sb.len()] == ".pdf" {
+        return true
+    }
+    if j < sb.len() && sb[j] == 46u8 {
+        let k = j + 1u64
+        while k < sb.len() && sb[k] >= 48u8 && sb[k] <= 57u8 {
+            k += 1u64
+        }
+        if k > j + 1u64 && k + 4u64 == sb.len() && stripped[k..sb.len()] == ".pdf" {
+            return true
+        }
+    }
+    false
 }
 
 priv fn is_pdf_name(name: str) -> bool {
@@ -385,7 +454,7 @@ priv fn scan_paper_input(
         if cfg.want_pdf {
             for i in 0u64..input.pdfs.len() {
                 let pname = input.pdfs[i].name
-                if !ends_with_ci(pname, "${input.paper_id}.pdf") {
+                if !is_main_article_pdf(pname, input.paper_id) {
                     let embedded = blood_scanner.pdf_vector.extract_pdf_embedded_jpegs(
                         pname,
                         input.pdfs[i].data,
@@ -803,8 +872,52 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdi
     if cmd == "scan-paper" {
         let cfg = parse_mode(opt_str(args, "--mode", "all"), skip_high_fp, include_zero_tp)
         let gencode = load_gencode_if_set(args)
+        let export_panels_path = opt_str(args, "--export-panels", "")
+        let export_numeric_path = opt_str(args, "--export-numeric", "")
         let inp = load_paper_dir(target, cfg)
         let summary = scan_paper_input(inp, cfg, gencode)
+        if !export_numeric_path.is_empty() && inp.workbooks.len() > 0u64 {
+            let num = extract_paper_numeric_only(inp)
+            let pv = num.postings.view_of()
+            let postings = Vec.with_capacity<PostingExport>(num.postings.len())
+            for k in 0u64..num.postings.len() {
+                postings.push(PostingExport {
+                    hash: pv.hash[k],
+                    col_idx: pv.col_idx[k],
+                    kind: pv.kind[k],
+                    offset: pv.offset[k],
+                })
+            }
+            let exp = NumericShardExport {
+                genealogies: move num.genealogies,
+                cols: move num.cols,
+                postings: move postings,
+            }
+            let encoded = std.json.encode<NumericShardExport>(exp)
+            let raw: [u8] = encoded
+            std.sys.Fs.write_atomic(export_numeric_path, raw)?
+        }
+        if !export_panels_path.is_empty() && summary.panels > 0u64 && inp.figures.len() > 0u64 {
+            let sscd = load_sscd_if_set(args)
+            let embedder_version = if sscd.is_some() {
+                blood_scanner.sscd.SSCD_EMBEDDER_VERSION
+            } else {
+                "dct_fallback_v1"
+            }
+            let per_paper = extract_panels([move inp], sscd)
+            let panels = if per_paper.len() > 0u64 {
+                per_paper[0].panels.clone()
+            } else {
+                Vec.new<PanelExport>()
+            }
+            let exp = PanelShardExport {
+                embedder_version: move embedder_version,
+                panels: move panels,
+            }
+            let encoded = std.json.encode<PanelShardExport>(exp)
+            let raw: [u8] = encoded
+            std.sys.Fs.write_atomic(export_panels_path, raw)?
+        }
         std.sys.Stdio.write_out(std.json.encode<PaperScanSummary>(summary))?
         std.sys.Stdio.write_out("\n")?
         return 0u8

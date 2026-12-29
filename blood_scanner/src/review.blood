@@ -294,6 +294,13 @@ priv fn captions(input: [u8]) -> Map<str, str> fails { xml.Error } {
 
 priv fn vector_supported(hit: blood_scanner.Hit) -> bool fails { std.json.Bad } {
     if hit.rule == "shared_form" { return false }
+    if hit.rule == "pdf_duplicate_xobject_image" {
+        let detail = std.json.Cursor.new(hit.detail_json)
+        let len = detail.field("length")?.as_u64()?
+        if len < 8192 { return false }
+        let offsets = detail.field("offsets")?
+        return offsets.index(0)?.as_u64()? != offsets.index(1)?.as_u64()?
+    }
     if hit.rule != "pdf_duplicate_trace" && hit.rule != "pdf_duplicate_dot_cloud" { return true }
     let detail = std.json.Cursor.new(hit.detail_json)
     let n = detail.field("n")?.as_u64()?

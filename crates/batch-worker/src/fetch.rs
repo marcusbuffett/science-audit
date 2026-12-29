@@ -70,7 +70,7 @@ fn wanted(ext: &str, mode: Mode) -> bool {
     xml(ext)
         || (mode != Mode::Xml
             && (ext == "zip"
-                || (mode != Mode::Visual && book(ext))
+                || (!matches!(mode, Mode::Visual | Mode::PanelIndex) && book(ext))
                 || (mode != Mode::Workbook
                     && matches!(
                         ext,
@@ -394,13 +394,13 @@ async fn europe(http: &mut Http, p: &Paper, stage: &mut Stage, mode: Mode) -> Re
     Ok(())
 }
 
-struct Gcs {
+pub(crate) struct Gcs {
     client: Client,
     token: String,
 }
 
 impl Gcs {
-    async fn new() -> Result<Self> {
+    pub(crate) async fn new() -> Result<Self> {
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -462,6 +462,41 @@ impl Gcs {
             ensure!(data.len() as u64 == len, "short mirror range");
         }
         Ok(data)
+    }
+
+    pub(crate) async fn put(&self, uri: &str, data: Vec<u8>) -> Result<()> {
+        let (bucket, key) = uri
+            .strip_prefix("gs://")
+            .and_then(|v| v.split_once('/'))
+            .context("invalid GCS URI")?;
+        ensure!(
+            !bucket.is_empty()
+                && !bucket.contains("..")
+                && bucket != "."
+                && bucket
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+            "invalid GCS bucket"
+        );
+        basename(Path::new(key))?;
+        let mut url = Url::parse("https://storage.googleapis.com/upload/storage/v1/b/")?;
+        url.path_segments_mut()
+            .unwrap()
+            .pop_if_empty()
+            .push(bucket)
+            .push("o");
+        url.query_pairs_mut()
+            .append_pair("uploadType", "media")
+            .append_pair("name", key);
+        self.client
+            .post(url)
+            .bearer_auth(&self.token)
+            .header("Content-Type", "application/octet-stream")
+            .body(data)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
     }
 }
 
@@ -720,7 +755,8 @@ async fn publisher(http: &mut Http, p: &Paper, stage: &mut Stage, direct: bool) 
         .join(" ");
     let mut books = BTreeSet::new();
     for entry in fs::read_dir(&stage.path)? {
-        let path = entry?.path();
+        let entry = entry?;
+        let path = entry.path();
         let ext = extension(&path);
         if xml(&ext) && text.len() < 16 << 20 {
             let mut buf = vec![];
@@ -729,8 +765,10 @@ async fn publisher(http: &mut Http, p: &Paper, stage: &mut Stage, direct: bool) 
             text.push(' ');
             text.push_str(document.split("<ref-list").next().unwrap_or_default());
         } else if book(&ext) {
+            let file_name = entry.file_name();
             books.insert(
-                basename(&path)?
+                file_name
+                    .to_string_lossy()
                     .trim_start_matches(|c: char| c.is_ascii_digit())
                     .trim_start_matches('-')
                     .to_ascii_lowercase(),
@@ -770,7 +808,7 @@ async fn publisher(http: &mut Http, p: &Paper, stage: &mut Stage, direct: bool) 
         let raw = link.as_str().replace("&amp;", "&");
         if let Ok(url) = Url::parse(&raw)
             && trusted(&url)
-            && let Ok(name) = basename(Path::new(url.path()))
+            && let Ok(name) = basename(Path::new(url.path().trim_start_matches('/')))
         {
             files.push((name.to_owned(), raw, false));
         }

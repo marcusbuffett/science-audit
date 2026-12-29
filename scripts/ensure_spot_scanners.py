@@ -471,7 +471,7 @@ def launch_vm(
                 {
                     "BATCH_EMIT_PANEL_INDEX_GCS": (
                         "gs://mbuffett-science-audit-corpus/panel_index/shards_sscd"
-                        if ":sscd-" in image or scan_mode == "images_only"
+                        if ":sscd-" in image or ":blood-" in image or scan_mode == "images_only"
                         else "gs://mbuffett-science-audit-corpus/panel_index/shards"
                     )
                 }

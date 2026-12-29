@@ -534,7 +534,7 @@ priv fn splices(gray: [u8], r: blood_scanner.PanelBox, asset: str, mut hits: Vec
     let margin = std.num.max(18u64, (w + 9) / 10)
     for x in margin..=w - margin {
         let step = profile[x-1]
-        if std.f64.abs(step) <= threshold {
+        if std.f64.abs(step) <= threshold || std.f64.abs(step) > 95.0 {
             continue
         }
         let sign = if step > 0.0 { 1.0f64 } else { -1.0f64 }
@@ -558,7 +558,7 @@ priv fn splices(gray: [u8], r: blood_scanner.PanelBox, asset: str, mut hits: Vec
         let a = grain(gray, w, h, x - 13)
         let b = grain(gray, w, h, x + 3)
         let ratio = std.f64.max(a,b) / std.f64.max(0.5, std.f64.min(a,b))
-        if std.f64.min(a,b) > 0.6 && ratio >= 2.6 {
+        if std.f64.min(a,b) > 1.2 && ratio >= 2.6 {
             let rect = std.json.encode(xywh(r))
             let detail = "{\"box\":$rect,\"x\":$x,\"step\":$step,\"noise\":[$a,$b],\"variance_ratio\":${ratio * ratio}}"
             hits.push(blood_scanner.make_hit("vertical_splice", "visual", "blood_v1/vertical_splice", "medium", ratio, asset,
@@ -660,7 +660,7 @@ priv fn describe(r: blood_scanner.PanelBox, pixels: [u8]) -> Tile {
     }
     let rank = Vec.new<f32>()
     let flanks = Vec.new<f32>()
-    if r.w > 2 * r.h && color <= 40 && tissue > 800 {
+    if r.w * 2 >= 5 * r.h && r.h <= 120 && color <= 40 && tissue > 800 {
         rank = ranks(grayscale(small))
         flanks = highpass(rank)
         for i in 480u64..1120 {
@@ -732,7 +732,7 @@ priv fn compare(a: Tile, b: Tile, names: [str], views: [Vec<f32>], mut hits: Vec
             let rank = blood_scanner.simd.zncc_f32(transform(a.rank, k), b.rank)
             if rank > 0.85 {
                 let flanks = blood_scanner.simd.zncc_f32(transform(a.flanks, k), b.flanks)
-                if flanks > 0.65 {
+                if flanks > 0.75 {
                     let metrics = "{\"transform\":\"${modes[k]}\",\"rank\":$rank,\"flanks\":$flanks}"
                     hits.push(pair_hit(a, b, names, "blot_speckle", rank, metrics))
                     return
@@ -750,9 +750,12 @@ priv fn compare(a: Tile, b: Tile, names: [str], views: [Vec<f32>], mut hits: Vec
             for bc in b.channels {
                 let score = blood_scanner.simd.zncc_f32(ac.detail, bc.detail)
                 if score > 0.90 {
-                    let metrics = "{\"channels\":[\"${ac.name}\",\"${bc.name}\"],\"zncc\":$score}"
-                    hits.push(pair_hit(a, b, names, "fluorescence", score, metrics))
-                    return
+                    let (margin, z) = controls(ac.detail, bc.detail, score, 0.0)
+                    if margin > 0.15 && z > 4.0 {
+                        let metrics = "{\"channels\":[\"${ac.name}\",\"${bc.name}\"],\"zncc\":$score,\"margin\":$margin,\"z\":$z}"
+                        hits.push(pair_hit(a, b, names, "fluorescence", score, metrics))
+                        return
+                    }
                 }
             }
         }
@@ -771,9 +774,9 @@ priv fn compare(a: Tile, b: Tile, names: [str], views: [Vec<f32>], mut hits: Vec
                 second = std.f64.max(second, score)
             }
         }
-        if best > (if mode == 0 { 0.93f64 } else { 0.88f64 }) {
+        if best > (if mode == 0 { 0.95f64 } else { 0.90f64 }) {
             let (margin, z) = controls(views[mode], b.detail, best, second)
-            if margin > 0.10 && z > 4.0 {
+            if margin > 0.15 && z > 5.0 {
                 let metrics = "{\"transform\":\"${modes[mode]}\",\"zncc\":$best,\"margin\":$margin,\"z\":$z}"
                 hits.push(pair_hit(a, b, names, "panel_reuse", best, metrics))
                 return
@@ -782,8 +785,11 @@ priv fn compare(a: Tile, b: Tile, names: [str], views: [Vec<f32>], mut hits: Vec
     }
     if !a.peaks.is_empty() && !b.peaks.is_empty() {
         let score = blood_scanner.simd.zncc_f32(a.peaks, b.peaks)
-        if score > 0.85 {
-            hits.push(pair_hit(a, b, names, "peripheral_peaks", score, "{\"zncc\":$score}"))
+        if score > 0.90 {
+            let (margin, z) = controls(a.peaks, b.peaks, score, 0.0)
+            if margin > 0.20 && z > 4.5 {
+                hits.push(pair_hit(a, b, names, "peripheral_peaks", score, "{\"zncc\":$score,\"margin\":$margin,\"z\":$z}"))
+            }
         }
     }
 }
@@ -833,26 +839,30 @@ priv fn collect_panel(paper: str, figure: str, im: image.Image, r: blood_scanner
     }
     let strip = wide(r.w, r.h)
     let blot = strip && chroma.to_f64() <= 25.0 * n
-    if r.h >= 32 {
-        if blot {
-            splices(gray, r, figure, mut scan.hits)
-        }
-        scan.tiles.push(describe(r, pixels))
-    }
-    if !((r.w >= 52 && r.h >= 52 && r.h.to_f64() <= 3.2 * r.w.to_f64() && r.w <= 10 * r.h) || (strip && r.w >= 72)) {
-        return
-    }
     if variance < 64.0 || white.to_f64() > 0.78 * n {
         return
     }
+    let dark_fl = mean < 60.0 && chroma.to_f64() > 8.0 * n && r.w >= 40 && r.h >= 40
+    let eligible = (r.w >= 52 && r.h >= 52 && r.h.to_f64() <= 3.2 * r.w.to_f64() && r.w <= 10 * r.h) || (strip && r.w >= 72 && r.h >= 32)
+    if !eligible && !dark_fl {
+        return
+    }
     let entropy = shannon_entropy(gray)
-    if entropy < 3.5 {
+    if !dark_fl && entropy < 3.5 {
+        return
+    }
+    if blot && r.w >= 72 && r.h >= 32 && r.h <= 120 && r.w >= 2 * r.h {
+        splices(gray, r, figure, mut scan.hits)
+    }
+    scan.tiles.push(describe(r, pixels))
+    if !eligible || entropy < 3.5 {
         return
     }
     let blot_vec = if strip { extract_blot_dct_int8(gray, r.w, r.h) } else { [] }
     scan.panels.push(blood_scanner.PanelExport {
         paper_id: paper.clone(), figure: figure.clone(), x: r.x, y: r.y, w: r.w, h: r.h,
-        channel: "rgb", entropy, phash64: compute_phash64(gray, r.w, r.h), dhash64: compute_dhash64(gray, r.w, r.h),
+        channel: "rgb", entropy, white_frac: white.to_f64() / n, is_dark_fl: dark_fl,
+        phash64: compute_phash64(gray, r.w, r.h), dhash64: compute_dhash64(gray, r.w, r.h),
         is_blot: blot, embed_q8: extract_panel_embed_512(pixels, r.w, r.h), blot_dct_q8: move blot_vec,
     })
 }

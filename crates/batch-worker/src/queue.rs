@@ -82,6 +82,9 @@ pub struct Queue {
 pub struct Paper {
     pub id: String,
     pub doi: Option<String>,
+    pub title: Option<String>,
+    pub journal: Option<String>,
+    pub year: Option<i32>,
     pub s3_key: Option<String>,
     pub ftp_path: Option<String>,
     pub corpus_source: String,
@@ -183,7 +186,7 @@ impl Queue {
             "v15_rescan" => ("v15", Mode::All),
             "v16_rescan" => ("v16", Mode::All),
             "images_only" => ("v21_img", Mode::Visual),
-            "panel_index_backfill" => ("panel_idx", Mode::Visual),
+            "panel_index_backfill" => ("panel_idx", Mode::PanelIndex),
             "v16_numeric_index" => ("v16_numeric", Mode::Workbook),
             _ => bail!("unknown BATCH_SCAN_MODE"),
         };
@@ -251,6 +254,9 @@ impl Queue {
             papers.push(Paper {
                 id: row.try_get("pmcid")?,
                 doi: row.try_get("doi")?,
+                title: row.try_get("title").ok().flatten(),
+                journal: row.try_get("journal").ok().flatten(),
+                year: row.try_get("year").ok().flatten(),
                 s3_key: row.try_get("s3_key")?,
                 ftp_path: row.try_get("ftp_path")?,
                 corpus_source: row.try_get("corpus_source")?,
@@ -321,7 +327,7 @@ impl Queue {
         let mut has_books = false;
         let (hits, error, state) = match scan {
             Ok(s) => {
-                if !matches!(self.mode, Mode::Xml | Mode::Visual) {
+                if !matches!(self.mode, Mode::Xml | Mode::Visual | Mode::PanelIndex) {
                     has_books = s.workbooks > 0;
                     if !matches!(self.kind, "v16" | "v16_numeric") {
                         patch["assets"] = json!({"xml":s.xmls,"pdf":pdf,"figures":s.figures,"workbooks":s.workbooks});

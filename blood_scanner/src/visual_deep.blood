@@ -661,7 +661,26 @@ priv fn prepare(im: image.Image, name: str, r: Rect, caption: str) -> Option<Pan
         }
     }
     let dots = Vec.new<f32>()
-    if deviation(gray) < 3.0 || text_panel(gray,w,h,mut dots) { return .None }
+    if r.w < 48 || r.h < 32 || deviation(gray) < 8.0 || text_panel(gray,w,h,mut dots) { return .None }
+    if dots.is_empty() {
+        let white_px = 0u64
+        let hist = Vec.filled<u64>(256, 0)
+        for i in 0u64..gray.len() {
+            let v = gray[i].to_u64()
+            if v > 235 { white_px += 1 }
+            if v < 256 { hist[v] += 1 }
+        }
+        if white_px * 100 > 78 * gray.len() { return .None }
+        let ent = 0.0f64
+        let total = gray.len().to_f64()
+        for c in hist {
+            if c > 0 {
+                let p = c.to_f64() / total
+                ent -= p * std.f64.log2(p)
+            }
+        }
+        if ent < 3.5 { return .None }
+    }
     let valid = overlay_mask(gray,low,high,w,h)
     let smooth = blur(gray,w,h,1)
     let dog = difference(smooth,blur(smooth,w,h,1))
@@ -883,6 +902,7 @@ priv fn patch_pixels(a: Panel, start: u64) -> Vec<f32> {
 }
 
 priv fn compare_patches(a: Panel, b: Panel, same: bool, mut hits: Vec<blood_scanner.Hit>) {
+    if a.w < 48 || a.h < 48 || b.w < 48 || b.h < 48 { return }
     let j = 0u64
     let attempts = 0u64
     for i in 0u64..a.patches.len() {
@@ -902,9 +922,9 @@ priv fn compare_patches(a: Panel, b: Panel, same: bool, mut hits: Vec<blood_scan
             let left = patch_pixels(a,p.start)
             let right = patch_pixels(b,q.start)
             let score = blood_scanner.simd.zncc_f32(left,right)
-            if score < 0.92 || deviation(left) < 5.0 || deviation(right) < 5.0 { continue }
+            if score < 0.94 || deviation(left) < 8.0 || deviation(right) < 8.0 { continue }
             let null = shifted(left,right,32,32,[])
-            if score-null < 0.45 { continue }
+            if score-null < 0.50 { continue }
             let rule = if same { "intra_panel_clone_stamp" } else { "small_patch_cross_panel_clone" }
             hits.push(hit(a,b,rule,score,"{\"patches\":[[$x,$y,32,32],[$u,$v,32,32]],\"zncc\":$score,\"null\":$null}"))
             return
@@ -986,6 +1006,7 @@ priv fn rectangular_mask(a: Panel, mut hits: Vec<blood_scanner.Hit>) {
                 x += 1
             }
             if x-start < 12 || height < 10 || (x-start)*height < 180 { continue }
+            if fill >= 245.0 || fill <= 10.0 { continue }
             let r = Rect { x:start, y:y+1-height, w:x-start, h:height }
             if r.w > 6*r.h || r.h > 6*r.w { continue }
             let sd = textured_border(a,r,fill)

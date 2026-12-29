@@ -16,6 +16,7 @@ use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 pub enum Mode {
     All,
     Visual,
+    PanelIndex,
     Workbook,
     Xml,
 }
@@ -142,7 +143,15 @@ impl Runner {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        for key in ["PATH", "BLOOD_THREADS"] {
+        for key in [
+            "PATH",
+            "BLOOD_THREADS",
+            "GENCODE",
+            "GENCODE_MOUSE",
+            "SSCD_ONNX_PATH",
+            "BATCH_SKIP_HIGH_FP",
+            "BATCH_INCLUDE_ZERO_TP",
+        ] {
             if let Some(v) = env::var_os(key) {
                 cmd.env(key, v);
             }
@@ -197,20 +206,38 @@ impl Runner {
     }
 
     pub async fn scan(&self, path: &Path, mode: Mode) -> Result<PaperScanSummary> {
-        let mode = match mode {
+        self.scan_with_exports(path, mode, None, None).await
+    }
+
+    pub async fn scan_with_exports(
+        &self,
+        path: &Path,
+        mode: Mode,
+        export_panels: Option<&Path>,
+        export_numeric: Option<&Path>,
+    ) -> Result<PaperScanSummary> {
+        let mode_str = match mode {
             Mode::All => "all",
-            Mode::Visual => "visual",
+            Mode::Visual => "visual-deep",
+            Mode::PanelIndex => "visual",
             Mode::Xml => "xml",
             Mode::Workbook => "workbook",
         };
-        let summary: PaperScanSummary = self
-            .invoke(&[
-                "scan-paper",
-                path.to_str().context("non-UTF8 input path")?,
-                "--mode",
-                mode,
-            ])
-            .await?;
+        let input = path.to_str().context("non-UTF8 input path")?;
+        let mut args = vec!["scan-paper", input, "--mode", mode_str];
+        let panels_str;
+        if let Some(p) = export_panels {
+            panels_str = p.to_str().context("non-UTF8 panels export path")?.to_owned();
+            args.push("--export-panels");
+            args.push(&panels_str);
+        }
+        let numeric_str;
+        if let Some(p) = export_numeric {
+            numeric_str = p.to_str().context("non-UTF8 numeric export path")?.to_owned();
+            args.push("--export-numeric");
+            args.push(&numeric_str);
+        }
+        let summary: PaperScanSummary = self.invoke(&args).await?;
         ensure!(
             path.file_name().and_then(|s| s.to_str()) == Some(&summary.paper_id),
             "scanner returned wrong paper"
