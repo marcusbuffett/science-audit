@@ -222,7 +222,7 @@ def _unmix_single_channel(a: np.ndarray, b: np.ndarray, ch: int) -> np.ndarray |
     row[others[0]] = -gain * w1
     row[others[1]] = -gain * w2
     model = np.zeros((3, 4))
-    model[:, :3] = row
+    model[ch, :3] = row
     return model
 
 
@@ -243,7 +243,7 @@ def _isolate(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray, str,
         ch = None
         if shared.sum() == 1:
             ch = int(np.flatnonzero(shared)[0])
-            model[:, :3] = shared
+            model[ch, ch] = 1.0
             note = f"Isolate shared {names[ch]} channel"
         else:
             model[:, :3] = np.diag(shared)
@@ -268,8 +268,8 @@ def _isolate(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray, str,
     _, ca, cb = best
     model_a = np.zeros((3, 4))
     model_b = np.zeros((3, 4))
-    model_a[:, ca] = 1.0
-    model_b[:, cb] = 1.0
+    model_a[ca, ca] = 1.0
+    model_b[ca, cb] = 1.0
     note = f"Isolate shared stain (panel A {names[ca]} vs panel B {names[cb]})"
     return model_a, model_b, note, None
 
@@ -307,6 +307,10 @@ def _fit_table(a, b):
     corrected = np.empty_like(b)
     penalty = np.diff(np.eye(16), n=2, axis=0)
     for c, name in enumerate("rgb"):
+        if b[:, c].std() < 1e-6 and a[:, c].std() < 1e-6:
+            curves[name] = [0.0] * 16
+            corrected[:, c] = 0.0
+            continue
         x = b[:, c] * 15
         lo = np.minimum(x.astype(int), 14)
         t = x - lo
@@ -334,15 +338,22 @@ def _fit_table(a, b):
 
 
 def _tone(a: np.ndarray, b: np.ndarray, *, isolated: bool, nonlinear: bool) -> dict[str, Any] | None:
-    before = _rms(a, b)
-    if before < (0.01 if isolated else MIN_RMS_DIFFERENCE) or b.std() < 0.02 or a.std() < 0.02:
+    active = (a.std(axis=0) > 1e-6) | (b.std(axis=0) > 1e-6) if isolated else np.ones(3, dtype=bool)
+    if not active.any():
+        return None
+    before = _rms(a[:, active], b[:, active])
+    if before < (0.01 if isolated else MIN_RMS_DIFFERENCE) or b[:, active].std() < 0.02 or a[:, active].std() < 0.02:
         return None
 
-    active = a.std(axis=0) > 0 if isolated else np.ones(3, dtype=bool)
     shared = _fit_shared(a[:, active], b[:, active])
     shared[~active] = 0
-    candidates = [("shared", shared), ("channel", _fit_per_channel(a, b)), ("full", _fit_full(a, b))]
-    errors = [_rms(a, _apply(m, b)) for _, m in candidates]
+    per_ch = _fit_per_channel(a, b)
+    per_ch[~active] = 0
+    full = _fit_full(a, b)
+    full[~active] = 0
+    full[:, :3][:, ~active] = 0
+    candidates = [("shared", shared), ("channel", per_ch), ("full", full)]
+    errors = [_rms(a[:, active], _apply(m, b)[:, active]) for _, m in candidates]
     best_error = min(errors)
     for (name, model), error in zip(candidates, errors):
         if error <= max(best_error * SIMPLER_TOLERANCE, best_error + 0.005):
@@ -355,7 +366,7 @@ def _tone(a: np.ndarray, b: np.ndarray, *, isolated: bool, nonlinear: bool) -> d
         for base in [np.eye(3, 4), *(m for _, m in candidates)]:
             linear = _apply(base, b)
             curves, corrected = _fit_gamma(a, linear)
-            score = _rms(a, corrected)
+            score = _rms(a[:, active], corrected[:, active])
             if score < error and score < best_error * 0.995:
                 model, error = base, score
                 gain = corrected.std(axis=0) / np.maximum(linear.std(axis=0), 1e-8)
@@ -380,14 +391,14 @@ def _tone(a: np.ndarray, b: np.ndarray, *, isolated: bool, nonlinear: bool) -> d
             if fit is None:
                 continue
             knots, corrected = fit
-            score = _rms(a, corrected)
+            score = _rms(a[:, active], corrected[:, active])
             if score >= error or baseline - score < min_gain:
                 continue
             gain = corrected.std(axis=0) / np.maximum(linear.std(axis=0), 1e-8)
             response = gain[:, None] * base[:, :3]
             model, error, table, gamma = base, score, knots, None
             note = "tone curves matched"
-    variance = float(a.var(axis=0).mean())
+    variance = float(a[:, active].var(axis=0).mean())
     r2 = 1.0 - error**2 / variance if variance else 0.0
     if before - error < (0.0005 if isolated else MIN_RMS_IMPROVEMENT) or r2 < MIN_R2:
         return None
@@ -405,7 +416,7 @@ def _tone(a: np.ndarray, b: np.ndarray, *, isolated: bool, nonlinear: bool) -> d
 
 
 def _detail(img):
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gray = cv2.cvtColor(img.astype(np.float32), cv2.COLOR_BGR2GRAY)
     return gray - cv2.GaussianBlur(gray, (0, 0), 2)
 
 
@@ -428,8 +439,10 @@ def _blur_match(a, b, region):
     target, sharp, soft, reference = ("a", a, b, db) if sa > sb else ("b", b, a, da)
     valid = region.astype(np.uint8)
 
+    active_ch = max(1, sum(1 for c in range(3) if a[:, :, c][region].any() or b[:, :, c][region].any()))
+
     def rms(img):
-        return cv2.norm(img, soft, cv2.NORM_L2, valid) / (255 * np.sqrt(3 * count))
+        return cv2.norm(img, soft, cv2.NORM_L2, valid) / (255 * np.sqrt(active_ch * count))
 
     before = rms(sharp)
 
@@ -618,8 +631,9 @@ def _estimate_shading_match(img_a, img_b, warped, mask, region, matrix, color_st
     a_px = a_img[region][:, ::-1] / 255.0
     b_px = b_img[region][:, ::-1] / 255.0
     a_c, b_c = _apply_color_pipeline(color_steps, a_px, b_px)
-    before_rms = _rms(a_c, b_c)
-    if before_rms < 0.035 or b_c.std() < 0.02:
+    active = _active_channels(color_steps)
+    before_rms = _rms(a_c[:, active], b_c[:, active])
+    if before_rms < 0.035 or b_c[:, active].std() < 0.02:
         return None
 
     ah, aw = img_a.shape[:2]
@@ -685,15 +699,19 @@ def estimate_photometric_steps(img_a: np.ndarray, img_b: np.ndarray, matrix: np.
         result["local_warp"] = grid
         warped = _remap(warped, grid)
         mask &= _remap(mask.astype(np.uint8), grid) > 0
+    clean = _interior(mask) & ~_bright_overlay_mask(img_a, warped, _interior(mask))
     region = _fit_mask(img_a, warped, mask)
     pixels = _sample_overlap(img_a, warped, region)
     if pixels is None:
         return {}
-    color = _color_steps(*pixels)
+    iso_pixels = _sample_overlap(img_a, warped, clean) if clean.sum() >= MIN_PIXELS else pixels
+    color = _color_steps(*pixels, iso_pixels=iso_pixels)
     blur = _blur_match(_project(img_a, color, "a"), _project(warped, color, "b"), region)
     if blur:
-        softened = _sample_overlap(*_soften(img_a, warped, blur), region)
-        combined = _color_steps(*softened)
+        soft_a, soft_b = _soften(img_a, warped, blur)
+        softened = _sample_overlap(soft_a, soft_b, region)
+        soft_iso = _sample_overlap(soft_a, soft_b, clean) if clean.sum() >= MIN_PIXELS else softened
+        combined = _color_steps(*softened, iso_pixels=soft_iso)
         before = _color_rms(color, *pixels)
         after = _color_rms(combined, *softened)
         if before - after >= max(0.006, 0.08 * before):
@@ -733,9 +751,20 @@ def _apply_color_pipeline(align, a, b, shading_gain=None):
     return a, b
 
 
+def _active_channels(align) -> np.ndarray:
+    if sc := align.get("shared_channels"):
+        ma = np.reshape(sc["fe_color_matrix_a"], (4, 5))[:3, [0, 1, 2, 4]]
+        mb = np.reshape(sc["fe_color_matrix_b"], (4, 5))[:3, [0, 1, 2, 4]]
+        active = (np.abs(ma).sum(axis=1) > 1e-6) | (np.abs(mb).sum(axis=1) > 1e-6)
+        if active.any():
+            return active
+    return np.ones(3, dtype=bool)
+
+
 def _render_errors(align, a, b, shading_gain=None):
     a, b = _apply_color_pipeline(align, a, b, shading_gain=shading_gain)
-    return np.mean((a - b) ** 2, axis=1)
+    active = _active_channels(align)
+    return np.mean((a[:, active] - b[:, active]) ** 2, axis=1)
 
 
 def _color_rms(align, a, b):
@@ -773,8 +802,9 @@ def _isolated_steps(a, b, model_a, note, model_b=None):
     return result
 
 
-def _color_steps(a, b, *, isolation_only=False):
-    isolation = _isolate(a, b)
+def _color_steps(a, b, *, isolation_only=False, iso_pixels=None):
+    ia, ib = iso_pixels if iso_pixels is not None else (a, b)
+    isolation = _isolate(ia, ib)
     if isolation is None:
         if isolation_only:
             return {}
@@ -784,7 +814,7 @@ def _color_steps(a, b, *, isolation_only=False):
     model_a, model_b, note, ch = isolation
     axis = _isolated_steps(a, b, model_a, note, model_b=model_b)
     if ch is not None:
-        unmixed = _unmix_single_channel(a, b, ch)
+        unmixed = _unmix_single_channel(ia, ib, ch)
         if unmixed is not None:
             name = ("red", "green", "blue")[ch]
             candidate = _isolated_steps(a, b, unmixed, f"Unmix shared {name} stain")

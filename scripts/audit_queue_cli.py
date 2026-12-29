@@ -162,6 +162,11 @@ GOLD_RULES: tuple[str, ...] = (
     "batch_v10/cross_panel_sd_scaling",
     "batch_v10/opposing_group_offset_formula",
     "batch_v10/digit_alphabet_precision_anomaly",
+    "batch_v3/wrong_gene_primers",
+    "batch_v3/wrong_gene_knockdown",
+    "batch_v7/cross_sheet_column_scale",
+    "batch_v3/raw_replicate_formula",
+    "batch_v5/affine_replicate_formula",
 )
 
 MID_RULES: tuple[str, ...] = (
@@ -177,6 +182,21 @@ MID_RULES: tuple[str, ...] = (
     "batch_v10/rank1_synthetic_replicates",
     "batch_v10/keyboard_decimal_tail_run",
     "batch_v11/cross_modal_km_closure",
+    "batch_v3/duplicate_column",
+    "batch_v3/trace_clone",
+    "batch_v3/multiplicative_offset",
+    "batch_v7/youden_mismatch",
+    "batch_v5/repeated_stat_collision",
+    "batch_v3/prevalence",
+    "batch_v4/regression_exp_beta",
+    "batch_v7/arm_sum_mismatch",
+    "batch_v7/fraction_pct_mismatch",
+    "batch_v4/f1_exceeds_harmonic_bound",
+    "batch_v3/effect_outside_ci",
+    "batch_v4/regression_ratio_ci",
+    "batch_v3/accuracy_outside_sens_spec",
+    "batch_v4/statcheck_p",
+    "batch_v7/pooled_outside_subgroups",
 )
 
 OFFSET_CLONE_RULE = "batch_v8/offset_clone_splice"
@@ -1022,7 +1042,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 params.append(rules_filter)
             elif not private_scope:
                 where_clauses.append("sh.scanner_name = ANY(%s)")
-                params.append([*GOLD_RULES, *MID_RULES, OFFSET_CLONE_RULE])
+                params.append([*GOLD_RULES, *MID_RULES])
 
             if args.min_cites > 0:
                 where_clauses.append("COALESCE(g.citations, p.citations, 0) >= %s")
@@ -1032,8 +1052,12 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 where_clauses.append(prestigious)
                 params.append(PRESTIGIOUS_KEYS)
 
+            worker_list = [w.strip() for w in (getattr(args, "workers", "") or "").split(",") if w.strip()]
+            if not worker_list:
+                worker_list = [args.worker] * limit
+
             sql = f"""
-                WITH ranked AS (
+                WITH raw_ranked AS (
                     SELECT sh.id,
                            sh.paper_id,
                            sh.scanner_name,
@@ -1061,6 +1085,11 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                     ORDER BY rule_tier ASC, venue_tier ASC, cites DESC, sh.score DESC, sh.id DESC
                     LIMIT %s
                 ),
+                ranked AS (
+                    SELECT DISTINCT ON (paper_id) *
+                    FROM raw_ranked
+                    ORDER BY paper_id, rule_tier ASC, venue_tier ASC, cites DESC, score DESC, id DESC
+                ),
                 picked AS (
                     SELECT sh.id
                     FROM scanner_hits sh
@@ -1069,19 +1098,26 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                     ORDER BY r.rule_tier ASC, r.venue_tier ASC, r.cites DESC, sh.score DESC, sh.id DESC
                     FOR UPDATE OF sh SKIP LOCKED
                     LIMIT %s
+                ),
+                assigned AS (
+                    SELECT id, ROW_NUMBER() OVER () AS rn FROM picked
+                ),
+                workers AS (
+                    SELECT w, ord FROM UNNEST(%s::text[]) WITH ORDINALITY AS t(w, ord)
                 )
                 UPDATE scanner_hits sh
                 SET status = 'under_review',
-                    claimed_by = %s,
+                    claimed_by = COALESCE(workers.w, %s),
                     claimed_at = NOW()
-                FROM picked
-                WHERE sh.id = picked.id
-                RETURNING sh.id, sh.paper_id, sh.scanner_name, sh.score, sh.summary, sh.evidence_json
+                FROM assigned
+                LEFT JOIN workers ON workers.ord = assigned.rn
+                WHERE sh.id = assigned.id
+                RETURNING sh.id, sh.paper_id, sh.scanner_name, sh.score, sh.summary, sh.evidence_json, sh.claimed_by
             """
             full_params = (
                 [list(GOLD_RULES), list(MID_RULES), PRESTIGIOUS_KEYS]
                 + params
-                + [max(limit * 20, 60), limit, args.worker]
+                + [max(limit * 20, 60), limit, worker_list, args.worker]
             )
             full_params = [list(IMAGE_PRIORITY_RULES), list(LOW_YIELD_RULES), OFFSET_CLONE_RULE, *full_params]
             cur.execute(sql, full_params)
@@ -2637,6 +2673,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     c1 = sub.add_parser("claim-s1")
     c1.add_argument("--worker", required=True)
+    c1.add_argument("--workers", default="")
     c1.add_argument("--limit", type=int, default=1)
     c1.add_argument("--lease-minutes", type=int, default=30)
     c1.add_argument("--min-cites", type=int, default=0)

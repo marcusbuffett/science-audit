@@ -694,7 +694,13 @@ class WorkerPoolSupervisor:
         ):
             calls_before = self._queue_calls
             try:
-                spawned = spawn(cfg)
+                if stage == "s1":
+                    remaining = int(cfg.get("s1_target", 0)) - self._active_by_stage("s1")
+                    if self.max_tasks > 0:
+                        remaining = min(remaining, self.max_tasks - (self.total_completed + self.total_failed + len(self.slots)))
+                    spawned = self._spawn_s1_batch(cfg, max(1, min(remaining, 8))) > 0
+                else:
+                    spawned = spawn(cfg)
             except Exception:
                 append_event({"event": "spawn_error", "stage": stage, "error": traceback.format_exc()[-1500:]})
                 traceback.print_exc()
@@ -721,7 +727,9 @@ class WorkerPoolSupervisor:
     def _active_by_stage(self, stage: str) -> int:
         return sum(1 for s in self.slots.values() if s.stage == stage)
 
-    def _pick_provider(self, stage: str, cfg: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    def _pick_provider(
+        self, stage: str, cfg: dict[str, Any], extra_active: dict[str, int] | None = None
+    ) -> tuple[str, dict[str, Any]] | None:
         plist: list[str] = cfg.get(f"{stage}_providers") or []
         if not plist:
             return None
@@ -739,41 +747,14 @@ class WorkerPoolSupervisor:
             if h.cooldown_until > now:
                 continue
             max_active = 1 if h.probing else int(pcfg.get("max_concurrency", 20))
-            if self._active_by_provider(pname) >= max_active:
+            active_now = self._active_by_provider(pname) + (extra_active.get(pname, 0) if extra_active else 0)
+            if active_now >= max_active:
                 continue
             self._rr_idx[stage] = (start + offset + 1) % n
             return pname, pcfg
         return None
 
-    def _spawn_s1(self, cfg: dict[str, Any]) -> bool:
-        picked = self._pick_provider("s1", cfg)
-        if not picked:
-            return False
-        provider, pcfg = picked
-        self.seq += 1
-        worker_id = f"pool-s1-{provider}-{self.seq}"
-        cli_args = ["claim-s1", "--worker", worker_id, "--limit", "1"]
-        if cfg.get("s1_prestigious_only"):
-            cli_args.append("--prestigious-only")
-        if int(cfg.get("s1_min_cites") or 0) > 0:
-            cli_args.extend(["--min-cites", str(int(cfg["s1_min_cites"]))])
-        rc, data = self._claim(cli_args)
-        claimed = (data.get("claimed") or []) if rc == 0 else []
-        if not claimed and cfg.get("s1_fallback_rules"):
-            fb_rules = cfg["s1_fallback_rules"]
-            if isinstance(fb_rules, list):
-                fb_rules = ",".join(str(r).strip() for r in fb_rules if str(r).strip())
-            if fb_rules:
-                fb_args = ["claim-s1", "--worker", worker_id, "--limit", "1", "--rules", str(fb_rules)]
-                if cfg.get("s1_fallback_prestigious_only", True) or cfg.get("s1_prestigious_only"):
-                    fb_args.append("--prestigious-only")
-                if int(cfg.get("s1_min_cites") or 0) > 0:
-                    fb_args.extend(["--min-cites", str(int(cfg["s1_min_cites"]))])
-                rc, data = self._claim(fb_args)
-                claimed = (data.get("claimed") or []) if rc == 0 else []
-        if not claimed:
-            return False
-        hit = claimed[0]
+    def _launch_s1_hit(self, cfg: dict[str, Any], worker_id: str, provider: str, pcfg: dict[str, Any], hit: dict[str, Any]) -> None:
         scratch = Path(f"/tmp/{worker_id}")
         scratch.mkdir(parents=True, exist_ok=True)
         prompt = build_s1_prompt(worker_id, pcfg["model"], hit, scratch)
@@ -842,7 +823,64 @@ class WorkerPoolSupervisor:
                 "rule": hit["scanner_name"],
             }
         )
-        return True
+
+    def _spawn_s1_batch(self, cfg: dict[str, Any], batch_size: int) -> int:
+        assignments: list[tuple[str, str, dict[str, Any]]] = []
+        extra_active: dict[str, int] = {}
+        for _ in range(max(1, batch_size)):
+            picked = self._pick_provider("s1", cfg, extra_active=extra_active)
+            if not picked:
+                break
+            provider, pcfg = picked
+            extra_active[provider] = extra_active.get(provider, 0) + 1
+            self.seq += 1
+            assignments.append((f"pool-s1-{provider}-{self.seq}", provider, pcfg))
+        if not assignments:
+            return 0
+        by_worker = {wid: (prov, pcfg) for wid, prov, pcfg in assignments}
+        wids = [wid for wid, _, _ in assignments]
+        cli_args = ["claim-s1", "--worker", wids[0], "--workers", ",".join(wids), "--limit", str(len(wids))]
+        if cfg.get("s1_prestigious_only"):
+            cli_args.append("--prestigious-only")
+        if int(cfg.get("s1_min_cites") or 0) > 0:
+            cli_args.extend(["--min-cites", str(int(cfg["s1_min_cites"]))])
+        rc, data = self._claim(cli_args)
+        claimed = (data.get("claimed") or []) if rc == 0 else []
+        if len(claimed) < len(wids) and cfg.get("s1_fallback_rules"):
+            used_wids = {str(h.get("claimed_by") or "") for h in claimed}
+            rem_wids = [w for w in wids if w not in used_wids]
+            fb_rules = cfg["s1_fallback_rules"]
+            if isinstance(fb_rules, list):
+                fb_rules = ",".join(str(r).strip() for r in fb_rules if str(r).strip())
+            if fb_rules and rem_wids:
+                fb_args = [
+                    "claim-s1",
+                    "--worker",
+                    rem_wids[0],
+                    "--workers",
+                    ",".join(rem_wids),
+                    "--limit",
+                    str(len(rem_wids)),
+                    "--rules",
+                    str(fb_rules),
+                ]
+                if cfg.get("s1_fallback_prestigious_only", True) or cfg.get("s1_prestigious_only"):
+                    fb_args.append("--prestigious-only")
+                if int(cfg.get("s1_min_cites") or 0) > 0:
+                    fb_args.extend(["--min-cites", str(int(cfg["s1_min_cites"]))])
+                rc, data = self._claim(fb_args)
+                if rc == 0:
+                    claimed.extend(data.get("claimed") or [])
+        spawned = 0
+        for idx, hit in enumerate(claimed):
+            wid = str(hit.get("claimed_by") or wids[idx])
+            provider, pcfg = by_worker.get(wid, assignments[min(idx, len(assignments) - 1)][1:])
+            self._launch_s1_hit(cfg, wid, provider, pcfg, hit)
+            spawned += 1
+        return spawned
+
+    def _spawn_s1(self, cfg: dict[str, Any]) -> bool:
+        return self._spawn_s1_batch(cfg, 1) > 0
 
     def _spawn_s2(self, cfg: dict[str, Any]) -> bool:
         plist: list[str] = cfg.get("s2_providers") or []
