@@ -183,3 +183,58 @@ def load_bundle(paper, root, *, local=True):
         copy(name)
         if digest(root / name) != checksum:
             raise FetchError("staged checksum mismatch")
+
+
+def _extract_mirror_tar_zst(uri: str, offset: int, length: int, root: Path, *, expected_sha256: str = "") -> None:
+    import io
+    import tarfile
+    import zstandard as zstd
+
+    parsed = urlparse(uri)
+    if parsed.scheme != "gs" or not parsed.netloc or length <= 0:
+        raise FetchError("invalid mirror URI")
+    blob = bucket(parsed.netloc).blob(parsed.path.lstrip("/"))
+    try:
+        raw = blob.download_as_bytes(start=offset, end=offset + length - 1)
+    except Exception as exc:
+        raise FetchError("mirror download failed") from exc
+    if expected_sha256 and hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise FetchError("mirror checksum mismatch")
+    tar_bytes = zstd.ZstdDecompressor().decompress(raw)
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            name = Path(member.name).name
+            if not name or name == "_mirror_meta.json" or ".." in member.name:
+                continue
+            src = tf.extractfile(member)
+            if src is None:
+                continue
+            (root / name).write_bytes(src.read())
+
+
+def load_mirror_bundle(paper, root, *, include_supp_pdf: bool = True) -> None:
+    signals = paper.get("impact_signals") or {}
+    core_uri = signals.get("mirror_core_uri")
+    core_off = int(signals.get("mirror_core_offset") or 0)
+    core_len = int(signals.get("mirror_core_length") or 0)
+    if not core_uri or core_len <= 0:
+        raise FetchError("mirror metadata incomplete")
+    _extract_mirror_tar_zst(
+        core_uri,
+        core_off,
+        core_len,
+        Path(root),
+        expected_sha256=str(signals.get("mirror_core_sha256") or ""),
+    )
+    if include_supp_pdf and signals.get("mirror_supp_uri") and int(signals.get("mirror_supp_length") or 0) > 0:
+        try:
+            _extract_mirror_tar_zst(
+                signals["mirror_supp_uri"],
+                int(signals.get("mirror_supp_offset") or 0),
+                int(signals["mirror_supp_length"]),
+                Path(root),
+            )
+        except FetchError:
+            pass

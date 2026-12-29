@@ -1,0 +1,17 @@
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+
+RUN pip install --no-cache-dir \
+    duckdb>=1.4 \
+    requests>=2.31 \
+    pillow>=11 \
+    PyMuPDF>=1.24 \
+    zstandard>=0.23 \
+    pyarrow>=18 \
+    google-cloud-storage>=2.18
+
+WORKDIR /app
+COPY scripts/mirror_pmc_s3.py /app/scripts/mirror_pmc_s3.py
+
+ENTRYPOINT ["python", "/app/scripts/mirror_pmc_s3.py"]

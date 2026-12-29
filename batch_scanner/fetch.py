@@ -31,7 +31,7 @@ from .pacing import BREAKER, FetchError, HostPacer, PublisherAdapter, RateLimite
 
 S3 = "https://pmc-oa-opendata.s3.amazonaws.com/"
 EU = "https://www.ebi.ac.uk/europepmc/webservices/rest/"
-FIGURES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+FIGURES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"}
 XML = {".xml", ".nxml"}
 BOOKS = {".xlsx", ".xls", ".csv", ".tsv"}
 RAW_FILES = {".fcs"}
@@ -815,6 +815,17 @@ class Package:
             self.assets = FIGURES | XML
         errors = []
         try:
+            if (paper.get("impact_signals") or {}).get("mirror_core_uri"):
+                from .staged import load_mirror_bundle
+
+                load_mirror_bundle(
+                    paper,
+                    self.root,
+                    include_supp_pdf=not xml_only and not workbooks_and_xml_only and not figures_and_xml_only,
+                )
+                if not xml_only and fetch_publisher_books:
+                    self.enrich_publisher_books(paper)
+                return "gcs_mirror"
             if (paper.get("impact_signals") or {}).get("staged_gcs_prefix"):
                 from .staged import load_bundle
 

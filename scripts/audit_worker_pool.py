@@ -191,6 +191,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "s1_min_cites": 0,
     "s1_fallback_rules": [],
     "s1_fallback_prestigious_only": False,
+    "s1_prescreen_enabled": False,
+    "s1_prescreen_model": "gpt-6.1-terra",
+    "s1_prescreen_effort": "low",
+    "s1_prescreen_threshold": 0.90,
+    "s1_prescreen_skip_rules": [
+        "batch_v14/misidentified_cell_line_claim",
+        "batch_v14/mouse_wrong_gene_primer_or_shrna",
+        "batch_v3/wrong_gene_primers",
+        "batch_v3/wrong_gene_knockdown",
+        "batch_v8/volatile_rand_formula",
+    ],
     "providers": DEFAULT_PROVIDERS,
 }
 
@@ -761,6 +772,33 @@ class WorkerPoolSupervisor:
         prompt = build_s1_prompt(worker_id, pcfg["model"], hit, scratch)
         timeout_sec = int(cfg.get("s1_timeout_sec", 1080))
         cmd, env = build_provider_cmd(provider, pcfg, prompt, timeout_sec=timeout_sec)
+        skip_rules = set(cfg.get("s1_prescreen_skip_rules") or [])
+        if (
+            cfg.get("s1_prescreen_enabled")
+            and hit.get("scanner_name") not in skip_rules
+            and str(hit.get("paper_id") or "").startswith("PMC")
+        ):
+            then_file = scratch / "then_cmd.json"
+            then_file.write_text(json.dumps({"cmd": cmd, "env": env}), encoding="utf-8")
+            prescreen_script = str(REPO_ROOT / "scripts" / "prescreen_hits.py")
+            cmd = [
+                PYTHON_BIN,
+                prescreen_script,
+                "gate",
+                "--hit-id",
+                str(hit["id"]),
+                "--worker",
+                worker_id,
+                "--model",
+                str(cfg.get("s1_prescreen_model") or "gpt-6.2-sol"),
+                "--effort",
+                str(cfg.get("s1_prescreen_effort") or "low"),
+                "--threshold",
+                str(float(cfg.get("s1_prescreen_threshold") or 0.90)),
+                "--then-cmd-file",
+                str(then_file),
+            ]
+            env = None
         log_file = WORKER_LOG_DIR / f"{worker_id}.log"
         log_fh = log_file.open("w", encoding="utf-8")
         proc = subprocess.Popen(
