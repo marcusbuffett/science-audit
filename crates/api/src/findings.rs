@@ -1,6 +1,6 @@
 use crate::{
     ApiError, AppState, RawJson,
-    cache::{get_or_load_shared_snapshot, get_or_load_swr},
+    cache::{CacheHit, get_or_load_shared_snapshot, get_or_load_swr},
     json_response_cached,
     ratelimit::extract_client_ip,
 };
@@ -42,13 +42,15 @@ const ITEM_COLUMNS: &str = "f.id, f.paper_id, p.title AS paper_title, p.doi AS p
     f.evidence_json #> '{reader_brief,explainer_spec}' AS explainer_spec";
 const JOIN: &str = " FROM findings f JOIN papers p ON f.paper_id = p.pmcid";
 const PUBLIC_FINDING_FILTER: &str = "f.effective_verdict = 'confirmed' AND f.effective_severity IN ('critical', 'high') AND f.issue_type <> 'legacy_cell_line' AND NOT f.is_embargoed AND f.has_explainer";
-// The aggregate always returns one row, regardless of how many studies are linked.
 const IMPACT_JOIN: &str = "
-    CROSS JOIN LATERAL (
-        SELECT GREATEST(COALESCE(p.impact_score, 0), COALESCE(MAX(lp.impact_score), 0)) AS effective_impact
+    LEFT JOIN (
+        SELECT fp.finding_id, MAX(lp.impact_score) AS max_linked_impact
         FROM finding_papers fp JOIN papers lp ON lp.pmcid = fp.paper_id
-        WHERE fp.finding_id = f.id
-    ) AS linked";
+        WHERE fp.role <> 'primary'
+        GROUP BY fp.finding_id
+    ) AS linked ON linked.finding_id = f.id";
+const EFFECTIVE_IMPACT: &str =
+    "GREATEST(COALESCE(p.impact_score, 0), COALESCE(linked.max_linked_impact, 0))";
 const IMPACT_SCORE: &str = "(
     CASE f.effective_severity
         WHEN 'critical' THEN 65.0
@@ -70,7 +72,7 @@ const IMPACT_SCORE: &str = "(
         WHEN 'undermines_key_figure' THEN 4.0
         ELSE 0.0
     END
-    + linked.effective_impact * 0.45
+    + GREATEST(COALESCE(p.impact_score, 0), COALESCE(linked.max_linked_impact, 0)) * 0.45
     + CASE
         WHEN p.venue_tier = 'flagship'
             OR p.journal_canonical IN (
@@ -95,7 +97,7 @@ const IMPACT_SCORE: &str = "(
     + CASE WHEN f.cross_model_verified THEN 3.0 ELSE 0.0 END
 )";
 const IMPACT: &str =
-    " ORDER BY (f.effective_severity = 'critical') DESC, linked.effective_impact DESC,
+    " ORDER BY (f.effective_severity = 'critical') DESC, GREATEST(COALESCE(p.impact_score, 0), COALESCE(linked.max_linked_impact, 0)) DESC,
     CASE f.effective_severity WHEN 'high' THEN 2
     WHEN 'medium' THEN 3 WHEN 'low' THEN 4 ELSE 5 END, f.has_visual_proof DESC,
     p.is_novel_discovery DESC, CASE p.venue_tier WHEN 'flagship' THEN 1 WHEN 'leading_specialty'
@@ -521,24 +523,195 @@ fn parse_search_query(raw: &str) -> ParsedSearchQuery {
     out
 }
 
-fn build_prefix_tsquery(q: &str) -> Option<String> {
-    // Respect explicit websearch operators (quotes, negation, OR) without fighting them.
-    if q.contains('"') || q.contains(" OR ") || q.contains(" -") || q.starts_with('-') {
-        return None;
-    }
-    // Skip identifiers like DOIs, PMCIDs, or bare numeric PMIDs.
+fn is_english_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "a" | "about"
+            | "above"
+            | "after"
+            | "again"
+            | "against"
+            | "all"
+            | "am"
+            | "an"
+            | "and"
+            | "any"
+            | "are"
+            | "as"
+            | "at"
+            | "be"
+            | "because"
+            | "been"
+            | "before"
+            | "being"
+            | "below"
+            | "between"
+            | "both"
+            | "but"
+            | "by"
+            | "can"
+            | "did"
+            | "do"
+            | "does"
+            | "doing"
+            | "don"
+            | "down"
+            | "during"
+            | "each"
+            | "few"
+            | "for"
+            | "from"
+            | "further"
+            | "had"
+            | "has"
+            | "have"
+            | "having"
+            | "he"
+            | "her"
+            | "here"
+            | "hers"
+            | "herself"
+            | "him"
+            | "himself"
+            | "his"
+            | "how"
+            | "i"
+            | "if"
+            | "in"
+            | "into"
+            | "is"
+            | "it"
+            | "its"
+            | "itself"
+            | "just"
+            | "me"
+            | "more"
+            | "most"
+            | "my"
+            | "myself"
+            | "no"
+            | "nor"
+            | "not"
+            | "now"
+            | "of"
+            | "off"
+            | "on"
+            | "once"
+            | "only"
+            | "or"
+            | "other"
+            | "our"
+            | "ours"
+            | "ourselves"
+            | "out"
+            | "over"
+            | "own"
+            | "s"
+            | "same"
+            | "she"
+            | "should"
+            | "so"
+            | "some"
+            | "such"
+            | "t"
+            | "than"
+            | "that"
+            | "the"
+            | "their"
+            | "theirs"
+            | "them"
+            | "themselves"
+            | "then"
+            | "there"
+            | "these"
+            | "they"
+            | "this"
+            | "those"
+            | "through"
+            | "to"
+            | "too"
+            | "under"
+            | "until"
+            | "up"
+            | "very"
+            | "was"
+            | "we"
+            | "were"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "while"
+            | "who"
+            | "whom"
+            | "why"
+            | "will"
+            | "with"
+            | "you"
+            | "your"
+            | "yours"
+            | "yourself"
+            | "yourselves"
+    )
+}
+
+fn has_websearch_operators(q: &str) -> bool {
+    q.contains('"') || q.contains(" OR ") || q.contains(" -") || q.starts_with('-')
+}
+
+fn is_identifier_query(q: &str) -> bool {
     let lower = q.to_ascii_lowercase();
     if lower.starts_with("10.")
-        || (lower.starts_with("pmc") && lower[3..].bytes().all(|b| b.is_ascii_digit()))
-        || q.bytes().all(|b| b.is_ascii_digit())
+        || (lower.starts_with("pmc")
+            && lower.len() >= 4
+            && lower[3..].bytes().all(|b| b.is_ascii_digit()))
+        || (q.len() >= 5 && q.bytes().all(|b| b.is_ascii_digit()))
     {
+        return true;
+    }
+    if !q.contains(' ') {
+        if q.contains('/') && q.bytes().any(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        if q.bytes().filter(|b| b.is_ascii_digit()).count() >= 5
+            && q.bytes().any(|b| matches!(b, b'-' | b'.' | b'_'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_non_ascii_word_char(q: &str) -> bool {
+    q.chars().any(|c| !c.is_ascii() && c.is_alphanumeric())
+}
+
+fn has_english_content_lexemes(q: &str) -> bool {
+    q.split(|c: char| !c.is_alphanumeric()).any(|tok| {
+        if tok.is_empty() {
+            return false;
+        }
+        if tok.chars().any(|c| !c.is_ascii()) {
+            return true;
+        }
+        let lower = tok.to_ascii_lowercase();
+        lower.len() >= 2 && !is_english_stopword(&lower)
+    })
+}
+
+fn build_prefix_tsquery(q: &str) -> Option<String> {
+    if has_websearch_operators(q) || is_identifier_query(q) || has_non_ascii_word_char(q) {
         return None;
     }
     let tokens: Vec<String> = q
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|tok| tok.len() >= 2 && tok.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(|tok| tok.to_ascii_lowercase())
+        .filter(|tok| {
+            (tok.len() >= 2 && !is_english_stopword(tok))
+                || (tok.len() == 1 && tok.bytes().all(|b| b.is_ascii_digit()))
+        })
         .take(6)
-        .map(|tok| format!("{}:*", tok.to_ascii_lowercase()))
+        .map(|tok| format!("{tok}:*"))
         .collect();
     if tokens.is_empty() {
         None
@@ -547,62 +720,125 @@ fn build_prefix_tsquery(q: &str) -> Option<String> {
     }
 }
 
+fn build_simple_prefix_tsquery(q: &str) -> Option<String> {
+    if has_websearch_operators(q) || is_identifier_query(q) || has_non_ascii_word_char(q) {
+        return None;
+    }
+    let raw_tokens: Vec<String> = q
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|tok| tok.to_ascii_lowercase())
+        .filter(|tok| tok.len() >= 2 || (tok.len() == 1 && tok.bytes().all(|b| b.is_ascii_digit())))
+        .take(6)
+        .collect();
+    if raw_tokens.is_empty()
+        || !raw_tokens
+            .iter()
+            .any(|tok| tok.len() >= 2 && !is_english_stopword(tok))
+    {
+        return None;
+    }
+    Some(
+        raw_tokens
+            .into_iter()
+            .map(|tok| format!("{tok}:*"))
+            .collect::<Vec<_>>()
+            .join(" & "),
+    )
+}
+
+fn is_searchable_text(q: &str) -> bool {
+    is_identifier_query(q)
+        || has_english_content_lexemes(q)
+        || build_prefix_tsquery(q).is_some()
+        || build_simple_prefix_tsquery(q).is_some()
+}
+
 fn append_search_hits_cte<'a>(query: &mut QueryBuilder<'a, Postgres>, q: &str) {
-    let literal = q.replace('!', "!!").replace('%', "!%").replace('_', "!_");
-    let pattern = format!("%{literal}%");
-    let char_len = q.chars().count();
-    query
-        .push("search_hits AS (SELECT f.id FROM findings f WHERE ")
-        .push(PUBLIC_FINDING_FILTER)
-        .push(" AND (f.search_tsv @@ websearch_to_tsquery('english', ")
-        .push_bind(q.to_owned())
-        .push(")");
-    if let Some(prefix_q) = build_prefix_tsquery(q) {
+    query.push("search_hits AS (");
+    if is_identifier_query(q) {
+        let literal = q.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+        let pattern = format!("%{literal}%");
         query
-            .push(" OR f.search_tsv @@ to_tsquery('english', ")
-            .push_bind(prefix_q)
+            .push(
+                "SELECT fp.finding_id AS id FROM papers lp \
+                JOIN finding_papers fp ON fp.paper_id = lp.pmcid WHERE NOT lp.is_embargoed \
+                AND papers_search_text(lp.pmcid, lp.title, lp.doi, lp.pmid, lp.journal_canonical, lp.field_canonical, lp.authors) ILIKE ",
+            )
+            .push_bind(pattern)
+            .push(" ESCAPE '!')");
+        return;
+    }
+
+    let mut branches = 0usize;
+    let en_prefix = build_prefix_tsquery(q);
+    let simple_prefix = build_simple_prefix_tsquery(q);
+
+    if let Some(ref pq) = en_prefix {
+        query
+            .push("SELECT f.id FROM findings f WHERE ")
+            .push(PUBLIC_FINDING_FILTER)
+            .push(" AND f.full_search_tsv @@ to_tsquery('english', ")
+            .push_bind(pq.clone())
             .push(")");
+        branches += 1;
+    } else if has_english_content_lexemes(q) {
+        query
+            .push("SELECT f.id FROM findings f WHERE ")
+            .push(PUBLIC_FINDING_FILTER)
+            .push(" AND f.full_search_tsv @@ websearch_to_tsquery('english', ")
+            .push_bind(q.to_owned())
+            .push(")");
+        branches += 1;
     }
-    if char_len >= 3 {
-        query
-            .push(" OR finding_search_text(f.lay_title, f.title, f.lay_summary, f.summary, f.issue_type, f.evidence_json) ILIKE ")
-            .push_bind(pattern.clone())
-            .push(" ESCAPE '!'");
-    } else {
-        query
-            .push(" OR COALESCE(f.lay_title, f.title) ILIKE ")
-            .push_bind(pattern.clone())
-            .push(" ESCAPE '!' OR COALESCE(f.lay_summary, f.summary) ILIKE ")
-            .push_bind(pattern.clone())
-            .push(" ESCAPE '!' OR replace(f.issue_type, '_', ' ') ILIKE ")
-            .push_bind(pattern.clone())
-            .push(" ESCAPE '!'");
-    }
-    query.push(
-        ") UNION SELECT fp.finding_id AS id FROM papers lp \
-        JOIN finding_papers fp ON fp.paper_id = lp.pmcid WHERE NOT lp.is_embargoed AND (",
-    );
-    if char_len >= 3 {
-        query
-            .push("papers_search_text(lp.pmcid, lp.title, lp.doi, lp.pmid, lp.journal_canonical, lp.field_canonical, lp.authors) ILIKE ")
-            .push_bind(pattern)
-            .push(" ESCAPE '!'");
-        if (4..=40).contains(&char_len) {
-            query.push(" OR ").push_bind(q.to_owned()).push(" <% lp.title");
+
+    if let Some(ref spq) = simple_prefix {
+        if branches > 0 {
+            query.push(" UNION ");
         }
-    } else {
         query
-            .push("lp.pmcid ILIKE ")
-            .push_bind(pattern.clone())
-            .push(" ESCAPE '!' OR lp.title ILIKE ")
-            .push_bind(pattern.clone())
-            .push(" ESCAPE '!' OR lp.journal_canonical ILIKE ")
-            .push_bind(pattern.clone())
-            .push(" ESCAPE '!' OR lp.field_canonical ILIKE ")
-            .push_bind(pattern)
-            .push(" ESCAPE '!'");
+            .push(
+                "SELECT fp.finding_id AS id FROM papers lp \
+                JOIN finding_papers fp ON fp.paper_id = lp.pmcid WHERE NOT lp.is_embargoed \
+                AND lp.search_tsv @@ to_tsquery('simple', ",
+            )
+            .push_bind(spq.clone())
+            .push(")");
+        branches += 1;
     }
-    query.push("))");
+    if let Some(ref pq) = en_prefix {
+        if branches > 0 {
+            query.push(" UNION ");
+        }
+        query
+            .push(
+                "SELECT fp.finding_id AS id FROM papers lp \
+                JOIN finding_papers fp ON fp.paper_id = lp.pmcid WHERE NOT lp.is_embargoed \
+                AND lp.search_tsv @@ to_tsquery('english', ",
+            )
+            .push_bind(pq.clone())
+            .push(")");
+        branches += 1;
+    } else if has_english_content_lexemes(q) {
+        if branches > 0 {
+            query.push(" UNION ");
+        }
+        query
+            .push(
+                "SELECT fp.finding_id AS id FROM papers lp \
+                JOIN finding_papers fp ON fp.paper_id = lp.pmcid WHERE NOT lp.is_embargoed \
+                AND (lp.search_tsv @@ websearch_to_tsquery('english', ",
+            )
+            .push_bind(q.to_owned())
+            .push(") OR lp.search_tsv @@ websearch_to_tsquery('simple', ")
+            .push_bind(q.to_owned())
+            .push("))");
+        branches += 1;
+    }
+
+    if branches == 0 {
+        query.push("SELECT NULL::bigint AS id WHERE FALSE");
+    }
+    query.push(")");
 }
 
 impl Filters {
@@ -836,7 +1072,7 @@ impl Filters {
         query.push(format!(
             "deduped AS (SELECT DISTINCT ON (f.paper_id) \
             f.id, f.paper_id, p.citations, f.created_at, \
-            linked.effective_impact, {IMPACT_SCORE} AS _rank_score"
+            {EFFECTIVE_IMPACT} AS effective_impact, {IMPACT_SCORE} AS _rank_score"
         ));
         if use_relevance {
             let literal = q.replace('!', "!!").replace('%', "!%").replace('_', "!_");
@@ -862,19 +1098,18 @@ impl Filters {
                 .push_bind(pattern.clone())
                 .push(" ESCAPE '!' THEN 30.0 ELSE 0.0 END")
                 .push(" + CASE WHEN p.journal_canonical ILIKE ")
-                .push_bind(pattern.clone())
-                .push(" ESCAPE '!' THEN 22.0 ELSE 0.0 END")
-                .push(" + CASE WHEN p.authors::text ILIKE ")
                 .push_bind(pattern)
-                .push(" ESCAPE '!' THEN 18.0 ELSE 0.0 END")
-                .push(" + ts_rank_cd(f.search_tsv, websearch_to_tsquery('english', ")
-                .push_bind(q.clone())
-                .push(")) * 25.0");
-            if q.chars().count() >= 3 {
+                .push(" ESCAPE '!' THEN 22.0 ELSE 0.0 END");
+            if let Some(en_prefix) = build_prefix_tsquery(&q) {
                 query
-                    .push(" + word_similarity(")
-                    .push_bind(q)
-                    .push(", p.title) * 12.0");
+                    .push(" + ts_rank(f.full_search_tsv, to_tsquery('english', ")
+                    .push_bind(en_prefix)
+                    .push(")) * 25.0");
+            } else if has_english_content_lexemes(&q) && !is_identifier_query(&q) {
+                query
+                    .push(" + ts_rank(f.full_search_tsv, websearch_to_tsquery('english', ")
+                    .push_bind(q.clone())
+                    .push(")) * 25.0");
             }
             query.push(") AS _search_rank");
         }
@@ -987,6 +1222,20 @@ pub async fn list_bytes(
         .await;
     }
 
+    let parsed_q = parse_search_query(filters.q.as_deref().unwrap_or_default());
+    if !parsed_q.text.is_empty() && !is_searchable_text(&parsed_q.text) {
+        return Ok(Bytes::from(
+            serde_json::to_vec(&Page {
+                items: Vec::new(),
+                total: 0,
+                page,
+                page_size,
+                total_pages: 0,
+            })
+            .unwrap_or_else(|_| b"{}".to_vec()),
+        ));
+    }
+
     let q_lower = filters
         .q
         .as_deref()
@@ -1001,20 +1250,19 @@ pub async fn list_bytes(
         ..filters
     };
     let cache_key = format!(
-        "rpc:findings.list:v4:{}:{}:{}:{}:{}",
+        "rpc:findings.list:v5:{}:{}:{}:{}:{}",
         page,
         page_size,
         levels.join(","),
         serde_json::to_string(&key_filters).unwrap_or_default(),
         key_filters.exclude_legacy_cell_lines.unwrap_or(true)
     );
-    // Restore original case only if needed (ILIKE and tsquery are case-insensitive anyway).
-    if let Some(hit) = state.cache.queries.get(&cache_key) {
+    let cached_state = state.cache.queries.get_state(&cache_key);
+    if let Some(CacheHit::Fresh(hit)) = cached_state {
         return Ok(hit);
     }
 
-    // Protect Cloud SQL against single-IP cache-busting search floods.
-    if key_filters.has_search() {
+    if cached_state.is_none() && key_filters.has_search() {
         if let Some(ip) = client_ip {
             if let Err(retry) = state.expensive_limiter.check(ip, 1.0) {
                 return Err(ApiError::RateLimited(retry));
@@ -1028,17 +1276,19 @@ pub async fn list_bytes(
     } else {
         None
     };
-    let ttl = if key_filters.has_search() {
-        Duration::from_secs(120)
+    let (soft_ttl, hard_ttl) = if key_filters.has_search() {
+        (Duration::from_secs(180), Duration::from_secs(600))
     } else {
-        Duration::from_secs(90)
+        (Duration::from_secs(90), Duration::from_secs(300))
     };
     key_filters.page = Some(page);
     key_filters.page_size = Some(page_size);
-    state
-        .cache
-        .queries
-        .get_or_try_load(&cache_key, ttl, ttl, move || async move {
+    get_or_load_swr(
+        &state.cache.queries,
+        &cache_key,
+        soft_ttl,
+        hard_ttl,
+        move || async move {
             let _permit = match search_sem {
                 Some(sem) => Some(
                     tokio::time::timeout(Duration::from_secs(3), sem.acquire_owned())
@@ -1049,8 +1299,9 @@ pub async fn list_bytes(
                 None => None,
             };
             execute_list_query(&pool, &key_filters, &levels, page, page_size, offset).await
-        })
-        .await
+        },
+    )
+    .await
 }
 
 pub async fn default_list_bytes(state: &AppState) -> Result<Bytes, ApiError> {
@@ -1217,63 +1468,61 @@ pub async fn detail_bytes(state: &AppState, id: i64) -> Result<Bytes, ApiError> 
     let pool = state.pool.clone();
     let neg = state.cache.negative.clone();
     let neg_key = cache_key.clone();
-    state
-        .cache
-        .entities
-        .get_or_try_load(
-            &cache_key,
-            Duration::from_secs(180),
-            Duration::from_secs(600),
-            move || async move {
-                let finding_res: Result<Finding, sqlx::Error> = sqlx::query_as(&format!(
-                    "SELECT {ITEM_COLUMNS}, f.auditor_agent, f.category_raw, f.initial_severity,
-                    f.initial_confidence, f.evidence_json, f.verification_script, f.verification_output,
-                    f.verification_sha256, f.cross_model_verified, f.vlm_visual_verified, f.updated_at{JOIN}
-                    WHERE f.id = $1 AND {PUBLIC_FINDING_FILTER} AND NOT p.is_embargoed"
-                ))
+    get_or_load_swr(
+        &state.cache.entities,
+        &cache_key,
+        Duration::from_secs(180),
+        Duration::from_secs(900),
+        move || async move {
+            let finding_res: Result<Finding, sqlx::Error> = sqlx::query_as(&format!(
+                "SELECT {ITEM_COLUMNS}, f.auditor_agent, f.category_raw, f.initial_severity,
+                f.initial_confidence, f.evidence_json, f.verification_script, f.verification_output,
+                f.verification_sha256, f.cross_model_verified, f.vlm_visual_verified, f.updated_at{JOIN}
+                WHERE f.id = $1 AND {PUBLIC_FINDING_FILTER} AND NOT p.is_embargoed"
+            ))
+            .bind(id)
+            .fetch_one(&pool)
+            .await;
+            let finding = match finding_res {
+                Ok(f) => f,
+                Err(sqlx::Error::RowNotFound) => {
+                    neg.insert(neg_key, Duration::from_secs(60));
+                    return Err(ApiError::Database(sqlx::Error::RowNotFound));
+                }
+                Err(e) => return Err(ApiError::Database(e)),
+            };
+            let pmcid = finding.item.finding.paper_id.clone();
+            let (paper, linked_papers, sibling_findings, reviews) = tokio::try_join!(
+                parent(&pool, &pmcid),
+                sqlx::query_as::<_, LinkedPaper>(
+                    "SELECT p.*, fp.role, fp.figure_ref, fp.notes AS link_notes
+                     FROM finding_papers fp JOIN papers p ON p.pmcid = fp.paper_id
+                     WHERE fp.finding_id = $1 AND NOT p.is_embargoed
+                     ORDER BY (fp.role = 'primary') DESC, p.impact_score DESC NULLS LAST,
+                              p.year DESC NULLS LAST, fp.paper_id"
+                )
                 .bind(id)
-                .fetch_one(&pool)
-                .await;
-                let finding = match finding_res {
-                    Ok(f) => f,
-                    Err(sqlx::Error::RowNotFound) => {
-                        neg.insert(neg_key, Duration::from_secs(60));
-                        return Err(ApiError::Database(sqlx::Error::RowNotFound));
-                    }
-                    Err(e) => return Err(ApiError::Database(e)),
-                };
-                let pmcid = finding.item.finding.paper_id.clone();
-                let (paper, linked_papers, sibling_findings, reviews) = tokio::try_join!(
-                    parent(&pool, &pmcid),
-                    sqlx::query_as::<_, LinkedPaper>(
-                        "SELECT p.*, fp.role, fp.figure_ref, fp.notes AS link_notes
-                         FROM finding_papers fp JOIN papers p ON p.pmcid = fp.paper_id
-                         WHERE fp.finding_id = $1 AND NOT p.is_embargoed
-                         ORDER BY (fp.role = 'primary') DESC, p.impact_score DESC NULLS LAST,
-                                  p.year DESC NULLS LAST, fp.paper_id"
-                    )
-                    .bind(id)
-                    .fetch_all(&pool),
-                    related(&pool, &pmcid, Some(id)),
-                    sqlx::query_as::<_, Review>(
-                        "SELECT * FROM reviews WHERE finding_id = $1 ORDER BY created_at, id"
-                    )
-                    .bind(id)
-                    .fetch_all(&pool),
-                )?;
-                Ok(Bytes::from(
-                    serde_json::to_vec(&Detail {
-                        finding,
-                        paper,
-                        linked_papers,
-                        reviews,
-                        sibling_findings,
-                    })
-                    .unwrap_or_else(|_| b"{}".to_vec()),
-                ))
-            },
-        )
-        .await
+                .fetch_all(&pool),
+                related(&pool, &pmcid, Some(id)),
+                sqlx::query_as::<_, Review>(
+                    "SELECT * FROM reviews WHERE finding_id = $1 ORDER BY created_at, id"
+                )
+                .bind(id)
+                .fetch_all(&pool),
+            )?;
+            Ok(Bytes::from(
+                serde_json::to_vec(&Detail {
+                    finding,
+                    paper,
+                    linked_papers,
+                    reviews,
+                    sibling_findings,
+                })
+                .unwrap_or_else(|_| b"{}".to_vec()),
+            ))
+        },
+    )
+    .await
 }
 
 pub async fn detail(
@@ -1325,48 +1574,46 @@ pub async fn paper_bytes(state: &AppState, pmcid: &str) -> Result<Bytes, ApiErro
     let neg = state.cache.negative.clone();
     let neg_key = cache_key.clone();
     let pmcid_owned = pmcid.to_owned();
-    state
-        .cache
-        .entities
-        .get_or_try_load(
-            &cache_key,
-            Duration::from_secs(180),
-            Duration::from_secs(600),
-            move || async move {
-                let res = tokio::try_join!(
-                    parent(&pool, &pmcid_owned),
-                    related(&pool, &pmcid_owned, None),
-                );
-                let (paper, all_related) = match res {
-                    Ok((paper, all_related)) if !all_related.is_empty() => (paper, all_related),
-                    Ok(_) | Err(sqlx::Error::RowNotFound) => {
-                        neg.insert(neg_key, Duration::from_secs(60));
-                        return Err(ApiError::Database(sqlx::Error::RowNotFound));
-                    }
-                    Err(e) => return Err(ApiError::Database(e)),
-                };
-                let (headline_findings, remaining): (Vec<_>, Vec<_>) = all_related
-                    .into_iter()
-                    .partition(|i| {
-                        matches!(i.finding.effective_severity.as_str(), "critical" | "high")
-                    });
-                let (author_diagnostics, inconsequential_findings) = remaining
-                    .into_iter()
-                    .partition(|i| {
-                        matches!(i.finding.effective_severity.as_str(), "medium" | "low")
-                    });
-                Ok(Bytes::from(
-                    serde_json::to_vec(&Dossier {
-                        paper,
-                        headline_findings,
-                        author_diagnostics,
-                        inconsequential_findings,
-                    })
-                    .unwrap_or_else(|_| b"{}".to_vec()),
-                ))
-            },
-        )
-        .await
+    get_or_load_swr(
+        &state.cache.entities,
+        &cache_key,
+        Duration::from_secs(180),
+        Duration::from_secs(900),
+        move || async move {
+            let res = tokio::try_join!(
+                parent(&pool, &pmcid_owned),
+                related(&pool, &pmcid_owned, None),
+            );
+            let (paper, all_related) = match res {
+                Ok((paper, all_related)) if !all_related.is_empty() => (paper, all_related),
+                Ok(_) | Err(sqlx::Error::RowNotFound) => {
+                    neg.insert(neg_key, Duration::from_secs(60));
+                    return Err(ApiError::Database(sqlx::Error::RowNotFound));
+                }
+                Err(e) => return Err(ApiError::Database(e)),
+            };
+            let (headline_findings, remaining): (Vec<_>, Vec<_>) = all_related
+                .into_iter()
+                .partition(|i| {
+                    matches!(i.finding.effective_severity.as_str(), "critical" | "high")
+                });
+            let (author_diagnostics, inconsequential_findings) = remaining
+                .into_iter()
+                .partition(|i| {
+                    matches!(i.finding.effective_severity.as_str(), "medium" | "low")
+                });
+            Ok(Bytes::from(
+                serde_json::to_vec(&Dossier {
+                    paper,
+                    headline_findings,
+                    author_diagnostics,
+                    inconsequential_findings,
+                })
+                .unwrap_or_else(|_| b"{}".to_vec()),
+            ))
+        },
+    )
+    .await
 }
 
 pub async fn paper(
@@ -1429,30 +1676,34 @@ pub async fn related_findings_bytes(state: &AppState, id: i64) -> Result<Bytes, 
     let pool = state.pool.clone();
     let neg = state.cache.negative.clone();
     let neg_key = cache_key.clone();
-    state
-        .cache
-        .entities
-        .get_or_try_load(
-            &cache_key,
-            Duration::from_secs(300),
-            Duration::from_secs(900),
-            move || async move {
-                let seed_res: Result<RelatedSeed, sqlx::Error> = sqlx::query_as(&format!(
-                    "SELECT f.paper_id, f.issue_type, p.field_canonical, p.journal_canonical{JOIN}
-                     WHERE f.id = $1 AND {PUBLIC_FINDING_FILTER} AND NOT p.is_embargoed"
-                ))
-                .bind(id)
-                .fetch_one(&pool)
-                .await;
-                let seed = match seed_res {
-                    Ok(s) => s,
-                    Err(sqlx::Error::RowNotFound) => {
-                        neg.insert(neg_key, Duration::from_secs(60));
-                        return Err(ApiError::Database(sqlx::Error::RowNotFound));
-                    }
-                    Err(e) => return Err(ApiError::Database(e)),
+    get_or_load_swr(
+        &state.cache.entities,
+        &cache_key,
+        Duration::from_secs(900),
+        Duration::from_secs(3600),
+        move || async move {
+            let seed_res: Result<RelatedSeed, sqlx::Error> = sqlx::query_as(&format!(
+                "SELECT f.paper_id, f.issue_type, p.field_canonical, p.journal_canonical{JOIN}
+                 WHERE f.id = $1 AND {PUBLIC_FINDING_FILTER} AND NOT p.is_embargoed"
+            ))
+            .bind(id)
+            .fetch_one(&pool)
+            .await;
+            let seed = match seed_res {
+                Ok(s) => s,
+                Err(sqlx::Error::RowNotFound) => {
+                    neg.insert(neg_key, Duration::from_secs(60));
+                    return Err(ApiError::Database(sqlx::Error::RowNotFound));
+                }
+                Err(e) => return Err(ApiError::Database(e)),
+            };
+            let build_related_sql = |prefilter: bool| {
+                let extra_where = if prefilter {
+                    " AND (f.issue_type = $2 OR (p.field_canonical = $3 AND $3 NOT IN ('', 'other')) OR (p.journal_canonical = $4 AND $4 <> ''))"
+                } else {
+                    ""
                 };
-                let sql = format!(
+                format!(
                     "WITH ranked AS MATERIALIZED (
                     SELECT * FROM (
                         SELECT DISTINCT ON (f.paper_id)
@@ -1481,7 +1732,7 @@ pub async fn related_findings_bytes(state: &AppState, id: i64) -> Result<Bytes, 
                         {JOIN}{IMPACT_JOIN}
                         WHERE {PUBLIC_FINDING_FILTER}
                           AND NOT p.is_embargoed
-                          AND f.paper_id <> $5
+                          AND f.paper_id <> $5{extra_where}
                           AND NOT EXISTS (
                               SELECT 1 FROM finding_papers fp
                               WHERE fp.finding_id = $1 AND fp.paper_id = f.paper_id
@@ -1494,8 +1745,18 @@ pub async fn related_findings_bytes(state: &AppState, id: i64) -> Result<Bytes, 
                  SELECT {ITEM_COLUMNS}, ranked.match_reason
                  {JOIN} JOIN ranked ON ranked.id = f.id
                  ORDER BY ranked._rel_score DESC, ranked._rank_score DESC, ranked.id DESC"
-                );
-                let items: Vec<RelatedItem> = sqlx::query_as(&sql)
+                )
+            };
+            let mut items: Vec<RelatedItem> = sqlx::query_as(&build_related_sql(true))
+                .bind(id)
+                .bind(&seed.issue_type)
+                .bind(&seed.field_canonical)
+                .bind(&seed.journal_canonical)
+                .bind(&seed.paper_id)
+                .fetch_all(&pool)
+                .await?;
+            if items.len() < 18 {
+                items = sqlx::query_as(&build_related_sql(false))
                     .bind(id)
                     .bind(&seed.issue_type)
                     .bind(&seed.field_canonical)
@@ -1503,13 +1764,14 @@ pub async fn related_findings_bytes(state: &AppState, id: i64) -> Result<Bytes, 
                     .bind(&seed.paper_id)
                     .fetch_all(&pool)
                     .await?;
-                Ok(Bytes::from(
-                    serde_json::to_vec(&RelatedResponse { items })
-                        .unwrap_or_else(|_| b"{}".to_vec()),
-                ))
-            },
-        )
-        .await
+            }
+            Ok(Bytes::from(
+                serde_json::to_vec(&RelatedResponse { items })
+                    .unwrap_or_else(|_| b"{}".to_vec()),
+            ))
+        },
+    )
+    .await
 }
 
 pub async fn related_findings(
@@ -1731,9 +1993,8 @@ mod tests {
         let sql = query.sql();
         assert!(
             sql.contains("search_hits AS")
-                && sql.contains("search_tsv")
-                && sql.contains("finding_search_text(")
-                && sql.contains("papers_search_text(")
+                && sql.contains("full_search_tsv")
+                && sql.contains("lp.search_tsv")
                 && sql.contains("legacy_cell_line")
                 && sql.contains("AND p.is_novel_discovery")
         );
@@ -1752,11 +2013,10 @@ mod tests {
         assert!(sql.contains("SELECT DISTINCT ON (f.paper_id)"));
         assert!(sql.contains("count(*) OVER () AS _total_count"));
         assert!(sql.contains("MAX(lp.impact_score)"));
-        assert!(sql.contains("linked.effective_impact * 0.45"));
+        assert!(sql.contains("linked.max_linked_impact"));
         assert!(sql.contains("changes_or_invalidates_outcome"));
         assert!(sql.contains("synthetic_or_prng_data"));
         assert!(sql.contains("ORDER BY _rank_score DESC, citations DESC, id DESC"));
-        // evidence_json is only projected after LIMIT/OFFSET in the outer SELECT.
         let limit_pos = sql.find("LIMIT ").unwrap();
         let evidence_pos = sql.find("f.evidence_json").unwrap();
         assert!(evidence_pos > limit_pos);
@@ -1784,6 +2044,16 @@ mod tests {
             build_prefix_tsquery("myelo tumor"),
             Some("myelo:* & tumor:*".to_string())
         );
+        assert_eq!(
+            build_prefix_tsquery("in vivo"),
+            Some("vivo:*".to_string())
+        );
+        assert_eq!(
+            build_simple_prefix_tsquery("Wei He"),
+            Some("wei:* & he:*".to_string())
+        );
+        assert_eq!(build_prefix_tsquery("the"), None);
+        assert_eq!(build_simple_prefix_tsquery("the"), None);
         assert_eq!(build_prefix_tsquery("\"exact phrase\""), None);
         assert_eq!(build_prefix_tsquery("10.1038/s41467"), None);
         assert_eq!(build_prefix_tsquery("PMC11775347"), None);
@@ -1798,17 +2068,25 @@ mod tests {
         let query = filters.list_query(&levels, 10, 0);
         let sql = query.sql();
         assert!(sql.contains("_search_rank"));
-        assert!(sql.contains("ts_rank_cd"));
-        assert!(sql.contains("papers_search_text("));
-        assert!(sql.contains("<% lp.title"));
-        assert!(sql.contains("word_similarity("));
+        assert!(sql.contains("ts_rank("));
+        assert!(sql.contains("full_search_tsv"));
+        assert!(sql.contains("lp.search_tsv"));
+        assert!(!sql.contains("finding_search_text("));
+        assert!(!sql.contains("<% lp.title"));
+        assert!(!sql.contains("word_similarity("));
         assert!(sql.contains("ORDER BY _search_rank DESC, _rank_score DESC"));
 
-        // Short 1-2 char queries avoid TOAST trigram scans and word_similarity overhead.
+        let mut doi = Filters::from_raw_query(Some("q=10.1038/s41467-023-43768-0&sort=relevance")).unwrap();
+        doi.normalize();
+        let doi_sql = doi.list_query(&levels, 10, 0);
+        assert!(doi_sql.sql().contains("papers_search_text("));
+        assert!(!doi_sql.sql().contains("websearch_to_tsquery"));
+
         let mut short = Filters::from_raw_query(Some("q=To&sort=relevance")).unwrap();
         short.normalize();
         let short_sql = short.list_query(&levels, 10, 0);
         assert!(!short_sql.sql().contains("finding_search_text("));
+        assert!(!short_sql.sql().contains("websearch_to_tsquery"));
         assert!(!short_sql.sql().contains("<% lp.title"));
         assert!(!short_sql.sql().contains("word_similarity("));
     }
@@ -1873,15 +2151,15 @@ mod tests {
         let list_sql = filters.list_query(&levels, 20, 0);
         let sql = list_sql.sql();
         assert!(sql.contains("AND p.year <= "));
-        assert!(sql.contains("websearch_to_tsquery('english', "));
+        assert!(sql.contains("to_tsquery('english', "));
         assert!(sql.contains("_search_rank"));
 
-        // Date-only query applies year filter without empty text search or relevance rank
         let mut date_only =
             Filters::from_raw_query(Some("q=publicationDate%3C2016&sort=relevance")).unwrap();
         date_only.normalize();
         let date_sql = date_only.list_query(&levels, 20, 0);
         assert!(date_sql.sql().contains("AND p.year <= "));
+        assert!(!date_sql.sql().contains("to_tsquery("));
         assert!(!date_sql.sql().contains("websearch_to_tsquery"));
         assert!(!date_sql.sql().contains("_search_rank"));
     }

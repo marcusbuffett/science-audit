@@ -43,7 +43,7 @@ export function SearchModal({ open, onClose }: { open: boolean; onClose: () => v
 
   useEffect(() => {
     if (!open) return
-    if (trimmed.length < 2) {
+    if (trimmed.length < 3) {
       setResults([])
       setTotal(0)
       setError(null)
@@ -80,7 +80,7 @@ export function SearchModal({ open, onClose }: { open: boolean; onClose: () => v
           setError(e instanceof Error ? e.message : 'Search failed.')
           setSearching(false)
         })
-    }, 250)
+    }, 350)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
@@ -243,11 +243,11 @@ export function SearchModal({ open, onClose }: { open: boolean; onClose: () => v
               </div>
             )}
 
-            {trimmed.length === 1 && (
-              <p className="search-modal-status">Type at least 2 characters to search…</p>
+            {trimmed.length > 0 && trimmed.length < 3 && (
+              <p className="search-modal-status">Type at least 3 characters to search…</p>
             )}
 
-            {trimmed.length >= 2 && (
+            {trimmed.length >= 3 && (
               <>
                 {searching && results.length === 0 && (
                   <p className="search-modal-status">Searching…</p>

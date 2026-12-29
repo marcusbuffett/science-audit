@@ -30,7 +30,6 @@ export function useRandomFinding(currentPaperId: string | null = null) {
   const prefetchNext = useCallback(() => {
     if (!next) return
     prefetchRpc('findings.get', { id: next.id })
-    prefetchRpc('findings.related', { id: next.id })
   }, [next])
 
   const goRandom = useCallback(async () => {

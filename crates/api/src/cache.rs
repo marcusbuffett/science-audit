@@ -329,7 +329,7 @@ impl AppCache {
         Self {
             core: Arc::new(CacheBucket::new(64, 16 * 1024 * 1024)),
             entities: Arc::new(CacheBucket::new(4096, 96 * 1024 * 1024)),
-            queries: Arc::new(CacheBucket::new(512, 32 * 1024 * 1024)),
+            queries: Arc::new(CacheBucket::new(1024, 48 * 1024 * 1024)),
             og_png: Arc::new(CacheBucket::new(384, 48 * 1024 * 1024)),
             negative: Arc::new(NegativeCache::new(8192)),
         }
@@ -640,7 +640,7 @@ mod tests {
             Bytes::from_static(b"core"),
             Duration::from_secs(60),
         );
-        for i in 0..1200 {
+        for i in 0..1400 {
             cache.queries.insert(
                 format!("q:{i}"),
                 Bytes::from(vec![b'x'; 1024]),
@@ -651,7 +651,7 @@ mod tests {
             cache.core.get("stats.overview"),
             Some(Bytes::from_static(b"core"))
         );
-        assert!(cache.queries.len() <= 512);
+        assert!(cache.queries.len() <= 1024);
     }
 
     #[test]

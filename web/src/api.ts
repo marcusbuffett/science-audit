@@ -398,7 +398,6 @@ export function prefetchRoute(to: string) {
   if (findingMatch) {
     const id = Number(findingMatch[1])
     prefetchRpc('findings.get', { id })
-    prefetchRpc('findings.related', { id })
     return
   }
   const paperMatch = /^\/paper\/([^/]+)$/.exec(path)
