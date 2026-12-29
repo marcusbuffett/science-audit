@@ -134,16 +134,19 @@ def strip_pdf_rasters(pdf_bytes: bytes) -> bytes:
         doc.close()
 
 
+Image.MAX_IMAGE_PIXELS = 40_000_000
+
+
 def compress_tiff_lossless(tif_bytes: bytes) -> tuple[bytes, bool]:
     try:
-        im = Image.open(io.BytesIO(tif_bytes))
-        if getattr(im, "n_frames", 1) > 1:
-            return tif_bytes, False
-        buf = io.BytesIO()
-        im.save(buf, format="WEBP", lossless=True, quality=50, method=1)
-        out = buf.getvalue()
-        if out and len(out) < len(tif_bytes):
-            return out, True
+        with Image.open(io.BytesIO(tif_bytes)) as im:
+            if im.width * im.height > 40_000_000 or getattr(im, "n_frames", 1) > 1:
+                return tif_bytes, False
+            buf = io.BytesIO()
+            im.save(buf, format="WEBP", lossless=True, quality=50, method=1)
+            out = buf.getvalue()
+            if out and len(out) < len(tif_bytes):
+                return out, True
     except Exception:
         pass
     return tif_bytes, False
@@ -365,9 +368,9 @@ def process_shard(
         finally:
             sess.close()
 
-    # Keep PyMuPDF raster stripping safe on main thread if needed; fetch S3 in parallel.
-    # PyMuPDF opens independent in-memory streams; serialize only strip_pdf_rasters via a lock if multi-threaded.
+    import gc
     import threading
+    from concurrent.futures import FIRST_COMPLETED, wait
 
     _pdf_lock = threading.Lock()
     orig_strip = strip_pdf_rasters
@@ -376,76 +379,90 @@ def process_shard(
         with _pdf_lock:
             return orig_strip(pdf_bytes)
 
-    globals()["strip_pdf_rasters"] = safe_strip
-    try:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(fetch_worker, papers))
-    finally:
-        globals()["strip_pdf_rasters"] = orig_strip
-
     records = []
     raw_sum = 0
     core_sum = 0
     supp_sum = 0
     errors = 0
 
-    with tempfile.TemporaryDirectory(prefix=f"pmc_{shard_tag}_") as td:
-        td_path = Path(td)
-        core_path = td_path / f"{shard_tag}.bin"
-        supp_path = td_path / f"{shard_tag}_supp.bin"
-        core_uri = f"gs://{bucket_name}/{core_blob_name}"
-        supp_target_bucket = supp_bucket_name or bucket_name
-        supp_uri = f"gs://{supp_target_bucket}/{supp_blob_name}"
+    globals()["strip_pdf_rasters"] = safe_strip
+    try:
+        with tempfile.TemporaryDirectory(prefix=f"pmc_{shard_tag}_") as td:
+            td_path = Path(td)
+            core_path = td_path / f"{shard_tag}.bin"
+            supp_path = td_path / f"{shard_tag}_supp.bin"
+            core_uri = f"gs://{bucket_name}/{core_blob_name}"
+            supp_target_bucket = supp_bucket_name or bucket_name
+            supp_uri = f"gs://{supp_target_bucket}/{supp_blob_name}"
 
-        core_off = 0
-        supp_off = 0
-        with core_path.open("wb") as cf, supp_path.open("wb") as sf:
-            for item in results:
-                if "error" in item:
-                    errors += 1
-                    continue
-                cb = item["core_blob"]
-                sb = item["supp_blob"]
-                cf.write(cb)
-                if sb:
-                    sf.write(sb)
-                raw_sum += item["raw_total_bytes"]
-                core_sum += len(cb)
-                supp_sum += len(sb)
-                records.append(
-                    {
-                        "pmcid": item["pmcid"],
-                        "ver": item["ver"],
-                        "core_uri": core_uri,
-                        "core_offset": core_off,
-                        "core_length": len(cb),
-                        "core_sha256": hashlib.sha256(cb).hexdigest(),
-                        "supp_uri": supp_uri if sb else "",
-                        "supp_offset": supp_off if sb else 0,
-                        "supp_length": len(sb),
-                        "raw_total_bytes": item["raw_total_bytes"],
-                        "n_core_files": item["n_core_files"],
-                        "n_supp_pdfs": item["n_supp_pdfs"],
-                        "has_xml": item["has_xml"],
-                        "has_figures": item["has_figures"],
-                        "has_books": item["has_books"],
-                        "has_main_pdf": item["has_main_pdf"],
-                        "has_supp_pdf": item["has_supp_pdf"],
-                    }
-                )
-                core_off += len(cb)
-                if sb:
-                    supp_off += len(sb)
+            core_off = 0
+            supp_off = 0
+            max_in_flight = max(workers * 2, 16)
+            paper_iter = iter(papers)
 
-        if not dry_run and records:
-            assert bkt is not None
-            bkt.blob(core_blob_name).upload_from_filename(str(core_path), timeout=600)
-            if supp_off > 0:
-                sbkt = gcs_bucket(supp_target_bucket)
-                sbkt.blob(supp_blob_name).upload_from_filename(str(supp_path), timeout=600)
-            idx_path = td_path / f"{shard_tag}.parquet"
-            pq.write_table(pa.Table.from_pylist(records), idx_path, compression="zstd")
-            bkt.blob(idx_blob_name).upload_from_filename(str(idx_path), timeout=300)
+            with core_path.open("wb") as cf, supp_path.open("wb") as sf, ThreadPoolExecutor(max_workers=workers) as pool:
+                pending = set()
+                for _ in range(max_in_flight):
+                    nxt = next(paper_iter, None)
+                    if nxt is None:
+                        break
+                    pending.add(pool.submit(fetch_worker, nxt))
+
+                while pending:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        item = fut.result()
+                        if "error" in item:
+                            errors += 1
+                        else:
+                            cb = item["core_blob"]
+                            sb = item["supp_blob"]
+                            cf.write(cb)
+                            if sb:
+                                sf.write(sb)
+                            raw_sum += item["raw_total_bytes"]
+                            core_sum += len(cb)
+                            supp_sum += len(sb)
+                            records.append(
+                                {
+                                    "pmcid": item["pmcid"],
+                                    "ver": item["ver"],
+                                    "core_uri": core_uri,
+                                    "core_offset": core_off,
+                                    "core_length": len(cb),
+                                    "core_sha256": hashlib.sha256(cb).hexdigest(),
+                                    "supp_uri": supp_uri if sb else "",
+                                    "supp_offset": supp_off if sb else 0,
+                                    "supp_length": len(sb),
+                                    "raw_total_bytes": item["raw_total_bytes"],
+                                    "n_core_files": item["n_core_files"],
+                                    "n_supp_pdfs": item["n_supp_pdfs"],
+                                    "has_xml": item["has_xml"],
+                                    "has_figures": item["has_figures"],
+                                    "has_books": item["has_books"],
+                                    "has_main_pdf": item["has_main_pdf"],
+                                    "has_supp_pdf": item["has_supp_pdf"],
+                                }
+                            )
+                            core_off += len(cb)
+                            if sb:
+                                supp_off += len(sb)
+                        nxt = next(paper_iter, None)
+                        if nxt is not None:
+                            pending.add(pool.submit(fetch_worker, nxt))
+
+            if not dry_run and records:
+                assert bkt is not None
+                bkt.blob(core_blob_name).upload_from_filename(str(core_path), timeout=600)
+                if supp_off > 0:
+                    sbkt = gcs_bucket(supp_target_bucket)
+                    sbkt.blob(supp_blob_name).upload_from_filename(str(supp_path), timeout=600)
+                idx_path = td_path / f"{shard_tag}.parquet"
+                pq.write_table(pa.Table.from_pylist(records), idx_path, compression="zstd")
+                bkt.blob(idx_blob_name).upload_from_filename(str(idx_path), timeout=300)
+    finally:
+        globals()["strip_pdf_rasters"] = orig_strip
+        gc.collect()
 
     elapsed = round(time.monotonic() - t0, 2)
     return {

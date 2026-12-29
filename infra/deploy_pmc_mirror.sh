@@ -27,11 +27,11 @@ gcloud run jobs deploy "${JOB_NAME}" \
   --image="${IMAGE}" \
   --service-account="${SA}" \
   --cpu=4 \
-  --memory=4Gi \
+  --memory=8Gi \
   --task-timeout=24h \
   --max-retries=2 \
   --tasks=80 \
-  --args="--inventory-parquet=gs://mbuffett-pmc-mirror-core/inventory.parquet,--shard-start=0,--shard-end=9435,--papers-per-shard=1000,--bucket=mbuffett-pmc-mirror-core,--prefix=pmc_mirror,--supp-bucket=mbuffett-pmc-mirror-supp,--supp-prefix=pmc_mirror/supp_shards,--workers=24,--cloud-run-task"
+  --args="--inventory-parquet=gs://mbuffett-pmc-mirror-core/inventory.parquet,--shard-start=0,--shard-end=9435,--papers-per-shard=1000,--bucket=mbuffett-pmc-mirror-core,--prefix=pmc_mirror,--supp-bucket=mbuffett-pmc-mirror-supp,--supp-prefix=pmc_mirror/supp_shards,--workers=12,--cloud-run-task"
 
 echo "Done! Execute with:"
 echo "  gcloud run jobs execute ${JOB_NAME} --project=${PROJECT} --region=${REGION} --async"
