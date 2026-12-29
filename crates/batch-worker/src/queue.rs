@@ -141,7 +141,13 @@ where
 }
 
 pub fn pool(url: &str) -> Result<PgPool> {
-    let mut opts: PgConnectOptions = url.parse()?;
+    let (address, params) = url.split_once('?').unwrap_or((url, ""));
+    let mut opts: PgConnectOptions =
+        if address.contains("@/") && params.split('&').any(|p| p.starts_with("host=")) {
+            url.replacen("@/", "@localhost/", 1).parse()?
+        } else {
+            url.parse()?
+        };
     if opts.get_socket().is_none()
         && !matches!(opts.get_host(), "localhost" | "127.0.0.1" | "::1")
         && matches!(
