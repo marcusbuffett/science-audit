@@ -7,7 +7,7 @@ COPY crates/ crates/
 RUN cargo build --release -p science-audit-batch-worker \
  && strip target/release/science-audit-batch-worker
 
-FROM debian:bookworm-slim AS blood-builder
+FROM debian:trixie-slim AS blood-builder
 ARG BLOOD_VERSION=0.0.26
 ARG BLOOD_CPU=x86-64-v3
 ENV BLOOD_CPU=${BLOOD_CPU}
@@ -36,7 +36,7 @@ RUN blood check \
  && blood test \
  && blood build --release -o /build/blood_scanner_bin
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 WORKDIR /app
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
