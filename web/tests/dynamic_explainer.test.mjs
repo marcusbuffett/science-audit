@@ -65,6 +65,11 @@ const variants = {
   volatile_formula: built.volatile_formula,
   'code_proof value_shift': built.code_proof_value_shift,
   'code_proof split_leak': built.code_proof_split_leak,
+  'bound_check limit': built.bound_check_limit,
+  'bound_check paired_bars': built.bound_check_paired_bars,
+  reagent_target: built.reagent_target,
+  'table_check swap': built.table_check_swap,
+  'table_check breakdown': built.table_check_breakdown,
   'handwritten offsets': handwritten.offsets,
   'handwritten midpoint': handwritten.midpoint,
 }
@@ -159,6 +164,11 @@ test('every malformed spec returns null instead of throwing', () => {
   mutate('volatile_formula', s => { s.rows = s.rows.slice(0, 1) })
   mutate('volatile_formula', s => { s.rows[0].recalcs = ['1', '2'] })
   mutate('volatile_formula', s => { s.affected = s.total + 1 })
+  mutate('bound_check limit', s => { s.rows[0].direction = 'sideways' })
+  mutate('bound_check paired_bars', s => { s.rows = s.rows.slice(0, 1) })
+  mutate('reagent_target', s => { s.actualGene = '' })
+  mutate('table_check swap', s => { s.leftA = '' })
+  mutate('table_check breakdown', s => { s.scope.affected = s.scope.total + 1 })
   for (const [i, spec] of bad.entries()) {
     assert.equal(parseExplainerSpec(spec), null, 'bad spec #' + i)
     assert.equal(render(spec, 0.5), '', 'bad spec #' + i + ' renders nothing')

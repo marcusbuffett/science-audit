@@ -1410,6 +1410,18 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
             if issue_type not in VALID_ISSUE_TYPES:
                 issue_type = CANONICAL_CATEGORIES[category]
 
+            vp = payload.get("visual_proofs") or []
+            if not vp and isinstance(rb, dict):
+                ic_vp = rb.get("image_compare")
+                if isinstance(ic_vp, dict):
+                    a_u = str(ic_vp.get("panel_a_url") or "").strip()
+                    b_u = str(ic_vp.get("panel_b_url") or "").strip()
+                    if a_u.startswith("https://") and b_u.startswith("https://"):
+                        vp = [
+                            {"url": a_u, "kind": "crop_a", "label": str(ic_vp.get("panel_a_label") or "Panel A")},
+                            {"url": b_u, "kind": "crop_b", "label": str(ic_vp.get("panel_b_label") or "Panel B")},
+                        ]
+
             # Omit generated columns has_visual_proof and search_tsv
             cur.execute(
                 """
@@ -1451,7 +1463,7 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
                     payload["lay_summary"].strip(),
                     payload["lay_what_happened"].strip(),
                     payload["lay_why_it_matters"].strip(),
-                    json.dumps(payload.get("visual_proofs") or []),
+                    json.dumps(vp),
                     json.dumps(ev),
                     payload["verification_script"],
                     payload["verification_output"],
@@ -1935,6 +1947,18 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
             if isinstance(updates.get("evidence_json"), dict):
                 set_parts.append("evidence_json = COALESCE(evidence_json, '{}'::jsonb) || %s::jsonb")
                 set_vals.append(json.dumps(updates["evidence_json"]))
+
+            if not f_row["has_visual_proof"] and isinstance(merged_rb.get("image_compare"), dict):
+                ic_s2 = merged_rb["image_compare"]
+                a_u = str(ic_s2.get("panel_a_url") or "").strip()
+                b_u = str(ic_s2.get("panel_b_url") or "").strip()
+                if a_u.startswith("https://") and b_u.startswith("https://"):
+                    vp_s2 = [
+                        {"url": a_u, "kind": "crop_a", "label": str(ic_s2.get("panel_a_label") or "Panel A")},
+                        {"url": b_u, "kind": "crop_b", "label": str(ic_s2.get("panel_b_label") or "Panel B")},
+                    ]
+                    set_parts.append("visual_proofs = %s::jsonb")
+                    set_vals.append(json.dumps(vp_s2))
 
             set_vals.append(args.finding_id)
             cur.execute(f"UPDATE findings SET {', '.join(set_parts)} WHERE id = %s", set_vals)

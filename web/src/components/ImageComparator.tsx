@@ -132,7 +132,9 @@ function AlignedComparator({ data, plan }: { data: ImageCompareData; plan: Trans
       setPosition(target)
       return
     }
-    const duration = Math.min(1100, Math.max(380, dist * 460))
+    const duration = steps[target]?.kind === 'paste' && target > from
+      ? 1100
+      : Math.min(1100, Math.max(380, dist * 460))
     const start = performance.now()
     const tick = (now: number) => {
       const t = Math.min(1, (now - start) / duration)
@@ -140,7 +142,7 @@ function AlignedComparator({ data, plan }: { data: ImageCompareData; plan: Trans
       if (t < 1) raf.current = requestAnimationFrame(tick)
     }
     raf.current = requestAnimationFrame(tick)
-  }, [reduced, setPosition])
+  }, [reduced, setPosition, steps])
 
   const play = useCallback(() => {
     cancelAnimationFrame(raf.current)
@@ -187,7 +189,7 @@ function AlignedComparator({ data, plan }: { data: ImageCompareData; plan: Trans
 
   useEffect(() => () => cancelAnimationFrame(raf.current), [])
 
-  const atEnd = pos > last - 0.5
+  const atEnd = pos >= last
   useEffect(() => {
     if (mode !== 'blink' || !atEnd || reduced) return
     const timer = window.setInterval(() => setBlinkB(v => !v), 800)

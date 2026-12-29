@@ -170,6 +170,112 @@ export interface CodeSplitLeakSpec {
 
 export type CodeProofSpec = CodeValueShiftSpec | CodeSplitLeakSpec
 
+export interface BoundLimitRow {
+  label: string
+  bound: number
+  actual: number
+  boundText: string
+  actualText: string
+  direction: 'exceeds' | 'below'
+}
+
+export interface BoundLimitSpec {
+  kind: 'bound_check'
+  variant: 'limit'
+  title: string
+  source: string
+  boundLabel: string
+  actualLabel: string
+  maxValue: number
+  rows: BoundLimitRow[]
+  result: string
+  detail: string
+}
+
+export interface PairedBarsRow {
+  label: string
+  a: number
+  b: number
+  aText: string
+  bText: string
+}
+
+export interface PairedBarsSpec {
+  kind: 'bound_check'
+  variant: 'paired_bars'
+  title: string
+  source: string
+  seriesA: string
+  seriesB: string
+  note?: string
+  maxValue: number
+  rows: PairedBarsRow[]
+  result: string
+  detail: string
+}
+
+export type BoundCheckSpec = BoundLimitSpec | PairedBarsSpec
+
+export interface ReagentTargetSpec {
+  kind: 'reagent_target'
+  title: string
+  source: string
+  reagent: string
+  span?: string
+  claimedGene: string
+  claimedNote: string
+  claimedMatch: string
+  actualGene: string
+  actualNote: string
+  actualMatch: string
+  result: string
+  detail: string
+}
+
+export interface TableSwapSpec {
+  kind: 'table_check'
+  variant: 'swap'
+  title: string
+  source: string
+  leftCol: string
+  rightCol: string
+  labelA: string
+  leftA: string
+  rightA: string
+  labelB: string
+  leftB: string
+  rightB: string
+  result: string
+  detail: string
+}
+
+export interface TableBreakdownRow {
+  c1: string
+  c2: string
+  c3: string
+  tone?: 'crimson' | 'teal' | 'muted'
+}
+
+export interface TableBreakdownSpec {
+  kind: 'table_check'
+  variant: 'breakdown'
+  title: string
+  source: string
+  headers: [string, string, string]
+  rows: TableBreakdownRow[]
+  scope?: {
+    label: string
+    affected: number
+    total: number
+    text: string
+    tone?: 'crimson' | 'teal'
+  }
+  result: string
+  detail: string
+}
+
+export type TableCheckSpec = TableSwapSpec | TableBreakdownSpec
+
 export type DynamicExplainerSpec =
   | OffsetsSpec
   | AveragesSpec
@@ -178,6 +284,9 @@ export type DynamicExplainerSpec =
   | SeriesSpec
   | VolatileFormulaSpec
   | CodeProofSpec
+  | BoundCheckSpec
+  | ReagentTargetSpec
+  | TableCheckSpec
 
 // ---------------------------------------------------------------------------
 // Runtime validation. Anything malformed becomes null; nothing here throws.
@@ -359,6 +468,69 @@ function parseCodeProof(s: Obj): CodeProofSpec | null {
   return null
 }
 
+function parseBoundCheck(s: Obj): BoundCheckSpec | null {
+  if (!['title', 'source', 'result', 'detail'].every(k => str(s[k]))) return null
+  if (!finite(s.maxValue) || s.maxValue <= 0) return null
+  if (s.variant === 'limit') {
+    if (!str(s.boundLabel) || !str(s.actualLabel)) return null
+    if (!list(s.rows, 1, 4)) return null
+    for (const r of s.rows) {
+      if (!isObj(r) || !str(r.label) || !str(r.boundText) || !str(r.actualText)) return null
+      if (r.direction !== 'exceeds' && r.direction !== 'below') return null
+      if (!finite(r.bound) || !finite(r.actual) || r.bound < 0 || r.actual < 0) return null
+      if (r.bound > s.maxValue * 1.01 || r.actual > s.maxValue * 1.01) return null
+    }
+    return s as unknown as BoundLimitSpec
+  }
+  if (s.variant === 'paired_bars') {
+    if (!str(s.seriesA) || !str(s.seriesB)) return null
+    if (s.note !== undefined && !str(s.note)) return null
+    if (!list(s.rows, 2, 4)) return null
+    for (const r of s.rows) {
+      if (!isObj(r) || !str(r.label) || !str(r.aText) || !str(r.bText)) return null
+      if (!finite(r.a) || !finite(r.b) || r.a < 0 || r.b < 0) return null
+      if (r.a > s.maxValue * 1.01 || r.b > s.maxValue * 1.01) return null
+    }
+    return s as unknown as PairedBarsSpec
+  }
+  return null
+}
+
+function parseReagentTarget(s: Obj): ReagentTargetSpec | null {
+  const req = [
+    'title', 'source', 'reagent', 'claimedGene', 'claimedNote', 'claimedMatch',
+    'actualGene', 'actualNote', 'actualMatch', 'result', 'detail',
+  ]
+  if (!req.every(k => str(s[k]))) return null
+  if (s.span !== undefined && !str(s.span)) return null
+  return s as unknown as ReagentTargetSpec
+}
+
+function parseTableCheck(s: Obj): TableCheckSpec | null {
+  if (!['title', 'source', 'result', 'detail'].every(k => str(s[k]))) return null
+  if (s.variant === 'swap') {
+    const req = ['leftCol', 'rightCol', 'labelA', 'leftA', 'rightA', 'labelB', 'leftB', 'rightB']
+    if (!req.every(k => str(s[k]))) return null
+    return s as unknown as TableSwapSpec
+  }
+  if (s.variant === 'breakdown') {
+    if (!strings(s.headers, 3)) return null
+    if (!list(s.rows, 2, 3)) return null
+    for (const r of s.rows) {
+      if (!isObj(r) || !str(r.c1) || !str(r.c2) || !str(r.c3)) return null
+      if (r.tone !== undefined && r.tone !== 'crimson' && r.tone !== 'teal' && r.tone !== 'muted') return null
+    }
+    if (s.scope !== undefined) {
+      const sc = s.scope
+      if (!isObj(sc) || !str(sc.label) || !str(sc.text)) return null
+      if (!int(sc.total, 1, 1e9) || !int(sc.affected, 0, 1e9) || sc.affected > sc.total) return null
+      if (sc.tone !== undefined && sc.tone !== 'crimson' && sc.tone !== 'teal') return null
+    }
+    return s as unknown as TableBreakdownSpec
+  }
+  return null
+}
+
 // Returns the spec when it is safe to render, otherwise null.
 export function parseExplainerSpec(raw: unknown): DynamicExplainerSpec | null {
   try {
@@ -371,6 +543,9 @@ export function parseExplainerSpec(raw: unknown): DynamicExplainerSpec | null {
       case 'series': return parseSeries(raw)
       case 'volatile_formula': return parseVolatileFormula(raw)
       case 'code_proof': return parseCodeProof(raw)
+      case 'bound_check': return parseBoundCheck(raw)
+      case 'reagent_target': return parseReagentTarget(raw)
+      case 'table_check': return parseTableCheck(raw)
       default: return null
     }
   } catch {
@@ -523,7 +698,9 @@ function Scaled({ data, progress }: { data: ScaledData; progress: number }) {
             )
           })}
           {scan > 0 && scan < 1 && <path d={`M${148 * scan} 0v86`} stroke="#21172a" />}
-          <text x="74" y="106" textAnchor="middle" fontSize="13" fill={muted}>{label}</text>
+          <text x="74" y="106" textAnchor="middle" fontSize="13" fill={muted}>
+            {label.includes('×') ? label : `${label} · ×${Number(scale.toPrecision(3))}`}
+          </text>
         </g>
       ))}
       <path d="M20 183H340" stroke="#d4cdbc" />
@@ -940,6 +1117,390 @@ function CodeSplitLeak({ spec, progress }: { spec: CodeSplitLeakSpec; progress: 
   )
 }
 
+function BoundLimit({ spec, progress }: { spec: BoundLimitSpec; progress: number }) {
+  const reveal = ease(progress, 0.20, 0.64)
+  const done = ease(progress, 0.60, 0.84)
+  const crimson = '#cb3916'
+  const { title, source, boundLabel, actualLabel, maxValue, rows, result, detail } = spec
+  const barX = 112
+  const barW = 144
+  const valX = 342
+  const n = rows.length
+  const rowStep = n === 1 ? 52 : n === 2 ? 48 : n === 3 ? 36 : 29
+  const startY = n === 1 ? 92 : n === 2 ? 75 : n === 3 ? 68 : 64
+  const barH = n === 1 ? 22 : n === 2 ? 18 : n === 3 ? 15 : 12
+  const active = reveal > 0.30
+  const label = [
+    `${title}, ${source}.`,
+    `${boundLabel} vs ${actualLabel}.`,
+    ...rows.map(r => `${r.label}: reported ${r.actualText}, limit ${r.boundText}`),
+    `${result}. ${detail}.`,
+  ].join(' ')
+
+  return (
+    <svg viewBox="0 0 360 240" width="100%" display="block" role="img" aria-label={label}
+      fontFamily="DM Sans, sans-serif" fontSize="14" fill="#21172a">
+      <text x="18" y="23" fontWeight="700" fontSize="14.5">{title}</text>
+      <text x="342" y="23" textAnchor="end" fill={muted} fontSize="12.5">{source}</text>
+      <path d="M18 33H342" stroke="#d4cdbc" />
+
+      <g fontSize="11.5" fontWeight="600">
+        <rect x="18" y="39" width="324" height="19" rx="4"
+          fill={active ? '#fbe8e3' : '#edf6f4'} stroke={active ? '#e8b4a6' : '#b7dad4'} />
+        <circle cx="28" cy="48.5" r="3.5" fill={active ? crimson : teal} />
+        <text x="37" y="52.5" fill={teal} opacity={Math.max(0, 1 - reveal * 3.2)}>{boundLabel}</text>
+        <text x="37" y="52.5" fill={crimson} opacity={Math.max(0, Math.min(1, (reveal - 0.30) * 3.2))}>{actualLabel}</text>
+        <text x="334" y="52.5" textAnchor="end" fontFamily="IBM Plex Mono, monospace" fontSize="9.5" fill={muted}>| limit</text>
+      </g>
+
+      {rows.map((r, i) => {
+        const y = startY + i * rowStep
+        const bFrac = Math.min(1, r.bound / maxValue)
+        const aFrac = Math.min(1, r.actual / maxValue)
+        const bx = barX + bFrac * barW
+        const curFrac = bFrac + (aFrac - bFrac) * reveal
+        const cx = barX + curFrac * barW
+        const twoLine = n <= 3
+        return (
+          <g key={r.label}>
+            <text x="18" y={y + barH - 2} fontSize="12" fontWeight="600" fill="#21172a">{r.label}</text>
+            <rect x={barX} y={y} width={barW} height={barH} rx="3" fill="#e6e1d7" />
+            {r.direction === 'exceeds' ? (
+              <>
+                <rect x={barX} y={y} width={Math.max(0, bFrac * barW)} height={barH} rx="3" fill={teal} opacity={0.85} />
+                {cx > bx && (
+                  <rect x={bx} y={y} width={Math.max(0, cx - bx)} height={barH} rx="2" fill={crimson} opacity={0.92} />
+                )}
+              </>
+            ) : (
+              <>
+                <rect x={barX} y={y} width={Math.max(0, curFrac * barW)} height={barH} rx="3"
+                  fill={active ? crimson : teal} opacity={0.88} />
+                {bx > cx && (
+                  <rect x={cx} y={y} width={Math.max(0, bx - cx)} height={barH} rx="2"
+                    fill="#f8d4ca" stroke={crimson} strokeWidth="1" strokeDasharray="3 2" opacity={0.95 * reveal} />
+                )}
+              </>
+            )}
+            <line x1={bx} y1={y - 3} x2={bx} y2={y + barH + 3} stroke="#1d4d47" strokeWidth="2" />
+            {twoLine ? (
+              <>
+                <text x={valX} y={y + (barH >= 18 ? 11 : 9.5)} textAnchor="end" fontFamily="IBM Plex Mono, monospace"
+                  fontSize="11.5" fontWeight="700" fill={active ? crimson : teal}>
+                  {active ? r.actualText : r.boundText}
+                </text>
+                <text x={valX} y={y + (barH >= 18 ? 23 : 20.5)} textAnchor="end" fontFamily="IBM Plex Mono, monospace"
+                  fontSize="9.5" fill={muted} opacity={Math.max(0.2, reveal)}>
+                  {`vs ${r.boundText}`}
+                </text>
+              </>
+            ) : (
+              <text x={valX} y={y + barH - 1.5} textAnchor="end" fontFamily="IBM Plex Mono, monospace"
+                fontSize="11" fontWeight="700" fill={active ? crimson : teal}>
+                {active ? r.actualText : r.boundText}
+              </text>
+            )}
+          </g>
+        )
+      })}
+
+      <path d="M18 189H342" stroke="#d4cdbc" />
+      <g opacity={0.25 + 0.75 * done}>
+        <text x="18" y="208" fontWeight="700" fontSize="14" fill={crimson}>{result}</text>
+        <text x="18" y="227" fill={muted} fontSize="12">{detail}</text>
+      </g>
+    </svg>
+  )
+}
+
+function PairedBars({ spec, progress }: { spec: PairedBarsSpec; progress: number }) {
+  const bGrow = ease(progress, 0.08, 0.34)
+  const aGrow = ease(progress, 0.30, 0.68)
+  const done = ease(progress, 0.62, 0.86)
+  const crimson = '#cb3916'
+  const { title, source, seriesA, seriesB, note, maxValue, rows, result, detail } = spec
+  const barX = 104
+  const barW = 166
+  const valX = 342
+  const n = rows.length
+  const rowStep = n === 2 ? 52 : n === 3 ? 38 : 29
+  const startY = n === 2 ? 73 : n === 3 ? 67 : 64
+  const subH = n === 2 ? 14 : n === 3 ? 11 : 9
+  const subGap = n === 4 ? 2.5 : 3.5
+  const label = [
+    `${title}, ${source}.`,
+    `${seriesA} vs ${seriesB}.`,
+    ...rows.map(r => `${r.label}: ${seriesA} ${r.aText}, ${seriesB} ${r.bText}`),
+    `${result}. ${detail}.`,
+  ].join(' ')
+
+  return (
+    <svg viewBox="0 0 360 240" width="100%" display="block" role="img" aria-label={label}
+      fontFamily="DM Sans, sans-serif" fontSize="14" fill="#21172a">
+      <text x="18" y="23" fontWeight="700" fontSize="14.5">{title}</text>
+      <text x="342" y="23" textAnchor="end" fill={muted} fontSize="12.5">{source}</text>
+      <path d="M18 33H342" stroke="#d4cdbc" />
+
+      <g fontSize="11" fontWeight="600">
+        <rect x="18" y="38" width="324" height="19" rx="4" fill="#f5f1e8" stroke="#d4cdbc" />
+        <rect x="25" y="43.5" width="8" height="8" rx="2" fill={crimson} />
+        <text x="37" y="51.5" fill={crimson}>{seriesA}</text>
+        {(() => {
+          const bx = Math.max(116, Math.min(170, Math.round(37 + seriesA.length * 6.3 + 12)))
+          return (
+            <>
+              <rect x={bx} y="43.5" width="8" height="8" rx="2" fill={teal} />
+              <text x={bx + 12} y="51.5" fill={teal}>{seriesB}</text>
+            </>
+          )
+        })()}
+        {note && <text x="334" y="51.5" textAnchor="end" fontSize="10" fill={muted}>{note}</text>}
+      </g>
+
+      {rows.map((r, i) => {
+        const y = startY + i * rowStep
+        const aW = Math.min(1, r.a / maxValue) * barW * aGrow
+        const bW = Math.min(1, r.b / maxValue) * barW * bGrow
+        const y2 = y + subH + subGap
+        const valSize = n === 4 ? 10 : 11
+        return (
+          <g key={r.label}>
+            <text x="18" y={y + subH + subGap / 2 + 3} fontSize="12" fontWeight="600" fill="#21172a">{r.label}</text>
+            <rect x={barX} y={y} width={barW} height={subH} rx="2.5" fill="#ece7dd" />
+            <rect x={barX} y={y} width={Math.max(0, aW)} height={subH} rx="2.5" fill={crimson} opacity={0.9} />
+            <text x={valX} y={y + subH - 1} textAnchor="end" fontFamily="IBM Plex Mono, monospace"
+              fontSize={valSize} fontWeight="700" fill={crimson} opacity={0.2 + 0.8 * aGrow}>{r.aText}</text>
+            <rect x={barX} y={y2} width={barW} height={subH} rx="2.5" fill="#ece7dd" />
+            <rect x={barX} y={y2} width={Math.max(0, bW)} height={subH} rx="2.5" fill={teal} opacity={0.85} />
+            <text x={valX} y={y2 + subH - 1} textAnchor="end" fontFamily="IBM Plex Mono, monospace"
+              fontSize={valSize} fontWeight="600" fill={teal} opacity={0.2 + 0.8 * bGrow}>{r.bText}</text>
+          </g>
+        )
+      })}
+
+      <path d="M18 189H342" stroke="#d4cdbc" />
+      <g opacity={0.25 + 0.75 * done}>
+        <text x="18" y="208" fontWeight="700" fontSize="14" fill={crimson}>{result}</text>
+        <text x="18" y="227" fill={muted} fontSize="12">{detail}</text>
+      </g>
+    </svg>
+  )
+}
+
+function ReagentTarget({ spec, progress }: { spec: ReagentTargetSpec; progress: number }) {
+  const miss = ease(progress, 0.14, 0.36)
+  const arrow = ease(progress, 0.36, 0.54)
+  const hit = ease(progress, 0.52, 0.76)
+  const done = ease(progress, 0.72, 0.90)
+  const crimson = '#cb3916'
+  const { title, source, reagent, span, claimedGene, claimedNote, claimedMatch, actualGene, actualNote, actualMatch, result, detail } = spec
+  const label = [
+    `${title}, ${source}.`,
+    `${reagent}${span ? `, ${span}` : ''}.`,
+    `Claimed ${claimedGene} (${claimedNote}): ${claimedMatch}.`,
+    `Actually matches ${actualGene} (${actualNote}): ${actualMatch}.`,
+    `${result}. ${detail}.`,
+  ].join(' ')
+
+  return (
+    <svg viewBox="0 0 360 240" width="100%" display="block" role="img" aria-label={label}
+      fontFamily="DM Sans, sans-serif" fontSize="14" fill="#21172a">
+      <text x="18" y="23" fontWeight="700" fontSize="14.5">{title}</text>
+      <text x="342" y="23" textAnchor="end" fill={muted} fontSize="12.5">{source}</text>
+      <path d="M18 33H342" stroke="#d4cdbc" />
+
+      <g>
+        <rect x="18" y="39" width="324" height="19" rx="4" fill="#f5f1e8" stroke="#d4cdbc" />
+        <text x="26" y="52.5" fontSize="11.5" fontWeight="600" fill="#4c4352">{reagent}</text>
+        {span && <text x="334" y="52.5" textAnchor="end" fontFamily="IBM Plex Mono, monospace" fontSize="10.5" fill={muted}>{span}</text>}
+      </g>
+
+      {/* Claimed target box */}
+      <g>
+        <rect x="18" y="64" width="324" height="44" rx="5"
+          fill={miss > 0.3 ? '#fdf3f0' : '#f8f5ee'} stroke={miss > 0.3 ? '#e4b3a6' : '#d8d2c6'} />
+        <text x="28" y="79" fontSize="10" fontWeight="700" fill={muted}>CLAIMED · {claimedNote}</text>
+        <text x="28" y="99" fontSize="15" fontWeight="700" fill="#21172a">{claimedGene}</text>
+        <g opacity={0.15 + 0.85 * miss}>
+          <rect x="252" y="73" width="80" height="26" rx="4" fill="#fbe2db" stroke={crimson} strokeWidth="1.2" />
+          <text x="292" y="90.5" textAnchor="middle" fontFamily="IBM Plex Mono, monospace"
+            fontSize="12" fontWeight="700" fill={crimson}>{claimedMatch}</text>
+        </g>
+      </g>
+
+      {/* Arrow connector */}
+      <g opacity={arrow}>
+        <path d="M52 109v17m-4.5 -4.5L52 127l4.5 -5.5" fill="none" stroke={crimson} strokeWidth="1.8"
+          strokeLinecap="round" strokeLinejoin="round" />
+        <text x="66" y="123" fontSize="11.5" fontWeight="600" fill={crimson}>Sequence search instead matches</text>
+      </g>
+
+      {/* Actual match box */}
+      <g opacity={0.2 + 0.8 * hit}>
+        <rect x="18" y="131" width="324" height="44" rx="5" fill="#edf7f5" stroke="#8bc8bd" />
+        <text x="28" y="146" fontSize="10" fontWeight="700" fill={teal}>ACTUAL · {actualNote}</text>
+        <text x="28" y="166" fontSize="15" fontWeight="700" fill="#21172a">{actualGene}</text>
+        <rect x="252" y="140" width="80" height="26" rx="4" fill="#d5eee9" stroke={teal} strokeWidth="1.2" />
+        <text x="292" y="157.5" textAnchor="middle" fontFamily="IBM Plex Mono, monospace"
+          fontSize="12" fontWeight="700" fill={teal}>{actualMatch}</text>
+      </g>
+
+      <path d="M18 186H342" stroke="#d4cdbc" />
+      <g opacity={0.25 + 0.75 * done}>
+        <text x="18" y="206" fontWeight="700" fontSize="14" fill={crimson}>{result}</text>
+        <text x="18" y="226" fill={muted} fontSize="12">{detail}</text>
+      </g>
+    </svg>
+  )
+}
+
+function TableSwap({ spec, progress }: { spec: TableSwapSpec; progress: number }) {
+  const cross = ease(progress, 0.22, 0.68)
+  const done = ease(progress, 0.64, 0.86)
+  const crimson = '#cb3916'
+  const { title, source, leftCol, rightCol, labelA, leftA, rightA, labelB, leftB, rightB, result, detail } = spec
+  const label = [
+    `${title}, ${source}.`,
+    `${leftCol}: ${labelA} ${leftA}, ${labelB} ${leftB}.`,
+    `${rightCol}: ${labelA} ${rightA}, ${labelB} ${rightB}.`,
+    `Values are swapped. ${result}. ${detail}.`,
+  ].join(' ')
+  const x1 = 160
+  const x2 = 238
+  const y1 = 86
+  const y2 = 146
+  const dx = (x2 - x1) * cross
+  const dy = (y2 - y1) * cross
+
+  return (
+    <svg viewBox="0 0 360 240" width="100%" display="block" role="img" aria-label={label}
+      fontFamily="DM Sans, sans-serif" fontSize="14" fill="#21172a">
+      <text x="18" y="23" fontWeight="700" fontSize="14.5">{title}</text>
+      <text x="342" y="23" textAnchor="end" fill={muted} fontSize="12.5">{source}</text>
+      <path d="M18 33H342" stroke="#d4cdbc" />
+
+      <g fontSize="12" fontWeight="600" fill={muted} textAnchor="middle">
+        <text x="118" y="54">{leftCol}</text>
+        <text x="284" y="54">{rightCol}</text>
+      </g>
+
+      {/* Row A */}
+      <text x="18" y="91" fontSize="13" fontWeight="700" fill="#21172a">{labelA}</text>
+      <rect x="76" y="70" width="84" height="32" rx="5"
+        fill={cross > 0.5 ? '#fbe8e3' : '#f5f1e8'} stroke={cross > 0.5 ? crimson : '#d4cdbc'} strokeWidth="1.2" />
+      <text x="118" y="91" textAnchor="middle" fontFamily="IBM Plex Mono, monospace" fontSize="13" fontWeight="700"
+        fill={cross > 0.5 ? crimson : '#21172a'}>{leftA}</text>
+      <rect x="242" y="70" width="84" height="32" rx="5"
+        fill={cross > 0.5 ? '#edf7f5' : '#f5f1e8'} stroke={cross > 0.5 ? teal : '#d4cdbc'} strokeWidth="1.2" />
+      <text x="284" y="91" textAnchor="middle" fontFamily="IBM Plex Mono, monospace" fontSize="13" fontWeight="700"
+        fill={cross > 0.5 ? teal : '#21172a'}>{rightA}</text>
+
+      {/* Row B */}
+      <text x="18" y="151" fontSize="13" fontWeight="700" fill="#21172a">{labelB}</text>
+      <rect x="76" y="130" width="84" height="32" rx="5"
+        fill={cross > 0.5 ? '#edf7f5' : '#f5f1e8'} stroke={cross > 0.5 ? teal : '#d4cdbc'} strokeWidth="1.2" />
+      <text x="118" y="151" textAnchor="middle" fontFamily="IBM Plex Mono, monospace" fontSize="13" fontWeight="700"
+        fill={cross > 0.5 ? teal : '#21172a'}>{leftB}</text>
+      <rect x="242" y="130" width="84" height="32" rx="5"
+        fill={cross > 0.5 ? '#fbe8e3' : '#f5f1e8'} stroke={cross > 0.5 ? crimson : '#d4cdbc'} strokeWidth="1.2" />
+      <text x="284" y="151" textAnchor="middle" fontFamily="IBM Plex Mono, monospace" fontSize="13" fontWeight="700"
+        fill={cross > 0.5 ? crimson : '#21172a'}>{rightB}</text>
+
+      {/* Crossing swap arrows */}
+      {cross > 0.02 && (
+        <g fill="none" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+          <line x1={x1} y1={y1} x2={x1 + dx} y2={y1 + dy} stroke={crimson} />
+          <line x1={x1} y1={y2} x2={x1 + dx} y2={y2 - dy} stroke={teal} />
+          {cross > 0.85 && (
+            <>
+              <path d="M231 144l7 2l-2 -7" stroke={crimson} />
+              <path d="M231 88l7 -2l-2 7" stroke={teal} />
+            </>
+          )}
+        </g>
+      )}
+      <g opacity={ease(progress, 0.55, 0.78)}>
+        <rect x="171" y="106" width="58" height="18" rx="9" fill="#fffcf4" stroke="#e4b3a6" />
+        <text x="200" y="118.5" textAnchor="middle" fontSize="10" fontWeight="700" fill={crimson}>swapped</text>
+      </g>
+
+      <path d="M18 186H342" stroke="#d4cdbc" />
+      <g opacity={0.25 + 0.75 * done}>
+        <text x="18" y="206" fontWeight="700" fontSize="14" fill={crimson}>{result}</text>
+        <text x="18" y="226" fill={muted} fontSize="12">{detail}</text>
+      </g>
+    </svg>
+  )
+}
+
+function TableBreakdown({ spec, progress }: { spec: TableBreakdownSpec; progress: number }) {
+  const barFill = ease(progress, 0.45, 0.78)
+  const done = ease(progress, 0.68, 0.88)
+  const crimson = '#cb3916'
+  const { title, source, headers, rows, scope, result, detail } = spec
+  const hasScope = Boolean(scope)
+  const rowStep = hasScope ? (rows.length === 2 ? 32 : 24) : (rows.length === 2 ? 44 : 32)
+  const startY = hasScope ? 61 : 64
+  const toneColor = (t?: 'crimson' | 'teal' | 'muted') =>
+    t === 'crimson' ? crimson : t === 'teal' ? teal : t === 'muted' ? muted : '#21172a'
+  const scopeTone = scope?.tone === 'teal' ? teal : crimson
+  const label = [
+    `${title}, ${source}.`,
+    ...rows.map(r => `${r.c1}: ${r.c2}, ${r.c3}`),
+    ...(scope ? [`${scope.label}: ${scope.text}`] : []),
+    `${result}. ${detail}.`,
+  ].join(' ')
+
+  return (
+    <svg viewBox="0 0 360 240" width="100%" display="block" role="img" aria-label={label}
+      fontFamily="DM Sans, sans-serif" fontSize="14" fill="#21172a">
+      <text x="18" y="23" fontWeight="700" fontSize="14.5">{title}</text>
+      <text x="342" y="23" textAnchor="end" fill={muted} fontSize="12.5">{source}</text>
+      <path d="M18 33H342" stroke="#d4cdbc" />
+
+      <g fontSize="11" fontWeight="600" fill={muted}>
+        <rect x="18" y="39" width="324" height="20" rx="3" fill="#f2ede2" />
+        <text x="24" y="53">{headers[0]}</text>
+        <text x="224" y="53" textAnchor="end">{headers[1]}</text>
+        <text x="336" y="53" textAnchor="end">{headers[2]}</text>
+      </g>
+
+      {rows.map((r, i) => {
+        const y = startY + i * rowStep
+        const show = ease(progress, 0.08 + i * 0.14, 0.24 + i * 0.14)
+        const textY = y + rowStep * 0.66
+        return (
+          <g key={`${r.c1}-${i}`}>
+            {i > 0 && <path d={`M18 ${y}H342`} stroke="#e7e1d6" />}
+            <text x="24" y={textY} fontSize="12.5" fontWeight="600" fill="#21172a">{r.c1}</text>
+            <text x="224" y={textY} textAnchor="end" fontFamily="IBM Plex Mono, monospace"
+              fontSize="12" fill={muted} opacity={0.35 + 0.65 * show}>{r.c2}</text>
+            <text x="336" y={textY} textAnchor="end" fontFamily="IBM Plex Mono, monospace"
+              fontSize="12.5" fontWeight="700" fill={toneColor(r.tone)} opacity={0.15 + 0.85 * show}>{r.c3}</text>
+          </g>
+        )
+      })}
+
+      {scope && (
+        <g>
+          <text x="18" y="156" fontSize="12" fill={muted}>{scope.label}</text>
+          <text x="342" y="156" textAnchor="end" fontFamily="IBM Plex Mono, monospace"
+            fontSize="12" fontWeight="700" fill={scopeTone}>{scope.text}</text>
+          <rect x="18" y="164" width="324" height="9" rx="4" fill="#e3dfd6" />
+          <rect x="18" y="164" width={Math.max(0, 324 * (scope.affected / scope.total) * barFill)}
+            height="9" rx="4" fill={scopeTone} />
+        </g>
+      )}
+
+      <path d="M18 188H342" stroke="#d4cdbc" />
+      <g opacity={0.25 + 0.75 * done}>
+        <text x="18" y="207" fontWeight="700" fontSize="14" fill={scopeTone}>{result}</text>
+        <text x="18" y="226" fill={muted} fontSize="12">{detail}</text>
+      </g>
+    </svg>
+  )
+}
+
 export function DynamicExplainer({ spec: raw, item, progress, onError }: {
   spec: unknown
   item: Pick<Item, 'id' | 'image_compare'>
@@ -955,7 +1516,7 @@ export function DynamicExplainer({ spec: raw, item, progress, onError }: {
       return (
         <OffsetScene progress={p} frame={{
           title: spec.title, source: spec.source, colA: spec.colA, colB: spec.colB, shiftUnit: spec.shiftLabel,
-          rows: spec.rows.map(r => [r.a, r.b, r.shift, r.tail]),
+          rows: spec.rows.map(r => [r.a, r.b, r.shift, r.tail, r.label]),
           caption: spec.result, fill: (spec.matched ?? total) / total, scope: spec.detail,
         }} />
       )
@@ -989,5 +1550,15 @@ export function DynamicExplainer({ spec: raw, item, progress, onError }: {
       return spec.variant === 'split_leak'
         ? <CodeSplitLeak spec={spec} progress={p} />
         : <CodeValueShift spec={spec} progress={p} />
+    case 'bound_check':
+      return spec.variant === 'paired_bars'
+        ? <PairedBars spec={spec} progress={p} />
+        : <BoundLimit spec={spec} progress={p} />
+    case 'reagent_target':
+      return <ReagentTarget spec={spec} progress={p} />
+    case 'table_check':
+      return spec.variant === 'swap'
+        ? <TableSwap spec={spec} progress={p} />
+        : <TableBreakdown spec={spec} progress={p} />
   }
 }

@@ -307,7 +307,7 @@ export function decompose(m: Mat6): Decomposition {
 
 // ── steps & plan ─────────────────────────────────────────────────────────────
 
-export type TransformStepKind = 'original' | 'flip' | 'rotate' | 'scale' | 'perspective' | 'crop' | 'warp' | 'blur' | 'channels' | 'color' | 'compare'
+export type TransformStepKind = 'original' | 'flip' | 'rotate' | 'scale' | 'perspective' | 'crop' | 'warp' | 'blur' | 'channels' | 'color' | 'paste' | 'compare'
 export interface TransformStep { kind: TransformStepKind; label: string; detail: string }
 
 export interface Overlap {
@@ -462,7 +462,9 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
   }
   if (H) steps.push({ kind: 'perspective', label: 'Tilt perspective', detail: 'Adjust the viewing angle of panel B to match panel A' })
   const cropNeeded = overlap.fracA < CROP_MAX_FRACTION || overlap.fracB < CROP_MAX_FRACTION
-  steps.push({
+  const edits = align.diff_boxes?.length ?? 0
+  const sameFrame = overlap.fracA >= 1 - 1e-6 && overlap.fracB >= 1 - 1e-6
+  if (!edits || !sameFrame) steps.push({
     kind: 'crop',
     label: cropNeeded ? 'Crop overlap' : 'Align',
     detail: cropNeeded
@@ -486,6 +488,10 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
       detail: colorMatch.note ? `Adjust panel B: ${colorMatch.note}` : "Match panel B's brightness and colour to panel A",
     })
   }
+  if (edits) steps.push({
+    kind: 'paste', label: 'Edited regions',
+    detail: edits === 1 ? '1 localized region differs on panel B' : `${edits} localized regions differ on panel B`,
+  })
   steps.push({
     kind: 'compare', label: 'Slide to compare',
     detail: 'Drag the divider to check which structures line up and which differ',
@@ -515,6 +521,7 @@ export function summarizeAlignment(plan: TransformPlan): string {
     else if (s.kind === 'blur') parts.push('blur matched')
     else if (s.kind === 'channels') parts.push('shared channels isolated')
     else if (s.kind === 'color') parts.push('tone matched')
+    else if (s.kind === 'paste') parts.push('edited regions outlined in amber')
   }
   return parts.length ? parts.join(', ') : 'same framing'
 }
@@ -572,6 +579,8 @@ export interface Frame {
   alignedB: Mat6
   channelT: number
   colorT: number
+  pasteT: number
+  showPasteOverlay: boolean
   /** Stage x of the wipe divider (only meaningful when merge > 0). */
   splitX: number
   /** The merged frame (stage coordinates) the wipe divider travels across. */
@@ -611,7 +620,7 @@ function mapPoly(m: Mat6, poly: Pt[]): Pt[] { return poly.map(p => apply(m, p)) 
 /**
  * Everything the stage draws at timeline position `pos` (0 = Original … steps.length − 1 = compare).
  * While pos ≤ crop, panel A and the transformed panel B sit in their own slots at one shared pixel
- * scale; the crop step glides both onto the same viewport; the last step merges them into one frame.
+ * scale; the crop step glides both onto the same viewport; the panels merge before edits or comparison.
  */
 export function computeFrame(
   plan: TransformPlan, rawPos: number, layout: StageLayout,
@@ -658,7 +667,11 @@ export function computeFrame(
   let bClip = lerpRect(layout.b, frameB, tc)
 
   // Merge into a single wipe frame.
-  const m = last > 0 ? ease(pos, last - 1, last) : 0
+  const paste = stepIndex(plan, 'paste')
+  const compareT = stepT(plan, 'compare', pos)
+  const m = paste < 0 ? compareT : ease(pos, paste - 1, paste - 0.5)
+  const showPasteOverlay = paste >= 0 && m === 1
+  const pasteT = showPasteOverlay ? ease(pos, paste - 0.5, paste) : 1
   const full = fitRect(viewport.w, viewport.h, layout.full)
   const A6 = toFrame(full)
   const B6 = compose(A6, M)
@@ -668,13 +681,13 @@ export function computeFrame(
   bClip = lerpRect(bClip, full, m)
   const w = Math.max(0, Math.min(1, wipe))
   const splitFinal = full.x + w * full.w
-  const splitX = lerp(frameB.x, splitFinal, m)
+  const splitX = lerp(paste < 0 ? frameB.x : full.x, splitFinal, compareT)
   let opacityB = 1
-  if (m > 0 && mode === 'wipe') {
+  if (compareT > 0 && mode === 'wipe') {
     const right = bClip.x + bClip.w
     bClip = { x: Math.max(bClip.x, splitX), y: bClip.y, w: Math.max(0, right - Math.max(bClip.x, splitX)), h: bClip.h }
-  } else if (m > 0 && mode === 'fade') opacityB = lerp(1, w, m)
-  else if (m > 0 && mode === 'blink') opacityB = blinkB ? 1 : lerp(1, 0, m)
+  } else if (compareT > 0 && mode === 'fade') opacityB = lerp(1, w, compareT)
+  else if (compareT > 0 && mode === 'blink') opacityB = blinkB ? 1 : lerp(1, 0, compareT)
 
   const tchan = stepT(plan, 'channels', pos)
   const tcol = stepT(plan, 'color', pos)
@@ -723,6 +736,8 @@ export function computeFrame(
     alignedB: lerpMat(toFrame(frameB), A6, m),
     channelT: tchan,
     colorT: tcol,
+    pasteT,
+    showPasteOverlay,
     splitX,
     curtain: full,
   }
@@ -730,7 +745,7 @@ export function computeFrame(
 
 // ── shared timeline (interactive auto-play and video frames) ─────────────────
 
-const MOVE = 1
+const moveDuration = (step: TransformStep) => step.kind === 'paste' ? 2.4 : 1
 const HOLD = 0.55
 const CROP_HOLD = 1.5
 const INTRO_HOLD = 0.9
@@ -748,7 +763,7 @@ export function timelineAt(plan: TransformPlan, progress: number): TimelineState
   const cropIdx = stepIndex(plan, 'crop')
   const segments: { dur: number; from: number; to: number }[] = [{ dur: INTRO_HOLD, from: 0, to: 0 }]
   for (let i = 1; i <= last; i++) {
-    segments.push({ dur: MOVE, from: i - 1, to: i })
+    segments.push({ dur: moveDuration(plan.steps[i]), from: i - 1, to: i })
     if (i < last) segments.push({ dur: i === cropIdx ? CROP_HOLD : HOLD, from: i, to: i })
   }
   const total = segments.reduce((s, g) => s + g.dur, 0) + SWEEP
@@ -771,7 +786,7 @@ export function timelineDurationMs(plan: TransformPlan, unitMs = 520) {
   if (last <= 0) return 0
   const cropIdx = stepIndex(plan, 'crop')
   let total = INTRO_HOLD + SWEEP
-  for (let i = 1; i <= last; i++) total += MOVE + (i < last ? (i === cropIdx ? CROP_HOLD : HOLD) : 0)
+  for (let i = 1; i <= last; i++) total += moveDuration(plan.steps[i]) + (i < last ? (i === cropIdx ? CROP_HOLD : HOLD) : 0)
   return total * unitMs
 }
 
