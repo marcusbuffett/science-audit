@@ -156,6 +156,11 @@ impl Runner {
                 cmd.env(key, v);
             }
         }
+        if env::var_os("BLOOD_THREADS").is_none()
+            && let Some(v) = env::var_os("BATCH_RUST_THREADS")
+        {
+            cmd.env("BLOOD_THREADS", v);
+        }
         let mut child = cmd.spawn().context("could not start blood_scanner")?;
         let output = timeout(self.timeout, async {
             const MAX: u64 = 32 << 20;

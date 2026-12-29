@@ -901,6 +901,31 @@ priv fn patch_pixels(a: Panel, start: u64) -> Vec<f32> {
     out
 }
 
+priv fn photographic_patch(a: Panel, start: u64) -> bool {
+    let white = 0u64
+    let flat = 0u64
+    let seen = Vec.filled<bool>(256, false)
+    let levels = 0u64
+    for y in 0u64..32 {
+        for x in 0u64..32 {
+            let idx = start + y * a.w + x
+            let g = a.gray[idx]
+            if g > 235.0 { white += 1 }
+            let bin = std.num.min(255u64, std.num.max(0.0f32, g).to_u64())
+            if !seen[bin] {
+                seen[bin] = true
+                levels += 1
+            }
+            if x > 0 && y > 0 &&
+                std.f32.abs(g - a.gray[idx - 1]) <= 1.5 &&
+                std.f32.abs(g - a.gray[idx - a.w]) <= 1.5 {
+                flat += 1
+            }
+        }
+    }
+    white <= 400 && flat <= 380 && levels >= 24
+}
+
 priv fn compare_patches(a: Panel, b: Panel, same: bool, mut hits: Vec<blood_scanner.Hit>) {
     if a.w < 48 || a.h < 48 || b.w < 48 || b.h < 48 { return }
     let j = 0u64
@@ -916,15 +941,16 @@ priv fn compare_patches(a: Panel, b: Panel, same: bool, mut hits: Vec<blood_scan
             let y = p.start/a.w
             let u = q.start%b.w
             let v = q.start/b.w
-            if same && (p.start >= q.start || (x+32 > u && u+32 > x && y+32 > v && v+32 > y)) { continue }
+            if same && (p.start >= q.start || x == u || y == v || (x+32 > u && u+32 > x && y+32 > v && v+32 > y)) { continue }
             attempts += 1
             if attempts > 48 { return }
+            if !photographic_patch(a, p.start) || !photographic_patch(b, q.start) { continue }
             let left = patch_pixels(a,p.start)
             let right = patch_pixels(b,q.start)
             let score = blood_scanner.simd.zncc_f32(left,right)
             if score < 0.94 || deviation(left) < 8.0 || deviation(right) < 8.0 { continue }
             let null = shifted(left,right,32,32,[])
-            if score-null < 0.50 { continue }
+            if score-null < 0.50 || (same && null >= 0.22) { continue }
             let rule = if same { "intra_panel_clone_stamp" } else { "small_patch_cross_panel_clone" }
             hits.push(hit(a,b,rule,score,"{\"patches\":[[$x,$y,32,32],[$u,$v,32,32]],\"zncc\":$score,\"null\":$null}"))
             return

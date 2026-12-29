@@ -80,6 +80,7 @@ ENV_FILE=/run/scanner.env
   printf 'BATCH_MAX_PAPERS=%s\n' "${MAX_PAPERS}"
   printf 'BATCH_CLAIM_SIZE=%s\n' "${CLAIM_SIZE}"
   printf 'BATCH_RUST_THREADS=1\n'
+  printf 'BLOOD_THREADS=1\n'
   printf 'PUBLISHER_MIN_INTERVAL_SEC=%s\n' "${PUBLISHER_MIN_INTERVAL}"
   printf 'BATCH_SOFT_DEADLINE_SEC=%s\n' "\$(( ${MAX_HOURS} * 3600 - 300 ))"
   printf 'CLOUD_RUN_TASK_COUNT=%s\n' "${WORKERS}"
