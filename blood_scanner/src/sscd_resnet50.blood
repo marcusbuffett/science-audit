@@ -1,0 +1,1071 @@
+namespace blood_scanner.sscd
+
+pub const SSCD_EMBEDDER_VERSION: str = "sscd_disc_mixup_fp32_v1"
+
+priv struct Tensor {
+    dims: Vec<u64>,
+    values: Vec<f32>,
+}
+
+priv struct Parameters {
+    weights: str,
+    bias: str,
+}
+
+priv struct Layer {
+    weights: Vec<[simd<i8, 64>; 4]>,
+    residual: Vec<[simd<i8, 64>; 4]>,
+    scales: Vec<f32>,
+    bias: Vec<f32>,
+    depth: u64,
+    stride: u64,
+}
+
+priv struct Stem {
+    weights: Vec<[simd<f32, 8>; 4]>,
+    bias: Vec<f32>,
+}
+
+priv struct Linear {
+    weights: Vec<f32>,
+    bias: Vec<f32>,
+}
+
+priv struct Block {
+    projection: Option<Layer>,
+    reduce: Layer,
+    spatial: Layer,
+    expand: Layer,
+}
+
+pub struct SscdModel {
+    priv stem: Stem,
+    priv blocks: Vec<Block>,
+    priv linear: Linear,
+}
+
+priv fn varint(mut r: std.bytes.Reader) -> u64 fails { std.Malformed } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let .Some(b) = r.u8() else { fail std.Malformed { at: r.pos() } }
+        if shift == 63 && b > 1 { fail std.Malformed { at: r.pos() } }
+        v |= (b.to_u64() & 127) << shift
+        if b < 128 { return v }
+        shift += 7
+    }
+}
+
+priv fn field(mut r: std.bytes.Reader) -> (u64, u64, u64) fails { std.Malformed } {
+    let tag = varint(mut r)?
+    if tag < 8 || tag > 0xffffffff { fail std.Malformed { at: r.pos() } }
+    if tag % 8 == 0 {
+        return (tag, varint(mut r)?, 0)
+    }
+    let len: u64 = match tag % 8 {
+        1 => 8,
+        2 => varint(mut r)?,
+        5 => 4,
+        _ => { fail std.Malformed { at: r.pos() } },
+    }
+    let start = r.pos()
+    if r.skip(len).is_none() { fail std.Malformed { at: start } }
+    (tag, start, r.pos())
+}
+
+priv fn parse_node(data: [u8], mut nodes: Vec<Parameters>) fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let inputs: Vec<str> = []
+    let op = ""
+    while !r.is_empty() {
+        let (tag, a, b) = field(mut r)?
+        if tag == 10 { inputs.push(std.text.from_utf8_slice(data[a..b])?) }
+        if tag == 34 { op = std.text.from_utf8_slice(data[a..b])? }
+    }
+    if op == "Conv" || op == "Gemm" {
+        if inputs.len() != 3 || (op == "Gemm") != (nodes.len() == 53) || nodes.len() >= 54 {
+            fail std.Malformed { at: r.pos() }
+        }
+        nodes.push(Parameters { weights: inputs[1].clone(), bias: inputs[2].clone() })
+    }
+}
+
+priv fn append_floats(data: [u8], mut values: Vec<f32>) fails { std.Malformed } {
+    if data.len() % 4 != 0 { fail std.Malformed { at: data.len() } }
+    if values.is_empty() { values = Vec.with_capacity<f32>(data.len() / 4) }
+    for i in 0..data.len() / 4 {
+        values.push(std.f32.from_bits(std.bytes.load_u32_le(data, 4 * i)))
+    }
+}
+
+priv fn parse_tensor(data: [u8], mut tensors: Map<str, Tensor>) fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let dims: Vec<u64> = []
+    let values: Vec<f32> = []
+    let name = ""
+    let dtype: u64 = 0
+    let raw = false
+    while !r.is_empty() {
+        let (tag, a, b) = field(mut r)?
+        match tag {
+            8 => dims.push(a),
+            10 => {
+                let packed = std.bytes.Reader.new(data[a..b])
+                while !packed.is_empty() { dims.push(varint(mut packed)?) }
+            },
+            16 => { dtype = a },
+            34 | 37 => { if !raw { append_floats(data[a..b], mut values)? } },
+            66 => { name = std.text.from_utf8_slice(data[a..b])? },
+            74 => {
+                if b > a {
+                    raw = true
+                    values.clear()
+                    append_floats(data[a..b], mut values)?
+                }
+            },
+            _ => (),
+        }
+    }
+    if name.is_empty() || tensors.contains(name) || dtype != 1 || tensors.len() >= 108 {
+        fail std.Malformed { at: r.pos() }
+    }
+    tensors.insert(move name, Tensor { dims: move dims, values: move values })
+}
+
+priv fn take_parameters(mut tensors: Map<str, Tensor>, node: Parameters, inputs: u64, outputs: u64, kernel: u64) -> Linear fails { std.Malformed } {
+    let .Some(w) = tensors.remove(node.weights) else { fail std.Malformed { at: 0 } }
+    let .Some(b) = tensors.remove(node.bias) else { fail std.Malformed { at: 0 } }
+    let shape: Vec<u64> = if kernel == 0 { [outputs, inputs] } else { [outputs, inputs, kernel, kernel] }
+    let side = std.num.max(1u64, kernel)
+    if w.dims != shape || w.values.len() != outputs * inputs * side * side ||
+        b.dims.len() != 1 || b.dims[0] != outputs || b.values.len() != outputs {
+        fail std.Malformed { at: 0 }
+    }
+    Linear { weights: move w.values, bias: move b.values }
+}
+
+@inline(always)
+priv fn packed_k(k: u64, lane: u64) -> u64 {
+    k / 64 * 64 + (k + lane / 4 * 16) % 64
+}
+
+@overflow(wrap)
+priv fn take_layer(mut tensors: Map<str, Tensor>, node: Parameters, inputs: u64, outputs: u64, kernel: u64, stride: u64, from_stem: bool) -> Layer fails { std.Malformed } {
+    let params = take_parameters(mut tensors, node, inputs, outputs, kernel)?
+    let taps = kernel * kernel
+    let k = inputs * taps
+    let scales = Vec.with_capacity<f32>(outputs)
+    for c in 0u64..outputs {
+        let peak = 0.0f32
+        for i in 0u64..k { peak = std.num.max(peak, std.f32.abs(params.weights[c * k + i])) }
+        scales.push(if peak > 0.0f32 { peak / 127.0f32 } else { 1.0f32 })
+    }
+    let weights = Vec.with_capacity<[simd<i8, 64>; 4]>(outputs / 64 * (k / 4))
+    let low = Vec.new<[simd<i8, 64>; 4]>()
+    for block in 0u64..outputs / 64 {
+        for group in 0u64..k / 4 {
+            let tile = [std.simd.i8x64.splat(0); 4]
+            let low_tile = tile
+            for sub in 0u64..4 {
+                let bytes = [0i8; 64]
+                let residual = [0i8; 64]
+                for lane in 0u64..16 {
+                    let c = block * 64 + sub * 16 + lane
+                    let p = packed_k(group * 4, lane)
+                    let base = c * k + p % inputs * taps + p / inputs
+                    for i in 0u64..4 {
+                        let value = params.weights[base + i * taps] / scales[c]
+                        let rounded = std.f32.round_ties_even(value)
+                        bytes[lane * 4 + i] = rounded.to_i32().to_i8()
+                        if from_stem {
+                            let error = std.f32.round_ties_even((value - rounded) * 256.0f32)
+                            residual[lane * 4 + i] = std.f32.clamp(error, -127.0f32, 127.0f32).to_i32().to_i8()
+                        }
+                    }
+                }
+                low_tile[sub] = std.simd.i8x64.from_array(residual)
+                tile[sub] = std.simd.i8x64.from_array(bytes)
+            }
+            if from_stem { low.push(low_tile) }
+            weights.push(tile)
+        }
+    }
+    if from_stem {
+        for c in 0u64..outputs { scales[c] /= 256.0f32 }
+    }
+    Layer { residual: move low, weights: move weights, scales: move scales, bias: move params.bias, depth: k / 64, stride }
+}
+
+priv fn pack_stem(params: Linear) -> Stem {
+    let weights = Vec.with_capacity<[simd<f32, 8>; 4]>(294)
+    for half in 0u64..2 {
+        for p in 0u64..147 {
+            let tile = [std.simd.f32x8.splat(0.0f32); 4]
+            for v in 0u64..4 {
+                let w = [0.0f32; 8]
+                for i in 0u64..8 { w[i] = params.weights[(half * 32 + v * 8 + i) * 147 + p] }
+                tile[v] = std.simd.f32x8.from_array(w)
+            }
+            weights.push(tile)
+        }
+    }
+    Stem { weights: move weights, bias: params.bias.clone() }
+}
+
+priv fn parse_graph(data: [u8]) -> SscdModel fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let tensors = Map.new<str, Tensor>()
+    let nodes: Vec<Parameters> = []
+    while !r.is_empty() {
+        let (tag, a, b) = field(mut r)?
+        if tag == 10 { parse_node(data[a..b], mut nodes)? }
+        if tag == 42 { parse_tensor(data[a..b], mut tensors)? }
+    }
+    if nodes.len() != 54 || tensors.len() != 108 { fail std.Malformed { at: r.pos() } }
+    let stem = pack_stem(take_parameters(mut tensors, nodes[0], 3, 64, 7)?)
+    let blocks: Vec<Block> = []
+    let index: u64 = 1
+    let inputs: u64 = 64
+    let width: u64 = 64
+    let depths: Vec<u64> = [3, 4, 6, 3]
+    for depth in depths {
+        for j in 0..depth {
+            let from_stem = blocks.is_empty()
+            let stride: u64 = if j == 0 && width > 64 { 2 } else { 1 }
+            let projection: Option<Layer> = .None
+            if j == 0 {
+                projection = .Some(take_layer(mut tensors, nodes[index], inputs, width * 4, 1, stride, from_stem)?)
+                index += 1
+            }
+            let reduce = take_layer(mut tensors, nodes[index], inputs, width, 1, 1, from_stem)?
+            let spatial = take_layer(mut tensors, nodes[index + 1], width, width, 3, stride, false)?
+            let expand = take_layer(mut tensors, nodes[index + 2], width, width * 4, 1, 1, false)?
+            blocks.push(Block { projection: move projection, reduce: move reduce, spatial: move spatial, expand: move expand })
+            index += 3
+            inputs = width * 4
+        }
+        width *= 2
+    }
+    let linear = take_parameters(mut tensors, nodes[index], 2048, 512, 0)?
+    SscdModel { stem: move stem, blocks: move blocks, linear: move linear }
+}
+
+pub fn SscdModel.load_onnx_bytes(data: [u8]) -> SscdModel fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    while !r.is_empty() {
+        let (tag, a, b) = field(mut r)?
+        if tag == 58 { return parse_graph(data[a..b])? }
+    }
+    fail std.Malformed { at: r.pos() }
+}
+
+pub fn SscdModel.load_onnx_file(path: str) -> SscdModel needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    SscdModel.load_onnx_bytes(std.sys.Fs.read(path)?)?
+}
+
+
+@inline(never)
+@overflow(wrap)
+priv fn kernel4x64_vnni(r0: [simd<u8, 64>], r1: [simd<u8, 64>], r2: [simd<u8, 64>], r3: [simd<u8, 64>], wp: [[simd<i8, 64>; 4]], mut acc: [simd<i32, 16>; 16]) {
+    let idx0 = std.simd.u8x64.from_array([0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3])
+    let idx1 = std.simd.u8x64.from_array([4,5,6,7,4,5,6,7,4,5,6,7,4,5,6,7,4,5,6,7,4,5,6,7,4,5,6,7,4,5,6,7,4,5,6,7,4,5,6,7,4,5,6,7,4,5,6,7,4,5,6,7,4,5,6,7,4,5,6,7,4,5,6,7])
+    let idx2 = std.simd.u8x64.from_array([8,9,10,11,8,9,10,11,8,9,10,11,8,9,10,11,8,9,10,11,8,9,10,11,8,9,10,11,8,9,10,11,8,9,10,11,8,9,10,11,8,9,10,11,8,9,10,11,8,9,10,11,8,9,10,11,8,9,10,11,8,9,10,11])
+    let idx3 = std.simd.u8x64.from_array([12,13,14,15,12,13,14,15,12,13,14,15,12,13,14,15,12,13,14,15,12,13,14,15,12,13,14,15,12,13,14,15,12,13,14,15,12,13,14,15,12,13,14,15,12,13,14,15,12,13,14,15,12,13,14,15,12,13,14,15,12,13,14,15])
+    let c0 = std.simd.i32x16.splat(0)
+    let c1 = std.simd.i32x16.splat(0)
+    let c2 = std.simd.i32x16.splat(0)
+    let c3 = std.simd.i32x16.splat(0)
+    let c4 = std.simd.i32x16.splat(0)
+    let c5 = std.simd.i32x16.splat(0)
+    let c6 = std.simd.i32x16.splat(0)
+    let c7 = std.simd.i32x16.splat(0)
+    let c8 = std.simd.i32x16.splat(0)
+    let c9 = std.simd.i32x16.splat(0)
+    let c10 = std.simd.i32x16.splat(0)
+    let c11 = std.simd.i32x16.splat(0)
+    let c12 = std.simd.i32x16.splat(0)
+    let c13 = std.simd.i32x16.splat(0)
+    let c14 = std.simd.i32x16.splat(0)
+    let c15 = std.simd.i32x16.splat(0)
+    let rows = std.num.min(std.num.min(r0.len(), r1.len()), std.num.min(r2.len(), r3.len()))
+    for p in 0u64..std.num.min(rows, wp.len() / 16) {
+        let x0 = r0[p]
+        let x1 = r1[p]
+        let x2 = r2[p]
+        let x3 = r3[p]
+        for q in 0u64..4 {
+            let k = p * 16 + q * 4
+            let w00 = wp[k + 0][0]
+            let w01 = wp[k + 0][1]
+            let w02 = wp[k + 0][2]
+            let w03 = wp[k + 0][3]
+            let b00 = std.simd.u8x64.swizzle(x0, idx0)
+            c0 = std.simd.u8x64.usdot(c0, b00, w00)
+            c1 = std.simd.u8x64.usdot(c1, b00, w01)
+            c2 = std.simd.u8x64.usdot(c2, b00, w02)
+            c3 = std.simd.u8x64.usdot(c3, b00, w03)
+            let b01 = std.simd.u8x64.swizzle(x1, idx0)
+            c4 = std.simd.u8x64.usdot(c4, b01, w00)
+            c5 = std.simd.u8x64.usdot(c5, b01, w01)
+            c6 = std.simd.u8x64.usdot(c6, b01, w02)
+            c7 = std.simd.u8x64.usdot(c7, b01, w03)
+            let b02 = std.simd.u8x64.swizzle(x2, idx0)
+            c8 = std.simd.u8x64.usdot(c8, b02, w00)
+            c9 = std.simd.u8x64.usdot(c9, b02, w01)
+            c10 = std.simd.u8x64.usdot(c10, b02, w02)
+            c11 = std.simd.u8x64.usdot(c11, b02, w03)
+            let b03 = std.simd.u8x64.swizzle(x3, idx0)
+            c12 = std.simd.u8x64.usdot(c12, b03, w00)
+            c13 = std.simd.u8x64.usdot(c13, b03, w01)
+            c14 = std.simd.u8x64.usdot(c14, b03, w02)
+            c15 = std.simd.u8x64.usdot(c15, b03, w03)
+            let w10 = wp[k + 1][0]
+            let w11 = wp[k + 1][1]
+            let w12 = wp[k + 1][2]
+            let w13 = wp[k + 1][3]
+            let b10 = std.simd.u8x64.swizzle(x0, idx1)
+            c0 = std.simd.u8x64.usdot(c0, b10, w10)
+            c1 = std.simd.u8x64.usdot(c1, b10, w11)
+            c2 = std.simd.u8x64.usdot(c2, b10, w12)
+            c3 = std.simd.u8x64.usdot(c3, b10, w13)
+            let b11 = std.simd.u8x64.swizzle(x1, idx1)
+            c4 = std.simd.u8x64.usdot(c4, b11, w10)
+            c5 = std.simd.u8x64.usdot(c5, b11, w11)
+            c6 = std.simd.u8x64.usdot(c6, b11, w12)
+            c7 = std.simd.u8x64.usdot(c7, b11, w13)
+            let b12 = std.simd.u8x64.swizzle(x2, idx1)
+            c8 = std.simd.u8x64.usdot(c8, b12, w10)
+            c9 = std.simd.u8x64.usdot(c9, b12, w11)
+            c10 = std.simd.u8x64.usdot(c10, b12, w12)
+            c11 = std.simd.u8x64.usdot(c11, b12, w13)
+            let b13 = std.simd.u8x64.swizzle(x3, idx1)
+            c12 = std.simd.u8x64.usdot(c12, b13, w10)
+            c13 = std.simd.u8x64.usdot(c13, b13, w11)
+            c14 = std.simd.u8x64.usdot(c14, b13, w12)
+            c15 = std.simd.u8x64.usdot(c15, b13, w13)
+            let w20 = wp[k + 2][0]
+            let w21 = wp[k + 2][1]
+            let w22 = wp[k + 2][2]
+            let w23 = wp[k + 2][3]
+            let b20 = std.simd.u8x64.swizzle(x0, idx2)
+            c0 = std.simd.u8x64.usdot(c0, b20, w20)
+            c1 = std.simd.u8x64.usdot(c1, b20, w21)
+            c2 = std.simd.u8x64.usdot(c2, b20, w22)
+            c3 = std.simd.u8x64.usdot(c3, b20, w23)
+            let b21 = std.simd.u8x64.swizzle(x1, idx2)
+            c4 = std.simd.u8x64.usdot(c4, b21, w20)
+            c5 = std.simd.u8x64.usdot(c5, b21, w21)
+            c6 = std.simd.u8x64.usdot(c6, b21, w22)
+            c7 = std.simd.u8x64.usdot(c7, b21, w23)
+            let b22 = std.simd.u8x64.swizzle(x2, idx2)
+            c8 = std.simd.u8x64.usdot(c8, b22, w20)
+            c9 = std.simd.u8x64.usdot(c9, b22, w21)
+            c10 = std.simd.u8x64.usdot(c10, b22, w22)
+            c11 = std.simd.u8x64.usdot(c11, b22, w23)
+            let b23 = std.simd.u8x64.swizzle(x3, idx2)
+            c12 = std.simd.u8x64.usdot(c12, b23, w20)
+            c13 = std.simd.u8x64.usdot(c13, b23, w21)
+            c14 = std.simd.u8x64.usdot(c14, b23, w22)
+            c15 = std.simd.u8x64.usdot(c15, b23, w23)
+            let w30 = wp[k + 3][0]
+            let w31 = wp[k + 3][1]
+            let w32 = wp[k + 3][2]
+            let w33 = wp[k + 3][3]
+            let b30 = std.simd.u8x64.swizzle(x0, idx3)
+            c0 = std.simd.u8x64.usdot(c0, b30, w30)
+            c1 = std.simd.u8x64.usdot(c1, b30, w31)
+            c2 = std.simd.u8x64.usdot(c2, b30, w32)
+            c3 = std.simd.u8x64.usdot(c3, b30, w33)
+            let b31 = std.simd.u8x64.swizzle(x1, idx3)
+            c4 = std.simd.u8x64.usdot(c4, b31, w30)
+            c5 = std.simd.u8x64.usdot(c5, b31, w31)
+            c6 = std.simd.u8x64.usdot(c6, b31, w32)
+            c7 = std.simd.u8x64.usdot(c7, b31, w33)
+            let b32 = std.simd.u8x64.swizzle(x2, idx3)
+            c8 = std.simd.u8x64.usdot(c8, b32, w30)
+            c9 = std.simd.u8x64.usdot(c9, b32, w31)
+            c10 = std.simd.u8x64.usdot(c10, b32, w32)
+            c11 = std.simd.u8x64.usdot(c11, b32, w33)
+            let b33 = std.simd.u8x64.swizzle(x3, idx3)
+            c12 = std.simd.u8x64.usdot(c12, b33, w30)
+            c13 = std.simd.u8x64.usdot(c13, b33, w31)
+            c14 = std.simd.u8x64.usdot(c14, b33, w32)
+            c15 = std.simd.u8x64.usdot(c15, b33, w33)
+            x0 = std.simd.u8x64.alignr(x0, x0, 16)
+            x1 = std.simd.u8x64.alignr(x1, x1, 16)
+            x2 = std.simd.u8x64.alignr(x2, x2, 16)
+            x3 = std.simd.u8x64.alignr(x3, x3, 16)
+        }
+    }
+    acc[0] = c0
+    acc[1] = c1
+    acc[2] = c2
+    acc[3] = c3
+    acc[4] = c4
+    acc[5] = c5
+    acc[6] = c6
+    acc[7] = c7
+    acc[8] = c8
+    acc[9] = c9
+    acc[10] = c10
+    acc[11] = c11
+    acc[12] = c12
+    acc[13] = c13
+    acc[14] = c14
+    acc[15] = c15
+}
+
+test "sscd_vnni_kernel_parity" {
+    let rows = [[std.simd.u8x64.splat(0); 3]; 4]
+    let wp = [[std.simd.i8x64.splat(0); 4]; 48]
+    for r in 0u64..4 {
+        for p in 0u64..3 {
+            let x = [0u8; 64]
+            for i in 0u64..64 { x[i] = ((r * 137 + p * 41 + i * 19) % 256).to_u8() }
+            rows[r][p] = std.simd.u8x64.from_array(x)
+        }
+    }
+    for p in 0u64..48 {
+        for j in 0u64..4 {
+            let w = [0i8; 64]
+            for i in 0u64..64 {
+                let k = packed_k(p * 4 + i % 4, i / 4)
+                let c = j * 16 + i / 4
+                w[i] = (((k * 79 + c * 31) % 255).to_i32() - 127).to_i8()
+            }
+            wp[p][j] = std.simd.i8x64.from_array(w)
+        }
+    }
+    let acc = [std.simd.i32x16.splat(0); 16]
+    kernel4x64_vnni(rows[0], rows[1], rows[2], rows[3], wp, mut acc)
+    for r in 0u64..4 {
+        for c in 0u64..64 {
+            let sum = 0i32
+            for p in 0u64..192 {
+                let a = std.simd.u8x64.lane(rows[r][p / 64], p % 64)
+                let b = ((p * 79 + c * 31) % 255).to_i32() - 127
+                sum += a.to_i32() * b
+            }
+            assert sum == std.simd.i32x16.lane(acc[r * 4 + c / 16], c % 16)
+        }
+    }
+}
+
+priv struct Quantized {
+    data: Vec<simd<u8, 64>>,
+    residual: Vec<simd<u8, 64>>,
+    scales: Vec<f32>,
+}
+
+priv fn quantized(rows: u64, depth: u64, residual_rows: u64) -> Quantized {
+    Quantized {
+        residual: Vec.filled(residual_rows, std.simd.u8x64.splat(0)),
+        data: Vec.filled((rows + 3) * depth, std.simd.u8x64.splat(0)),
+        scales: Vec.filled<f32>(rows + 3, 0.0f32),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quantize64(x: [f32], at: u64, factor: simd<f32, 8>) -> simd<u8, 64> {
+    let bytes = [0u8; 64]
+    let mantissa_bias = std.simd.f32x8.splat(12582912.0f32)
+    for i in 0u64..8 {
+        let v = std.simd.f32x8.load_slice(x, at + i * 8)
+        let q = std.simd.f32x8.to_array(std.simd.f32x8.fma(v, factor, mantissa_bias))
+        for j in 0u64..8 { bytes[i * 8 + j] = (q[j].to_bits() & 255).to_u8() }
+    }
+    std.simd.u8x64.from_array(bytes)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quantize_row(x: [f32], r: u64, channels: u64, peak: f32, mut dst: Quantized) {
+    dst.scales[r] = peak / 255.0f32
+    let factor = std.simd.f32x8.splat(if peak > 0.0f32 { 255.0f32 / peak } else { 0.0f32 })
+    for i in 0u64..channels / 64 {
+        dst.data[r * (channels / 64) + i] = quantize64(x, r * channels + 64 * i, factor)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn row_max(x: [f32], row: u64, channels: u64) -> f32 {
+    let peak = std.simd.f32x8.splat(0.0f32)
+    for i in 0u64..channels / 8 {
+        peak = std.simd.f32x8.max(peak, std.simd.f32x8.load_slice(x, row * channels + i * 8))
+    }
+    std.simd.f32x8.reduce_max(peak)
+}
+
+@overflow(wrap)
+priv fn im2col_quantize_nhwc_u8(x: [f32], size: u64, channels: u64, stride: u64, mut peaks: [f32], mut columns: Quantized) {
+    let side = size / stride
+    let depth = channels / 64
+    for r in 0u64..size * size { peaks[r] = row_max(x, r, channels) }
+    for y in 0u64..side {
+        for j in 0u64..side {
+            let row = y * side + j
+            let offsets = [std.u64.MAX; 9]
+            let peak = 0.0f32
+            for dy in 0u64..3 {
+                let sy = y * stride + dy - 1
+                for dx in 0u64..3 {
+                    let sx = j * stride + dx - 1
+                    if sy < size && sx < size {
+                        let pos = sy * size + sx
+                        offsets[dy * 3 + dx] = pos * channels
+                        peak = std.num.max(peak, peaks[pos])
+                    }
+                }
+            }
+            columns.scales[row] = peak / 255.0f32
+            let factor = std.simd.f32x8.splat(if peak > 0.0f32 { 255.0f32 / peak } else { 0.0f32 })
+            for t in 0u64..9 {
+                let pos = offsets[t]
+                for i in 0u64..depth {
+                    columns.data[(row * 9 + t) * depth + i] = if pos == std.u64.MAX {
+                        std.simd.u8x64.splat(0)
+                    } else { quantize64(x, pos + i * 64, factor) }
+                }
+            }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn source_row(r: u64, side: u64, downsample: bool) -> u64 {
+    if downsample { r / side * (4 * side) + r % side * 2 } else { r }
+}
+
+@overflow(wrap)
+priv fn conv(layer: Layer, x: Quantized, side: u64, mut out: [f32], relu: bool, downsample: bool) {
+    let rows = side * side
+    let depth = layer.depth
+    let channels = layer.bias.len()
+    let zero = std.simd.f32x8.splat(0.0f32)
+    for block in 0u64..channels / 64 {
+        let base = block * 64
+        let wp = layer.weights[block * depth * 16..(block + 1) * depth * 16]
+        let scales = [zero; 8]
+        let bias = [zero; 8]
+        for i in 0u64..8 {
+            scales[i] = std.simd.f32x8.load_slice(layer.scales, base + i * 8)
+            bias[i] = std.simd.f32x8.load_slice(layer.bias, base + i * 8)
+        }
+        let r: u64 = 0
+        while r < rows {
+            let a = source_row(r, side, downsample)
+            let b = source_row(r + 1, side, downsample)
+            let c = source_row(r + 2, side, downsample)
+            let d = source_row(r + 3, side, downsample)
+            let acc = [std.simd.i32x16.splat(0); 16]
+            kernel4x64_vnni(x.data[a * depth..(a + 1) * depth], x.data[b * depth..(b + 1) * depth],
+                x.data[c * depth..(c + 1) * depth], x.data[d * depth..(d + 1) * depth], wp, mut acc)
+            if !layer.residual.is_empty() {
+                let lo_x = [std.simd.i32x16.splat(0); 16]
+                let lo_w = [std.simd.i32x16.splat(0); 16]
+                let low = layer.residual[block * 16..(block + 1) * 16]
+                kernel4x64_vnni(x.residual[r..r + 1], x.residual[r + 1..r + 2], x.residual[r + 2..r + 3], x.residual[r + 3..r + 4], wp, mut lo_x)
+                kernel4x64_vnni(x.data[r..r + 1], x.data[r + 1..r + 2], x.data[r + 2..r + 3], x.data[r + 3..r + 4], low, mut lo_w)
+                for i in 0u64..16 {
+                    let correction = std.simd.i32x16.wrapping_add(lo_w[i], lo_x[i])
+                    let hi = std.simd.i32x16.to_array(acc[i])
+                    let lo = std.simd.i32x16.to_array(correction)
+                    for lane in 0u64..16 { hi[lane] = hi[lane] * 256 + lo[lane] }
+                    acc[i] = std.simd.i32x16.from_array(hi)
+                }
+            }
+            for row in 0u64..std.num.min(4u64, rows - r) {
+                let scale = std.simd.f32x8.splat(x.scales[source_row(r + row, side, downsample)])
+                for sub in 0u64..4 {
+                    let lanes = std.simd.i32x16.to_array(acc[row * 4 + sub])
+                    for half in 0u64..2 {
+                        let i = sub * 2 + half
+                        let value = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(lanes, half * 8))
+                        let y = std.simd.f32x8.fma(value, std.simd.f32x8.mul(scales[i], scale), bias[i])
+                        let v = if relu { std.simd.f32x8.max(zero, y) } else { y }
+                        std.simd.f32x8.store_slice(v, mut out, (r + row) * channels + base + i * 8)
+                    }
+                }
+            }
+            r += 4
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn stem_tile(patch: [[f32; 4]; 147], weights: [[simd<f32, 8>; 4]], bias: [f32], mut out: [f32]) {
+    let acc = [std.simd.f32x8.splat(0.0f32); 16]
+    for i in 0u64..16 { acc[i] = std.simd.f32x8.load_slice(bias, i % 4 * 8) }
+    for k in 0u64..std.num.min(147u64, weights.len()) {
+        for r in 0u64..4 {
+            let v = std.simd.f32x8.splat(patch[k][r])
+            for i in 0u64..4 {
+                acc[r * 4 + i] = std.simd.f32x8.fma(v, weights[k][i], acc[r * 4 + i])
+            }
+        }
+    }
+    for r in 0u64..4 {
+        for i in 0u64..4 {
+            std.simd.f32x8.store_slice(acc[r * 4 + i], mut out, r * 64 + i * 8)
+        }
+    }
+}
+
+test "sscd_sgemm_parity" {
+    let w = Vec.with_capacity<f32>(64 * 147)
+    let bias = Vec.with_capacity<f32>(64)
+    for i in 0u64..64 * 147 { w.push((i % 29).to_f32() / 29.0f32 - 0.5f32) }
+    for i in 0u64..64 { bias.push(i.to_f32() / 64.0f32 - 0.5f32) }
+    let params = Linear { weights: move w, bias: move bias }
+    let layer = pack_stem(params)
+    let patch = [[0.0f32; 4]; 147]
+    for k in 0u64..147 {
+        for r in 0u64..4 { patch[k][r] = ((k * 4 + r) % 23).to_f32() / 23.0f32 - 0.5f32 }
+    }
+    let out = [0.0f32; 256]
+    for half in 0u64..2 {
+        stem_tile(patch, layer.weights[half * 147..(half + 1) * 147], layer.bias[half * 32..], mut out[half * 32..])
+    }
+    for r in 0u64..4 {
+        for c in 0u64..64 {
+            let sum = params.bias[c]
+            for k in 0u64..147 { sum += params.weights[c * 147 + k] * patch[k][r] }
+            assert std.f32.abs(out[r * 64 + c] - sum) < 0.00001f32
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn stem(layer: Stem, chw: [f32], mut out: [f32]) {
+    let patch = [[0.0f32; 4]; 147]
+    for y in 0u64..112 {
+        for j in 0u64..28 {
+            for c in 0u64..3 {
+                for dy in 0u64..7 {
+                    let sy = y * 2 + dy - 3
+                    let row = (c * 224 + sy) * 224
+                    for dx in 0u64..7 {
+                        for r in 0u64..4 {
+                            let sx = j * 8 + r * 2 + dx - 3
+                            patch[(c * 7 + dy) * 7 + dx][r] = if sy < 224 && sx < 224 { chw[row + sx] } else { 0.0f32 }
+                        }
+                    }
+                }
+            }
+            for half in 0u64..2 {
+                let at = (y * 112 + j * 4) * 64 + half * 32
+                stem_tile(patch, layer.weights[half * 147..(half + 1) * 147], layer.bias[half * 32..], mut out[at..at + 224])
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn max_pool(x: [f32], mut out: [f32], mut dst: Quantized) {
+    for y in 0u64..56 {
+        for j in 0u64..56 {
+            let r = y * 56 + j
+            let mid = (y * 224 + j * 2) * 64
+            let top = if y == 0 { mid } else { mid - 112 * 64 }
+            let left = if j == 0 { 0u64 } else { 64u64 }
+            let peak = std.simd.f32x8.splat(0.0f32)
+            for v in 0u64..8 {
+                let best = std.simd.f32x8.splat(0.0f32)
+                for row in [top, mid, mid + 112 * 64] {
+                    let a = row + v * 8
+                    best = std.simd.f32x8.max(best, std.simd.f32x8.load_slice(x, a - left))
+                    best = std.simd.f32x8.max(best, std.simd.f32x8.load_slice(x, a))
+                    best = std.simd.f32x8.max(best, std.simd.f32x8.load_slice(x, a + 64))
+                }
+                peak = std.simd.f32x8.max(peak, best)
+                std.simd.f32x8.store_slice(best, mut out, r * 64 + v * 8)
+            }
+            let maximum = std.simd.f32x8.reduce_max(peak)
+            dst.scales[r] = maximum / 255.0f32
+            let factor = std.simd.f32x8.splat(if maximum > 0.0f32 { 65280.0f32 / maximum } else { 0.0f32 })
+            let high = [0u8; 64]
+            let low = [0u8; 64]
+            for v in 0u64..8 {
+                let values = std.simd.f32x8.load_slice(out, r * 64 + v * 8)
+                let q = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(std.simd.f32x8.fma(values, factor, std.simd.f32x8.splat(0.5f32))))
+                for i in 0u64..8 {
+                    high[v * 8 + i] = (q[i] >> 8).to_u8()
+                    low[v * 8 + i] = (q[i] & 255).to_u8()
+                }
+            }
+            dst.data[r] = std.simd.u8x64.from_array(high)
+            dst.residual[r] = std.simd.u8x64.from_array(low)
+        }
+    }
+}
+
+pub struct SscdScratch {
+    priv x: Vec<f32>,
+    priv y: Vec<f32>,
+    priv first: Vec<f32>,
+    priv second: Vec<f32>,
+    priv peaks: Vec<f32>,
+    priv input: Quantized,
+    priv columns: Quantized,
+}
+
+pub fn SscdScratch.new() -> SscdScratch {
+    let rows: u64 = 56 * 56
+    SscdScratch {
+        x: Vec.filled<f32>(rows * 256, 0.0f32),
+        y: Vec.filled<f32>(rows * 256, 0.0f32),
+        first: Vec.filled<f32>(rows * 256, 0.0f32),
+        second: Vec.filled<f32>(rows * 64, 0.0f32),
+        peaks: Vec.filled<f32>(rows, 0.0f32),
+        input: quantized(rows, 4, rows),
+        columns: quantized(rows, 9, 0),
+    }
+}
+
+@overflow(wrap)
+priv fn add_relu_quantize(mut out: [f32], skip: [f32], rows: u64, channels: u64, mut dst: Quantized) {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    for r in 0u64..rows {
+        let peak = zero
+        for i in 0u64..channels / 8 {
+            let at = r * channels + i * 8
+            let sum = std.simd.f32x8.add(std.simd.f32x8.load_slice(out, at), std.simd.f32x8.load_slice(skip, at))
+            let v = std.simd.f32x8.max(zero, sum)
+            peak = std.simd.f32x8.max(peak, v)
+            std.simd.f32x8.store_slice(v, mut out, at)
+        }
+        quantize_row(out, r, channels, std.simd.f32x8.reduce_max(peak), mut dst)
+    }
+}
+
+@overflow(wrap)
+priv fn project(linear: Linear, x: [f32], mut pooled: [f32]) -> Vec<f32> {
+    let floor = std.simd.f32x8.splat(0.000001f32)
+    for c in 0u64..256 {
+        let sum = std.simd.f32x8.splat(0.0f32)
+        for p in 0u64..49 {
+            let v = std.simd.f32x8.max(floor, std.simd.f32x8.load_slice(x, p * 2048 + c * 8))
+            sum = std.simd.f32x8.add(sum, std.simd.f32x8.mul(std.simd.f32x8.mul(v, v), v))
+        }
+        for i in 0u64..8 { pooled[c * 8 + i] = std.f32.cbrt(std.simd.f32x8.lane(sum, i) / 49.0f32) }
+    }
+    let out = Vec.with_capacity<f32>(512)
+    for i in 0u64..512 {
+        let weights = linear.weights[i * 2048..(i + 1) * 2048]
+        out.push(linear.bias[i] + blood_scanner.simd.dot_f32_slice(weights, pooled[0..2048]))
+    }
+    let norm = std.num.max(1e-12f32, std.f32.sqrt(blood_scanner.simd.dot_f32_slice(out, out)))
+    for i in 0u64..512 { out[i] /= norm }
+    move out
+}
+
+priv fn bottlenecks(model: SscdModel, mut s: SscdScratch) {
+    let size: u64 = 56
+    for block in model.blocks {
+        let stride = block.spatial.stride
+        let side = size / stride
+        let rows = side * side
+        let width = block.reduce.bias.len()
+        let channels = block.expand.bias.len()
+        conv(block.reduce, s.input, size, mut s.first, true, false)
+        im2col_quantize_nhwc_u8(s.first, size, width, stride, mut s.peaks, mut s.columns)
+        conv(block.spatial, s.columns, side, mut s.second, true, false)
+        for r in 0u64..rows {
+            quantize_row(s.second, r, width, row_max(s.second, r, width), mut s.columns)
+        }
+        conv(block.expand, s.columns, side, mut s.y, false, false)
+        if block.projection is .Some(layer) {
+            conv(layer, s.input, side, mut s.first, false, stride == 2)
+            add_relu_quantize(mut s.y, s.first, rows, channels, mut s.input)
+        } else {
+            add_relu_quantize(mut s.y, s.x, rows, channels, mut s.input)
+        }
+        std.mem.swap(mut s.x, mut s.y)
+        size = side
+    }
+}
+
+priv fn after_stem(model: SscdModel, mut s: SscdScratch) {
+    max_pool(s.first, mut s.x, mut s.input)
+    bottlenecks(model, mut s)
+}
+
+pub fn SscdModel.embed_chw_f32(model: SscdModel, chw: [f32]) -> Vec<f32> {
+    assert chw.len() == 3 * 224 * 224
+    let scratch = SscdScratch.new()
+    stem(model.stem, chw, mut scratch.first)
+    after_stem(model, mut scratch)
+    project(model.linear, scratch.x, mut scratch.second)
+}
+
+@derive(Copy)
+priv struct AreaSpan {
+    first: u64,
+    last: u64,
+    left: f32,
+    middle: f32,
+    right: f32,
+}
+
+priv fn area_span(i: u64, size: u64) -> AreaSpan {
+    let start = i * size
+    let end = start + size
+    let first = start / 224
+    let last = (end - 1) / 224
+    AreaSpan {
+        first, last,
+        left: (224 - start % 224).to_f32() / size.to_f32(),
+        middle: 224.0f32 / size.to_f32(),
+        right: (end - last * 224).to_f32() / size.to_f32(),
+    }
+}
+
+@inline(always)
+priv fn weight(span: AreaSpan, i: u64) -> f32 {
+    if i == span.first { span.left } else if i == span.last { span.right } else { span.middle }
+}
+
+@overflow(wrap)
+priv fn area_pixel(rgba: [u8], w: u64, xs: AreaSpan, ys: AreaSpan) -> [f32; 3] {
+    let sum = [0.0f32; 3]
+    for y in ys.first..=ys.last {
+        let row = [0.0f32; 3]
+        for x in xs.first..=xs.last {
+            let at = (y * w + x) * 4
+            let wx = weight(xs, x)
+            for c in 0u64..3 { row[c] += rgba[at + c].to_f32() * wx }
+        }
+        for c in 0u64..3 { sum[c] += row[c] * weight(ys, y) }
+    }
+    for c in 0u64..3 { sum[c] = std.f32.round_ties_even(sum[c]) }
+    sum
+}
+
+@derive(Copy)
+priv struct LinearSpan {
+    first: u64,
+    second: u64,
+    fraction: u64,
+}
+
+priv fn linear_span(i: u64, size: u64) -> LinearSpan {
+    let scale = 224.0f64 / size.to_f64()
+    let first = (i.to_f64() * (1.0f64 / scale)).to_u64()
+    let second = std.num.min(first + 1, size - 1)
+    let offset = ((i + 1).to_f64() - (first + 1).to_f64() * scale).to_f32()
+    let fraction = if offset > 0.0f32 { offset - std.f32.floor(offset) } else { 0.0f32 }
+    LinearSpan { first, second, fraction: std.f32.round_ties_even(fraction * 2048.0f32).to_u64() }
+}
+
+priv fn linear_row(rgba: [u8], base: u64, xs: LinearSpan) -> u64 {
+    let left = rgba[base + 4 * xs.first].to_u64()
+    let right = rgba[base + 4 * xs.second].to_u64()
+    (left * (2048 - xs.fraction) + right * xs.fraction) >> 4
+}
+
+priv fn linear_pixel(rgba: [u8], w: u64, xs: LinearSpan, ys: LinearSpan, c: u64) -> f32 {
+    let top = linear_row(rgba, ys.first * w * 4 + c, xs)
+    let bottom = linear_row(rgba, ys.second * w * 4 + c, xs)
+    let a = (top * (2048 - ys.fraction)) >> 16
+    let b = (bottom * ys.fraction) >> 16
+    ((a + b + 2) >> 2).to_f32()
+}
+
+@overflow(wrap)
+priv fn preprocess(rgba: [u8], w: u64, h: u64, mut input: [f32]) {
+    assert w > 0 && h > 0 && w * h == rgba.len() / 4
+    let xs = [linear_span(0, w); 224]
+    let ys = [linear_span(0, h); 224]
+    let ax = [area_span(0, w); 224]
+    let ay = [area_span(0, h); 224]
+    let linear = w < 224 || h < 224
+    let exact = w % 224 == 0 && h % 224 == 0
+    if linear {
+        for i in 0u64..224 {
+            xs[i] = linear_span(i, w)
+            ys[i] = linear_span(i, h)
+        }
+    } else if !exact {
+        for i in 0u64..224 {
+            ax[i] = area_span(i, w)
+            ay[i] = area_span(i, h)
+        }
+    }
+    let means = [0.485f32, 0.456f32, 0.406f32]
+    let deviations = [0.229f32, 0.224f32, 0.225f32]
+    let dx = w / 224
+    let dy = h / 224
+    for y in 0u64..224 {
+        for x in 0u64..224 {
+            let pixels = [0.0f32; 3]
+            if linear {
+                for c in 0u64..3 { pixels[c] = linear_pixel(rgba, w, xs[x], ys[y], c) }
+            } else if exact {
+                let sums = [0u64; 3]
+                for j in y * dy..(y + 1) * dy {
+                    for i in x * dx..(x + 1) * dx {
+                        let at = (j * w + i) * 4
+                        for c in 0u64..3 { sums[c] += rgba[at + c].to_u64() }
+                    }
+                }
+                for c in 0u64..3 {
+                    pixels[c] = if dx == 2 && dy == 2 { ((sums[c] + 2) / 4).to_f32() }
+                    else { std.f32.round_ties_even(sums[c].to_f32() * (1.0f32 / (dx * dy).to_f32())) }
+                }
+            } else {
+                pixels = area_pixel(rgba, w, ax[x], ay[y])
+            }
+            for c in 0u64..3 {
+                input[(c * 224 + y) * 224 + x] = (pixels[c] / 255.0f32 - means[c]) / deviations[c]
+            }
+        }
+    }
+}
+
+pub fn SscdScratch.embed_rgba_f32(mut s: SscdScratch, model: SscdModel, rgba: [u8], w: u32, h: u32) -> Vec<f32> {
+    preprocess(rgba, w.to_u64(), h.to_u64(), mut s.second)
+    stem(model.stem, s.second, mut s.first)
+    after_stem(model, mut s)
+    project(model.linear, s.x, mut s.second)
+}
+
+pub fn SscdModel.embed_batch_rgba_i8(model: SscdModel, images: [image.Image]) -> Vec<Vec<i8>> needs { std.tasks.Tasks } {
+    if images.is_empty() { return [] }
+    let chunks = std.num.min(std.tasks.Tasks.width() * 2, images.len())
+    let indices = Vec.with_capacity<u64>(chunks)
+    for i in 0u64..chunks { indices.push(i) }
+    let runs = std.tasks.par_map_dynamic(indices, 1, { chunk =>
+        let at = chunk * images.len() / chunks
+        let end = (chunk + 1) * images.len() / chunks
+        let s = SscdScratch.new()
+        let out = Vec.with_capacity<Vec<i8>>(end - at)
+        for i in at..end {
+            let img = images[i]
+            let embedding = s.embed_rgba_f32(model, img.pixels, img.w, img.h)
+            out.push(blood_scanner.simd.quantize_l2_int8(embedding))
+        }
+        move out
+    })
+    let results = Vec.with_capacity<Vec<i8>>(images.len())
+    for run in move runs { results.append_move(move run) }
+    move results
+}
+
+pub fn SscdModel.embed_rgba_f32(model: SscdModel, rgba: [u8], w: u32, h: u32) -> Vec<f32> {
+    let scratch = SscdScratch.new()
+    scratch.embed_rgba_f32(model, rgba, w, h)
+}
+
+pub fn SscdModel.embed_rgba_i8(model: SscdModel, rgba: [u8], w: u32, h: u32) -> Vec<i8> {
+    blood_scanner.simd.quantize_l2_int8(model.embed_rgba_f32(rgba, w, h))
+}
+
+priv fn smoke() needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let path = "/tmp/sscd_disc_mixup_fp32.onnx"
+    if !std.sys.Fs.exists(path)? { return }
+    let model = SscdModel.load_onnx_file(path)?
+    let rgba = Vec.filled<u8>(224 * 224 * 4, 0)
+    for y in 0u64..224 {
+        for x in 0u64..224 {
+            let at = 4 * (y * 224 + x)
+            if y >= 32 && y < 160 && x >= 64 && x < 192 {
+                rgba[at] = 240
+                rgba[at + 1] = 150
+                rgba[at + 2] = 30
+            }
+            rgba[at + 3] = 255
+        }
+    }
+    let start = std.sys.Clock.now()
+    let a = model.embed_rgba_f32(rgba, 224, 224)
+    let elapsed = std.sys.Clock.now() - start
+    let q = model.embed_rgba_i8(rgba, 224, 224)
+    let chw = Vec.filled<f32>(3 * 224 * 224, 0.0f32)
+    preprocess(rgba, 224, 224, mut chw)
+    let b = model.embed_chw_f32(chw)
+    assert a.len() == 512 && q == blood_scanner.simd.quantize_l2_int8(a)
+    let aa = blood_scanner.simd.dot_f32_slice(a, a)
+    assert std.f32.abs(aa - 1.0f32) < 0.00001f32 && a == b
+    let expected: Vec<f32> = [
+        -0.02407625f32, 0.03540667f32, 0.08038339f32, 0.01007019f32, -0.04227233f32, -0.04204667f32, -0.02343395f32, 0.00193405f32,
+        0.03348807f32, 0.03958678f32, 0.06170325f32, 0.05638565f32, -0.01232185f32, -0.04303480f32, 0.00299713f32, 0.00520859f32,
+        0.00850715f32, -0.01313529f32, -0.13261504f32, -0.05401203f32, 0.03916802f32, 0.05185647f32, 0.05551980f32, 0.04412010f32,
+        -0.02280637f32, 0.02094169f32, 0.01920106f32, -0.00186456f32, 0.08659210f32, 0.01947121f32, 0.00489174f32, -0.04385441f32,
+        -0.01968966f32, -0.04712205f32, 0.02061952f32, -0.06723455f32, -0.09045301f32, -0.03479182f32, -0.01966006f32, 0.01343030f32,
+        0.01897913f32, -0.03694363f32, -0.01948228f32, 0.02440820f32, 0.03596244f32, 0.06850236f32, -0.03302795f32, 0.01064406f32,
+        -0.02117580f32, 0.04950536f32, 0.03385771f32, -0.00448271f32, 0.04030132f32, -0.02772906f32, 0.07441980f32, -0.09409259f32,
+        -0.02560326f32, -0.05256381f32, -0.00396091f32, -0.09024642f32, 0.02814558f32, 0.00280221f32, 0.02953199f32, -0.09855886f32,
+        0.02499205f32, -0.02132568f32, -0.01872651f32, -0.02291193f32, 0.07212441f32, -0.12866348f32, -0.01468240f32, -0.03724055f32,
+        0.03766454f32, 0.06138540f32, -0.01672344f32, -0.04669018f32, -0.03446043f32, -0.01049497f32, 0.00806262f32, -0.02598708f32,
+        0.08626811f32, 0.03582047f32, -0.06246101f32, -0.00889943f32, -0.03071797f32, 0.01592712f32, 0.01011238f32, 0.04860784f32,
+        -0.00853009f32, -0.01448517f32, 0.02894689f32, 0.00844632f32, -0.02694548f32, -0.01566987f32, 0.00642126f32, -0.02607892f32,
+        -0.10055368f32, -0.04316742f32, -0.02571616f32, 0.03881406f32, 0.02100058f32, -0.01265317f32, -0.02374074f32, 0.00134044f32,
+        -0.02485532f32, -0.03267067f32, -0.00473356f32, -0.00686920f32, -0.02397612f32, 0.09925848f32, -0.00953132f32, 0.02756956f32,
+        0.02715008f32, 0.01264568f32, -0.03010545f32, 0.01478294f32, -0.05197626f32, 0.05068684f32, -0.01463250f32, -0.01563836f32,
+        0.01657386f32, -0.04255706f32, 0.01500699f32, -0.00967941f32, -0.03110380f32, -0.07722149f32, -0.01810548f32, -0.05610628f32,
+        -0.00189448f32, -0.00201418f32, 0.01123928f32, -0.04768971f32, -0.00895137f32, -0.01592532f32, 0.06541602f32, 0.01874405f32,
+        -0.01173829f32, -0.03685657f32, -0.00095504f32, 0.08950599f32, 0.08317543f32, -0.00329394f32, -0.00886906f32, 0.03291343f32,
+        -0.00127059f32, -0.05171580f32, 0.03943563f32, -0.02935305f32, 0.05015850f32, -0.07928523f32, -0.06330798f32, 0.04834123f32,
+        0.00709077f32, -0.04719756f32, 0.01517416f32, -0.01082978f32, -0.08422879f32, -0.04585888f32, -0.03054103f32, -0.02674677f32,
+        0.02970778f32, -0.00622293f32, -0.03344349f32, 0.00416493f32, 0.03564953f32, -0.01367740f32, -0.03765571f32, 0.01317432f32,
+        0.03141893f32, -0.00019880f32, -0.11141881f32, -0.04425309f32, -0.04974511f32, -0.06964169f32, 0.01546254f32, -0.03968235f32,
+        -0.03562897f32, -0.01434332f32, 0.01839874f32, -0.12667072f32, 0.02708587f32, -0.09371285f32, 0.05442144f32, -0.03678736f32,
+        0.02134426f32, 0.04662506f32, 0.02733907f32, 0.02089133f32, -0.00482742f32, 0.14918891f32, -0.00280481f32, -0.00881903f32,
+        -0.02486895f32, -0.03986358f32, 0.01341694f32, 0.05730284f32, 0.03412087f32, -0.04621631f32, -0.01875486f32, -0.01336721f32,
+        -0.07206691f32, 0.00277496f32, 0.06220707f32, 0.03729502f32, -0.05510824f32, -0.00323012f32, 0.06389606f32, -0.03264554f32,
+        -0.11738890f32, 0.04830984f32, 0.08777513f32, 0.05047144f32, 0.00719927f32, 0.04584676f32, 0.03480658f32, 0.00193862f32,
+        -0.01827516f32, 0.08812688f32, -0.01181035f32, 0.09531336f32, -0.01605067f32, -0.07018983f32, -0.07266703f32, -0.01376851f32,
+        0.01000175f32, -0.01259107f32, 0.01415660f32, -0.00376612f32, -0.07660673f32, -0.03128086f32, 0.01084751f32, -0.06079039f32,
+        0.03352205f32, 0.08017909f32, 0.02277311f32, -0.12493199f32, -0.02131579f32, 0.01501109f32, -0.06004620f32, 0.00910402f32,
+        -0.00565627f32, -0.00946036f32, -0.06489936f32, -0.02768639f32, 0.02102639f32, 0.07547795f32, 0.02339589f32, 0.08968390f32,
+        0.04597356f32, -0.00822331f32, -0.00091771f32, -0.00634529f32, -0.07233381f32, 0.04611566f32, -0.01726071f32, -0.03080637f32,
+        0.01699769f32, -0.03492252f32, 0.09306470f32, -0.09889270f32, -0.07532284f32, 0.00235005f32, -0.00736616f32, -0.01595946f32,
+        0.00093026f32, -0.02845097f32, 0.02531024f32, -0.05231461f32, -0.06736851f32, 0.07490972f32, 0.05578371f32, 0.02733312f32,
+        0.00763059f32, -0.02781104f32, 0.01674154f32, 0.01549358f32, -0.06623375f32, 0.03510486f32, -0.04560704f32, 0.02094271f32,
+        0.00519632f32, 0.00370758f32, 0.00645503f32, 0.00251965f32, -0.00140765f32, -0.04776547f32, -0.02502618f32, 0.12772357f32,
+        0.02215410f32, 0.02351997f32, 0.05333434f32, 0.03992941f32, 0.01824617f32, -0.02392175f32, -0.04591495f32, 0.00924461f32,
+        -0.02238960f32, -0.01007736f32, -0.07968874f32, 0.00343657f32, 0.00349325f32, 0.05999801f32, 0.04476720f32, 0.04625567f32,
+        0.01758437f32, 0.06222363f32, -0.00789567f32, -0.02109384f32, 0.03197023f32, -0.08731231f32, -0.01145331f32, 0.06197628f32,
+        -0.07231499f32, 0.00496046f32, 0.02402698f32, -0.00783153f32, -0.01567403f32, 0.00836582f32, 0.02862909f32, -0.04073418f32,
+        -0.06654836f32, -0.05004397f32, 0.05218818f32, -0.01013569f32, -0.03453936f32, -0.02963658f32, -0.00063115f32, -0.03041972f32,
+        -0.03569265f32, 0.06023275f32, -0.02595875f32, -0.00192121f32, -0.06897449f32, 0.01002534f32, 0.04059811f32, 0.04851978f32,
+        0.04346811f32, 0.02381008f32, -0.03321483f32, -0.05350824f32, 0.02978947f32, 0.00619526f32, -0.02338875f32, 0.04092216f32,
+        -0.01080864f32, 0.08462565f32, -0.08604310f32, 0.01616176f32, -0.02911261f32, -0.01132224f32, -0.00496910f32, -0.03086549f32,
+        0.01871835f32, -0.00243190f32, -0.03287631f32, 0.02163802f32, 0.02099072f32, -0.02251940f32, 0.00787108f32, 0.03373972f32,
+        0.00456232f32, 0.03025073f32, 0.02559595f32, -0.01468370f32, -0.05110260f32, 0.01300262f32, -0.01574189f32, -0.07717824f32,
+        0.00567916f32, -0.01600284f32, 0.02054210f32, -0.04105991f32, -0.02033976f32, 0.05188187f32, 0.06975624f32, 0.03174947f32,
+        0.08710738f32, 0.00058701f32, -0.01837196f32, 0.05824705f32, 0.01358315f32, 0.04251026f32, 0.02596973f32, 0.03800846f32,
+        0.02928215f32, -0.03239483f32, 0.04096108f32, -0.00213548f32, -0.01217209f32, -0.07338354f32, 0.00750076f32, 0.02953956f32,
+        -0.06105972f32, -0.06982797f32, 0.00383176f32, 0.01814899f32, -0.00154707f32, -0.00212919f32, -0.06218578f32, 0.07503008f32,
+        0.01138105f32, -0.02937446f32, -0.00119802f32, 0.03469518f32, 0.00581040f32, 0.02667513f32, -0.01352849f32, -0.06410332f32,
+        0.02300724f32, -0.02736223f32, 0.04694975f32, -0.06540500f32, 0.03189315f32, -0.03661078f32, -0.07450459f32, -0.08378506f32,
+        -0.02094408f32, -0.01767491f32, -0.00198214f32, -0.01633412f32, 0.04173988f32, 0.00208092f32, 0.03308538f32, 0.00452655f32,
+        -0.02078667f32, -0.01321156f32, 0.03738474f32, 0.05265566f32, -0.05366461f32, 0.02026254f32, 0.00990538f32, -0.05691520f32,
+        0.06944861f32, -0.04318488f32, 0.02315407f32, 0.02441246f32, -0.00636784f32, -0.03067115f32, -0.03656248f32, -0.00033136f32,
+        -0.03093139f32, 0.07473721f32, 0.01021154f32, 0.06277592f32, -0.02799695f32, -0.09874093f32, -0.01640310f32, 0.03333054f32,
+        0.00501537f32, 0.02245810f32, -0.04285034f32, 0.02175834f32, 0.04177803f32, 0.00699955f32, -0.01834865f32, 0.04842785f32,
+        -0.00032761f32, 0.02185953f32, 0.02867967f32, -0.06728364f32, -0.03135386f32, -0.03134363f32, 0.01956813f32, -0.02281335f32,
+        0.04560441f32, -0.04011299f32, 0.06432769f32, 0.01852511f32, 0.02028056f32, 0.01625983f32, 0.01933985f32, 0.07430734f32,
+        0.03552195f32, -0.01227206f32, -0.00730412f32, -0.09833745f32, 0.03182887f32, -0.03152895f32, -0.00883437f32, 0.06649892f32,
+        0.03492664f32, -0.03856355f32, -0.06770036f32, -0.00041153f32, 0.00563507f32, -0.00446996f32, 0.07909065f32, -0.08562437f32,
+        0.03555433f32, 0.07778425f32, 0.05560513f32, -0.09748279f32, -0.01349747f32, -0.03491893f32, -0.04824677f32, -0.02140983f32,
+        -0.07225326f32, 0.05727261f32, -0.00441895f32, 0.08371916f32, -0.07735884f32, 0.09102020f32, -0.01425153f32, -0.03895250f32,
+        -0.04611878f32, -0.01085612f32, -0.07102691f32, -0.01017724f32, 0.01055006f32, 0.02526065f32, 0.00578915f32, 0.03697743f32,
+    ]
+    let similarity = blood_scanner.simd.dot_f32_slice(a, expected) / std.f32.sqrt(aa * blood_scanner.simd.dot_f32_slice(expected, expected))
+    let error = 0.0f32
+    for i in 0u64..512 { error = std.num.max(error, std.f32.abs(a[i] - expected[i])) }
+    std.sys.Stdio.eprintln("SSCD ${elapsed.to_f64() / 1000000.0} ms, cosine $similarity, max error $error")
+    assert similarity >= 0.996f32 && error < 0.025f32
+}
+
+test "sscd_onnx_load_and_infer" {
+    provide { std.sys.Host } {
+        let ok: Option<()> = try smoke()
+        assert ok.is_some()
+    }
+}

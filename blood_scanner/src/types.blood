@@ -1,0 +1,240 @@
+namespace blood_scanner
+
+@derive(std.Json, Eq, Show)
+pub struct Hit {
+    pub rule: str
+    pub module: str
+    pub scanner_name: str
+    pub tier: str
+    pub score: f64
+    pub asset: str
+    pub summary: str
+    pub detail_json: str
+}
+
+@derive(Copy, Eq, std.SoA)
+pub struct PanelBox {
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+    pub fig_idx: u32
+    pub flags: u32
+}
+
+@derive(Copy, Eq, std.SoA)
+pub struct PanelMeta {
+    pub paper_idx: u32
+    pub fig_idx: u32
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+    pub phash: u64
+    pub dhash: u64
+    pub entropy_milli: u32
+    pub is_blot: u8
+    pub channel: u8
+}
+
+@derive(Copy, Eq, std.SoA)
+pub struct ShinglePosting {
+    pub hash: u64
+    pub col_idx: u32
+    pub kind: u8
+    pub offset: u32
+}
+
+@derive(Copy, Eq, std.SoA)
+pub struct NumericColMeta {
+    pub paper_idx: u32
+    pub book_idx: u32
+    pub sheet_idx: u32
+    pub col_idx: u32
+    pub start_row: u32
+    pub end_row: u32
+    pub len: u32
+    pub has_curve: u8
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PanelExport {
+    pub paper_id: str
+    pub figure: str
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+    pub channel: str
+    pub entropy: f64
+    pub phash64: u64
+    pub dhash64: u64
+    pub is_blot: bool
+    pub embed_q8: Vec<i8>
+    pub blot_dct_q8: Vec<i8>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PanelMatch {
+    pub paper_a: str
+    pub fig_a: str
+    pub box_a: Vec<u32>
+    pub paper_b: str
+    pub fig_b: str
+    pub box_b: Vec<u32>
+    pub cosine: f64
+    pub phash_dist: u32
+    pub kind: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NumericColExport {
+    pub paper_id: str
+    pub book: str
+    pub sheet: str
+    pub col_idx: u32
+    pub start_row: u32
+    pub end_row: u32
+    pub len: u32
+    pub header: str
+    pub roughness: f64
+    pub shingle_count: u32
+    pub has_curve: bool
+    pub curve_q8: Vec<i8>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NumericMatch {
+    pub paper_a: str
+    pub book_a: str
+    pub sheet_a: str
+    pub col_a: u32
+    pub paper_b: str
+    pub book_b: str
+    pub sheet_b: str
+    pub col_b: u32
+    pub shared_shingles: u32
+    pub curve_cosine: f64
+    pub kind: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkbookGenealogy {
+    pub paper_id: str
+    pub book: str
+    pub workbook_uid: str
+    pub creator: str
+    pub last_modified_by: str
+    pub created_ts: str
+    pub sheet_names_sig: str
+    pub styles_hash: u64
+    pub theme_hash: u64
+    pub calc_chain_hash: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PaperScanSummary {
+    pub paper_id: str
+    pub elapsed_ms: f64
+    pub figures: u64
+    pub workbooks: u64
+    pub xmls: u64
+    pub panels: u64
+    pub numeric_cols: u64
+    pub hits: Vec<Hit>
+}
+
+pub struct WorkbookCell {
+    pub row: u32
+    pub col: u32
+    pub is_num: bool
+    pub num_val: f64
+    pub raw_text: str
+    pub formula: str
+}
+
+pub struct WorkbookColumn {
+    pub sheet: str
+    pub col_idx: u32
+    pub header: str
+    pub start_row: u32
+    pub end_row: u32
+    pub rows: Vec<u32>
+    pub values: Vec<f64>
+    pub raw_texts: Vec<str>
+    pub formulas: Vec<str>
+    pub formula_count: u32
+}
+
+pub struct WorkbookSheet {
+    pub name: str
+    pub columns: Vec<WorkbookColumn>
+    pub total_cells: u64
+}
+
+pub struct WorkbookData {
+    pub asset: str
+    pub sheets: Vec<WorkbookSheet>
+    pub volatile_formula_cells: u64
+    pub total_formula_cells: u64
+}
+
+pub fn make_hit(
+    rule: str,
+    module: str,
+    scanner_name: str,
+    tier: str,
+    score: f64,
+    asset: str,
+    summary: str,
+    detail_json: str,
+) -> Hit {
+    Hit {
+        rule: rule.clone(),
+        module: module.clone(),
+        scanner_name: scanner_name.clone(),
+        tier: tier.clone(),
+        score,
+        asset: asset.clone(),
+        summary: summary.clone(),
+        detail_json: detail_json.clone(),
+    }
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+test "types soa and json roundtrip" {
+    let boxes = PanelBox.SoA.with_capacity(4u64)
+    boxes.push(PanelBox { x: 10u32, y: 20u32, w: 100u32, h: 80u32, fig_idx: 0u32, flags: 1u32 })
+    boxes.push(PanelBox { x: 120u32, y: 20u32, w: 100u32, h: 80u32, fig_idx: 0u32, flags: 2u32 })
+    assert boxes.len() == 2u64
+    let v = boxes.view_of()
+    assert v.x[0] == 10u32
+    assert v.x[1] == 120u32
+    assert v.w[1] == 100u32
+    let h = make_hit("test_rule", "core", "blood_v1/test_rule", "high", 0.97, "fig1.jpg", "ok", "{}")
+    let js = std.json.encode<Hit>(h)
+    assert js.contains("test_rule")
+}

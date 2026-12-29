@@ -1,0 +1,323 @@
+namespace blood_scanner.reagent_bio
+
+priv struct Claim {
+    gene: str
+    strand: str
+    seq: str
+    row: u64
+}
+
+priv fn complement(seq: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..seq.len() {
+        let b = seq.byte(seq.len() - i - 1)
+        out.push_byte(if b == 65 { 84 } else if b == 84 { 65 } else if b == 67 { 71 } else { 67 })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn nucleotide(b: u8) -> bool {
+    b == 65 || b == 67 || b == 71 || b == 84 || b == 85
+}
+
+priv fn oligo(word: str) -> bool {
+    for i in 0..word.len() {
+        if !nucleotide(word.byte(i)) { return false }
+    }
+    !word.is_empty()
+}
+
+priv fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < text.len() {
+        if !std.text.is_ascii_alnum(text.byte(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < text.len() && std.text.is_ascii_alnum(text.byte(i)) { i += 1 }
+        out.push(text[start..i].clone())
+    }
+    out
+}
+
+priv fn claims_in(text: str, row: u64, mut claims: Vec<Claim>) {
+    if text.len() < 16 { return }
+    let tokens = words(text)
+    let ignored: Vec<str> = ["RNA", "DNA", "CDNA", "QPCR", "PCR", "RT", "RTQPCR", "MRNA", "PRIMER", "PRIMERS", "SEQUENCE", "SEQUENCES", "OLIGO", "OLIGOS", "GENE", "TARGET", "SENSE", "ANTISENSE", "HUMAN", "MOUSE", "THE", "AND", "FOR", "WAS", "WERE"]
+    let exclude: Vec<str> = ["CONTROL","NC","NTC","CTRL","SCRAMBLE","SCRAMBLED","SINC","SHNC","NONTARGETING","NEGATIVE","MUTAGENESIS","DUPLEX"]
+    let gene = ""
+    let strand = ""
+    let i = 0u64
+    let first = claims.len()
+    while i < tokens.len() && claims.len() < 4096 {
+        let raw = tokens[i]
+        let w = std.text.ascii_upper_str(raw)
+        i += 1
+        if exclude.contains(w) { break }
+        if w == "FORWARD" || w == "FWD" || w == "F" {
+            strand = "forward"
+            continue
+        }
+        if w == "REVERSE" || w == "REV" || w == "R" {
+            strand = "reverse"
+            continue
+        }
+        if w == "SIRNA" || w == "SHRNA" || w == "SI" || w == "SH" {
+            strand = if w.starts_with("SI") { "siRNA" } else { "shRNA" }
+            continue
+        }
+        if oligo(w) && !gene.is_empty() && (w.len() >= 3 || raw == w) {
+            let seq = w.clone()
+            while i < tokens.len() {
+                let next = std.text.ascii_upper_str(tokens[i])
+                if !oligo(next) || (seq.len() >= 16 && next.len() >= 16) || (next.len() < 3 && next != tokens[i]) { break }
+                seq.push(next)
+                i += 1
+            }
+            if seq.len() >= 16 && seq.len() <= 60 {
+                let orient = if strand.is_empty() { "primer" } else { strand.clone() }
+                claims.push(Claim { gene: gene.clone(), strand: orient, seq: seq.replace("U", "T"), row })
+                if strand == "forward" || strand == "reverse" { strand = "" }
+            }
+            continue
+        }
+        if w.len() < 2 || w.len() > 20 || !std.text.is_ascii_alpha(w.byte(0)) { continue }
+        if ignored.contains(w) { continue }
+        if (raw.starts_with("si") || raw.starts_with("sh")) && raw.len() > 3 && std.text.is_ascii_upper(raw.byte(2)) {
+            strand = if raw.starts_with("si") { "siRNA" } else { "shRNA" }
+            gene = w[2..w.len()].clone()
+        } else if std.text.is_ascii_upper(raw.byte(0)) && !(w.len() >= 16 && oligo(w)) {
+            gene = w.clone()
+        }
+    }
+    if claims.len() == first + 2 && claims[first].gene == claims[first+1].gene && claims[first].strand == "primer" && claims[first+1].strand == "primer" {
+        claims[first].strand = "forward"
+        claims[first+1].strand = "reverse"
+    }
+}
+
+priv fn extract(input: [u8]) -> Vec<Claim> fails { xml.Error } {
+    let scan = xml.Scanner.new()
+    let pos = 0u64
+    let claims: Vec<Claim> = []
+    let block = ""
+    let text = ""
+    let row = 0u64
+    while blood_scanner.review.next_xml(mut scan, input, mut pos)? is .Some(t) {
+        let buf = scan.buffer()
+        if t.kind is .StartTag && (t.named(buf, "tr") || (block.is_empty() && t.named(buf, "p"))) {
+            block = if t.named(buf, "tr") { "tr" } else { "p" }
+            text = ""
+            row += 1
+        } else if !block.is_empty() {
+            if t.kind is .EndTag && t.named(buf, block) {
+                if text.len() <= 65536 {
+                    for part in text.split(".") { claims_in(part, row, mut claims) }
+                }
+                block = ""
+            } else if text.len() <= 65536 {
+                if t.kind is .Text { text.push(xml.decode(t.content(buf))) }
+                if t.kind is .Cdata { text.push(std.text.from_utf8_slice(t.content(buf)) ?? "") }
+                if t.kind is .EndTag && (t.named(buf, "td") || t.named(buf, "th") || t.named(buf, "p")) { text.push(" ") }
+            }
+        }
+    }
+    claims
+}
+
+priv fn hit(asset: str, rule: str, c: Claim, other: str, summary: str) -> blood_scanner.Hit {
+    blood_scanner.make_hit(rule, "reagent", "batch_v3/$rule", "high", 0.95, asset, summary,
+        "{\"claimed\":${std.json.encode(c.gene)},\"orientation\":${std.json.encode(c.strand)},\"sequence\":${std.json.encode(c.seq)},\"row\":${c.row},\"other\":${std.json.encode(other)}}")
+}
+
+priv fn local_hits(asset: str, claims: [Claim]) -> Vec<blood_scanner.Hit> {
+    let out: Vec<blood_scanner.Hit> = []
+    let owners = Map.new<str, str>()
+    let pairs = Set.new<str>()
+    let seen = Set.new<str>()
+    for c in claims {
+        if owners.get_view(c.seq) is .Some(owner) {
+            if owner != c.gene && seen.insert("dup:${c.seq}:${c.gene}") {
+                let h = hit(asset, "duplicate_reagent_sequence", c, owner, "$owner and ${c.gene} share the printed sequence ${c.seq}")
+                h.scanner_name = "batch_v5/duplicate_reagent_sequence"
+                out.push(h)
+            }
+        } else { owners.insert(c.seq.clone(), c.gene.clone()) }
+        if c.strand != "forward" && c.strand != "reverse" { continue }
+        let opposite = if c.strand == "forward" { "reverse" } else { "forward" }
+        let rc = complement(c.seq)
+        for seq in [c.seq.clone(), rc] {
+            if pairs.contains("${c.gene}:$opposite:$seq") && seen.insert("pair:${c.gene}:${c.seq}") {
+                let kind = if seq == c.seq { "identical" } else { "reverse complements" }
+                out.push(hit(asset, "identical_fwd_rev_primer", c, seq, "${c.gene} forward and reverse primers are $kind"))
+            }
+        }
+        let _ = pairs.insert("${c.gene}:${c.strand}:${c.seq}")
+    }
+    out
+}
+
+pub fn scan_xml_reagents(asset: str, xml_bytes: [u8]) -> Vec<blood_scanner.Hit> {
+    local_hits(asset, extract(xml_bytes) ?? [])
+}
+
+priv struct Probe {
+    seq: str
+    claim: u64
+}
+
+priv struct Reference {
+    gene: str
+    known: Set<str>
+    matches: Vec<str>
+    header: std.bytes.Bytes
+    reading: bool
+    window: Vec<u8>
+    count: u64
+    key: u64
+}
+
+priv fn base(b: u8) -> u64 {
+    if b == 65 { 0 } else if b == 67 { 1 } else if b == 71 { 2 } else { 3 }
+}
+
+priv fn index_claims(claims: [Claim]) -> Map<u64, Vec<Probe>> {
+    let index = Map.new<u64, Vec<Probe>>()
+    for i in 0..claims.len() {
+        for seq in [claims[i].seq.clone(), complement(claims[i].seq)] {
+            let key = 0u64
+            for j in seq.len()-16..seq.len() { key = key * 4 + base(seq.byte(j)) }
+            let probes = index.remove(key) ?? []
+            probes.push(Probe { seq: seq.clone(), claim: i })
+            index.insert(key, probes)
+        }
+    }
+    index
+}
+
+priv fn header_gene(header: str) -> str {
+    let fields = header.split("|")
+    if fields.len() >= 6 { return std.text.ascii_upper_str(fields[5]) }
+    let parts = std.text.split_whitespace(header)
+    for item in parts {
+        if item.starts_with("gene=") || item.starts_with("gene:") { return std.text.ascii_upper_str(item[5..item.len()].clone()) }
+    }
+    if parts.len() == 1 { return std.text.ascii_upper_str(parts[0]) }
+    ""
+}
+
+priv fn consume(mut r: Reference, data: [u8], index: Map<u64, Vec<Probe>>) {
+    for b in data {
+        if b == 62 {
+            r.reading = true
+            r.header.clear()
+            r.count = 0
+            r.key = 0
+        } else if r.reading {
+            if b == 10 || b == 13 {
+                r.reading = false
+                r.gene = header_gene(r.header.to_str() ?? "")
+                if !r.gene.is_empty() { let _ = r.known.insert(r.gene.clone()) }
+            } else if r.header.len() < 8192 { r.header.push_byte(b) }
+        } else if !std.text.is_ascii_space(b) {
+            let nt = std.text.ascii_upper(b)
+            if !nucleotide(nt) || r.gene.is_empty() {
+                r.count = 0
+                r.key = 0
+                continue
+            }
+            r.window[r.count % 64] = if nt == 85 { 84 } else { nt }
+            r.count += 1
+            r.key = (r.key * 4 + base(nt)) & 4294967295
+            if r.count < 16 { continue }
+            if index.get_view(r.key) is .Some(probes) {
+                for p in probes {
+                    if r.count < p.seq.len() || r.matches[p.claim] == "*" || r.matches[p.claim] == r.gene { continue }
+                    let ok = for j in 0..p.seq.len()-16 {
+                        if p.seq.byte(j) != r.window[(r.count - p.seq.len() + j) % 64] { break false }
+                    } else { true }
+                    if ok {
+                        let name = if r.matches[p.claim].is_empty() { r.gene.clone() } else { "*" }
+                        r.matches[p.claim] = name
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn reference(mut r: Reference, input: [u8], index: Map<u64, Vec<Probe>>) fails { std.compress.gzip.Error } {
+    if input.len() < 2 || input[0] != 31 || input[1] != 139 {
+        consume(mut r, input, index)
+        return
+    }
+    let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 2147483648 })
+    let chunk: Vec<u8> = []
+    let pos = 0u64
+    while pos < input.len() {
+        let end = std.num.min(pos + 65536, input.len())
+        loop {
+            let (used, made) = decoder.push_bounded(input[pos..end], 262144, mut chunk)?
+            consume(mut r, chunk, index)
+            chunk.clear()
+            pos += used
+            if made < 262144 { break }
+        }
+    }
+    while !decoder.is_finished() {
+        let _ = decoder.finish_bounded(262144, mut chunk)?
+        consume(mut r, chunk, index)
+        chunk.clear()
+    }
+}
+
+pub fn scan_xml_reagents_with_fasta(asset: str, xml_bytes: [u8], fasta_bytes: [u8]) -> Vec<blood_scanner.Hit> {
+    let claims = extract(xml_bytes) ?? []
+    let hits = local_hits(asset, claims)
+    if claims.is_empty() { return hits }
+    let r = Reference { gene: "", known: Set.new(), matches: Vec.filled(claims.len(), ""), header: std.bytes.Bytes.new(), reading: false, window: Vec.filled(64, 0u8), count: 0, key: 0 }
+    let result = try reference(mut r, fasta_bytes, index_claims(claims))
+    if result.is_err() { return hits }
+    for i in 0..claims.len() {
+        let c = claims[i]
+        let gene = r.matches[i]
+        if gene.is_empty() || gene == "*" || gene == c.gene || !r.known.contains(c.gene) { continue }
+        let rule = if c.strand == "siRNA" || c.strand == "shRNA" { "wrong_gene_knockdown" } else { "wrong_gene_primers" }
+        hits.push(hit(asset, rule, c, gene, "Printed ${c.gene} ${c.strand} sequence matches only $gene in the supplied reference"))
+    }
+    hits
+}
+
+test "reagent_bio_jats_and_reference" {
+    let article = "<article><tr><td>GENE1</td><td>5′-ACGTACGT ACCTGCTA-3′</td><td>ACGTACGTACCTGCTA</td></tr><p>GENE2 forward: ACGTACGTACCTGCTA</p><p>siRNA GENE1: UAGCAUGCUACGUACGUA</p></article>"
+    let fasta = ">tx|x|x|x|x|GENE1|\nCCCCCCCCCCCCCCCCCCC\n>GENE2\nACGTACGT\nACCTGCTA\nTACGTACGTAGCATGCTA\n"
+    let hits = scan_xml_reagents_with_fasta("article", article, fasta)
+    let rules: Vec<str> = []
+    for h in hits { rules.push(h.rule.clone()) }
+    assert rules.contains("identical_fwd_rev_primer")
+    assert rules.contains("duplicate_reagent_sequence")
+    assert rules.contains("wrong_gene_primers")
+    assert rules.contains("wrong_gene_knockdown")
+    assert hits == scan_xml_reagents_with_fasta("article", article, std.compress.gzip.compress(fasta))
+}
+
+test "reagent_bio_ambiguous_and_controls" {
+    let article = "<p>GENE1 forward: ACGTACGTACCTGCTA</p><p>si-NC ACGTACGTACCTGCTA</p>"
+    assert scan_xml_reagents_with_fasta("a", article, ">GENE1\nACGTACGTACCTGCTA\n>GENE2\nACGTACGTACCTGCTA\n").is_empty()
+    assert scan_xml_reagents_with_fasta("a", article, ">GENE2\nACGTACGTACCTGCTA\n").is_empty()
+    assert scan_xml_reagents("a", "<p>GENE1 forward ACGTACGTACCTGCTA reverse TAGCAGGTACGTACGT</p>").len() == 1
+}
+
+test "reagent_bio_chunk_boundaries_and_corruption" {
+    let article = "<p>shRNA GENE1: GGTACGTACGTACCTGCTA</p>"
+    let fasta = ">GENE1\n"
+    for _ in 0u64..8191 { fasta.push("CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC") }
+    fasta.push("\n>GENE2\nGGTACGTACGTACCTGCTA\n")
+    let gzip = std.compress.gzip.compress(fasta)
+    let matches = scan_xml_reagents_with_fasta("a",article,gzip)
+    assert matches.len() == 1 && matches[0].rule == "wrong_gene_knockdown"
+    assert scan_xml_reagents_with_fasta("a",article,gzip[0..gzip.len()-1]).is_empty()
+    assert scan_xml_reagents_with_fasta("a",article,">GENE1\nCC\n>GENE2\nAATACGTACGTACCTGCTA\n").is_empty()
+}

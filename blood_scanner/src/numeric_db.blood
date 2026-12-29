@@ -1,0 +1,402 @@
+namespace blood_scanner.numeric_db
+
+pub struct NumericDb {
+    cols: Vec<blood_scanner.NumericColExport> = []
+    curves: blood_scanner.panel_db.Slab = blood_scanner.panel_db.Slab.new(64)
+    postings: blood_scanner.ShinglePosting.SoA = blood_scanner.ShinglePosting.SoA.new()
+    books: Vec<blood_scanner.WorkbookGenealogy> = []
+}
+
+pub fn NumericDb.new() -> NumericDb { NumericDb {} }
+pub fn NumericDb.col_count(db: NumericDb) -> u64 { db.cols.len() }
+pub fn NumericDb.posting_count(db: NumericDb) -> u64 { db.postings.len() }
+
+pub fn NumericDb.add_paper(mut db: NumericDb, cols: [blood_scanner.NumericColExport], postings: blood_scanner.ShinglePosting.SoA, genealogies: [blood_scanner.WorkbookGenealogy]) {
+    let base = db.col_count().to_u32()
+    for c in cols {
+        let meta = c.clone()
+        meta.has_curve = c.has_curve && c.curve_q8.len() == 64
+        if meta.has_curve { db.curves.push(c.curve_q8) } else { db.curves.push([]) }
+        meta.curve_q8 = []
+        db.cols.push(move meta)
+    }
+    let p = postings.view_of()
+    for i in 0u64..postings.len() {
+        if p.col_idx[i].to_u64() >= cols.len() { continue }
+        db.postings.push(blood_scanner.ShinglePosting {
+            hash: p.hash[i], col_idx: base + p.col_idx[i], kind: p.kind[i], offset: p.offset[i],
+        })
+    }
+    for g in genealogies { db.books.push(g.clone()) }
+}
+
+pub fn NumericDb.save(db: NumericDb, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(db.col_count())
+    for i in 0u64..db.col_count() {
+        let c = db.cols[i]
+        blood_scanner.panel_db.put_text(mut b,c.paper_id)
+        blood_scanner.panel_db.put_text(mut b,c.book)
+        blood_scanner.panel_db.put_text(mut b,c.sheet)
+        b.push_u32_le(c.col_idx)
+        b.push_u32_le(c.start_row)
+        b.push_u32_le(c.end_row)
+        b.push_u32_le(c.len)
+        blood_scanner.panel_db.put_text(mut b,c.header)
+        b.push_u64_le(c.roughness.to_bits())
+        b.push_u32_le(c.shingle_count)
+        b.push_byte(if c.has_curve { 1 } else { 0 })
+        db.curves.write_row(i,mut b)
+    }
+    let p = db.postings.view_of()
+    b.push_u64_le(db.posting_count())
+    for i in 0u64..db.posting_count() {
+        b.push_u64_le(p.hash[i])
+        b.push_u32_le(p.col_idx[i])
+        b.push_byte(p.kind[i])
+        b.push_u32_le(p.offset[i])
+    }
+    b.push_u64_le(db.books.len())
+    for g in db.books {
+        blood_scanner.panel_db.put_text(mut b,g.paper_id)
+        blood_scanner.panel_db.put_text(mut b,g.book)
+        blood_scanner.panel_db.put_text(mut b,g.workbook_uid)
+        blood_scanner.panel_db.put_text(mut b,g.creator)
+        blood_scanner.panel_db.put_text(mut b,g.last_modified_by)
+        blood_scanner.panel_db.put_text(mut b,g.created_ts)
+        blood_scanner.panel_db.put_text(mut b,g.sheet_names_sig)
+        b.push_u64_le(g.styles_hash)
+        b.push_u64_le(g.theme_hash)
+        b.push_u64_le(g.calc_chain_hash)
+    }
+    blood_scanner.panel_db.write_index(path,"BNDB0001",b)?
+}
+
+pub fn NumericDb.load(path: str) -> NumericDb needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = blood_scanner.panel_db.read_index(path,"BNDB0001")?
+    let r = std.bytes.Reader.new(bytes)
+    let db = NumericDb.new()
+    let n = blood_scanner.panel_db.read64(mut r)?
+    if n > std.u32.MAX.to_u64() { fail std.Malformed { at: r.pos() } }
+    for i in 0u64..n {
+        let c = blood_scanner.NumericColExport {
+            paper_id: blood_scanner.panel_db.read_text(mut r)?, book: blood_scanner.panel_db.read_text(mut r)?,
+            sheet: blood_scanner.panel_db.read_text(mut r)?, col_idx: blood_scanner.panel_db.read32(mut r)?,
+            start_row: blood_scanner.panel_db.read32(mut r)?, end_row: blood_scanner.panel_db.read32(mut r)?,
+            len: blood_scanner.panel_db.read32(mut r)?, header: blood_scanner.panel_db.read_text(mut r)?,
+            roughness: std.f64.from_bits(blood_scanner.panel_db.read64(mut r)?),
+            shingle_count: blood_scanner.panel_db.read32(mut r)?, has_curve: false, curve_q8: [],
+        }
+        let flag = blood_scanner.panel_db.read_byte(mut r)?
+        if flag > 1 { fail std.Malformed { at: r.pos() } }
+        c.has_curve = flag == 1
+        db.curves.read_row(mut r)?
+        if !c.has_curve && db.curves.inverse[i] > 0.0 { fail std.Malformed { at: r.pos() } }
+        db.cols.push(move c)
+    }
+    let count = blood_scanner.panel_db.read64(mut r)?
+    for k in 0u64..count {
+        let p = blood_scanner.ShinglePosting {
+            hash: blood_scanner.panel_db.read64(mut r)?, col_idx: blood_scanner.panel_db.read32(mut r)?,
+            kind: blood_scanner.panel_db.read_byte(mut r)?, offset: blood_scanner.panel_db.read32(mut r)?,
+        }
+        if p.col_idx.to_u64() >= n { fail std.Malformed { at: r.pos() } }
+        db.postings.push(p)
+    }
+    let books = blood_scanner.panel_db.read64(mut r)?
+    for k in 0u64..books {
+        db.books.push(blood_scanner.WorkbookGenealogy {
+            paper_id: blood_scanner.panel_db.read_text(mut r)?, book: blood_scanner.panel_db.read_text(mut r)?,
+            workbook_uid: blood_scanner.panel_db.read_text(mut r)?, creator: blood_scanner.panel_db.read_text(mut r)?,
+            last_modified_by: blood_scanner.panel_db.read_text(mut r)?, created_ts: blood_scanner.panel_db.read_text(mut r)?,
+            sheet_names_sig: blood_scanner.panel_db.read_text(mut r)?, styles_hash: blood_scanner.panel_db.read64(mut r)?,
+            theme_hash: blood_scanner.panel_db.read64(mut r)?, calc_chain_hash: blood_scanner.panel_db.read64(mut r)?,
+        })
+    }
+    if !r.is_empty() { fail std.Malformed { at: r.pos() } }
+    db
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Fingerprint {
+    hash: u64
+    kind: u8
+}
+
+priv struct Inverted {
+    groups: Vec<Vec<u32>> = []
+    memberships: Vec<Vec<u32>>
+}
+
+priv fn invert(db: NumericDb) -> Inverted {
+    let p = db.postings.view_of()
+    let heads = Map.new<Fingerprint,u64>()
+    let previous = Vec.with_capacity<u64>(db.posting_count())
+    for k in 0u64..db.posting_count() {
+        let key = Fingerprint { hash: p.hash[k], kind: p.kind[k] }
+        previous.push(heads.replace(key,k) ?? std.u64.MAX)
+    }
+    let out = Inverted { memberships: Vec.filled<Vec<u32>>(db.col_count(),[]) }
+    let papers = Set.new<str>()
+    let ids = Vec.new<u32>()
+    for head in heads.values_view() {
+        if previous[head] == std.u64.MAX { continue }
+        papers.clear()
+        ids.clear()
+        let k = head
+        while k != std.u64.MAX {
+            let id = p.col_idx[k]
+            let paper = db.cols[id.to_u64()].paper_id
+            if !papers.contains(paper) { let _ = papers.insert(paper.clone()) }
+            if papers.len() > 15 { break }
+            ids.push(id)
+            k = previous[k]
+        }
+        if papers.len() < 2 || papers.len() > 15 { continue }
+        ids.sort()
+        ids.dedup()
+        let group = out.groups.len().to_u32()
+        for id in ids { out.memberships[id.to_u64()].push(group) }
+        out.groups.push(std.mem.take(mut ids))
+    }
+    out
+}
+
+pub fn sweep_numeric_db(db: NumericDb, min_shared: u32, min_cosine: f64, max_matches: u64) -> Vec<blood_scanner.NumericMatch> {
+    let out = Vec.new<blood_scanner.NumericMatch>()
+    if max_matches == 0 || db.col_count() < 2 { return out }
+    let index = invert(db)
+    let counts = Vec.filled<u32>(db.col_count(),0)
+    let candidates = Vec.new<u64>()
+    let curves = Vec.new<u64>()
+    if min_cosine <= 1.0 {
+        for i in 0u64..db.col_count() {
+            if db.curves.inverse[i] > 0.0 { curves.push(i) }
+        }
+    }
+    let next = 0u64
+    for i in 0u64..db.col_count() {
+        let a = db.cols[i]
+        candidates.clear()
+        for group in index.memberships[i] {
+            for id in index.groups[group.to_u64()] {
+                let j = id.to_u64()
+                if i >= j || a.paper_id == db.cols[j].paper_id { continue }
+                if counts[j] == 0 { candidates.push(j) }
+                counts[j] += 1
+            }
+        }
+        if next < curves.len() && curves[next] == i {
+            next += 1
+            for k in next..curves.len() {
+                let j = curves[k]
+                if counts[j] == 0 && a.paper_id != db.cols[j].paper_id && db.curves.cosine(i,db.curves,j) >= min_cosine {
+                    candidates.push(j)
+                }
+            }
+        }
+        candidates.sort()
+        for j in candidates {
+            let b = db.cols[j]
+            let shared = counts[j]
+            counts[j] = 0
+            let by_hash = shared > 0 && shared >= min_shared
+            let score = db.curves.cosine(i,db.curves,j)
+            let by_curve = score >= -1.0 && score >= min_cosine
+            if !by_hash && !by_curve { continue }
+            out.push(blood_scanner.NumericMatch {
+                paper_a: a.paper_id.clone(), book_a: a.book.clone(), sheet_a: a.sheet.clone(), col_a: a.col_idx,
+                paper_b: b.paper_id.clone(), book_b: b.book.clone(), sheet_b: b.sheet.clone(), col_b: b.col_idx,
+                shared_shingles: shared, curve_cosine: if score < -1.0 { 0.0 } else { score },
+                kind: if by_hash && by_curve { "shingles+curve" } else if by_hash { "shingles" } else { "curve" },
+            })
+            if out.len() == max_matches { return out }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Signature {
+    styles: u64
+    theme: u64
+    chain: u64
+}
+
+priv fn uid_key(raw: str) -> str {
+    let text = std.text.ascii_lower_str(raw.trim())
+    let s = if text.starts_with("{") && text.ends_with("}") { text[1..text.len()-1].clone() } else { text.clone() }
+    if s.len() != 36 { return "" }
+    for i in 0u64..36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if s.byte(i) != 45 { return "" }
+        } else if !std.text.is_ascii_hexdigit(s.byte(i)) { return "" }
+    }
+    if s.starts_with("00000000-") && (s[19..23] == "0000" || s[19..23] == "ffff") &&
+        (s[24..28] == "0000" || s[24..28] == "ffff") && s.ends_with("00000000") { return "" }
+    s
+}
+
+@derive(std.Json)
+priv struct Evidence {
+    paper_a: str
+    book_a: str
+    paper_b: str
+    book_b: str
+    workbook_uid: str
+    styles_hash: u64
+    theme_hash: u64
+    calc_chain_hash: u64
+}
+
+pub fn sweep_genealogy_collisions(db: NumericDb) -> Vec<blood_scanner.Hit> {
+    let out = Vec.new<blood_scanner.Hit>()
+    let uids = Map.new<str,Vec<u64>>()
+    let signatures = Map.new<Signature,Vec<u64>>()
+    let prior = Set.new<u64>()
+    for j in 0u64..db.books.len() {
+        let b = db.books[j]
+        prior.clear()
+        let uid = uid_key(b.workbook_uid)
+        if !uid.is_empty() {
+            if uids.get_view(uid) is .Some(ids) {
+                for i in ids { let _ = prior.insert(i) }
+            }
+            uids.push_entry(uid.clone(),j)
+        }
+        let key = Signature { styles: b.styles_hash, theme: b.theme_hash, chain: b.calc_chain_hash }
+        if key.styles != 0 && key.theme != 0 && key.chain != 0 {
+            if signatures.get_view(key) is .Some(ids) {
+                for i in ids { let _ = prior.insert(i) }
+            }
+            signatures.push_entry(key,j)
+        }
+        for i in prior.items_view() {
+            let a = db.books[i]
+            if a.paper_id == b.paper_id { continue }
+            let same_uid = !uid.is_empty() && uid == uid_key(a.workbook_uid)
+            let same_parts = key.styles != 0 && key.theme != 0 && key.chain != 0 &&
+                key.styles == a.styles_hash && key.theme == a.theme_hash && key.chain == a.calc_chain_hash
+            let detail = Evidence {
+                paper_a: a.paper_id.clone(), book_a: a.book.clone(), paper_b: b.paper_id.clone(), book_b: b.book.clone(),
+                workbook_uid: if same_uid { uid.clone() } else { "" },
+                styles_hash: if same_parts { key.styles } else { 0 }, theme_hash: if same_parts { key.theme } else { 0 },
+                calc_chain_hash: if same_parts { key.chain } else { 0 },
+            }
+            let signal = if same_uid { "a workbook identifier" } else { "styles, theme and calculation chain hashes" }
+            out.push(blood_scanner.make_hit("cross_paper_workbook_genealogy","numeric_db","blood_v1/cross_paper_workbook_genealogy",
+                "review",1.0,a.book,"${a.paper_id} and ${b.paper_id} share $signal.",std.json.encode<Evidence>(detail)))
+        }
+    }
+    out
+}
+
+priv fn sample_col(id: str) -> blood_scanner.NumericColExport {
+    let q = Vec.filled<i8>(64,-17)
+    q[63] = 120
+    blood_scanner.NumericColExport {
+        paper_id: id.clone(), book: "data.xlsx", sheet: "Sheet 1", col_idx: 5, start_row: 2,
+        end_row: 70, len: 69, header: "Time series", roughness: 0.453, shingle_count: 2,
+        has_curve: true, curve_q8: move q,
+    }
+}
+
+priv fn sample_book(id: str, uid: str) -> blood_scanner.WorkbookGenealogy {
+    blood_scanner.WorkbookGenealogy {
+        paper_id: id.clone(), book: "data.xlsx", workbook_uid: uid.clone(), creator: "Author",
+        last_modified_by: "Lab", created_ts: "2025", sheet_names_sig: "Sheet 1",
+        styles_hash: 0, theme_hash: 0, calc_chain_hash: 0,
+    }
+}
+
+priv fn sample_postings() -> blood_scanner.ShinglePosting.SoA {
+    let p = blood_scanner.ShinglePosting.SoA.new()
+    for k in 0u32..3 {
+        p.push(blood_scanner.ShinglePosting { hash: 0xfedcba9876543210, col_idx: 0, kind: (k % 2).to_u8(), offset: k*3 })
+    }
+    p
+}
+
+priv fn roundtrip() needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("data.bndb")?
+    let db = NumericDb.new()
+    db.add_paper([sample_col("a")],sample_postings(),[sample_book("a","{B8231C24-7ADC-47A6-8805-E5F9D59D0062}")])
+    db.add_paper([sample_col("b")],sample_postings(),[sample_book("b","b8231c24-7adc-47a6-8805-e5f9d59d0062")])
+    db.save(path)?
+    let loaded = NumericDb.load(path)?
+    assert loaded.col_count() == 2 && loaded.posting_count() == 6
+    assert loaded.books == db.books && loaded.cols == db.cols
+    assert loaded.curves.values == db.curves.values && loaded.curves.inverse == db.curves.inverse
+    let p = loaded.postings.view_of()
+    assert p.col_idx[5] == 1 && p.offset[5] == 6 && p.hash[5] == 0xfedcba9876543210
+    let matches = sweep_numeric_db(loaded,2,0.99,10)
+    assert matches.len() == 1 && matches[0].kind == "shingles+curve"
+    assert matches[0].shared_shingles == 2 && matches[0].curve_cosine == 1.0
+    assert sweep_numeric_db(loaded,3,0.99,1)[0].kind == "curve"
+    assert sweep_numeric_db(loaded,2,1.01,1)[0].kind == "shingles"
+    assert sweep_numeric_db(loaded,3,1.01,1).is_empty()
+    let hits = sweep_genealogy_collisions(loaded)
+    assert hits.len() == 1 && hits[0].detail_json.contains("b8231c24")
+    let wrong: Option<blood_scanner.panel_db.PanelDb> = try blood_scanner.panel_db.PanelDb.load(path)
+    assert wrong.is_none()
+}
+
+test "numeric_db_roundtrip_simd_shingles_uid" {
+    provide { std.sys.Host } {
+        let ok: Option<()> = try roundtrip()
+        assert ok.is_some()
+    }
+}
+
+test "numeric_db_genealogy_gates" {
+    let db = NumericDb.new()
+    let a = sample_book("a","{00000000-0000-0000-0000-000000000000}")
+    a.styles_hash = 1234
+    a.theme_hash = 44
+    let b = a.clone()
+    b.paper_id = "b"
+    db.books.push(a.clone())
+    db.books.push(b.clone())
+    assert sweep_genealogy_collisions(db).is_empty()
+    a.calc_chain_hash = 55
+    b.calc_chain_hash = 55
+    db.books.push(a.clone())
+    db.books.push(b.clone())
+    let triple = sweep_genealogy_collisions(db)
+    assert triple.len() == 1 && triple[0].detail_json.contains("1234")
+    a.workbook_uid = "B8231C24-7ADC-47A6-8805-E5F9D59D0062"
+    b.workbook_uid = a.workbook_uid.clone()
+    db.books.clear()
+    db.books.push(a.clone())
+    db.books.push(a.clone())
+    assert sweep_genealogy_collisions(db).is_empty()
+    db.books.push(b.clone())
+    assert sweep_genealogy_collisions(db).len() == 2
+}
+
+test "numeric_db_independent_curve_and_posting_matches" {
+    let db = NumericDb.new()
+    db.add_paper([sample_col("a")],sample_postings(),[])
+    db.add_paper([sample_col("a")],sample_postings(),[])
+    assert sweep_numeric_db(db,1,0.9,10).is_empty()
+    let c = sample_col("b")
+    c.has_curve = false
+    db.add_paper([c.clone()],sample_postings(),[])
+    db.add_paper([sample_col("c")],blood_scanner.ShinglePosting.SoA.new(),[])
+    let matches = sweep_numeric_db(db,2,0.99,10)
+    assert matches.len() == 4
+    assert matches[0].kind == "shingles" && matches[0].curve_cosine == 0.0
+    assert matches[1].kind == "curve" && matches[1].shared_shingles == 0
+    assert sweep_numeric_db(db,1,0.9,0).is_empty()
+}
+
+test "numeric_db_high_frequency_shingle_filter" {
+    let db = NumericDb.new()
+    for i in 0u64..15 { db.add_paper([sample_col("p$i")],sample_postings(),[]) }
+    assert sweep_numeric_db(db,2,1.1,1).len() == 1
+    db.add_paper([sample_col("extra")],sample_postings(),[])
+    assert sweep_numeric_db(db,2,1.1,1).is_empty()
+    assert sweep_numeric_db(db,2,0.99,1)[0].kind == "curve"
+}

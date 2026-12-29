@@ -18,6 +18,10 @@ corpus_local/
 # Rust
 target/
 
+# Blood
+blood_scanner/blood_scanner
+blood_scanner/.blood/
+
 # Node / Web
 node_modules/
 web/dist/

@@ -1,0 +1,33 @@
+[package]
+name = "science-audit-batch-worker"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "science-audit-batch-worker"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sqlx.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+sha2.workspace = true
+hex.workspace = true
+clap = { workspace = true, features = ["env"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+flate2 = "1"
+tar = { version = "0.4.46", default-features = false }
+tempfile = "3"
+httpdate = "1"
+regex = "1"
+quick-xml = { version = "0.41", features = ["serialize"] }
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+ruzstd = "0.8"
+thiserror = "2"

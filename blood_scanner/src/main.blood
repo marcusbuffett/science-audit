@@ -1,0 +1,1244 @@
+namespace blood_scanner
+
+@derive(std.Json, Eq, Show)
+pub struct PanelIndexReport {
+    pub papers: u64
+    pub figures: u64
+    pub panels: u64
+    pub extract_ms: f64
+    pub match_ms: f64
+    pub matches: Vec<PanelMatch>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PanelDbBuildReport {
+    pub db_path: str
+    pub embedder_version: str
+    pub papers: u64
+    pub figures: u64
+    pub panels: u64
+    pub extract_ms: f64
+    pub save_ms: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SscdCheckReport {
+    pub embedder_version: str
+    pub load_ms: f64
+    pub infer_ms: f64
+    pub self_cosine: f64
+    pub ok: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PanelDbSweepReport {
+    pub db_path: str
+    pub papers: u64
+    pub panels: u64
+    pub load_ms: f64
+    pub sweep_ms: f64
+    pub matches: Vec<PanelMatch>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NumericIndexReport {
+    pub papers: u64
+    pub workbooks: u64
+    pub columns: u64
+    pub postings: u64
+    pub extract_ms: f64
+    pub match_ms: f64
+    pub genealogies: Vec<WorkbookGenealogy>
+    pub matches: Vec<NumericMatch>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NumericDbBuildReport {
+    pub db_path: str
+    pub papers: u64
+    pub workbooks: u64
+    pub columns: u64
+    pub postings: u64
+    pub extract_ms: f64
+    pub save_ms: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NumericDbSweepReport {
+    pub db_path: str
+    pub columns: u64
+    pub postings: u64
+    pub load_ms: f64
+    pub sweep_ms: f64
+    pub matches: Vec<NumericMatch>
+    pub genealogy_hits: Vec<Hit>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkbookBatchReport {
+    pub workbooks: u64
+    pub sheets: u64
+    pub columns: u64
+    pub parse_scan_ms: f64
+    pub numeric_index_ms: f64
+    pub indexed_columns: u64
+    pub postings: u64
+    pub hits: Vec<Hit>
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct VerifyModelReport {
+    pub fenced_proved: bool
+    pub unfenced_violated: bool
+    pub states_explored: u64
+}
+
+priv struct NamedBlob {
+    name: str
+    data: Vec<u8>
+}
+
+priv struct PaperInput {
+    paper_id: str
+    figures: Vec<NamedBlob>
+    workbooks: Vec<NamedBlob>
+    xmls: Vec<NamedBlob>
+    pdfs: Vec<NamedBlob>
+    fcs_files: Vec<NamedBlob>
+    code_files: Vec<NamedBlob>
+}
+
+priv struct PaperPanelOut {
+    paper_id: str
+    figures: u64
+    panels: Vec<PanelExport>
+}
+
+priv struct PaperNumericOut {
+    workbooks: u64
+    cols: Vec<NumericColExport>
+    postings: ShinglePosting.SoA
+    genealogies: Vec<WorkbookGenealogy>
+}
+
+@derive(Copy)
+priv struct ScanConfig {
+    want_visual: bool
+    want_visual_deep: bool
+    want_workbook: bool
+    want_xml: bool
+    want_pdf: bool
+    want_fcs: bool
+    want_code: bool
+    skip_high_fp: bool
+    include_zero_tp: bool
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    let sb: [u8] = s
+    let tb: [u8] = suffix
+    if sb.len() < tb.len() {
+        return false
+    }
+    let off = sb.len() - tb.len()
+    for i in 0u64..tb.len() {
+        let a = sb[off + i]
+        let b = tb[i]
+        let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_figure_name(name: str) -> bool {
+    ends_with_ci(name, ".jpg")
+        || ends_with_ci(name, ".jpeg")
+        || ends_with_ci(name, ".png")
+        || ends_with_ci(name, ".bmp")
+        || ends_with_ci(name, ".gif")
+}
+
+priv fn is_workbook_name(name: str) -> bool {
+    ends_with_ci(name, ".xlsx")
+        || ends_with_ci(name, ".xlsm")
+        || ends_with_ci(name, ".csv")
+        || ends_with_ci(name, ".tsv")
+}
+
+priv fn is_xml_name(name: str) -> bool {
+    ends_with_ci(name, ".xml") || ends_with_ci(name, ".nxml")
+}
+
+priv fn is_pdf_name(name: str) -> bool {
+    ends_with_ci(name, ".pdf")
+}
+
+priv fn is_fcs_name(name: str) -> bool {
+    ends_with_ci(name, ".fcs")
+}
+
+priv fn is_code_name(name: str) -> bool {
+    ends_with_ci(name, ".py")
+        || ends_with_ci(name, ".r")
+        || ends_with_ci(name, ".m")
+        || ends_with_ci(name, ".jl")
+}
+
+priv fn basename_of(path: str) -> str {
+    let raw: [u8] = path
+    let end = raw.len()
+    while end > 1u64 && raw[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    let start = end
+    while start > 0u64 && raw[start - 1u64] != 47u8 {
+        start -= 1u64
+    }
+    let slice: view str = path[start..end]
+    slice.to_owned()
+}
+
+priv fn encode_captions_json(caps: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(123u8)
+    let keys = caps.keys_view()
+    for i in 0u64..keys.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let k = keys[i]
+        let v = if caps.get_view(k) is .Some(sv) { sv.to_owned() } else { "" }
+        out.push_byte(34u8)
+        out.push_str(json_escape(k))
+        out.push_str("\":\"")
+        out.push_str(json_escape(v))
+        out.push_byte(34u8)
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
+priv fn collect_files_recursive(
+    root: str,
+    rel_prefix: str,
+    cfg: ScanConfig,
+    mut figures: Vec<NamedBlob>,
+    mut workbooks: Vec<NamedBlob>,
+    mut xmls: Vec<NamedBlob>,
+    mut pdfs: Vec<NamedBlob>,
+    mut fcs_files: Vec<NamedBlob>,
+    mut code_files: Vec<NamedBlob>,
+) needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(root)).ok() ?? []
+    let file_names = Vec.new<str>()
+    let dir_names = Vec.new<str>()
+    for i in 0u64..entries.len() {
+        if entries[i].kind is .File {
+            file_names.push(entries[i].name.clone())
+        } else if entries[i].kind is .Dir {
+            dir_names.push(entries[i].name.clone())
+        }
+    }
+    file_names.sort()
+    dir_names.sort()
+    for i in 0u64..file_names.len() {
+        let name = file_names[i].clone()
+        let full = std.path.join(root, name)
+        let label = if rel_prefix.is_empty() { name.clone() } else { "${rel_prefix}/${name}" }
+        if (cfg.want_visual || cfg.want_visual_deep) && is_figure_name(name) {
+            if (try std.sys.Fs.read(full)).ok() is .Some(bytes) {
+                figures.push(NamedBlob { name: move label, data: move bytes })
+            }
+        } else if cfg.want_workbook && is_workbook_name(name) {
+            if (try std.sys.Fs.read(full)).ok() is .Some(bytes) {
+                workbooks.push(NamedBlob { name: move label, data: move bytes })
+            }
+        } else if (cfg.want_xml || cfg.want_visual || cfg.want_visual_deep || cfg.want_workbook) && is_xml_name(name) {
+            if (try std.sys.Fs.read(full)).ok() is .Some(bytes) {
+                xmls.push(NamedBlob { name: move label, data: move bytes })
+            }
+        } else if cfg.want_pdf && is_pdf_name(name) {
+            if (try std.sys.Fs.read(full)).ok() is .Some(bytes) {
+                pdfs.push(NamedBlob { name: move label, data: move bytes })
+            }
+        } else if cfg.want_fcs && is_fcs_name(name) {
+            if (try std.sys.Fs.read(full)).ok() is .Some(bytes) {
+                fcs_files.push(NamedBlob { name: move label, data: move bytes })
+            }
+        } else if cfg.want_code && is_code_name(name) {
+            if (try std.sys.Fs.read(full)).ok() is .Some(bytes) {
+                code_files.push(NamedBlob { name: move label, data: move bytes })
+            }
+        }
+    }
+    for i in 0u64..dir_names.len() {
+        let dname = dir_names[i].clone()
+        let sub_root = std.path.join(root, dname)
+        let sub_prefix = if rel_prefix.is_empty() { dname } else { "${rel_prefix}/${dname}" }
+        collect_files_recursive(
+            sub_root,
+            sub_prefix,
+            cfg,
+            mut figures,
+            mut workbooks,
+            mut xmls,
+            mut pdfs,
+            mut fcs_files,
+            mut code_files,
+        )
+    }
+}
+
+priv fn load_paper_dir(dir: str, cfg: ScanConfig) -> PaperInput needs { std.sys.Fs } {
+    let figures = Vec.new<NamedBlob>()
+    let workbooks = Vec.new<NamedBlob>()
+    let xmls = Vec.new<NamedBlob>()
+    let pdfs = Vec.new<NamedBlob>()
+    let fcs_files = Vec.new<NamedBlob>()
+    let code_files = Vec.new<NamedBlob>()
+    collect_files_recursive(
+        dir,
+        "",
+        cfg,
+        mut figures,
+        mut workbooks,
+        mut xmls,
+        mut pdfs,
+        mut fcs_files,
+        mut code_files,
+    )
+    PaperInput {
+        paper_id: basename_of(dir),
+        figures: move figures,
+        workbooks: move workbooks,
+        xmls: move xmls,
+        pdfs: move pdfs,
+        fcs_files: move fcs_files,
+        code_files: move code_files,
+    }
+}
+
+priv fn load_corpus_papers(corpus_dir: str, cfg: ScanConfig) -> Vec<PaperInput> needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(corpus_dir)).ok() ?? []
+    let subdirs = Vec.new<str>()
+    for i in 0u64..entries.len() {
+        if entries[i].kind is .Dir {
+            subdirs.push(entries[i].name.clone())
+        }
+    }
+    subdirs.sort()
+    let papers = Vec.with_capacity<PaperInput>(subdirs.len())
+    for i in 0u64..subdirs.len() {
+        let pdir = std.path.join(corpus_dir, subdirs[i])
+        papers.push(load_paper_dir(pdir, cfg))
+    }
+    papers
+}
+
+priv fn scan_paper_input(
+    input: PaperInput,
+    cfg: ScanConfig,
+    gencode_fasta: [u8],
+) -> PaperScanSummary {
+    let t0 = std.perf.now_ns()
+    let hits = Vec.new<Hit>()
+    let panel_count: u64 = 0u64
+    let numeric_col_count: u64 = 0u64
+
+    let caps = Map.new<str, str>()
+    let is_correction = false
+    let disclosed_sim = false
+    for i in 0u64..input.xmls.len() {
+        let xb = input.xmls[i].data
+        if blood_scanner.visual_deep.is_correction_article_xml(xb) {
+            is_correction = true
+        }
+        let xml_str = std.text.from_utf8_slice(xb) ?? ""
+        if !xml_str.is_empty() && blood_scanner.workbook_ext.disclosed_synthetic_xml(xml_str) {
+            disclosed_sim = true
+        }
+        let sub_caps = blood_scanner.review.extract_jats_captions(xb)
+        let ckeys = sub_caps.keys_view()
+        for k in 0u64..ckeys.len() {
+            let key = ckeys[k]
+            let val = if sub_caps.get_view(key) is .Some(sv) { sv.to_owned() } else { "" }
+            caps.insert(key.clone(), move val)
+        }
+    }
+
+    if (cfg.want_visual || cfg.want_visual_deep) && !is_correction {
+        let names = Vec.with_capacity<str>(input.figures.len())
+        let blobs = Vec.with_capacity<Vec<u8>>(input.figures.len())
+        for i in 0u64..input.figures.len() {
+            let fname = input.figures[i].name.clone()
+            let base = basename_of(fname)
+            let cap = if caps.get_view(base) is .Some(sv) { sv.to_owned() } else { "" }
+            if blood_scanner.visual_deep.is_reprint_or_abstract_figure(base, cap) {
+                continue
+            }
+            names.push(move fname)
+            blobs.push(input.figures[i].data.clone())
+        }
+        if cfg.want_pdf {
+            for i in 0u64..input.pdfs.len() {
+                let pname = input.pdfs[i].name
+                if !ends_with_ci(pname, "${input.paper_id}.pdf") {
+                    let embedded = blood_scanner.pdf_vector.extract_pdf_embedded_jpegs(
+                        pname,
+                        input.pdfs[i].data,
+                        12u64,
+                    )
+                    for e in 0u64..embedded.len() {
+                        let (ename, ebytes) = embedded[e]
+                        names.push(ename.clone())
+                        blobs.push(ebytes.clone())
+                    }
+                }
+            }
+        }
+        if names.len() > 0u64 {
+            if cfg.want_visual {
+                let (vhits, panels) = blood_scanner.visual.scan_paper_images(input.paper_id, names, blobs)
+                panel_count = panels.len()
+                hits.append_move(move vhits)
+            }
+            if cfg.want_visual_deep {
+                let caps_json = encode_captions_json(caps)
+                let dhits = blood_scanner.visual_deep.scan_paper_visual_deep(
+                    input.paper_id,
+                    names,
+                    blobs,
+                    caps_json,
+                )
+                hits.append_move(move dhits)
+            }
+        }
+    }
+
+    if cfg.want_workbook && input.workbooks.len() > 0u64 {
+        for i in 0u64..input.workbooks.len() {
+            let wname = input.workbooks[i].name
+            let wbytes = input.workbooks[i].data
+            let (wb, whits) = blood_scanner.workbook.parse_and_scan_workbook(wname, wbytes)
+            hits.append_move(move whits)
+            let ehits = blood_scanner.workbook_ext.scan_workbook_extended(wb, disclosed_sim)
+            hits.append_move(move ehits)
+            let dom_hits = blood_scanner.domain_forensics.scan_workbook_domain(wb)
+            hits.append_move(move dom_hits)
+            if ends_with_ci(wname, ".xlsx") || ends_with_ci(wname, ".xlsm") {
+                let chits = blood_scanner.workbook_ext.scan_container_hidden_history(wname, wbytes)
+                hits.append_move(move chits)
+            }
+            let (cols, _postings) = blood_scanner.numeric_index.extract_numeric_features(
+                input.paper_id,
+                wb,
+                numeric_col_count.to_u32(),
+            )
+            numeric_col_count += cols.len()
+        }
+    }
+
+    if cfg.want_xml && input.xmls.len() > 0u64 {
+        for i in 0u64..input.xmls.len() {
+            let xname = input.xmls[i].name
+            let xbytes = input.xmls[i].data
+            let xhits = blood_scanner.xml_stats.scan_jats_xml_bytes(xname, xbytes)
+            hits.append_move(move xhits)
+            let dhits = blood_scanner.domain_forensics.scan_xml_domain(xname, xbytes)
+            hits.append_move(move dhits)
+            let rhits = if gencode_fasta.len() > 0u64 {
+                blood_scanner.reagent_bio.scan_xml_reagents_with_fasta(xname, xbytes, gencode_fasta)
+            } else {
+                blood_scanner.reagent_bio.scan_xml_reagents(xname, xbytes)
+            }
+            hits.append_move(move rhits)
+        }
+    }
+
+    if cfg.want_pdf && input.pdfs.len() > 0u64 {
+        for i in 0u64..input.pdfs.len() {
+            let phits = blood_scanner.pdf_vector.scan_pdf_bytes(
+                input.pdfs[i].name,
+                input.pdfs[i].data,
+            )
+            hits.append_move(move phits)
+        }
+    }
+
+    if cfg.want_fcs && input.fcs_files.len() > 0u64 {
+        let fnames = Vec.with_capacity<str>(input.fcs_files.len())
+        let fblobs = Vec.with_capacity<Vec<u8>>(input.fcs_files.len())
+        for i in 0u64..input.fcs_files.len() {
+            fnames.push(input.fcs_files[i].name.clone())
+            fblobs.push(input.fcs_files[i].data.clone())
+        }
+        let fhits = blood_scanner.fcs_raw.scan_fcs_files(fnames, fblobs)
+        hits.append_move(move fhits)
+    }
+
+    if cfg.want_code && input.code_files.len() > 0u64 {
+        for i in 0u64..input.code_files.len() {
+            let chits = blood_scanner.domain_forensics.scan_code_bytes(
+                input.code_files[i].name,
+                input.code_files[i].data,
+            )
+            hits.append_move(move chits)
+        }
+    }
+
+    let final_hits = blood_scanner.review.group_and_filter_hits(
+        hits,
+        cfg.skip_high_fp,
+        cfg.include_zero_tp,
+        256u64,
+    )
+
+    let elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    PaperScanSummary {
+        paper_id: input.paper_id.clone(),
+        elapsed_ms,
+        figures: input.figures.len(),
+        workbooks: input.workbooks.len(),
+        xmls: input.xmls.len(),
+        panels: panel_count,
+        numeric_cols: numeric_col_count,
+        hits: move final_hits,
+    }
+}
+
+priv fn crop_rgba_region(pixels: [u8], img_w: u32, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity((w * h * 4u32).to_u64())
+    let stride = (img_w * 4u32).to_u64()
+    let row_bytes = (w * 4u32).to_u64()
+    let x_off = (x * 4u32).to_u64()
+    for r in 0u32..h {
+        let start = (y + r).to_u64() * stride + x_off
+        if start + row_bytes <= pixels.len() {
+            out.push_bytes(pixels[start..start + row_bytes])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn extract_panels(papers: [PaperInput], sscd: Option<blood_scanner.sscd.SscdModel>) -> Vec<PaperPanelOut> needs { std.tasks.Tasks } {
+    let with_crops = sscd.is_some()
+    let scanned = std.tasks.par_map_dynamic(papers, 1, { input =>
+        let panels = Vec.new<PanelExport>()
+        let crops = Vec.new<(u64, image.Image)>()
+        let caps = image.Caps { max_pixels: 40_000_000u64, max_chunks: 1_000_000u64 }
+        for figure in input.figures {
+            let (_h, ps) = blood_scanner.visual.scan_image_bytes(input.paper_id, figure.name, figure.data)
+            if with_crops && !ps.is_empty() {
+                if (try image.decode(figure.data, caps)).ok() is .Some(img) {
+                    for j in 0u64..ps.len() {
+                        let p = ps[j]
+                        let crop = crop_rgba_region(img.pixels, img.w, p.x, p.y, p.w, p.h)
+                        if crop.len() == (p.w * p.h * 4u32).to_u64() {
+                            crops.push((panels.len() + j, image.Image { w: p.w, h: p.h, pixels: move crop }))
+                        }
+                    }
+                }
+            }
+            panels.append_move(move ps)
+        }
+        (PaperPanelOut { paper_id: input.paper_id.clone(), figures: input.figures.len(), panels: move panels }, move crops)
+    })
+    let results = Vec.with_capacity<PaperPanelOut>(papers.len())
+    let images = Vec.new<image.Image>()
+    let indices = Vec.new<(u64, u64)>()
+    for entry in move scanned {
+        let (paper, crops) = move entry
+        for crop in move crops {
+            let (j, img) = move crop
+            indices.push((results.len(), j))
+            images.push(move img)
+        }
+        results.push(move paper)
+    }
+    if sscd is .Some(model) {
+        let embeddings = model.embed_batch_rgba_i8(images)
+        let k: u64 = 0
+        for emb in move embeddings {
+            let (i, j) = indices[k]
+            results[i].panels[j].embed_q8 = move emb
+            k += 1
+        }
+    }
+    move results
+}
+
+priv fn load_sscd_if_set(args: [str]) -> Option<blood_scanner.sscd.SscdModel> needs { std.sys.Env, std.sys.Fs } {
+    let flag_path = opt_str(args, "--sscd", "")
+    let resolved = if !flag_path.is_empty() {
+        flag_path
+    } else {
+        std.sys.Env.var("SSCD_ONNX_PATH") ?? ""
+    }
+    if resolved.is_empty() {
+        return .None
+    }
+    (try blood_scanner.sscd.SscdModel.load_onnx_file(resolved)).ok()
+}
+
+priv fn extract_paper_numeric_only(input: PaperInput) -> PaperNumericOut {
+    let cols = Vec.new<NumericColExport>()
+    let postings = ShinglePosting.SoA.new()
+    let genealogies = Vec.new<WorkbookGenealogy>()
+    for i in 0u64..input.workbooks.len() {
+        let name = input.workbooks[i].name.clone()
+        let wb = if ends_with_ci(name, ".xlsx") || ends_with_ci(name, ".xlsm") {
+            genealogies.push(blood_scanner.numeric_index.extract_ooxml_genealogy(
+                input.paper_id,
+                name,
+                input.workbooks[i].data,
+            ))
+            blood_scanner.workbook.parse_xlsx_bytes(name, input.workbooks[i].data)
+        } else {
+            blood_scanner.workbook.parse_csv_bytes(name, input.workbooks[i].data, ends_with_ci(name, ".tsv"))
+        }
+        let offset = cols.len().to_u32()
+        let (c, p) = blood_scanner.numeric_index.extract_numeric_features(input.paper_id, wb, offset)
+        cols.append_move(move c)
+        let pv = p.view_of()
+        for k in 0u64..p.len() {
+            postings.push(ShinglePosting {
+                hash: pv.hash[k],
+                col_idx: pv.col_idx[k],
+                kind: pv.kind[k],
+                offset: pv.offset[k],
+            })
+        }
+    }
+    PaperNumericOut {
+        workbooks: input.workbooks.len(),
+        cols: move cols,
+        postings: move postings,
+        genealogies: move genealogies,
+    }
+}
+
+priv fn parse_mode(mode: str, skip_high_fp: bool, include_zero_tp: bool) -> ScanConfig {
+    if mode == "visual" {
+        ScanConfig {
+            want_visual: true,
+            want_visual_deep: false,
+            want_workbook: false,
+            want_xml: false,
+            want_pdf: false,
+            want_fcs: false,
+            want_code: false,
+            skip_high_fp,
+            include_zero_tp,
+        }
+    } else if mode == "visual-deep" {
+        ScanConfig {
+            want_visual: true,
+            want_visual_deep: true,
+            want_workbook: false,
+            want_xml: false,
+            want_pdf: false,
+            want_fcs: false,
+            want_code: false,
+            skip_high_fp,
+            include_zero_tp,
+        }
+    } else if mode == "workbook" {
+        ScanConfig {
+            want_visual: false,
+            want_visual_deep: false,
+            want_workbook: true,
+            want_xml: false,
+            want_pdf: false,
+            want_fcs: false,
+            want_code: false,
+            skip_high_fp,
+            include_zero_tp,
+        }
+    } else if mode == "xml" {
+        ScanConfig {
+            want_visual: false,
+            want_visual_deep: false,
+            want_workbook: false,
+            want_xml: true,
+            want_pdf: false,
+            want_fcs: false,
+            want_code: false,
+            skip_high_fp,
+            include_zero_tp,
+        }
+    } else if mode == "pdf" {
+        ScanConfig {
+            want_visual: false,
+            want_visual_deep: false,
+            want_workbook: false,
+            want_xml: false,
+            want_pdf: true,
+            want_fcs: false,
+            want_code: false,
+            skip_high_fp,
+            include_zero_tp,
+        }
+    } else if mode == "fast" {
+        ScanConfig {
+            want_visual: true,
+            want_visual_deep: false,
+            want_workbook: true,
+            want_xml: true,
+            want_pdf: false,
+            want_fcs: true,
+            want_code: true,
+            skip_high_fp,
+            include_zero_tp,
+        }
+    } else {
+        ScanConfig {
+            want_visual: true,
+            want_visual_deep: true,
+            want_workbook: true,
+            want_xml: true,
+            want_pdf: true,
+            want_fcs: true,
+            want_code: true,
+            skip_high_fp,
+            include_zero_tp,
+        }
+    }
+}
+
+priv fn opt_str(args: [str], flag: str, fallback: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    fallback.clone()
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0u64..args.len() {
+        if args[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn opt_f64(args: [str], flag: str, fallback: f64) -> f64 {
+    let raw = opt_str(args, flag, "")
+    if raw.is_empty() {
+        return fallback
+    }
+    (try std.num.parse_f64(raw)).ok() ?? fallback
+}
+
+priv fn opt_u32(args: [str], flag: str, fallback: u32) -> u32 {
+    let raw = opt_str(args, flag, "")
+    if raw.is_empty() {
+        return fallback
+    }
+    let v = (try std.num.parse_u64(raw)).ok() ?? fallback.to_u64()
+    v.to_u32()
+}
+
+priv fn load_gencode_if_set(args: [str]) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+    let path = opt_str(args, "--gencode", "")
+    let resolved = if !path.is_empty() {
+        path
+    } else {
+        std.sys.Env.var("GENCODE") ?? ""
+    }
+    if resolved.is_empty() {
+        return Vec.new<u8>()
+    }
+    (try std.sys.Fs.read(resolved)).ok() ?? Vec.new<u8>()
+}
+
+priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Usage: blood_scanner <command> [args]\n")?
+    std.sys.Stdio.write_out("  scan-paper <dir> [--mode all|fast|visual|visual-deep|workbook|xml|pdf] [--gencode FILE]\n")?
+    std.sys.Stdio.write_out("  scan-corpus <dir> [--mode all|fast|visual|visual-deep|workbook|xml|pdf] [--gencode FILE]\n")?
+    std.sys.Stdio.write_out("  scan-workbooks <file1> [file2 ...]\n")?
+    std.sys.Stdio.write_out("  index-panels <corpus_dir> [--min-cosine 0.85]\n")?
+    std.sys.Stdio.write_out("  index-numeric <corpus_dir> [--min-shared 2] [--min-cosine 0.92]\n")?
+    std.sys.Stdio.write_out("  build-panel-db <corpus_dir> --out <file.bpdb> [--sscd model.onnx]\n")?
+    std.sys.Stdio.write_out("  sweep-panel-db <file.bpdb> [--min-cos-visual 0.80] [--min-cos-blot 0.85] [--max-phash-dist 6] [--max-degree 15]\n")?
+    std.sys.Stdio.write_out("  query-panel-db <file.bpdb> <paper_dir> [--min-cos-visual 0.80] [--min-cos-blot 0.85] [--sscd model.onnx]\n")?
+    std.sys.Stdio.write_out("  build-numeric-db <corpus_dir> --out <file.bndb>\n")?
+    std.sys.Stdio.write_out("  sweep-numeric-db <file.bndb> [--min-shared 2] [--min-cosine 0.92]\n")?
+    std.sys.Stdio.write_out("  check-sscd <model.onnx>\n")?
+    std.sys.Stdio.write_out("  verify-model\n")?
+}
+
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    if args.len() == 0u64 {
+        print_usage()?
+        return 2u8
+    }
+    let cmd = args[0].clone()
+    if cmd == "verify-model" {
+        let (fenced_proved, unfenced_violated, states_explored) =
+            blood_scanner.worker_model.verify_worker_protocol()
+        let rep = VerifyModelReport {
+            fenced_proved,
+            unfenced_violated,
+            states_explored,
+        }
+        std.sys.Stdio.write_out(std.json.encode<VerifyModelReport>(rep))?
+        std.sys.Stdio.write_out("\n")?
+        return if fenced_proved && unfenced_violated { 0u8 } else { 1u8 }
+    }
+    if args.len() < 2u64 {
+        print_usage()?
+        return 2u8
+    }
+    let target = args[1].clone()
+    let skip_high_fp = has_flag(args, "--skip-high-fp") || (std.sys.Env.var("BATCH_SKIP_HIGH_FP") ?? "0") == "1"
+    let include_zero_tp = has_flag(args, "--include-zero-tp") || (std.sys.Env.var("BATCH_INCLUDE_ZERO_TP") ?? "0") == "1"
+
+    if cmd == "scan-paper" {
+        let cfg = parse_mode(opt_str(args, "--mode", "all"), skip_high_fp, include_zero_tp)
+        let gencode = load_gencode_if_set(args)
+        let inp = load_paper_dir(target, cfg)
+        let summary = scan_paper_input(inp, cfg, gencode)
+        std.sys.Stdio.write_out(std.json.encode<PaperScanSummary>(summary))?
+        std.sys.Stdio.write_out("\n")?
+        return 0u8
+    }
+    if cmd == "scan-corpus" {
+        let cfg = parse_mode(opt_str(args, "--mode", "all"), skip_high_fp, include_zero_tp)
+        let gencode = load_gencode_if_set(args)
+        let papers = load_corpus_papers(target, cfg)
+        let summaries = std.tasks.par_map(papers, { p => scan_paper_input(p, cfg, gencode) })
+        for i in 0u64..summaries.len() {
+            std.sys.Stdio.write_out(std.json.encode<PaperScanSummary>(summaries[i]))?
+            std.sys.Stdio.write_out("\n")?
+        }
+        return 0u8
+    }
+    if cmd == "check-sscd" {
+        let t0 = std.perf.now_ns()
+        let model = blood_scanner.sscd.SscdModel.load_onnx_file(target)?
+        let t1 = std.perf.now_ns()
+        let rgba = Vec.filled<u8>((224u32 * 224u32 * 4u32).to_u64(), 0u8)
+        for y in 32u32..160u32 {
+            for x in 64u32..192u32 {
+                let off = ((y * 224u32 + x) * 4u32).to_u64()
+                rgba[off] = 240u8
+                rgba[off + 1u64] = 150u8
+                rgba[off + 2u64] = 30u8
+                rgba[off + 3u64] = 255u8
+            }
+        }
+        let a = model.embed_rgba_i8(rgba, 224u32, 224u32)
+        let b = model.embed_rgba_i8(rgba, 224u32, 224u32)
+        let t2 = std.perf.now_ns()
+        let na = blood_scanner.simd.norm_sq_i8(a, 0u64, 512u64)
+        let nb = blood_scanner.simd.norm_sq_i8(b, 0u64, 512u64)
+        let cos = if na > 0.0 && nb > 0.0 {
+            blood_scanner.simd.cosine_i8(a, 0u64, b, 0u64, 512u64, 1.0 / std.f64.sqrt(na), 1.0 / std.f64.sqrt(nb))
+        } else {
+            0.0
+        }
+        let ok = na > 0.0 && cos >= 0.999
+        let rep = SscdCheckReport {
+            embedder_version: blood_scanner.sscd.SSCD_EMBEDDER_VERSION,
+            load_ms: (t1 - t0).to_f64() / 1_000_000.0,
+            infer_ms: (t2 - t1).to_f64() / 2_000_000.0,
+            self_cosine: cos,
+            ok,
+        }
+        std.sys.Stdio.write_out(std.json.encode<SscdCheckReport>(rep))?
+        std.sys.Stdio.write_out("\n")?
+        return if ok { 0u8 } else { 1u8 }
+    }
+    if cmd == "embed-files" {
+        let sscd = load_sscd_if_set(args)
+        let paths = Vec.new<NamedBlob>()
+        let i: u64 = 1u64
+        while i < args.len() {
+            if args[i] == "--sscd" {
+                i += 2u64
+                continue
+            }
+            let p = args[i].clone()
+            if (try std.sys.Fs.read(p)).ok() is .Some(bytes) {
+                paths.push(NamedBlob { name: move p, data: move bytes })
+            }
+            i += 1u64
+        }
+        let decoded = std.tasks.par_map_dynamic(paths, 1, { item =>
+            let caps = image.Caps { max_pixels: 40_000_000u64, max_chunks: 1_000_000u64 }
+            (try image.decode(item.data, caps)).ok()
+        })
+        let images = Vec.new<image.Image>()
+        let names = Vec.new<str>()
+        let index: u64 = 0
+        for item in move decoded {
+            if item is .Some(img) {
+                images.push(move img)
+                names.push(paths[index].name.clone())
+            }
+            index += 1
+        }
+        let results = if sscd is .Some(model) {
+            model.embed_batch_rgba_i8(images)
+        } else {
+            std.tasks.par_map(images, { img =>
+                blood_scanner.visual.extract_panel_embed_512(img.pixels, img.w, img.h)
+            })
+        }
+        let out = std.bytes.Bytes.with_capacity(results.len() * 2048u64)
+        for idx in 0u64..results.len() {
+            let fname = names[idx]
+            let emb = results[idx]
+            if emb.len() == 0u64 {
+                continue
+            }
+            out.push_str("{\"file\":\"")
+            out.push_str(json_escape(fname))
+            out.push_str("\",\"vec\":[")
+            for k in 0u64..emb.len() {
+                if k > 0u64 {
+                    out.push_byte(44u8)
+                }
+                out.push_i64(emb[k].to_i64())
+            }
+            out.push_str("]}\n")
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+        return 0u8
+    }
+    if cmd == "scan-workbooks" {
+        let blobs = Vec.new<NamedBlob>()
+        for i in 1u64..args.len() {
+            let p = args[i].clone()
+            if (try std.sys.Fs.read(p)).ok() is .Some(bytes) {
+                blobs.push(NamedBlob { name: basename_of(p), data: move bytes })
+            }
+        }
+        let t0 = std.perf.now_ns()
+        let parsed_list = std.tasks.par_map(blobs, { b =>
+            let (wb, wh) = blood_scanner.workbook.parse_and_scan_workbook(b.name, b.data)
+            let eh = blood_scanner.workbook_ext.scan_workbook_extended(wb, false)
+            let dh = blood_scanner.domain_forensics.scan_workbook_domain(wb)
+            wh.append_move(move eh)
+            wh.append_move(move dh)
+            if ends_with_ci(b.name, ".xlsx") || ends_with_ci(b.name, ".xlsm") {
+                let ch = blood_scanner.workbook_ext.scan_container_hidden_history(b.name, b.data)
+                wh.append_move(move ch)
+            }
+            (wb, wh)
+        })
+        let t1 = std.perf.now_ns()
+        let sheets: u64 = 0u64
+        let columns: u64 = 0u64
+        let hits = Vec.new<Hit>()
+        for i in 0u64..parsed_list.len() {
+            let (wb, wh) = parsed_list[i]
+            sheets += wb.sheets.len()
+            for s in 0u64..wb.sheets.len() {
+                columns += wb.sheets[s].columns.len()
+            }
+            for h in 0u64..wh.len() {
+                hits.push(wh[h].clone())
+            }
+        }
+        let t2 = std.perf.now_ns()
+        let idx_outs = std.tasks.par_map(parsed_list, { pair =>
+            let (wb, _wh) = pair
+            blood_scanner.numeric_index.extract_numeric_features(wb.asset, wb, 0u32)
+        })
+        let t3 = std.perf.now_ns()
+        let indexed_cols: u64 = 0u64
+        let total_postings: u64 = 0u64
+        for i in 0u64..idx_outs.len() {
+            let (cs, ps) = idx_outs[i]
+            indexed_cols += cs.len()
+            total_postings += ps.len()
+        }
+        let rep = WorkbookBatchReport {
+            workbooks: blobs.len(),
+            sheets,
+            columns,
+            parse_scan_ms: (t1 - t0).to_f64() / 1_000_000.0,
+            numeric_index_ms: (t3 - t2).to_f64() / 1_000_000.0,
+            indexed_columns: indexed_cols,
+            postings: total_postings,
+            hits: move hits,
+        }
+        std.sys.Stdio.write_out(std.json.encode<WorkbookBatchReport>(rep))?
+        std.sys.Stdio.write_out("\n")?
+        return 0u8
+    }
+    if cmd == "index-panels" {
+        let min_cos = opt_f64(args, "--min-cosine", 0.85)
+        let sscd = load_sscd_if_set(args)
+        let cfg = parse_mode("visual", false, false)
+        let papers = load_corpus_papers(target, cfg)
+        let t0 = std.perf.now_ns()
+        let per_paper = extract_panels(papers, sscd)
+        let all_panels = Vec.new<PanelExport>()
+        let total_figs: u64 = 0u64
+        for i in 0u64..per_paper.len() {
+            total_figs += per_paper[i].figures
+            for j in 0u64..per_paper[i].panels.len() {
+                all_panels.push(per_paper[i].panels[j].clone())
+            }
+        }
+        let t1 = std.perf.now_ns()
+        let matches = blood_scanner.visual.match_panel_corpus(all_panels, min_cos, 256u64)
+        let t2 = std.perf.now_ns()
+        let rep = PanelIndexReport {
+            papers: papers.len(),
+            figures: total_figs,
+            panels: all_panels.len(),
+            extract_ms: (t1 - t0).to_f64() / 1_000_000.0,
+            match_ms: (t2 - t1).to_f64() / 1_000_000.0,
+            matches: move matches,
+        }
+        std.sys.Stdio.write_out(std.json.encode<PanelIndexReport>(rep))?
+        std.sys.Stdio.write_out("\n")?
+        return 0u8
+    }
+    if cmd == "build-panel-db" {
+        let out_path = opt_str(args, "--out", "panel_index.bpdb")
+        let sscd = load_sscd_if_set(args)
+        let embedder_version = if sscd.is_some() {
+            blood_scanner.sscd.SSCD_EMBEDDER_VERSION
+        } else {
+            "dct_fallback_v1"
+        }
+        let cfg = parse_mode("visual", false, false)
+        let papers = load_corpus_papers(target, cfg)
+        let t0 = std.perf.now_ns()
+        let per_paper = extract_panels(papers, sscd)
+        let db = blood_scanner.panel_db.PanelDb.new(embedder_version)
+        let total_figs: u64 = 0u64
+        for i in 0u64..per_paper.len() {
+            total_figs += per_paper[i].figures
+            let meta = blood_scanner.panel_db.PanelDbPaperMeta {
+                paper_id: per_paper[i].paper_id.clone(),
+                doi: "",
+                title: "",
+                journal: "",
+                year: 0u32,
+                article_type: "research-article",
+                authors: Vec.new<str>(),
+            }
+            db.add_panels(meta, per_paper[i].panels)
+        }
+        let t1 = std.perf.now_ns()
+        db.save(out_path)?
+        let t2 = std.perf.now_ns()
+        let rep = PanelDbBuildReport {
+            db_path: move out_path,
+            embedder_version: move embedder_version,
+            papers: db.paper_count(),
+            figures: total_figs,
+            panels: db.panel_count(),
+            extract_ms: (t1 - t0).to_f64() / 1_000_000.0,
+            save_ms: (t2 - t1).to_f64() / 1_000_000.0,
+        }
+        std.sys.Stdio.write_out(std.json.encode<PanelDbBuildReport>(rep))?
+        std.sys.Stdio.write_out("\n")?
+        return 0u8
+    }
+    if cmd == "sweep-panel-db" {
+        let min_vis = opt_f64(args, "--min-cos-visual", 0.80)
+        let min_blot = opt_f64(args, "--min-cos-blot", 0.85)
+        let max_phash = opt_u32(args, "--max-phash-dist", 6u32)
+        let max_deg = opt_u32(args, "--max-degree", 15u32)
+        let t0 = std.perf.now_ns()
+        let db = blood_scanner.panel_db.PanelDb.load(target)?
+        let t1 = std.perf.now_ns()
+        let matches = blood_scanner.panel_db.sweep_panel_db_parallel(
+            db,
+            min_vis,
+            min_blot,
+            max_phash,
+            max_deg,
+            512u64,
+        )
+        let t2 = std.perf.now_ns()
+        let rep = PanelDbSweepReport {
+            db_path: move target,
+            papers: db.paper_count(),
+            panels: db.panel_count(),
+            load_ms: (t1 - t0).to_f64() / 1_000_000.0,
+            sweep_ms: (t2 - t1).to_f64() / 1_000_000.0,
+            matches: move matches,
+        }
+        std.sys.Stdio.write_out(std.json.encode<PanelDbSweepReport>(rep))?
+        std.sys.Stdio.write_out("\n")?
+        return 0u8
+    }
+    if cmd == "query-panel-db" {
+        if args.len() < 3u64 {
+            print_usage()?
+            return 2u8
+        }
+        let paper_dir = args[2].clone()
+        let min_vis = opt_f64(args, "--min-cos-visual", 0.80)
+        let min_blot = opt_f64(args, "--min-cos-blot", 0.85)
+        let max_phash = opt_u32(args, "--max-phash-dist", 6u32)
+        let sscd = load_sscd_if_set(args)
+        let t0 = std.perf.now_ns()
+        let db = blood_scanner.panel_db.PanelDb.load(target)?
+        let cfg = parse_mode("visual", false, false)
+        let inp = load_paper_dir(paper_dir, cfg)
+        let results = extract_panels([move inp], sscd)
+        let q = results[0]
+        let t1 = std.perf.now_ns()
+        let matches = blood_scanner.panel_db.query_panel_db(
+            db,
+            q.paper_id,
+            q.panels,
+            min_vis,
+            min_blot,
+            max_phash,
+            256u64,
+        )
+        let t2 = std.perf.now_ns()
+        let rep = PanelDbSweepReport {
+            db_path: move target,
+            papers: db.paper_count(),
+            panels: db.panel_count(),
+            load_ms: (t1 - t0).to_f64() / 1_000_000.0,
+            sweep_ms: (t2 - t1).to_f64() / 1_000_000.0,
+            matches: move matches,
+        }
+        std.sys.Stdio.write_out(std.json.encode<PanelDbSweepReport>(rep))?
+        std.sys.Stdio.write_out("\n")?
+        return 0u8
+    }
+    if cmd == "index-numeric" {
+        let min_shared = opt_u32(args, "--min-shared", 2u32)
+        let min_cos = opt_f64(args, "--min-cosine", 0.92)
+        let cfg = parse_mode("workbook", false, false)
+        let papers = load_corpus_papers(target, cfg)
+        let t0 = std.perf.now_ns()
+        let per_paper = std.tasks.par_map(papers, { p => extract_paper_numeric_only(p) })
+        let all_cols = Vec.new<NumericColExport>()
+        let all_postings = ShinglePosting.SoA.new()
+        let all_genes = Vec.new<WorkbookGenealogy>()
+        let total_books: u64 = 0u64
+        for i in 0u64..per_paper.len() {
+            total_books += per_paper[i].workbooks
+            let base_col = all_cols.len().to_u32()
+            for j in 0u64..per_paper[i].cols.len() {
+                all_cols.push(per_paper[i].cols[j].clone())
+            }
+            let pv = per_paper[i].postings.view_of()
+            for k in 0u64..per_paper[i].postings.len() {
+                all_postings.push(ShinglePosting {
+                    hash: pv.hash[k],
+                    col_idx: base_col + pv.col_idx[k],
+                    kind: pv.kind[k],
+                    offset: pv.offset[k],
+                })
+            }
+            for g in 0u64..per_paper[i].genealogies.len() {
+                all_genes.push(per_paper[i].genealogies[g].clone())
+            }
+        }
+        let t1 = std.perf.now_ns()
+        let total_postings = all_postings.len()
+        let matches = blood_scanner.numeric_index.match_numeric_corpus(
+            all_cols,
+            all_postings,
+            min_shared,
+            min_cos,
+            256u64,
+        )
+        let t2 = std.perf.now_ns()
+        let rep = NumericIndexReport {
+            papers: papers.len(),
+            workbooks: total_books,
+            columns: all_cols.len(),
+            postings: total_postings,
+            extract_ms: (t1 - t0).to_f64() / 1_000_000.0,
+            match_ms: (t2 - t1).to_f64() / 1_000_000.0,
+            genealogies: move all_genes,
+            matches: move matches,
+        }
+        std.sys.Stdio.write_out(std.json.encode<NumericIndexReport>(rep))?
+        std.sys.Stdio.write_out("\n")?
+        return 0u8
+    }
+    if cmd == "build-numeric-db" {
+        let out_path = opt_str(args, "--out", "numeric_index.bndb")
+        let cfg = parse_mode("workbook", false, false)
+        let papers = load_corpus_papers(target, cfg)
+        let t0 = std.perf.now_ns()
+        let per_paper = std.tasks.par_map(papers, { p => extract_paper_numeric_only(p) })
+        let db = blood_scanner.numeric_db.NumericDb.new()
+        let total_books: u64 = 0u64
+        for i in 0u64..per_paper.len() {
+            total_books += per_paper[i].workbooks
+            db.add_paper(per_paper[i].cols, per_paper[i].postings, per_paper[i].genealogies)
+        }
+        let t1 = std.perf.now_ns()
+        db.save(out_path)?
+        let t2 = std.perf.now_ns()
+        let rep = NumericDbBuildReport {
+            db_path: move out_path,
+            papers: papers.len(),
+            workbooks: total_books,
+            columns: db.col_count(),
+            postings: db.posting_count(),
+            extract_ms: (t1 - t0).to_f64() / 1_000_000.0,
+            save_ms: (t2 - t1).to_f64() / 1_000_000.0,
+        }
+        std.sys.Stdio.write_out(std.json.encode<NumericDbBuildReport>(rep))?
+        std.sys.Stdio.write_out("\n")?
+        return 0u8
+    }
+    if cmd == "sweep-numeric-db" {
+        let min_shared = opt_u32(args, "--min-shared", 2u32)
+        let min_cos = opt_f64(args, "--min-cosine", 0.92)
+        let t0 = std.perf.now_ns()
+        let db = blood_scanner.numeric_db.NumericDb.load(target)?
+        let t1 = std.perf.now_ns()
+        let matches = blood_scanner.numeric_db.sweep_numeric_db(db, min_shared, min_cos, 512u64)
+        let gene_hits = blood_scanner.numeric_db.sweep_genealogy_collisions(db)
+        let t2 = std.perf.now_ns()
+        let rep = NumericDbSweepReport {
+            db_path: move target,
+            columns: db.col_count(),
+            postings: db.posting_count(),
+            load_ms: (t1 - t0).to_f64() / 1_000_000.0,
+            sweep_ms: (t2 - t1).to_f64() / 1_000_000.0,
+            matches: move matches,
+            genealogy_hits: move gene_hits,
+        }
+        std.sys.Stdio.write_out(std.json.encode<NumericDbSweepReport>(rep))?
+        std.sys.Stdio.write_out("\n")?
+        return 0u8
+    }
+    print_usage()?
+    2u8
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        run_cli(args)?
+    }
+}
+
+test "cli_smoke_helpers" {
+    assert is_figure_name("Fig1.JPG")
+    assert is_workbook_name("MOESM4.XLSX")
+    assert is_xml_name("PMC12345.nxml")
+    assert is_pdf_name("supp.PDF")
+    assert is_fcs_name("tube1.FCS")
+    assert is_code_name("analysis.R")
+    assert basename_of("/a/b/PMC11156895/") == "PMC11156895"
+    let cfg = parse_mode("visual", true, false)
+    assert cfg.want_visual && !cfg.want_workbook && cfg.skip_high_fp
+}

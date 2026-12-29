@@ -1,0 +1,1008 @@
+namespace blood_scanner.numeric_index
+
+priv const MIN_COL_LEN: u64 = 10
+priv const MIN_UNIQUE_VALS: u64 = 8
+
+priv fn mean(x: [f64]) -> f64 {
+    let sum = 0.0
+    for v in x {
+        sum += v
+    }
+    sum / x.len().to_f64()
+}
+
+priv fn deviation(x: [f64]) -> f64 {
+    let m = mean(x)
+    let ss = 0.0
+    for v in x {
+        ss += (v - m) * (v - m)
+    }
+    std.f64.sqrt(ss / x.len().to_f64())
+}
+
+priv fn span(x: [f64]) -> f64 {
+    let lo = x[0]
+    let hi = lo
+    for v in x {
+        lo = std.f64.min(lo, v)
+        hi = std.f64.max(hi, v)
+    }
+    hi - lo
+}
+
+priv fn differences(x: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(x.len() - 1)
+    for i in 1u64..x.len() {
+        out.push(x[i] - x[i - 1])
+    }
+    out
+}
+
+priv fn column_roughness(x: [f64]) -> f64 {
+    if x.len() < 4 { return 0.0 }
+    let sd = deviation(x)
+    if sd <= 1e-12 { return 0.0 }
+    deviation(differences(differences(x))) / sd
+}
+
+priv fn linear(x: [f64]) -> bool {
+    let mu = mean(x)
+    let center = (x.len() - 1).to_f64() * 0.5
+    let xy = 0.0
+    let xx = 0.0
+    let yy = 0.0
+    for i in 0u64..x.len() {
+        let a = i.to_f64() - center
+        let b = x[i] - mu
+        xy += a * b
+        xx += a * a
+        yy += b * b
+    }
+    xy != 0.0 && xy * xy >= 0.995 * xx * yy
+}
+
+priv fn on_grid(v: f64) -> bool {
+    for d in [1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 9.0, 10.0, 12.0, 16.0, 20.0, 24.0, 32.0, 64.0] {
+        if std.f64.abs(v - std.f64.round_ties_even(v * d) / d) <= 1e-4 { return true }
+    }
+    for d in [3.0f64, 6.0, 8.0, 12.0] {
+        if std.f64.abs(v - 100.0 * std.f64.round_ties_even(v * d / 100.0) / d) <= 1e-4 { return true }
+    }
+    false
+}
+
+priv fn low_denom(x: [f64]) -> bool {
+    let count = 0u64
+    for v in x {
+        if on_grid(v) { count += 1 }
+    }
+    count * 5 >= 4 * x.len()
+}
+
+priv fn even_steps(dx: [f64]) -> bool {
+    span(dx) <= std.f64.max(1e-9, 0.001 * std.f64.abs(mean(dx)))
+}
+
+priv fn axis_reason(x: [f64], dx: [f64], d2: [f64], sd: f64, rough: f64) -> str {
+    let dates = 0u64
+    let positive = true
+    let negative = true
+    for v in x {
+        if v >= 30000.0 && v <= 60000.0 { dates += 1 }
+        positive = positive && v > 0.0
+        negative = negative && v < 0.0
+    }
+    if dates * 5 >= 4 * x.len() { return "excel_dates" }
+    let lo = dx[0]
+    let hi = lo
+    for d in dx {
+        lo = std.f64.min(lo, d)
+        hi = std.f64.max(hi, d)
+    }
+    let strict = lo > 0.0 || hi < 0.0
+    if strict && even_steps(dx) { return "v10_axis" }
+    let logs = Vec.new<f64>()
+    if positive || negative {
+        for v in x { logs.push(std.f64.ln(std.f64.abs(v))) }
+        if strict && even_steps(differences(logs)) { return "v10_axis" }
+    }
+    if linear(x) { return "linear_in_index" }
+    if !logs.is_empty() && linear(logs) { return "log_linear_in_index" }
+    if (lo >= -1e-12 || hi <= 1e-12) && rough < 0.015 { return "smooth_monotonic" }
+    let flat = 0u64
+    for v in d2 {
+        if std.f64.abs(v) <= 1e-6 * sd { flat += 1 }
+    }
+    if flat * 20 >= 17 * d2.len() { return "piecewise_linear_axis" }
+    if low_denom(x) { return "low_denom_grid" }
+    ""
+}
+
+priv struct Headers {
+    priv summary: regex.Matcher
+    priv axis: regex.Matcher
+}
+
+priv fn headers() -> Headers fails { regex.Refused } {
+    let summary = regex.Matcher.compile(r"mean|avg|average|total|sum|summary|median|pool|(?:^|[^a-z])(?:av|avrg|ave|overall|percentiles?|16th|84th)(?:$|[^a-z])", regex.CompileOptions {})?
+    let axis = regex.Matcher.compile(r"(?:^|[^a-z0-9])(?:timestamp|date|wavelength|wavenumber|cm-?1|m/z|mz|2\s*-?\s*theta|2θ|pixel|pixels|px|frame|frames|slice|slices|bin|bins|bucket|index|idx|row|rows|rank|ranks|order|serial|number|no\.?|id|ids|sample\s*id|subject\s*id|patient\s*id|gene\s*id|probe\s*id|x-?axis|x_?val\w*|retention\s*time|scan|scans|cycle|cycles|epoch|epochs|step|steps|iteration)(?:$|[^a-z0-9])", regex.CompileOptions {})?
+    Headers { summary, axis }
+}
+
+priv fn number_key(v: f64) -> u64 {
+    if v == 0.0 { 0 } else { v.to_bits() }
+}
+
+priv fn eligible(col: blood_scanner.WorkbookColumn, filters: Headers) -> (bool, str, f64) {
+    let x = col.values.view_of()
+    let n = x.len()
+    if n < MIN_COL_LEN { return (false, "too_short", 0.0) }
+    for v in x {
+        if !std.f64.is_finite(v) { return (false, "non_finite", 0.0) }
+    }
+    let sd = deviation(x)
+    if !std.f64.is_finite(sd) { return (false, "non_finite", 0.0) }
+    if span(x) <= 1e-12 || sd <= 1e-12 { return (false, "constant", 0.0) }
+    let unique = Set.new<u64>()
+    let counts = Map.new<u64, u64>()
+    let mode = 0u64
+    for v in x {
+        if unique.len() < MIN_UNIQUE_VALS { let _ = unique.insert(number_key(v)) }
+        let key = number_key(std.f64.round_ties_even(v * 1e9))
+        let count = (counts.get(key) ?? 0u64) + 1
+        counts.insert(key, count)
+        if count > mode { mode = count }
+    }
+    if unique.len() < MIN_UNIQUE_VALS { return (false, "low_unique", 0.0) }
+    if mode * 2 > n { return (false, "mode_dominated", 0.0) }
+    let label = std.text.ascii_lower_str(col.header)
+    if regex.is_match(filters.summary, label) { return (false, "summary_header", 0.0) }
+    if col.formula_count.to_u64() * 2 > n { return (false, "formula_column", 0.0) }
+    let dx = differences(x)
+    let d2 = differences(dx)
+    let rough = deviation(d2) / sd
+    if regex.is_match(filters.axis, label) { return (false, "axis_header", rough) }
+    let reason = axis_reason(x, dx, d2, sd, rough)
+    (reason.is_empty(), reason, rough)
+}
+
+priv fn is_indexable_column(col: blood_scanner.WorkbookColumn) -> (bool, str, f64) {
+    let filters = headers() catch { regex.Refused { .. } => return (false, "header_pattern", 0.0) }
+    eligible(col, filters)
+}
+
+@derive(Copy, Eq)
+priv struct Fingerprint {
+    priv hash: u64
+    priv kind: u8
+    priv offset: u32
+}
+
+priv fn anchors(curvature: [f64], limit: u64) -> Vec<u64> {
+    let peaks = Vec.new<u64>()
+    for i in 4u64..=curvature.len() - 6 {
+        let value = std.f64.abs(curvature[i])
+        if value <= 0.0 { continue }
+        let peak = for j in i - 3..i + 4 {
+            let other = std.f64.abs(curvature[j])
+            if other > value + 1e-15 || (j < i && other >= value - 1e-15) {
+                break false
+            }
+        } else { true }
+        if peak {
+            peaks.insert_top_k(i, limit - 1) { a, b =>
+                std.f64.abs(curvature[a]) > std.f64.abs(curvature[b])
+            }
+        }
+    }
+    peaks.push(0)
+    peaks.sort()
+    peaks
+}
+
+priv fn angles(dx: [f64], curvature: [f64], kind: u8, limit: u64, mut out: Vec<Fingerprint>) {
+    for start in anchors(curvature, limit) {
+        let bits0 = 0u64
+        let bits1 = 0u64
+        let h0 = kind.to_u64()
+        let h1 = h0 + 1
+        for i in start..start + 6 {
+            let theta = std.f64.rem_euclid(std.f64.atan2(dx[i + 1], dx[i]), std.f64.PI)
+            let scaled = theta * (64.0 / std.f64.PI) + 1e-12
+            let q0 = std.f64.floor(scaled).to_u64() % 64
+            let q1 = std.f64.floor(scaled + 0.5).to_u64() % 64
+            bits0 = bits0 | (1u64 << q0)
+            bits1 = bits1 | (1u64 << q1)
+            h0 = (h0 << 6) | q0
+            h1 = (h1 << 6) | q1
+        }
+        if blood_scanner.simd.popcount_u64(bits0) < 4 && blood_scanner.simd.popcount_u64(bits1) < 4 { continue }
+        out.push(Fingerprint { hash: blood_scanner.simd.splitmix64(h0), kind, offset: start.to_u32() })
+        out.push(Fingerprint { hash: blood_scanner.simd.splitmix64(h1), kind: kind + 1, offset: start.to_u32() })
+    }
+}
+
+priv fn four_digit_tie_rounds_down(v: f64) -> bool {
+    let bits = std.f64.abs(v).to_bits()
+    let significand = (bits & 0x000fffffffffffff) | 0x0010000000000000
+    let zeros = significand.trailing_zeros()
+    let odd = significand >> zeros
+    let decimal_power = (bits >> 52).to_i64() - 1023 - 52 + zeros.to_i64() + 1
+    while decimal_power < 0 {
+        if odd > 3999 { return false }
+        odd *= 5
+        decimal_power += 1
+    }
+    while decimal_power > 0 {
+        if odd % 5 != 0 { return false }
+        odd /= 5
+        decimal_power -= 1
+    }
+    odd >= 2001 && odd <= 19999 && odd % 4 == 1
+}
+
+priv fn four_sig(x: [f64]) -> Vec<u64> {
+    let tokens = Vec.with_capacity<u64>(x.len())
+    for v in x {
+        if std.f64.abs(v) < 1e-300 {
+            tokens.push(0)
+        } else {
+            let adjusted = if four_digit_tie_rounds_down(v) { std.f64.from_bits(v.to_bits() - 1) } else { v }
+            tokens.push(blood_scanner.simd.fnv1a_u64(std.text.fmt_f64_sci(adjusted, 3)))
+        }
+    }
+    tokens
+}
+
+priv fn winnow(tokens: [u64], kind: u8, mut out: Vec<Fingerprint>) {
+    let width = if kind == 5 { 6u64 } else { 4u64 }
+    let valid = Vec.with_capacity<Fingerprint>(tokens.len())
+    let bytes = std.bytes.Bytes.with_capacity(1 + 8 * width)
+    for i in 0u64..=tokens.len() - width {
+        let distinct = 0u64
+        bytes.clear()
+        bytes.push_byte(kind)
+        for j in i..i + width {
+            if width == 4 && tokens[j] == 0 {
+                distinct = 0
+                break
+            }
+            let fresh = true
+            for k in i..j {
+                if tokens[k] == tokens[j] { fresh = false }
+            }
+            if fresh { distinct += 1 }
+            bytes.push_u64_le(tokens[j])
+        }
+        if distinct < width / 2 + 1 { continue }
+        valid.push(Fingerprint { hash: blood_scanner.simd.fnv1a_u64(bytes), kind, offset: i.to_u32() })
+    }
+    if valid.is_empty() { return }
+    let w = std.num.min(6u64, valid.len())
+    let selected = Vec.new<Fingerprint>()
+    for i in 0u64..=valid.len() - w {
+        let best = valid[i]
+        for j in i + 1..i + w {
+            if valid[j].hash <= best.hash { best = valid[j] }
+        }
+        let seen = false
+        for f in selected {
+            if best.hash == f.hash { seen = true }
+        }
+        if !seen { selected.insert_top_k(best, 4) { a, b => a.hash < b.hash } }
+    }
+    for f in selected { out.push(f) }
+}
+
+@overflow(wrap)
+priv fn minhash(tokens: [u64], kind: u8, mut out: Vec<Fingerprint>) {
+    let mh_a = [
+        0x9E3779B97F4A7C15u64, 0xBF58476D1CE4E5B9u64, 0x94D049BB133111EBu64, 0xD6E8FEB86659FD93u64,
+        0xA0761D6478BD642Fu64, 0xE7037ED1A0B428DBu64, 0x8EBC6AF09C88C6E3u64, 0x589965CC75374CC3u64,
+        0x1D8E4E27C47D124Fu64, 0xEB44ACCAB455D165u64, 0xC6A4A7935BD1E995u64, 0x2545F4914F6CDD1Du64,
+        0xF1357AEA2E62A9C5u64, 0x632BE59BD9B4E019u64, 0xB492B66FBE98F273u64, 0x4F1BBCDCBA748435u64,
+    ]
+    let mh_b = [
+        0x517CC1B727220A95u64, 0x27D4EB2F165667C5u64, 0x94D049BB133111E9u64, 0xC2B2AE3D27D4EB4Fu64,
+        0x165667B19E3779F9u64, 0x85EBCA77C2B2AE63u64, 0x2F6E2B159E3779B1u64, 0xA5A3564E27F8862Du64,
+        0x6C62272E07BB0142u64, 0x3C79AC492BA7B653u64, 0x1C69B3F74AC4AE35u64, 0xD1B54A32D192ED03u64,
+        0x9FB21C651E98DF25u64, 0x4BE98134A5976FD3u64, 0x7F4A7C159E3779B9u64, 0xE9846AF9B1A615D1u64,
+    ]
+    let minima = Vec.filled<u64>(16, std.u64.MAX)
+    let unique = Set.new<u64>()
+    for token in tokens {
+        if !unique.insert(token) { continue }
+        let h = blood_scanner.simd.splitmix64(token ^ kind.to_u64())
+        for p in 0u64..16u64 {
+            let perm = mh_a[p] * h + mh_b[p]
+            if perm < minima[p] { minima[p] = perm }
+        }
+    }
+    if unique.len() < 4 { return }
+    let bytes = std.bytes.Bytes.with_capacity(34)
+    for b in 0u64..4u64 {
+        bytes.clear()
+        bytes.push_byte(kind)
+        bytes.push_byte(b.to_u8())
+        for i in b * 4..b * 4 + 4 { bytes.push_u64_le(minima[i]) }
+        out.push(Fingerprint { hash: blood_scanner.simd.fnv1a_u64(bytes), kind, offset: b.to_u32() })
+    }
+}
+
+priv fn angle_features(x: [f64], dx: [f64]) -> Vec<Fingerprint> {
+    let d2 = differences(dx)
+    let out = Vec.with_capacity<Fingerprint>(38)
+    angles(dx, d2, 1, 5, mut out)
+    if x.len() >= 16 { angles(d2, differences(d2), 3, 4, mut out) }
+    out
+}
+
+priv struct CurveBasis {
+    priv signal: Vec<f64>
+    priv slope: Vec<f64>
+    priv smooth: Vec<f64>
+}
+
+priv fn dct_basis(n: u64, count: u64) -> Vec<f64> {
+    let basis = Vec.with_capacity<f64>(n * count)
+    let scale = std.f64.sqrt(2.0 / n.to_f64())
+    for k in 1u64..=count {
+        let freq = std.f64.PI * k.to_f64() / n.to_f64()
+        for i in 0u64..n {
+            basis.push(scale * std.f64.cos(freq * (i.to_f64() + 0.5)))
+        }
+    }
+    basis
+}
+
+priv fn savgol_basis() -> Vec<f64> {
+    let weights = Vec.with_capacity<f64>(225)
+    for i in 0u64..15u64 {
+        let a = i.to_f64() - 7.0
+        for j in 0u64..15u64 {
+            let b = j.to_f64() - 7.0
+            let quadratic = (3.0 * a * a - 56.0) * (3.0 * b * b - 56.0) / 37128.0
+            let cubic = a * b * (5.0 * a * a - 167.0) * (5.0 * b * b - 167.0) / 1432080.0
+            weights.push(1.0 / 15.0 + a * b / 280.0 + quadratic + cubic)
+        }
+    }
+    weights
+}
+
+priv fn curve_basis() -> CurveBasis {
+    CurveBasis { signal: dct_basis(128, 32), slope: dct_basis(127, 16), smooth: savgol_basis() }
+}
+
+priv fn dct(x: [f64], basis: [f64]) -> Vec<f64> {
+    let n = x.len()
+    let out = Vec.with_capacity<f64>(basis.len() / n)
+    for i in 0u64..basis.len() / n {
+        out.push(blood_scanner.simd.dot_f64_slice(x, basis[i * n..(i + 1) * n]))
+    }
+    out
+}
+
+priv fn envelope(z: [f64], basis: [f64]) -> Vec<f64> {
+    let env = Vec.new<f64>()
+    for block in 0u64..16u64 {
+        let power = 0.0
+        for i in block * 8..block * 8 + 8 {
+            let start = std.num.clamp(i, 7u64, 120u64) - 7
+            let row = (i - start) * 15
+            let smooth = blood_scanner.simd.dot_f64_slice(z[start..start + 15], basis[row..row + 15])
+            power += (z[i] - smooth) * (z[i] - smooth)
+        }
+        env.push(std.f64.sqrt(power / 8.0))
+    }
+    let m = mean(env)
+    for i in 0u64..16u64 { env[i] -= m }
+    env
+}
+
+priv fn append_block(mut out: Vec<f32>, block: [f64], weight: f64) {
+    let norm = std.f64.sqrt(blood_scanner.simd.dot_f64_slice(block, block))
+    let scale = if norm > 1e-8 { weight / norm } else { weight }
+    for v in block { out.push((v * scale).to_f32()) }
+}
+
+priv fn curve(x: [f64], basis: CurveBasis) -> Vec<i8> {
+    if x.len() < 16 { return [] }
+    let z = Vec.with_capacity<f64>(128)
+    for i in 0u64..128u64 {
+        let pos = i * (x.len() - 1)
+        let j = pos / 127
+        let k = std.num.min(j + 1, x.len() - 1)
+        z.push(std.f64.lerp(x[j], x[k], (pos % 127).to_f64() / 127.0))
+    }
+    let mu = mean(z)
+    let sd = deviation(z)
+    if sd <= 1e-12 || !std.f64.is_finite(sd) { return [] }
+    let spikes = Vec.new<f64>()
+    for i in 0u64..128u64 {
+        let v = (z[i] - mu) / sd
+        z[i] = v
+        spikes.insert_top_k(v * v, 4) { a, b => a > b }
+    }
+    if mean(spikes) > 0.85 * 32.0 { return [] }
+    let signal = dct(z, basis.signal)
+    let dominant = signal[0]
+    for i in 1u64..8u64 {
+        if std.f64.abs(signal[i]) > std.f64.abs(dominant) { dominant = signal[i] }
+    }
+    let sign = if dominant < 0.0 { -1.0f64 } else { 1.0f64 }
+    let combined = Vec.with_capacity<f32>(64)
+    append_block(mut combined, signal, sign * 0.55)
+    append_block(mut combined, dct(differences(z), basis.slope), sign * 0.30)
+    append_block(mut combined, envelope(z, basis.smooth), 0.15)
+    blood_scanner.simd.quantize_l2_int8(combined)
+}
+
+priv fn inverse_norm(q: [i8]) -> f64 {
+    if q.len() != 64 { return 0.0 }
+    let n = blood_scanner.simd.norm_sq_i8(q, 0, 64)
+    if n > 0.0 { 1.0 / std.f64.sqrt(n) } else { 0.0 }
+}
+
+priv fn unique_six_places(x: [f64]) -> u64 {
+    let keys = Set.new<u64>()
+    for v in x {
+        let _ = keys.insert(number_key(std.f64.round_ties_even(v * 1e6)))
+    }
+    keys.len()
+}
+
+priv fn tail_tokens(x: [f64]) -> Vec<u64> {
+    let tails = Vec.with_capacity<f64>(x.len())
+    let steps = Vec.new<f64>()
+    let valid = 0u64
+    let tiny = 0u64
+    let previous = false
+    for v in x {
+        let tail = v - std.f64.floor(v)
+        let scaled = std.f64.abs(v) * 100.0
+        let precise = std.f64.abs(scaled - std.f64.round_ties_even(scaled)) > scaled * 4.5e-16 + 1e-300
+        let good = precise && tail > 1e-6 && tail < 1.0 - 1e-6
+        if good {
+            valid += 1
+            if previous {
+                let delta = tail - tails[tails.len() - 1]
+                steps.push(delta - std.f64.floor(delta + 0.5))
+            }
+        }
+        previous = good
+        if tail < 0.01 { tiny += 1 }
+        tails.push(tail)
+    }
+    if valid * 10 < x.len() * 7 || tiny * 10 >= x.len() * 3 { return [] }
+    if span(tails) < 0.25 || deviation(tails) < 0.08 || unique_six_places(tails) * 5 < x.len() * 4 { return [] }
+    if steps.len() >= 5 && span(steps) <= 1e-4 {
+        std.perf.stats.sort_f64(mut steps)
+        let median = (steps[steps.len() / 2] + steps[(steps.len() - 1) / 2]) * 0.5
+        if std.f64.abs(median) > 1e-4 { return [] }
+    }
+    let tokens = Vec.with_capacity<u64>(x.len())
+    for t in tails { tokens.push(std.f64.round_ties_even(t * 10000.0).to_u64() % 10000) }
+    tokens
+}
+
+priv fn fingerprints(x: [f64]) -> Vec<Fingerprint> {
+    let dx = differences(x)
+    let out = angle_features(x, dx)
+    let tokens = four_sig(x)
+    winnow(tokens, 5, mut out)
+    minhash(tokens, 6, mut out)
+    let tail = tail_tokens(x)
+    if !tail.is_empty() {
+        winnow(tail, 7, mut out)
+        minhash(tail, 8, mut out)
+    }
+    if deviation(dx) > 1e-9 * std.f64.max(1.0, deviation(x)) &&
+        unique_six_places(dx) >= std.num.max(5u64, dx.len() / 2) && !low_denom(dx) {
+        winnow(four_sig(dx), 9, mut out)
+    }
+    out
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Shingle {
+    priv kind: u8
+    priv hash: u64
+}
+
+pub fn extract_numeric_features(
+    paper_id: str, wb: blood_scanner.WorkbookData, col_id_offset: u32,
+) -> (Vec<blood_scanner.NumericColExport>, blood_scanner.ShinglePosting.SoA) {
+    let cols = Vec.new<blood_scanner.NumericColExport>()
+    let postings = blood_scanner.ShinglePosting.SoA.new()
+    let filters = headers() catch { regex.Refused { .. } => return (cols, postings) }
+    let basis = curve_basis()
+    for sheet in wb.sheets {
+        for col in sheet.columns {
+            if cols.len() >= 800 { return (cols, postings) }
+            let (keep, _, roughness) = eligible(col, filters)
+            if !keep { continue }
+            let id = col_id_offset + cols.len().to_u32()
+            let seen = Set.new<Shingle>()
+            for f in fingerprints(col.values) {
+                if !seen.insert(Shingle { kind: f.kind, hash: f.hash }) { continue }
+                postings.push(blood_scanner.ShinglePosting {
+                    hash: f.hash, col_idx: id, kind: f.kind, offset: f.offset,
+                })
+            }
+            let q = curve(col.values, basis)
+            cols.push(blood_scanner.NumericColExport {
+                paper_id: paper_id.clone(), book: wb.asset.clone(), sheet: sheet.name.clone(),
+                col_idx: col.col_idx, start_row: col.start_row, end_row: col.end_row,
+                len: col.values.len().to_u32(), header: col.header.clone(), roughness,
+                shingle_count: seen.len().to_u32(), has_curve: q.len() == 64, curve_q8: q,
+            })
+        }
+    }
+    (cols, postings)
+}
+
+priv const COMPACT_BATCH: u64 = 4096
+
+priv fn invert(cols: [blood_scanner.NumericColExport], postings: blood_scanner.ShinglePosting.SoA) -> Vec<Vec<u32>> {
+    let p = postings.view_of()
+    let index = Map.new<Shingle, Vec<u32>>()
+    for i in 0u64..postings.len() {
+        if p.col_idx[i].to_u64() < cols.len() {
+            index.push_entry(Shingle { kind: p.kind[i], hash: p.hash[i] }, p.col_idx[i])
+        }
+    }
+    let groups = Vec.new<Vec<u32>>()
+    let papers = Set.new<str>()
+    let buckets = index.values_view_mut()
+    for bucket in mut buckets {
+        if bucket.len() < 2 { continue }
+        papers.clear()
+        for id in bucket {
+            if !papers.contains(cols[id.to_u64()].paper_id) { let _ = papers.insert(cols[id.to_u64()].paper_id.clone()) }
+            if papers.len() > 50 { break }
+        }
+        if papers.len() < 2 || papers.len() > 50 { continue }
+        bucket.sort()
+        bucket.dedup()
+        groups.push(std.mem.take(mut bucket))
+    }
+    groups
+}
+
+priv fn make_match(
+    a: blood_scanner.NumericColExport, b: blood_scanner.NumericColExport,
+    shared: u32, cosine: f64, kind: str,
+) -> blood_scanner.NumericMatch {
+    blood_scanner.NumericMatch {
+        paper_a: a.paper_id.clone(), book_a: a.book.clone(), sheet_a: a.sheet.clone(), col_a: a.col_idx,
+        paper_b: b.paper_id.clone(), book_b: b.book.clone(), sheet_b: b.sheet.clone(), col_b: b.col_idx,
+        shared_shingles: shared, curve_cosine: cosine, kind: kind.clone(),
+    }
+}
+
+pub fn match_numeric_corpus(
+    cols: [blood_scanner.NumericColExport], postings: blood_scanner.ShinglePosting.SoA,
+    min_shared: u32, min_cosine: f64, max_matches: u64,
+) -> Vec<blood_scanner.NumericMatch> {
+    let out = Vec.new<blood_scanner.NumericMatch>()
+    if max_matches == 0 || cols.len() < 2 { return out }
+    let groups = invert(cols, postings)
+    let memberships = Map.new<u32, Vec<u64>>()
+    for g in 0u64..groups.len() {
+        for id in groups[g] { memberships.push_entry(id, g) }
+    }
+    let norms = Vec.with_capacity<f64>(cols.len())
+    for c in cols {
+        norms.push(if c.has_curve { inverse_norm(c.curve_q8) } else { 0.0 })
+    }
+    let counts = Vec.filled<u32>(cols.len(), 0)
+    let candidates = Vec.new<u64>()
+    for i in 0u64..cols.len() {
+        candidates.clear()
+        let scan = cols.len() <= COMPACT_BATCH && norms[i] > 0.0
+        if memberships.get_view(i.to_u32()) is .Some(buckets) {
+            for g in buckets {
+                for id in groups[g] {
+                    let j = id.to_u64()
+                    if j <= i || cols[i].paper_id == cols[j].paper_id { continue }
+                    if !scan && counts[j] == 0 { candidates.push(j) }
+                    counts[j] += 1
+                }
+            }
+        }
+        if scan {
+            for j in i + 1..cols.len() {
+                if cols[i].paper_id != cols[j].paper_id && (norms[j] > 0.0 || counts[j] > 0) {
+                    candidates.push(j)
+                }
+            }
+        } else {
+            candidates.sort()
+        }
+        for j in candidates {
+            let shared = counts[j]
+            counts[j] = 0
+            let by_shingles = shared > 0 && shared >= min_shared
+            if !scan && !by_shingles { continue }
+            let curves = norms[i] > 0.0 && norms[j] > 0.0
+            let cosine = if curves {
+                std.f64.clamp(blood_scanner.simd.cosine_i8(cols[i].curve_q8, 0, cols[j].curve_q8, 0, 64, norms[i], norms[j]), -1.0, 1.0)
+            } else { 0.0 }
+            let by_curve = curves && cosine >= min_cosine
+            if !by_shingles && !by_curve { continue }
+            let kind = if by_shingles && by_curve { "shingles+curve" } else if by_curve { "curve" } else { "shingles" }
+            out.push(make_match(cols[i], cols[j], shared, cosine, kind))
+            if out.len() == max_matches { return out }
+        }
+    }
+    out
+}
+
+priv fn uid(raw: str) -> str {
+    let s = std.text.ascii_upper_str(raw.trim())
+    let start = if s.starts_with("{") && s.ends_with("}") { 1u64 } else { 0u64 }
+    if s.len() != 36 + 2 * start { return "" }
+    for i in 0u64..36u64 {
+        let b = s.byte(start + i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { return "" }
+        } else if !std.text.is_ascii_hexdigit(b) { return "" }
+    }
+    let inner = s[start..start + 36]
+    if inner.starts_with("00000000-") { return "" }
+    "{$inner}"
+}
+
+priv fn normalized(s: str, limit: u64) -> str {
+    let value = std.text.ascii_lower_str(std.text.join(s.split_whitespace(), " "))
+    if value.len() <= limit { return value }
+    value[0..value.floor_char_boundary(limit)].clone()
+}
+
+priv fn read_workbook(data: [u8], mut meta: blood_scanner.WorkbookGenealogy) fails { xml.Error } {
+    let scanner = xml.Scanner.new()
+    scanner.try_push(data)?
+    scanner.finish()
+    while scanner.next()? is .Token(t) {
+        if !(t.kind is .StartTag || t.kind is .EmptyTag) { continue }
+        let buf = scanner.buffer()
+        if meta.workbook_uid.is_empty() && (t.named(buf, "workbook") || t.named(buf, "workbookView")) {
+            let attrs = t.attrs(buf)
+            while attrs.next(buf) is .Some(a) {
+                if a.named(buf, "uid") {
+                    meta.workbook_uid = uid(a.value(buf))
+                    if !meta.workbook_uid.is_empty() { break }
+                }
+            }
+        }
+        if t.named(buf, "sheet") && meta.sheet_names_sig.len() < 512 {
+            if t.attr(buf, "name") is .Some(a) {
+                if !meta.sheet_names_sig.is_empty() { meta.sheet_names_sig.push("|") }
+                let name = normalized(a.value(buf), 512 - meta.sheet_names_sig.len())
+                meta.sheet_names_sig.push(name)
+            }
+        }
+    }
+}
+
+priv fn read_core(data: [u8], mut meta: blood_scanner.WorkbookGenealogy) fails { xml.Error } {
+    let scanner = xml.Scanner.new()
+    scanner.try_push(data)?
+    scanner.finish()
+    let content = ""
+    while scanner.next()? is .Token(t) {
+        let buf = scanner.buffer()
+        if t.kind is .StartTag {
+            content = ""
+        } else if t.kind is .Text {
+            content.push(xml.decode(t.content(buf)))
+        } else if t.kind is .Cdata {
+            content.push(std.text.from_utf8_slice(t.content(buf)) ?? "")
+        } else if t.kind is .EndTag {
+            if t.named(buf, "creator") { meta.creator = normalized(content, 120) }
+            if t.named(buf, "lastModifiedBy") { meta.last_modified_by = normalized(content, 120) }
+            if t.named(buf, "created") { meta.created_ts = content.trim() }
+            content = ""
+        }
+    }
+}
+
+priv fn member(z: zip.Archive, name: str, limit: u64) -> Vec<u8> {
+    let .Some(i) = z.find(name) else { return [] }
+    if z.entries()[i].uncompressed_size > limit { return [] }
+    z.bytes_at(i, zip.Options { max_inflate_bytes: limit }) ?? []
+}
+
+priv fn member_hash(z: zip.Archive, name: str, limit: u64) -> u64 {
+    let data = member(z, name, limit)
+    if data.is_empty() { 0 } else { blood_scanner.simd.fnv1a_u64(data) }
+}
+
+pub fn extract_ooxml_genealogy(
+    paper_id: str, book_name: str, zip_bytes: [u8],
+) -> blood_scanner.WorkbookGenealogy {
+    let meta = blood_scanner.WorkbookGenealogy {
+        paper_id: paper_id.clone(), book: book_name.clone(), workbook_uid: "",
+        creator: "", last_modified_by: "", created_ts: "", sheet_names_sig: "",
+        styles_hash: 0, theme_hash: 0, calc_chain_hash: 0,
+    }
+    let mib = 1048576u64
+    let opts = zip.Options { max_archive_bytes: 25 * mib, max_entry_bytes: 128 * mib, max_inflated_bytes: 256 * mib }
+    let .Ok(z) = try zip.Archive.from_bytes_with(zip_bytes, opts) else { return meta }
+    if (try read_workbook(member(z, "xl/workbook.xml", 10 * mib), mut meta)).is_err() {
+        meta.workbook_uid = ""
+        meta.sheet_names_sig = ""
+    }
+    if (try read_core(member(z, "docProps/core.xml", mib), mut meta)).is_err() {
+        meta.creator = ""
+        meta.last_modified_by = ""
+        meta.created_ts = ""
+    }
+    meta.styles_hash = member_hash(z, "xl/styles.xml", 10 * mib)
+    meta.theme_hash = member_hash(z, "xl/theme/theme1.xml", 5 * mib)
+    meta.calc_chain_hash = member_hash(z, "xl/calcChain.xml", 10 * mib)
+    meta
+}
+
+priv fn sample() -> Vec<f64> {
+    let x = Vec.new<f64>()
+    for i in 0u64..25u64 {
+        x.push((blood_scanner.simd.splitmix64(i) % 1000000).to_f64() / 10000.0)
+    }
+    x
+}
+
+priv fn column(move values: Vec<f64>, header: str) -> blood_scanner.WorkbookColumn {
+    blood_scanner.WorkbookColumn {
+        sheet: "Sheet1", col_idx: 3, header: header.clone(), start_row: 2, end_row: values.len().to_u32() + 1,
+        rows: [], values, raw_texts: [], formulas: [], formula_count: 0,
+    }
+}
+
+test "numeric_index_guards" {
+    let axis = Vec.new<f64>()
+    let smooth = Vec.new<f64>()
+    let dates = Vec.new<f64>()
+    for i in 0u64..30u64 {
+        let t = i.to_f64()
+        axis.push(t * 1.2345)
+        smooth.push(t * t)
+        dates.push(43000.0 + t)
+    }
+    let (_, axis_label, _) = is_indexable_column(column(move axis, ""))
+    assert axis_label == "v10_axis"
+    let (ok, reason, _) = is_indexable_column(column(move smooth, ""))
+    assert !ok && reason == "smooth_monotonic"
+    assert is_indexable_column(column(move dates, "")) == (false, "excel_dates", 0.0)
+    assert is_indexable_column(column(sample(), "Group Mean")) == (false, "summary_header", 0.0)
+    let (keep, _, _) = is_indexable_column(column(sample(), "Treatment"))
+    assert keep
+}
+
+priv fn affine(x: [f64]) -> Vec<f64> {
+    let y = Vec.new<f64>()
+    for v in x { y.push(-3.7 * v + 42.5) }
+    y
+}
+
+test "numeric_index_affine_and_drift_angles" {
+    let x = sample()
+    let y = affine(x)
+    let a = angle_features(x, differences(x))
+    let b = angle_features(y, differences(y))
+    assert a.len() >= 8 && a == b
+    assert std.f64.abs(column_roughness(x) - column_roughness(y)) < 1e-12
+    let drift = Vec.new<f64>()
+    for i in 0u64..x.len() { drift.push(2.0 * x[i] + 0.5 * i.to_f64() + 10.0) }
+    let c = angle_features(drift, differences(drift))
+    let shared = 0u64
+    for f in a {
+        if f.kind >= 3 && c.contains(f) { shared += 1 }
+    }
+    assert shared >= 4
+}
+
+test "numeric_index_shuffle" {
+    let x = sample()
+    let shuffled = Vec.new<f64>()
+    for i in 0u64..25u64 { shuffled.push(x[(i * 7) % 25]) }
+    let a = Vec.new<Fingerprint>()
+    let b = Vec.new<Fingerprint>()
+    minhash(four_sig(x), 6, mut a)
+    minhash(four_sig(shuffled), 6, mut b)
+    assert a.len() == 4 && a == b
+    winnow(four_sig(x), 5, mut a)
+    assert a.len() > 4 && a.len() <= 8
+}
+
+test "numeric_index_reference_curve" {
+    let basis = curve_basis()
+    let x = sample()
+    let a = curve(x, basis)
+    let b = curve(affine(x), basis)
+    let expected: Vec<i8> = [
+        -57, -21, 127, -23, 54, -25, 32, -7, 52, 26, -35, 42, 23, 37, -88, 3,
+        -21, -28, -7, 15, -12, -16, 7, 4, 4, -10, -10, 9, -4, -9, -8, 4,
+        0, -20, -1, 5, -5, 10, -16, 10, -27, 54, -21, 8, -1, 82, 29, -18,
+        0, -13, 15, -17, -7, -3, 2, -9, 35, 3, 15, -4, -18, 8, 12, -19,
+    ]
+    assert a == expected
+    assert blood_scanner.simd.cosine_i8(a, 0, b, 0, 64, inverse_norm(a), inverse_norm(b)) > 0.98
+    let spike = Vec.filled<f64>(128, 0.0)
+    spike[0] = 1850.0
+    assert curve(spike, basis).is_empty()
+}
+
+priv fn workbook(move x: Vec<f64>) -> blood_scanner.WorkbookData {
+    let sheet = blood_scanner.WorkbookSheet { name: "Sheet1", total_cells: x.len(), columns: [column(move x, "Yield")] }
+    blood_scanner.WorkbookData { asset: "data.xlsx", sheets: [sheet], volatile_formula_cells: 0, total_formula_cells: 0 }
+}
+
+test "numeric_index_tail_and_dx" {
+    let x = sample()
+    let shifted = Vec.new<f64>()
+    let stepping = Vec.new<f64>()
+    for i in 0u64..x.len() {
+        x[i] = std.f64.round(x[i] * 8192.0) / 8192.0
+        shifted.push(x[i] + 100.0)
+        stepping.push(std.f64.floor(x[i]) + 0.0351 * i.to_f64())
+    }
+    assert tail_tokens(stepping).is_empty()
+    assert tail_tokens(x).len() == x.len()
+    let (cols, postings) = extract_numeric_features("a", workbook(move x), 17)
+    assert cols.len() == 1 && cols[0].shingle_count.to_u64() == postings.len()
+    let p = postings.view_of()
+    let matches = fingerprints(shifted)
+    let kinds = Set.new<u8>()
+    for i in 0u64..postings.len() {
+        assert p.col_idx[i] == 17
+        let _ = kinds.insert(p.kind[i])
+        if p.kind[i] >= 7 {
+            assert matches.contains(Fingerprint { hash: p.hash[i], kind: p.kind[i], offset: p.offset[i] })
+        }
+    }
+    assert kinds.len() == 9
+}
+
+priv fn add_paper(
+    paper: str, move x: Vec<f64>, mut cols: Vec<blood_scanner.NumericColExport>,
+    mut postings: blood_scanner.ShinglePosting.SoA,
+) {
+    let (more, p) = extract_numeric_features(paper, workbook(move x), cols.len().to_u32())
+    cols.append_move(move more)
+    let v = p.view_of()
+    for i in 0u64..p.len() {
+        postings.push(blood_scanner.ShinglePosting { hash: v.hash[i], kind: v.kind[i], offset: v.offset[i], col_idx: v.col_idx[i] })
+    }
+}
+
+test "numeric_index_corpus" {
+    let (cols, postings) = extract_numeric_features("paper A", workbook(sample()), 0)
+    let unrelated = Vec.new<f64>()
+    for i in 100u64..125u64 { unrelated.push((blood_scanner.simd.splitmix64(i) % 1000000).to_f64() / 10000.0) }
+    add_paper("paper B", move unrelated, mut cols, mut postings)
+    assert cols.len() == 2
+    assert match_numeric_corpus(cols, postings, 3, 0.98, 10).is_empty()
+    add_paper("paper C", affine(sample()), mut cols, mut postings)
+    let hits = match_numeric_corpus(cols, postings, 3, 0.98, 10)
+    assert hits.len() == 1
+    assert hits[0].paper_a == "paper A" && hits[0].paper_b == "paper C"
+    assert hits[0].shared_shingles >= 8 && hits[0].curve_cosine > 0.98
+    assert hits[0].col_a == 3 && hits[0].col_b == 3
+    let only = match_numeric_corpus(cols, blood_scanner.ShinglePosting.SoA.new(), 3, 0.98, 10)
+    assert only.len() == 1 && only[0].kind == "curve"
+    assert match_numeric_corpus(cols, postings, 3, 0.98, 0).is_empty()
+    cols[2].paper_id = "paper A"
+    assert match_numeric_corpus(cols, postings, 3, 0.98, 10).is_empty()
+}
+
+test "numeric_index_genealogy" {
+    let archive = zip.Archive.new()
+    let xml_book = r#"<workbook xmlns:xr="urn:rev" xmlns:xr2="urn:rev2" xr:uid="{00000000-1234-1234-FFFF-FFFF00000000}"><workbookView xr2:uid="abcdef12-0001-0002-0003-000000000004"/><sheets><sheet name=" Sheet  1 "/><sheet name="A &amp; B"/></sheets></workbook>"#
+    let core = r#"<cp:coreProperties xmlns:cp="urn:cp" xmlns:dc="urn:dc" xmlns:dcterms="urn:terms"><dc:creator> Jane   DOE </dc:creator><cp:lastModifiedBy>J &amp; D</cp:lastModifiedBy><dcterms:created>2025-01-02T03:04:05Z</dcterms:created></cp:coreProperties>"#
+    assert (try archive.put("xl/workbook.xml", xml_book, .Deflated)).is_ok()
+    assert (try archive.put("docProps/core.xml", core, .Stored)).is_ok()
+    assert (try archive.put("xl/styles.xml", "<styles/>", .Stored)).is_ok()
+    assert (try archive.put("xl/theme/theme1.xml", "<theme/>", .Stored)).is_ok()
+    assert (try archive.put("xl/calcChain.xml", "<chain/>", .Stored)).is_ok()
+    let meta = extract_ooxml_genealogy("A", "a.xlsx", archive.to_bytes())
+    assert meta.workbook_uid == "{ABCDEF12-0001-0002-0003-000000000004}"
+    assert meta.sheet_names_sig == "sheet 1|a & b"
+    assert meta.creator == "jane doe" && meta.last_modified_by == "j & d"
+    assert meta.created_ts == "2025-01-02T03:04:05Z"
+    assert meta.styles_hash == blood_scanner.simd.fnv1a_u64("<styles/>")
+    assert meta.theme_hash == blood_scanner.simd.fnv1a_u64("<theme/>")
+    assert meta.calc_chain_hash == blood_scanner.simd.fnv1a_u64("<chain/>")
+    assert uid("{00000000-0000-0000-0000-000000000000}").is_empty()
+    assert extract_ooxml_genealogy("A", "bad.xlsx", "bad").styles_hash == 0
+}
+
+test "numeric_index_hubs_and_duplicates" {
+    let (one, _) = extract_numeric_features("a", workbook(sample()), 0)
+    let cols = Vec.new<blood_scanner.NumericColExport>()
+    let p = blood_scanner.ShinglePosting.SoA.new()
+    for i in 0u32..51u32 {
+        let c = one[0].clone()
+        c.paper_id = "paper $i"
+        c.has_curve = false
+        c.curve_q8 = []
+        cols.push(move c)
+        p.push(blood_scanner.ShinglePosting { hash: 123, col_idx: i, kind: 5, offset: 0 })
+        p.push(blood_scanner.ShinglePosting { hash: 123, col_idx: i, kind: 5, offset: 8 })
+    }
+    assert match_numeric_corpus(cols, p, 1, 0.99, 4).is_empty()
+    cols[50].paper_id = "paper 0"
+    let hits = match_numeric_corpus(cols, p, 1, 0.99, 4)
+    assert hits.len() == 4 && hits[0].shared_shingles == 1
+    assert match_numeric_corpus(cols, p, 2, 0.99, 4).is_empty()
+}
+
+test "numeric_index_guard_boundaries" {
+    let filters = headers() catch { regex.Refused { .. } => {
+        assert false
+        return
+    } }
+    let x = sample()
+    let short = column(x.slice(0, 9), "")
+    assert eligible(short, filters) == (false, "too_short", 0.0)
+    let c = column(x.slice(0, 10), "")
+    c.formula_count = 5
+    let (ok, _, _) = eligible(c, filters)
+    assert ok
+    let (cols, p) = extract_numeric_features("short", workbook(x.slice(0, 10)), 0)
+    assert cols.len() == 1 && !cols[0].has_curve && !p.is_empty()
+    c.formula_count = 6
+    assert eligible(c, filters) == (false, "formula_column", 0.0)
+    c.values[2] = std.f64.NAN
+    assert eligible(c, filters) == (false, "non_finite", 0.0)
+    let (_, axis, _) = eligible(column(x.clone(), "Sample ID (unit)"), filters)
+    assert axis == "axis_header"
+    let grid = Vec.new<f64>()
+    let logarithmic = Vec.new<f64>()
+    let ramp = Vec.new<f64>()
+    for i in 0u64..25u64 {
+        grid.push(std.f64.floor(x[i] * 100.0) / 9.0)
+        logarithmic.push(std.f64.exp(i.to_f64() * 0.25) * (1.0 + x[i] / 10000.0))
+        ramp.push(std.f64.abs(i.to_f64() - 12.0) * 1.02394)
+    }
+    let (_, grid_reason, _) = eligible(column(move grid, ""), filters)
+    assert grid_reason == "low_denom_grid"
+    let (_, log_reason, _) = eligible(column(move logarithmic, ""), filters)
+    assert log_reason == "log_linear_in_index"
+    let (_, ramp_reason, _) = eligible(column(move ramp, ""), filters)
+    assert ramp_reason == "piecewise_linear_axis"
+    for i in 0u64..13u64 { x[i] = 0.0 }
+    assert eligible(column(move x, ""), filters) == (false, "mode_dominated", 0.0)
+}
+
+test "numeric_index_crop_and_shuffled_match" {
+    let x = sample()
+    let crop = x.slice(2, 24)
+    let full = fingerprints(x)
+    let cropped = fingerprints(crop)
+    let shared = 0u64
+    for f in cropped {
+        if f.kind <= 4 && full.contains(Fingerprint { hash: f.hash, kind: f.kind, offset: f.offset + 2 }) {
+            shared += 1
+        }
+    }
+    assert shared >= 2
+    let shuffled = Vec.new<f64>()
+    for i in 0u64..25u64 { shuffled.push(x[(i * 7) % 25]) }
+    let (cols, p) = extract_numeric_features("a", workbook(move x), 0)
+    add_paper("b", move shuffled, mut cols, mut p)
+    let hits = match_numeric_corpus(cols, p, 4, 0.98, 1)
+    assert hits.len() == 1 && hits[0].kind == "shingles" && hits[0].shared_shingles >= 4
+}
+
+test "numeric_index_four_sig" {
+    let q = four_sig([0.0f64, -0.0, 1.2344, 1.234, 1.2346, 9.99999, 10.0, 0.0000012344, 0.000001234])
+    let ties = four_sig([1234.5f64, 1234.0, 1235.5, 1236.0])
+    assert ties[0] == ties[1] && ties[2] == ties[3]
+    let near = four_sig([1234.4999999999998f64, 1234.5000000000002, 1235.0])
+    assert near[0] == ties[1] && near[1] == near[2]
+    let decimal = four_sig([-1.0625f64, -1.062, 12345.0, 12340.0, 0.0078125, 0.007812])
+    assert decimal[0] == decimal[1] && decimal[2] == decimal[3] && decimal[4] == decimal[5]
+    assert q[0] == q[1] && q[2] == q[3] && q[2] != q[4]
+    assert q[5] == q[6] && q[7] == q[8] && q[7] != q[2]
+}

@@ -1,0 +1,403 @@
+namespace blood_scanner.review
+
+pub fn is_zero_tp_rule(rule: str) -> bool {
+    rule == "bh_rank_inversion" ||
+    rule == "cross_modal_consort_table_closure" ||
+    rule == "formula_breakpoint_splice" ||
+    rule == "keyboard_step_runs" ||
+    rule == "keyed_offset_pool" ||
+    rule == "offset_modes" ||
+    rule == "omics_cloned_expression_samples" ||
+    rule == "pdf_clipped_xobject_overhang" ||
+    rule == "pdf_incremental_save_revision" ||
+    rule == "pdf_whitebox_occluded_text" ||
+    rule == "prism_duplicate_fit_stats" ||
+    rule == "symmetric_triplicate_progression" ||
+    rule == "vector_pdf_occluded_na_polygon_overlay"
+}
+
+pub fn is_high_fp_rule(rule: str) -> bool {
+    rule == "dots_clone" ||
+    rule == "facs_constellation" ||
+    rule == "raw_replicate_formula" ||
+    rule == "sub_band_clone" ||
+    rule == "vertical_splice"
+}
+
+priv fn version(rule: str) -> u64 {
+    if rule == "asift_stretched_reuse" ||
+        rule == "blurred_or_noisy_reuse" ||
+        rule == "partial_edit_and_liquify_tampering" ||
+        rule == "perspective_and_specimen_rephoto" ||
+        rule == "single_band_blot_reuse" ||
+        rule == "small_patch_cross_panel_clone" ||
+        rule == "stain_lut_invariant_reuse" { return 21 }
+    if rule == "adjusted_column_raw_test_fingerprint" ||
+        rule == "bh_label_bonferroni_fingerprint" ||
+        rule == "cochran_q_as_i_squared_percent" ||
+        rule == "cross_sheet_repeated_timepoint_consistency" ||
+        rule == "gsea_hit_strip_concordance" ||
+        rule == "hematology_subset_conservation" ||
+        rule == "longitudinal_fixed_shift_rows" ||
+        rule == "paired_signed_rank_dual_floor" ||
+        rule == "sd_from_mean_only_and_proportional_clusters" { return 20 }
+    if rule == "heatmap_single_sample_zscore_recovery" ||
+        rule == "interior_cohort_and_dose_mosaic_reuse" ||
+        rule == "lagged_piecewise_gain_cycling_noise" ||
+        rule == "multi_endpoint_ordered_fraction_fingerprint" { return 19 }
+    if rule == "bh_rank_inversion" ||
+        rule == "complementary_proportion_sd_consistency" ||
+        rule == "f1_single_component_ceiling" ||
+        rule == "growth_rate_doubling_time_closure" ||
+        rule == "monotonic_axis_tail_splice" ||
+        rule == "piecewise_xrd_intensity_ratio_runs" ||
+        rule == "vector_pdf_occluded_na_polygon_overlay" { return 18 }
+    if rule == "fcs_raw_forensics" ||
+        rule == "km_reconstructed_hr_mismatch" { return 17 }
+    if rule == "cross_paper_column_affine" ||
+        rule == "cross_paper_curve_reuse" ||
+        rule == "cross_paper_tail_dx_reuse" ||
+        rule == "cross_paper_workbook_genealogy" ||
+        rule == "ctgov_false_prospective_registration" ||
+        rule == "ctgov_posted_result_flip" ||
+        rule == "electrochem_faradaic_thermodynamic_and_bet_physics" ||
+        rule == "genetics_hwe_and_pk_nca_table_closure" ||
+        rule == "km_vector_step_quantization_and_risk_lattice" ||
+        rule == "pharma_hill_ic50_and_synergy_violation" ||
+        rule == "qpcr_ddct_algebra_and_jensen_violation" ||
+        rule == "spec_bezier_handdrawn_spectrum" ||
+        rule == "supp_pdf_phash_overlap" ||
+        rule == "supp_pdf_sift_overlap" ||
+        rule == "xps_spin_orbit_splitting_and_xrd_bragg_physics" { return 16 }
+    if rule == "blank_referencing_formula_replicate" ||
+        rule == "cross_column_tail_family" ||
+        rule == "cross_sheet_affine_spectral_clone_graph" ||
+        rule == "digit_edit_replicate_clone" ||
+        rule == "grim_lattice_fracture" ||
+        rule == "lag_shifted_scaled_cycle_clone" ||
+        rule == "piecewise_linear_spectral_patch" ||
+        rule == "row_stratified_keyboard_mashing" ||
+        rule == "row_window_duplicate" ||
+        rule == "small_block_cross_sheet_label_conflict" ||
+        rule == "y_clone_x_rescaled_parametric_curve" { return 15 }
+    if rule == "antibody_species_or_rrid_conflict" ||
+        rule == "deg_bh_padj_inconsistency" ||
+        rule == "ethics_timeline_impossibility" ||
+        rule == "gsea_enrichment_impossible" ||
+        rule == "inpainting_noise_deadzone" ||
+        rule == "ipd_covariance_collapse" ||
+        rule == "ipd_physiological_formula_violation" ||
+        rule == "ipd_verbatim_patient_clones" ||
+        rule == "llm_prompt_leakage" ||
+        rule == "microscopy_ai_or_provenance_metadata" ||
+        rule == "misidentified_cell_line_claim" ||
+        rule == "mouse_wrong_gene_primer_or_shrna" ||
+        rule == "multiclass_ml_metric_closure" ||
+        rule == "omics_cloned_expression_samples" ||
+        rule == "omics_sex_gene_contradiction" ||
+        rule == "pdf_clipped_xobject_overhang" ||
+        rule == "pdf_incremental_save_revision" ||
+        rule == "pdf_whitebox_occluded_text" ||
+        rule == "raw_blot_vs_main_mismatch" ||
+        rule == "spec_electrochem_faraday_or_ce_violation" ||
+        rule == "spec_noise_floor_clone" ||
+        rule == "spec_vector_peak_excision" ||
+        rule == "spec_xps_envelope_or_doublet_violation" ||
+        rule == "table_quartile_or_sprite_impossibility" ||
+        rule == "tortured_phrases_cluster" ||
+        rule == "xenograft_volume_formula_violation" ||
+        rule == "xlsx_chart_cache_contradiction" ||
+        rule == "xlsx_hidden_row_pvalue_flip" ||
+        rule == "xlsx_ooxml_style_leverage" ||
+        rule == "xlsx_pivot_cache_contradiction" ||
+        rule == "xlsx_very_hidden_sheet" { return 14 }
+    if rule == "blot_rank_ecc_reuse" ||
+        rule == "intra_panel_clone_stamp" { return 13 }
+    if rule == "blot_densitometry_dup" ||
+        rule == "dapi_channel_mismatch" ||
+        rule == "mirror_affine_overlap" ||
+        rule == "scale_bar_conflict" { return 12 }
+    if rule == "cross_modal_km_closure" ||
+        rule == "fig_vs_sd_phantom_significance" ||
+        rule == "fig_vs_sd_sample_count_mismatch" ||
+        rule == "fig_vs_sd_sd_sem_or_bar_mismatch" ||
+        rule == "rct_bolland_categorical_and_variance_balance" ||
+        rule == "rct_carlisle_stouffer_randomization" ||
+        rule == "vector_dot_exact_symmetric_or_midpoint" ||
+        rule == "vector_dot_phantom_pvalue" ||
+        rule == "vector_dot_vs_bar_or_errorbar_mismatch" { return 11 }
+    if rule == "any_position_midpoint_and_sd_mean" ||
+        rule == "block_reorder_or_lag_shift" ||
+        rule == "cross_panel_sd_scaling" ||
+        rule == "digit_alphabet_precision_anomaly" ||
+        rule == "formula_breakpoint_splice" ||
+        rule == "fractional_tail_null_scored" ||
+        rule == "keyboard_decimal_tail_run" ||
+        rule == "low_rank_replicate_matrix" ||
+        rule == "opposing_group_offset_formula" ||
+        rule == "paired_curve_xshift_or_isotherm_grid" ||
+        rule == "partial_column_duplicate" ||
+        rule == "piecewise_scaled_curve" ||
+        rule == "prism_duplicate_fit_stats" ||
+        rule == "rank1_synthetic_replicates" ||
+        rule == "replicate_block_embedded_mean" ||
+        rule == "symmetric_triplicate_progression" ||
+        rule == "within_column_shifted_tails" { return 10 }
+    if rule == "arithmetic_grid" ||
+        rule == "cross_sheet_fractional_tail" ||
+        rule == "cross_sheet_x_joined_offset" ||
+        rule == "fractional_carryover" ||
+        rule == "keyboard_step_runs" ||
+        rule == "keyed_offset_pool" ||
+        rule == "offset_modes" ||
+        rule == "replicate_equals_mean" ||
+        rule == "rezeroed_windows" ||
+        rule == "shared_formula_offset" ||
+        rule == "short_period_tile" ||
+        rule == "zero_clipped_offset" { return 9 }
+    if rule == "chained_short_group_prng" ||
+        rule == "offset_clone_splice" ||
+        rule == "order_invariant_prng" ||
+        rule == "unseeded_lattice_2m32" ||
+        rule == "volatile_rand_formula" { return 8 }
+    if rule == "arm_sum_mismatch" ||
+        rule == "cross_sheet_column_scale" ||
+        rule == "fraction_pct_mismatch" ||
+        rule == "lr_inconsistent" ||
+        rule == "pooled_outside_subgroups" ||
+        rule == "tp_fp_tn_fn_rate_mismatch" ||
+        rule == "workbook_formula_override" ||
+        rule == "youden_mismatch" { return 7 }
+    if rule == "partial_column_affine" ||
+        rule == "partial_column_scale" ||
+        rule == "partial_column_shift" ||
+        rule == "seeded_stream_affine" { return 6 }
+    if rule == "affine_replicate_formula" ||
+        rule == "constant_offset_midpoint" ||
+        rule == "duplicate_reagent_sequence" { return 5 }
+    if rule == "f1_exceeds_harmonic_bound" ||
+        rule == "iou_exceeds_dice" { return 4 }
+    3
+}
+
+priv fn module_version(hit: blood_scanner.Hit) -> u64 {
+    let m = hit.module
+    if hit.scanner_name.starts_with("batch_v18/") { return 18 }
+    if hit.scanner_name.starts_with("batch_v17/") { return 17 }
+    if hit.scanner_name.starts_with("batch_v16/") ||
+        m == "ctgov_v16" ||
+        m == "genetics_pk_forensics" ||
+        m == "km_step_lattice" ||
+        m == "materials_physics_v16" ||
+        m == "numeric_index_v16" ||
+        m == "qpcr_pharma_v16" { return 16 }
+    if hit.scanner_name.starts_with("batch_v15/") ||
+        m == "source_data_v15" { return 15 }
+    if hit.scanner_name.starts_with("batch_v14/") ||
+        m == "container_v14" ||
+        m == "microdata_v14" ||
+        m == "omics_v14" ||
+        m == "raw_visual_v14" ||
+        m == "reagent_bio_v14" ||
+        m == "spectroscopy_v14" ||
+        m == "text_preprint_v14" { return 14 }
+    if hit.scanner_name.starts_with("batch_v13/") ||
+        m == "visual_v13" { return 13 }
+    if hit.scanner_name.starts_with("batch_v12/") ||
+        m == "visual_v12" { return 12 }
+    if hit.scanner_name.starts_with("batch_v11/") ||
+        m == "clinical_omics_v11" ||
+        m == "cross_modal_v11" ||
+        m == "figure_vs_sourcedata_v11" ||
+        m == "vector_plot_v11" { return 11 }
+    if m == "source_data_v10" { return 10 }
+    if m == "source_data_v8" { return 8 }
+    if m == "source_data_v7" ||
+        m == "xml_v7" { return 7 }
+    if m == "source_data_v6" { return 6 }
+    if m == "source_data_v5" ||
+        m == "xml_v5" { return 5 }
+    if m == "xml_v4" { return 4 }
+    3
+}
+
+pub fn scanner_name(hit: blood_scanner.Hit) -> str {
+    let v = std.num.max(version(hit.rule), module_version(hit))
+    "batch_v$v/${hit.rule}"
+}
+
+pub fn next_xml(mut scan: xml.Scanner, input: [u8], mut pos: u64) -> Option<xml.Token> fails { xml.Error } {
+    loop {
+        match scan.next()? {
+            .Token(t) => { return .Some(t) }
+            .Eof => { return .None }
+            .NeedMore => {
+                if pos == input.len() { scan.finish() }
+                else {
+                    let end = std.num.min(pos + 65536, input.len())
+                    scan.try_push(input[pos..end])?
+                    pos = end
+                }
+            }
+        }
+    }
+}
+
+pub fn extract_jats_captions(xml_bytes: [u8]) -> Map<str, str> {
+    captions(xml_bytes) ?? Map.new()
+}
+
+priv fn captions(input: [u8]) -> Map<str, str> fails { xml.Error } {
+    let out = Map.new<str, str>()
+    let scan = xml.Scanner.new()
+    let pos = 0u64
+    let inside = false
+    let reading = false
+    let text = ""
+    let keys: Vec<str> = []
+    while next_xml(mut scan, input, mut pos)? is .Some(t) {
+        let buf = scan.buffer()
+        if t.kind is .StartTag && t.named(buf, "fig") {
+            inside = true
+            text = ""
+            keys.clear()
+        } else if inside {
+            if t.kind is .StartTag && t.named(buf, "caption") { reading = true }
+            if t.kind is .EndTag && t.named(buf, "caption") { reading = false }
+            if reading && (t.kind is .Text || t.kind is .Cdata) && text.len() < 65536 {
+                let part = if t.kind is .Text { xml.decode(t.content(buf)) } else { std.text.from_utf8_slice(t.content(buf)) ?? "" }
+                if !text.is_empty() { text.push(" ") }
+                text.push(part)
+            }
+            if (t.kind is .StartTag || t.kind is .EmptyTag) && t.named(buf, "graphic") {
+                if t.attr(buf, "href") is .Some(a) { keys.push(a.value(buf)) }
+            }
+            if t.kind is .EndTag && t.named(buf, "fig") {
+                inside = false
+                reading = false
+                let label = std.text.join(std.text.split_whitespace(text), " ")
+                if label.is_empty() { continue }
+                for key in keys {
+                    let start = (key.rfind("/") ?? key.len())
+                    let name = if start < key.len() { key[start + 1..key.len()].clone() } else { key.clone() }
+                    if name.is_empty() { continue }
+                    let dot = name.rfind(".") ?? name.len()
+                    out.insert(key.clone(), label.clone())
+                    out.insert(name.clone(), label.clone())
+                    if dot > 0 { out.insert(name[0..dot].clone(), label.clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn vector_supported(hit: blood_scanner.Hit) -> bool fails { std.json.Bad } {
+    if hit.rule == "shared_form" { return false }
+    if hit.rule != "pdf_duplicate_trace" && hit.rule != "pdf_duplicate_dot_cloud" { return true }
+    let detail = std.json.Cursor.new(hit.detail_json)
+    let n = detail.field("n")?.as_u64()?
+    if n < 20 { return false }
+    if hit.rule == "pdf_duplicate_trace" && detail.field("max_residual")?.as_f64()? > 0.0001 { return false }
+    let boxes = detail.field("bounds")?
+    let pages = detail.field("pages")?
+    for i in 0u64..2 {
+        let box = boxes.index(i)?
+        for axis in ["x","y"] {
+            if box.field("hi")?.field(axis)?.as_f64()? - box.field("lo")?.field(axis)?.as_f64()? < 32.0 { return false }
+        }
+    }
+    pages.index(0)?.as_u64()? == pages.index(1)?.as_u64()? || !std.bytes.eq(boxes.index(0)?.raw()?,boxes.index(1)?.raw()?)
+}
+
+priv struct Group {
+    count: u64
+    best: Vec<u64>
+}
+
+priv fn lead(g: Group, hits: [blood_scanner.Hit]) -> blood_scanner.Hit {
+    let primary = hits[g.best[0]].clone()
+    primary.scanner_name = scanner_name(primary)
+    if g.count > 1 {
+        let examples: Vec<blood_scanner.Hit> = []
+        for i in 1..g.best.len() {
+            let example = hits[g.best[i]].clone()
+            example.scanner_name = scanner_name(example)
+            examples.push(example)
+        }
+        let raw = primary.detail_json.trim()
+        let prefix = if raw.starts_with("{") && raw.ends_with("}") && raw[1..raw.len()-1].trim().len() > 0 {
+            "${raw[0..raw.len()-1]},"
+        } else { "{" }
+        primary.detail_json = "${prefix}\"match_count\":${g.count},\"other_examples\":${std.json.encode(examples)}}"
+    }
+    primary
+}
+
+pub fn group_and_filter_hits(hits: [blood_scanner.Hit], skip_high_fp: bool, include_zero_tp: bool, max_leads: u64) -> Vec<blood_scanner.Hit> {
+    let seen = Set.new<str>()
+    let indices = Map.new<str, u64>()
+    let groups: Vec<Group> = []
+    let cap = std.num.min(256u64, max_leads)
+    if cap == 0 { return [] }
+    for i in 0..hits.len() {
+        let h = hits[i]
+        if (!include_zero_tp && is_zero_tp_rule(h.rule)) || (skip_high_fp && is_high_fp_rule(h.rule)) { continue }
+        if h.module == "pdf" && !(vector_supported(h) ?? false) { continue }
+        if !seen.insert("${h.rule.len()}:${h.rule}${h.asset.len()}:${h.asset}${h.summary}") { continue }
+        let idx = indices.get(h.rule) ?? groups.len()
+        if idx == groups.len() {
+            indices.insert(h.rule.clone(), idx)
+            groups.push(Group { count: 0, best: [] })
+        }
+        groups[idx].count += 1
+        groups[idx].best.insert_top_k(i, 5) { a, b => hits[a].score > hits[b].score }
+    }
+    let out: Vec<blood_scanner.Hit> = []
+    for pass in 0u64..2 {
+        for g in groups {
+            if g.count > 8 && hits[g.best[0]].module == "pdf" { continue }
+            let v = version(hits[g.best[0]].rule)
+            let priority = groups.len() <= cap || (v >= 9 && v != 12)
+            if priority == (pass == 0) {
+                out.push(lead(g, hits))
+                if out.len() == cap { return out }
+            }
+        }
+    }
+    out
+}
+
+test "review_captions" {
+    let labels = extract_jats_captions(r#"<article><fig><graphic xlink:href="figs/f.1.jpg"/><caption><title>Blot</title><p>A &amp; B</p></caption><graphic href="fig2"/></fig></article>"#)
+    assert (labels.get("f.1") ?? "") == "Blot A & B"
+    assert labels.contains("f.1.jpg") && labels.contains("fig2")
+}
+
+test "review_grouping" {
+    let hits: Vec<blood_scanner.Hit> = []
+    for rule in ["bh_rank_inversion", "vertical_splice", "custom", "km_reconstructed_hr_mismatch"] {
+        for i in 0u64..7 {
+            let h = blood_scanner.make_hit(rule, "", "", "high", i.to_f64(), "file", "$i", "{\"x\":1}")
+            hits.push(h.clone())
+            hits.push(h)
+        }
+    }
+    let leads = group_and_filter_hits(hits, true, false, 256)
+    assert leads.len() == 2 && leads[0].summary == "6"
+    assert leads[0].detail_json.contains("\"match_count\":7")
+    assert std.json.Cursor.new(leads[0].detail_json).field("other_examples")?.decode<Vec<blood_scanner.Hit>>()?.len() == 4
+    assert group_and_filter_hits(hits, false, true, 256).len() == 4
+    assert group_and_filter_hits(hits, true, false, 1)[0].scanner_name.starts_with("batch_v17/")
+}
+
+test "review_cap_priority_and_pdf_gate" {
+    let hits: Vec<blood_scanner.Hit> = []
+    for i in 0u64..260 { hits.push(blood_scanner.make_hit("rule$i", "other", "", "high", 0.99, "a", "", "{}")) }
+    hits.push(blood_scanner.make_hit("duplicate_reagent_sequence", "", "", "high", 0.8, "a", "", "{}"))
+    hits.push(blood_scanner.make_hit("supp_pdf_sift_overlap", "", "", "high", 0.8, "a", "", "{}"))
+    let capped = group_and_filter_hits(hits, false, false, 512)
+    assert capped.len() == 256 && capped[0].rule == "supp_pdf_sift_overlap" && capped[1].rule == "rule0"
+    let vector = blood_scanner.make_hit("pdf_duplicate_trace", "pdf", "", "high", 0.99, "a", "plot", "{\"n\":12}")
+    assert group_and_filter_hits([vector], false, false, 256).is_empty()
+}

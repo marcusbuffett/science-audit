@@ -1,0 +1,229 @@
+namespace blood_scanner.worker_model
+
+@derive(Copy)
+pub struct WorkerQueueModel {
+    pub enforce_timestamp_fence: bool
+    pub enforce_flush_before_commit: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Paper { Pending, Claimed, Deferred, ScannedClean, Flagged, Failed }
+
+@derive(Copy, Eq, Hash)
+priv enum Phase { Idle, Working, Held(Paper), Ready(Paper) }
+
+@derive(Copy, Eq, Hash)
+priv struct Worker {
+    priv stamp: u64 = 0
+    priv phase: Phase = .Idle
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Queue {
+    priv paper: Paper = .Pending
+    priv now: u64 = 1
+    priv stamp: u64 = 0
+    priv claims: u8 = 0
+    priv deferrals: u8 = 0
+    priv workers: [Worker; 2] = [Worker {}, Worker {}]
+    priv stale: bool = false
+    priv unflushed: bool = false
+    priv had_hits: bool = false
+}
+
+@derive(Copy, Show)
+priv enum Action {
+    Claim(u64)
+    Work(u64, Paper, bool)
+    Defer(u64)
+    Flush(u64)
+    Finish(u64)
+    Tick
+    RequeueByTaskZero
+}
+
+priv fn broken(mut out: Vec<verify.FailureId>, name: str) {
+    out.push(verify.FailureId.invariant(name, .Custom(name.clone())))
+}
+
+impl verify.Model<Queue, Action> for WorkerQueueModel {
+    fn init(_m: Self, mut out: Vec<Queue>) {
+        out.push(Queue {})
+    }
+
+    fn actions(m: Self, s: Queue, mut out: Vec<Action>) {
+        if s.paper == .Deferred || (s.paper == .Claimed && s.now - s.stamp <= 65) {
+            out.push(.Tick)
+        }
+        if s.paper == .Claimed && s.now - s.stamp > 65 {
+            out.push(.RequeueByTaskZero)
+        }
+        for i in 0u64..2 {
+            match s.workers[i].phase {
+                .Idle => {
+                    if s.paper == .Pending && s.claims < 3 { out.push(.Claim(i)) }
+                }
+                .Working => {
+                    for result in [Paper.ScannedClean, Paper.Flagged, Paper.Failed] {
+                        out.push(.Work(i, result, false))
+                        out.push(.Work(i, result, true))
+                    }
+                    out.push(.Defer(i))
+                }
+                .Held(_) => {
+                    out.push(.Flush(i))
+                    if !m.enforce_flush_before_commit { out.push(.Finish(i)) }
+                }
+                .Ready(_) => out.push(.Finish(i))
+            }
+        }
+    }
+
+    fn step(m: Self, s: Queue, a: Action) -> Option<Queue> {
+        let q = s
+        match a {
+            .Tick => {
+                if s.paper == .Deferred {
+                    q.now += if s.deferrals == 1 { 360 } else if s.deferrals == 2 { 720 } else { 1440 }
+                    q.paper = .Pending
+                } else {
+                    q.now += if s.now == s.stamp { 65 } else { 1 }
+                }
+            }
+            .RequeueByTaskZero => {
+                q.paper = .Pending
+                q.stamp = 0
+            }
+            .Claim(i) => {
+                q.claims += 1
+                q.stamp = s.now
+                q.paper = .Claimed
+                q.workers[i] = Worker { stamp: s.now, phase: .Working }
+            }
+            .Work(i, result, hold) => {
+                q.workers[i].phase = if hold { Phase.Held(result) } else { Phase.Ready(result) }
+            }
+            .Flush(i) => {
+                let .Held(result) = s.workers[i].phase else { return .None }
+                q.workers[i].phase = .Ready(result)
+            }
+            .Defer(i) => {
+                q.workers[i] = Worker {}
+                if s.paper == .Claimed && s.stamp == s.workers[i].stamp {
+                    q.paper = .Deferred
+                    q.deferrals += 1
+                    q.stamp = 0
+                }
+            }
+            .Finish(i) => {
+                let w = s.workers[i]
+                q.workers[i] = Worker {}
+                if s.paper != .Claimed || (m.enforce_timestamp_fence && w.stamp != s.stamp) {
+                    return .Some(q)
+                }
+                q.paper = match w.phase {
+                    .Ready(result) => result
+                    .Held(result) => result
+                    _ => return .None
+                }
+                q.stale = w.stamp != s.stamp
+                q.unflushed = w.phase is .Held(_)
+                q.had_hits = s.had_hits || q.paper == .Flagged
+            }
+        }
+        .Some(q)
+    }
+
+    fn check(_m: Self, s: Queue, mut out: Vec<verify.FailureId>) {
+        if s.stale { broken(mut out, "no_stale_overwrite") }
+        if s.unflushed { broken(mut out, "no_unflushed_commit") }
+        if s.had_hits && s.paper != .Flagged { broken(mut out, "monotonic_terminal") }
+    }
+}
+
+priv fn explore(fence: bool, flush: bool) -> (verify.Proof<Action>, u64) {
+    let model = WorkerQueueModel { enforce_timestamp_fence: fence, enforce_flush_before_commit: flush }
+    let graph = verify.spec<WorkerQueueModel, Queue, Action>(model).try_explore(.{})
+    (graph.verdict, graph.space.states_len())
+}
+
+pub fn verify_worker_protocol() -> (bool, bool, u64) {
+    let (safe, count) = explore(true, true)
+    let (unsafe_proof, _) = explore(false, true)
+    (safe is .Proved { .. }, unsafe_proof is .Violated { .. }, count)
+}
+
+test "worker_model_fenced_protocol_proved" {
+    let (proof, count) = explore(true, true)
+    proof.assert_proved()
+    let _ = dbg(count)
+    assert verify_worker_protocol() == (true, true, count)
+}
+
+test "worker_model_unfenced_bug_found" {
+    let (proof, visited) = explore(false, true)
+    let _ = dbg(visited)
+    proof.assert_violated()
+    let .Violated { id, witness, .. } = proof else {
+        assert false
+        return
+    }
+    assert id.op == "no_stale_overwrite"
+    let .Trace { steps, .. } = witness else {
+        assert false
+        return
+    }
+    assert steps.len() == 7
+    let _ = dbg(steps)
+    let (early, before_failure) = explore(true, false)
+    let _ = dbg(before_failure)
+    early.assert_violated()
+    if early is .Violated { id: cause, .. } { assert cause.op == "no_unflushed_commit" }
+}
+
+@derive(Copy)
+priv struct RoundingModel {}
+
+priv fn tenths(num: u64, den: u64) -> blood_scanner.xml_stats.Printed {
+    let rounded = (20 * num + den) / (2 * den)
+    blood_scanner.xml_stats.Printed { v: rounded.to_f64() / 10.0, eps: 0.05 }
+}
+
+impl verify.Model<u64, u64> for RoundingModel {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+
+    fn actions(_m: Self, s: u64, mut out: Vec<u64>) {
+        if s == 0 {
+            for k in 1u64..=10201 { out.push(k) }
+        }
+    }
+
+    fn step(_m: Self, _s: u64, a: u64) -> Option<u64> { .Some(a) }
+
+    fn check(_m: Self, s: u64, mut out: Vec<verify.FailureId>) {
+        if s == 0 { return }
+        let x = (s - 1) / 101
+        let y = (s - 1) % 101
+        let p = tenths(x, 100)
+        let r = tenths(y, 100)
+        let f = tenths(2 * x * y, 100 * std.num.max(x + y, 1))
+        if blood_scanner.xml_stats.harmonic_mismatch(p, r, f, false) {
+            broken(mut out, "rounded_harmonic_mean")
+        }
+        if x <= y {
+            for m in x..=y {
+                let exact = blood_scanner.xml_stats.Printed { v: m.to_f64() / 100.0, eps: 0.005 }
+                if blood_scanner.xml_stats.outside_ci(exact, p, r) {
+                    broken(mut out, "rounded_interval")
+                    break
+                }
+            }
+        }
+    }
+}
+
+test "worker_model_rounding_soundness" {
+    let graph = verify.spec<RoundingModel, u64, u64>(RoundingModel {}).try_explore(.{})
+    graph.verdict.assert_proved()
+    assert graph.space.states_len() == 10202
+}

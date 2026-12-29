@@ -1,0 +1,266 @@
+namespace blood_scanner.simd
+
+@inline(always)
+@overflow(wrap)
+pub fn dot_i8_slice(a: [i8], b: [i8]) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let acc = std.simd.i32x8.splat(0i32)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let va = std.simd.i8x32.load_slice(a, i)
+        let vb = std.simd.i8x32.load_slice(b, i)
+        acc = std.simd.i8x32.sdot(acc, va, vb)
+        i += 32u64
+    }
+    let total: i32 = std.simd.i32x8.reduce_add(acc)
+    while i < n {
+        total += a[i].to_i32() * b[i].to_i32()
+        i += 1u64
+    }
+    total
+}
+
+@inline(always)
+pub fn dot_i8_512(a: [i8], a_off: u64, b: [i8], b_off: u64) -> i32 {
+    let acc0 = std.simd.i32x8.splat(0i32)
+    let acc1 = std.simd.i32x8.splat(0i32)
+    let k: u64 = 0u64
+    while k < 512u64 {
+        let va0 = std.simd.i8x32.load_slice(a, a_off + k)
+        let vb0 = std.simd.i8x32.load_slice(b, b_off + k)
+        acc0 = std.simd.i8x32.sdot(acc0, va0, vb0)
+        let va1 = std.simd.i8x32.load_slice(a, a_off + k + 32u64)
+        let vb1 = std.simd.i8x32.load_slice(b, b_off + k + 32u64)
+        acc1 = std.simd.i8x32.sdot(acc1, va1, vb1)
+        k += 64u64
+    }
+    std.simd.i32x8.reduce_add(acc0) + std.simd.i32x8.reduce_add(acc1)
+}
+
+@inline(always)
+pub fn dot_i8_64(a: [i8], a_off: u64, b: [i8], b_off: u64) -> i32 {
+    let va0 = std.simd.i8x32.load_slice(a, a_off)
+    let vb0 = std.simd.i8x32.load_slice(b, b_off)
+    let acc = std.simd.i8x32.sdot(std.simd.i32x8.splat(0i32), va0, vb0)
+    let va1 = std.simd.i8x32.load_slice(a, a_off + 32u64)
+    let vb1 = std.simd.i8x32.load_slice(b, b_off + 32u64)
+    acc = std.simd.i8x32.sdot(acc, va1, vb1)
+    std.simd.i32x8.reduce_add(acc)
+}
+
+@inline(always)
+pub fn dot_i8_216(a: [i8], a_off: u64, b: [i8], b_off: u64) -> i32 {
+    let acc = std.simd.i32x8.splat(0i32)
+    let k: u64 = 0u64
+    while k < 192u64 {
+        let va = std.simd.i8x32.load_slice(a, a_off + k)
+        let vb = std.simd.i8x32.load_slice(b, b_off + k)
+        acc = std.simd.i8x32.sdot(acc, va, vb)
+        k += 32u64
+    }
+    let total = std.simd.i32x8.reduce_add(acc)
+    while k < 216u64 {
+        total += a[a_off + k].to_i32() * b[b_off + k].to_i32()
+        k += 1u64
+    }
+    total
+}
+
+pub fn norm_sq_i8(a: [i8], off: u64, dim: u64) -> f64 {
+    let acc = std.simd.i32x8.splat(0i32)
+    let k: u64 = 0u64
+    while k + 32u64 <= dim {
+        let va = std.simd.i8x32.load_slice(a, off + k)
+        acc = std.simd.i8x32.sdot(acc, va, va)
+        k += 32u64
+    }
+    let total = std.simd.i32x8.reduce_add(acc)
+    while k < dim {
+        let x = a[off + k].to_i32()
+        total += x * x
+        k += 1u64
+    }
+    total.to_f64()
+}
+
+pub fn cosine_i8(a: [i8], a_off: u64, b: [i8], b_off: u64, dim: u64, inv_norm_a: f64, inv_norm_b: f64) -> f64 {
+    let d: i32 = if dim == 512u64 {
+        dot_i8_512(a, a_off, b, b_off)
+    } else if dim == 64u64 {
+        dot_i8_64(a, a_off, b, b_off)
+    } else if dim == 216u64 {
+        dot_i8_216(a, a_off, b, b_off)
+    } else {
+        dot_i8_slice(a[a_off..a_off + dim], b[b_off..b_off + dim])
+    }
+    d.to_f64() * inv_norm_a * inv_norm_b
+}
+
+pub fn dot_f32_slice(a: [f32], b: [f32]) -> f32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let acc = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let va = std.simd.f32x8.load_slice(a, i)
+        let vb = std.simd.f32x8.load_slice(b, i)
+        acc = std.simd.f32x8.fma(va, vb, acc)
+        i += 8u64
+    }
+    let total = std.simd.f32x8.reduce_add(acc)
+    while i < n {
+        total += a[i] * b[i]
+        i += 1u64
+    }
+    total
+}
+
+pub fn dot_f64_slice(a: [f64], b: [f64]) -> f64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let acc = std.simd.f64x4.splat(0.0f64)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let va = std.simd.f64x4.load_slice(a, i)
+        let vb = std.simd.f64x4.load_slice(b, i)
+        acc = std.simd.f64x4.fma(va, vb, acc)
+        i += 4u64
+    }
+    let total = std.simd.f64x4.reduce_add(acc)
+    while i < n {
+        total += a[i] * b[i]
+        i += 1u64
+    }
+    total
+}
+
+pub fn zncc_f32(a: [f32], b: [f32]) -> f64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    if n < 2u64 {
+        return 0.0f64
+    }
+    let sum_a = std.simd.f32x8.splat(0.0f32)
+    let sum_b = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        sum_a = std.simd.f32x8.add(sum_a, std.simd.f32x8.load_slice(a, i))
+        sum_b = std.simd.f32x8.add(sum_b, std.simd.f32x8.load_slice(b, i))
+        i += 8u64
+    }
+    let sa = std.simd.f32x8.reduce_add(sum_a).to_f64()
+    let sb = std.simd.f32x8.reduce_add(sum_b).to_f64()
+    while i < n {
+        sa += a[i].to_f64()
+        sb += b[i].to_f64()
+        i += 1u64
+    }
+    let inv_n = 1.0f64 / n.to_f64()
+    let ma = (sa * inv_n).to_f32()
+    let mb = (sb * inv_n).to_f32()
+    let vma = std.simd.f32x8.splat(ma)
+    let vmb = std.simd.f32x8.splat(mb)
+    let vaa = std.simd.f32x8.splat(0.0f32)
+    let vbb = std.simd.f32x8.splat(0.0f32)
+    let vab = std.simd.f32x8.splat(0.0f32)
+    let j: u64 = 0u64
+    while j + 8u64 <= n {
+        let da = std.simd.f32x8.sub(std.simd.f32x8.load_slice(a, j), vma)
+        let db = std.simd.f32x8.sub(std.simd.f32x8.load_slice(b, j), vmb)
+        vaa = std.simd.f32x8.fma(da, da, vaa)
+        vbb = std.simd.f32x8.fma(db, db, vbb)
+        vab = std.simd.f32x8.fma(da, db, vab)
+        j += 8u64
+    }
+    let aa = std.simd.f32x8.reduce_add(vaa).to_f64()
+    let bb = std.simd.f32x8.reduce_add(vbb).to_f64()
+    let ab = std.simd.f32x8.reduce_add(vab).to_f64()
+    while j < n {
+        let da = a[j].to_f64() - ma.to_f64()
+        let db = b[j].to_f64() - mb.to_f64()
+        aa += da * da
+        bb += db * db
+        ab += da * db
+        j += 1u64
+    }
+    if aa <= 1e-12 || bb <= 1e-12 {
+        return 0.0f64
+    }
+    ab / std.f64.sqrt(aa * bb)
+}
+
+pub fn quantize_l2_int8(src: [f32]) -> Vec<i8> {
+    let n = src.len()
+    let out = Vec.with_capacity<i8>(n)
+    let norm_sq = dot_f32_slice(src, src).to_f64()
+    let norm = if norm_sq > 1e-24 { std.f64.sqrt(norm_sq) } else { 1.0f64 }
+    let max_abs: f64 = 0.0f64
+    for i in 0u64..n {
+        let u = src[i].to_f64() / norm
+        let au = if u < 0.0f64 { -u } else { u }
+        if au > max_abs {
+            max_abs = au
+        }
+    }
+    let scale = if max_abs > 1e-12 { 127.0f64 / max_abs } else { 0.0f64 }
+    for i in 0u64..n {
+        let u = (src[i].to_f64() / norm) * scale
+        let r = std.f64.round_ties_even(u)
+        let clamped = std.f64.clamp(r, -127.0f64, 127.0f64)
+        out.push(clamped.to_i32().to_i8())
+    }
+    out
+}
+
+pub fn popcount_u64(x: u64) -> u32 {
+    let v = x
+    let c: u32 = 0u32
+    while v != 0u64 {
+        v = v & (v - 1u64)
+        c += 1u32
+    }
+    c
+}
+
+pub fn hamming_u64(a: u64, b: u64) -> u32 {
+    popcount_u64(a ^ b)
+}
+
+@overflow(wrap)
+pub fn fnv1a_u64(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0u64..data.len() {
+        h = (h ^ data[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn splitmix64(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15u64
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+test "simd i8x32 sdot and f32 zncc parity" {
+    let a = Vec.with_capacity<i8>(512u64)
+    let b = Vec.with_capacity<i8>(512u64)
+    for i in 0u64..512u64 {
+        let v: i8 = ((i % 17u64).to_i32() - 8i32).to_i8()
+        a.push(v)
+        b.push(v)
+    }
+    let d = dot_i8_512(a, 0u64, b, 0u64)
+    let na = norm_sq_i8(a, 0u64, 512u64)
+    assert d.to_f64() == na
+    let cos = cosine_i8(a, 0u64, b, 0u64, 512u64, 1.0f64 / std.f64.sqrt(na), 1.0f64 / std.f64.sqrt(na))
+    assert cos > 0.999999
+
+    let x = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32]
+    let y = [3.0f32, 5.0f32, 7.0f32, 9.0f32, 11.0f32, 13.0f32, 15.0f32, 17.0f32, 19.0f32]
+    let r = zncc_f32(x, y)
+    assert r > 0.999999
+
+    let q = quantize_l2_int8(x)
+    assert q.len() == 9u64
+    assert q[8] == 127i8
+    assert hamming_u64(0xF0F0u64, 0x0F0Fu64) == 16u32
+}

@@ -1,0 +1,1423 @@
+namespace blood_scanner.visual_deep
+
+priv fn matches(pattern: str, s: str) -> bool {
+    let .Ok(rx) = try regex.Matcher.compile(pattern, .{}) else { return false }
+    regex.is_match(rx,std.text.ascii_lower_str(s))
+}
+
+pub fn is_correction_article_xml(xml_bytes: [u8]) -> bool {
+    let end = std.num.min(xml_bytes.len(),4096)
+    while end < xml_bytes.len() && end > 0 && xml_bytes[end] >= 128 && xml_bytes[end] < 192 { end -= 1 }
+    let head = std.text.from_utf8_slice(xml_bytes[0..end]) ?? ""
+    matches(r"<article\s[^>]*\barticle-type\s*=\s*'\s*(correction|erratum|retraction)\s*'", head.replace("\"", "'"))
+}
+
+pub fn is_reprint_or_abstract_figure(name: str, caption: str) -> bool {
+    matches(r"figa_html|graphical[_-]?abstract|(^|/)(ga|fx)\d+\b", name.replace("\\", "/")) ||
+        matches(r"(original|corrected)\s+figure|incorrect\s+fig|graphical\s+abstract", caption)
+}
+
+priv fn costain(s: str) -> bool {
+    matches(r"\b(hiplex|sequential\s+rounds?|cyclic|co[-\s]?stain(ed|ing)?|same\s+section|(single|split)[-\s]?channels?|merg(e|ed|ing))\b", s)
+}
+
+priv fn skip_mirror(s: str) -> bool {
+    matches(r"\b(hi[-\s]?c|contact\s+(map|matrix|matrices)|correlation\s+matrix|interaction\s+matrix|schematic|illustration|workflow|umap|t-?sne|pdb|pymol|chimerax|ivis|data\s+augmentation|horizontal\s+flip|connectome|fmri)\b", s)
+}
+
+@derive(Copy)
+priv struct Rect {
+    priv x: u64
+    priv y: u64
+    priv w: u64
+    priv h: u64
+}
+
+priv fn coords(r: Rect) -> Vec<u64> {
+    [r.x, r.y, r.w, r.h]
+}
+
+priv fn split(im: image.Image, r: Rect, depth: u64, mut out: Vec<Rect>) {
+    if out.len() >= 48 || r.w < 32 || r.h < 24 { return }
+    if depth < 6 {
+        for vertical in [false, true] {
+            let n = if vertical { r.w } else { r.h }
+            let m = if vertical { r.h } else { r.w }
+            let run = 0u64
+            let best = 0u64
+            let end = 0u64
+            for i in 0u64..n {
+                let white = true
+                let black = true
+                for j in 0u64..m {
+                    let x = r.x + (if vertical { i } else { j })
+                    let y = r.y + (if vertical { j } else { i })
+                    let k = 4 * (y * im.w.to_u64() + x)
+                    for c in 0u64..3 {
+                        white = white && im.pixels[k+c] >= 249
+                        black = black && im.pixels[k+c] <= 5
+                    }
+                    if !white && !black { break }
+                }
+                if white || black {
+                    run += 1
+                } else {
+                    if run >= 3 && run > best && i-run >= 32 && n-i >= 32 {
+                        best = run
+                        end = i
+                    }
+                    run = 0
+                }
+            }
+            if best > 0 {
+                let a = r
+                let b = r
+                if vertical {
+                    a.w = end-best
+                    b.x += end
+                    b.w -= end
+                } else {
+                    a.h = end-best
+                    b.y += end
+                    b.h -= end
+                }
+                split(im, a, depth+1, mut out)
+                split(im, b, depth+1, mut out)
+                return
+            }
+        }
+    }
+    out.push(r)
+}
+
+@derive(Copy)
+priv struct Component {
+    priv box: Rect
+    priv count: u64
+}
+
+priv fn components(move ink: Vec<bool>, w: u64, h: u64) -> Vec<Component> {
+    let out = Vec.new<Component>()
+    let queue = Vec.new<u64>()
+    for seed in 0u64..w*h {
+        if !ink[seed] { continue }
+        ink[seed] = false
+        queue.clear()
+        queue.push(seed)
+        let left = seed%w
+        let right = left
+        let top = seed/w
+        let bottom = top
+        let j = 0u64
+        while j < queue.len() {
+            let x = queue[j]%w
+            let y = queue[j]/w
+            j += 1
+            left = std.num.min(left, x)
+            right = std.num.max(right, x)
+            bottom = std.num.max(bottom, y)
+            for v in std.num.max(1u64,y)-1..std.num.min(h,y+2) {
+                for u in std.num.max(1u64,x)-1..std.num.min(w,x+2) {
+                    let i = v*w+u
+                    if ink[i] {
+                        queue.push(i)
+                        ink[i] = false
+                    }
+                }
+            }
+        }
+        out.push(Component { box: Rect { x: left, y: top, w: right-left+1, h: bottom-top+1 }, count: queue.len() })
+    }
+    out
+}
+
+priv fn overlay_mask(gray: [f32], low: [u8], high: [u8], w: u64, h: u64) -> Vec<bool> {
+    let mask = Vec.filled<bool>(w*h, true)
+    let ink = Vec.filled<bool>(w*h, false)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let i = y*w+x
+            if x < 4 || x+4 >= w || y < 4 || y+4 >= h {
+                mask[i] = false
+                continue
+            }
+            if low[i] >= 235 || high[i] <= 20 || (high[i] >= 240 && low[i] < 35) {
+                let bg = (gray[i-4]+gray[i+4]+gray[i-w*4]+gray[i+w*4])*0.25
+                ink[i] = std.f32.abs(gray[i]-bg) > 60.0
+            }
+        }
+    }
+    for part in components(move ink,w,h) {
+        let b = part.box
+        let short = std.num.min(b.w,b.h)
+        let long = std.num.max(b.w,b.h)
+        if (short <= 5 && long >= 3*short && long >= 8) ||
+            (part.count >= 6 && part.count*10 < 6*b.w*b.h && b.h*4 <= h && b.w*2 <= w) ||
+            (part.count*5 < b.w*b.h && long*6 > std.num.min(w,h)) {
+            for y in b.y-3..std.num.min(h,b.y+b.h+3) {
+                for x in b.x-3..std.num.min(w,b.x+b.w+3) {
+                    if part.count*5 >= b.w*b.h || y < b.y+4 || y+4 >= b.y+b.h || x < b.x+4 || x+4 >= b.x+b.w {
+                        mask[y*w+x] = false
+                    }
+                }
+            }
+        }
+    }
+    mask
+}
+
+priv fn blur(src: [f32], w: u64, h: u64, d: u64) -> Vec<f32> {
+    let tmp = Vec.filled<f32>(w*h,0.0)
+    let out = Vec.filled<f32>(w*h,0.0)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let i = y*w+x
+            tmp[i] = if x < d || x+d >= w { src[i] } else { (src[i-d]+src[i+d]+2.0f32*src[i])*0.25 }
+        }
+    }
+    for i in 0u64..w*h {
+        out[i] = if i < d*w || i+d*w >= w*h { tmp[i] } else { (tmp[i-d*w]+tmp[i+d*w]+2.0f32*tmp[i])*0.25 }
+    }
+    out
+}
+
+priv fn difference(a: [f32], b: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(a.len())
+    for i in 0u64..a.len() { out.push(a[i]-b[i]) }
+    out
+}
+
+priv fn ranks(src: [f32]) -> Vec<f32> {
+    let hist = Vec.filled<u64>(256,0)
+    for i in 0u64..src.len() { hist[src[i].to_u64()] += 1 }
+    let lut = Vec.new<f32>()
+    let sum = 0u64
+    for n in hist {
+        lut.push((2*sum+n).to_f32() / src.len().to_f32()-1.0)
+        sum += n
+    }
+    let out = Vec.with_capacity<f32>(src.len())
+    for i in 0u64..src.len() { out.push(lut[src[i].to_u64()]) }
+    out
+}
+
+@derive(Copy)
+priv struct Point {
+    priv x: f64
+    priv y: f64
+}
+
+@derive(Copy)
+priv struct Peak {
+    priv index: u64
+    priv step: u64
+    priv response: f32
+}
+
+priv struct Features {
+    priv points: Vec<Point>
+    priv normal: Vec<i8>
+    priv mirror: Vec<i8>
+    priv norms: Vec<i32>
+}
+
+priv fn extrema(dog: [f32], mask: [bool], w: u64, h: u64, step: u64, mut peaks: Vec<Peak>) {
+    let margin = 10*step
+    if w <= margin*2 || h <= margin*2 { return }
+    let row = step*w
+    for y in margin..h-margin {
+        for x in margin..w-margin {
+            let i = y*w+x
+            let v = dog[i]
+            if !mask[i] || std.f32.abs(v) < 1.6 { continue }
+            let peak = for j in [i-row-step,i-row,i-row+step,i-step,i+step,i+row-step,i+row,i+row+step] {
+                if (v > 0.0 && dog[j] >= v) || (v < 0.0 && dog[j] <= v) {
+                    break false
+                }
+            } else { true }
+            if !peak { continue }
+            let xx = dog[i-step]+dog[i+step]-2.0*v
+            let yy = dog[i-row]+dog[i+row]-2.0*v
+            let xy = (dog[i-row-step]+dog[i+row+step]-dog[i-row+step]-dog[i+row-step])*0.25
+            let det = xx*yy-xy*xy
+            if det*10.0 > (xx+yy)*(xx+yy) {
+                peaks.push(Peak { index: i, step, response: det*step.to_f32() })
+            }
+        }
+    }
+}
+
+priv fn descriptor(src: [f32], w: u64, p: Peak, mut f: Features) {
+    let d = p.step
+    let row = d*w
+    let vx = 0.0f64
+    let vy = 0.0f64
+    for y in 0u64..9 {
+        for x in 0u64..9 {
+            let i = p.index + y*row+x*d-4*(row+d)
+            let weight = 1.0 / (1.0+(x.to_f64()-4.0)*(x.to_f64()-4.0)+(y.to_f64()-4.0)*(y.to_f64()-4.0))
+            vx += weight*(src[i+d]-src[i-d]).to_f64()
+            vy += weight*(src[i+row]-src[i-row]).to_f64()
+        }
+    }
+    let length = std.f64.sqrt(vx*vx+vy*vy)
+    if length < 0.01 { return }
+    let c = vx/length
+    let s = vy/length
+    let hist = Vec.filled<f32>(64,0.0)
+    for y in 0u64..17 {
+        for x in 0u64..17 {
+            let dx = x.to_f64()-8.0
+            let dy = y.to_f64()-8.0
+            if dx*dx+dy*dy > 63.0 { continue }
+            let u = ((dx*c+dy*s+8.0)*0.25).to_u64()
+            let v = ((dy*c-dx*s+8.0)*0.25).to_u64()
+            let k = 4*(4*v+u)
+            let i = p.index + y*row+x*d-8*(row+d)
+            let gx = (src[i+d]-src[i-d]).to_f64()
+            let gy = (src[i+row]-src[i-row]).to_f64()
+            let a = (gx*c+gy*s).to_f32()
+            let b = (gy*c-gx*s).to_f32()
+            hist[k] += std.num.max(a,0.0f32)
+            hist[k+1] += std.num.max(b,0.0f32)
+            hist[k+2] += std.num.max(-a,0.0f32)
+            hist[k+3] += std.num.max(-b,0.0f32)
+        }
+    }
+    let scale = 320.0 / std.f64.sqrt(std.num.max(1.0f64,blood_scanner.simd.dot_f32_slice(hist,hist).to_f64()))
+    let off = f.normal.len()
+    for value in hist {
+        f.normal.push(std.num.min(127.0f64,value.to_f64()*scale+0.5).to_i32().to_i8())
+    }
+    for i in 0u64..64 {
+        f.mirror.push(f.normal[off+(3-i/16)*16+(i%16)/4*4+(4-i%4)%4])
+    }
+    f.norms.push(blood_scanner.simd.dot_i8_64(f.normal,off,f.normal,off))
+    f.points.push(Point { x: (p.index%w).to_f64(), y: (p.index/w).to_f64() })
+}
+
+priv fn features(smooth: [f32], dog: [f32], mask: [bool], w: u64, h: u64) -> Features {
+    let f = Features { points: [], normal: [], mirror: [], norms: [] }
+    let peaks = Vec.new<Peak>()
+    extrema(dog,mask,w,h,1,mut peaks)
+    let coarse = blur(smooth,w,h,2)
+    extrema(difference(coarse,blur(coarse,w,h,3)),mask,w,h,2,mut peaks)
+    peaks.sort_by { a,b => if a.response > b.response { .Less } else if a.response < b.response { .Greater } else { .Equal } }
+    let used = Vec.filled<bool>(w*h,false)
+    for p in peaks {
+        if f.points.len() >= 96 { break }
+        if used[p.index] { continue }
+        if p.step == 1 {
+            descriptor(smooth,w,p,mut f)
+        } else {
+            descriptor(coarse,w,p,mut f)
+        }
+        for y in 0u64..7 {
+            for x in 0u64..7 { used[p.index+y*w+x-3*w-3] = true }
+        }
+    }
+    f
+}
+
+@derive(Copy)
+priv struct Pair {
+    priv a: Point
+    priv b: Point
+}
+
+priv fn ratio_matches(a: Features, b: Features, desc: [i8]) -> Vec<Pair> {
+    let pairs = Vec.new<Pair>()
+    if a.points.len() < 14 || b.points.len() < 14 { return pairs }
+    let used = Vec.filled<bool>(b.points.len(),false)
+    for i in 0u64..a.points.len() {
+        let first = 1000000i32
+        let second = first
+        let k = 0u64
+        for j in 0u64..b.points.len() {
+            let d = a.norms[i]+b.norms[j]-2*blood_scanner.simd.dot_i8_64(desc,64*i,b.normal,64*j)
+            if d < first {
+                second = first
+                first = d
+                k = j
+            } else if d < second {
+                second = d
+            }
+        }
+        if first*16 < second*9 && !used[k] {
+            used[k] = true
+            pairs.push(Pair { a: a.points[i], b: b.points[k] })
+        }
+    }
+    pairs
+}
+
+priv fn hull_area(points: [Point]) -> f64 {
+    let start = 0u64
+    for j in 1u64..points.len() {
+        if points[j].x < points[start].x || (points[j].x == points[start].x && points[j].y < points[start].y) { start = j }
+    }
+    let i = start
+    let area = 0.0f64
+    for turn in 0u64..points.len() {
+        let p = points[i]
+        let k = (i+1)%points.len()
+        for j in 0u64..points.len() {
+            let x = points[k].x-p.x
+            let y = points[k].y-p.y
+            let u = points[j].x-p.x
+            let v = points[j].y-p.y
+            let cross = x*v-y*u
+            if cross < 0.0 || (cross == 0.0 && u*u+v*v > x*x+y*y) { k = j }
+        }
+        area += p.x*points[k].y-p.y*points[k].x
+        i = k
+        if i == start { return std.f64.abs(area)*0.5 }
+    }
+    0.0
+}
+
+priv fn fit(pairs: [Pair], projective: bool) -> Vec<f64> {
+    let n = if projective { 8u64 } else { 6u64 }
+    let mat = Vec.filled<f64>(n*9,0.0)
+    let row = Vec.filled<f64>(9,0.0)
+    for k in 0u64..pairs.len() {
+        let p = pairs[k]
+        for offset in [0u64,3u64] {
+            let value = if offset == 0 { p.b.x } else { p.b.y }
+            row[offset] = p.a.x
+            row[offset+1] = p.a.y
+            row[offset+2] = 1.0
+            row[6] = -p.a.x*value
+            row[7] = -p.a.y*value
+            for i in 0u64..n {
+                for j in 0u64..n { mat[i*9+j] += row[i]*row[j] }
+                mat[i*9+8] += row[i]*value
+            }
+            for j in offset..offset+3 { row[j] = 0.0 }
+        }
+    }
+    for i in 0u64..n {
+        let pivot = i
+        for j in i+1..n {
+            if std.f64.abs(mat[j*9+i]) > std.f64.abs(mat[pivot*9+i]) { pivot = j }
+        }
+        let d = mat[pivot*9+i]
+        if std.f64.abs(d) < 1e-8 { return [] }
+        for j in i..9 {
+            mat.swap(i*9+j,pivot*9+j)
+            mat[i*9+j] /= d
+        }
+        for j in 0u64..n {
+            if j == i { continue }
+            let f = mat[j*9+i]
+            for col in i..9 {
+                let z = mat[i*9+col]*f
+                mat[j*9+col] -= z
+            }
+        }
+    }
+    let out = Vec.filled<f64>(9,0.0)
+    out[8] = 1.0
+    for i in 0u64..n { out[i] = mat[i*9+8] }
+    out
+}
+
+priv fn warp(m: [f64], p: Point) -> Point {
+    let z = m[6]*p.x+m[7]*p.y+1.0
+    if z < 0.25 || z > 4.0 { return Point { x: -1000.0, y: -1000.0 } }
+    Point { x: (m[0]*p.x+m[1]*p.y+m[2])/z, y: (m[3]*p.x+m[4]*p.y+m[5])/z }
+}
+
+priv fn ransac(pairs: [Pair], mirror: bool) -> (Vec<f64>, u64) {
+    if pairs.len() < 14 { return ([],0) }
+    let seed = 60137u64
+    let best = Vec.new<Pair>()
+    let projective = false
+    let sample = Vec.new<Pair>()
+    let inliers = Vec.new<Pair>()
+    for t in 0u64..120 {
+        let perspective = t%2 == 1
+        sample.clear()
+        let n = if perspective { 4u64 } else { 3u64 }
+        for j in 0u64..n {
+            seed = blood_scanner.simd.splitmix64(seed)
+            sample.push(pairs[seed%pairs.len()])
+        }
+        let m = fit(sample,perspective)
+        if m.is_empty() { continue }
+        let det = m[0]*m[4]-m[1]*m[3]
+        if (det < 0.0) != mirror || std.f64.abs(det) < 0.12 || std.f64.abs(det) > 8.0 { continue }
+        inliers.clear()
+        for j in 0u64..pairs.len() {
+            let p = pairs[j]
+            let q = warp(m,p.a)
+            let dx = q.x-p.b.x
+            let dy = q.y-p.b.y
+            if dx*dx+dy*dy <= 4.0 { inliers.push(p) }
+        }
+        if inliers.len() > best.len() {
+            best = inliers.clone()
+            projective = perspective
+            if best.len() == pairs.len() { break }
+        }
+    }
+    if best.len() < 14 { return ([],0) }
+    let a = Vec.new<Point>()
+    let b = Vec.new<Point>()
+    for k in 0u64..best.len() {
+        a.push(best[k].a)
+        b.push(best[k].b)
+    }
+    if hull_area(a) < 600.0 || hull_area(b) < 600.0 { return ([],0) }
+    (fit(best,projective),best.len())
+}
+
+@derive(Copy)
+priv struct Moments {
+    priv n: f64 = 0.0
+    priv sum: f64 = 0.0
+    priv sq: f64 = 0.0
+}
+
+priv fn add(mut m: Moments, x: f64) {
+    m.n += 1.0
+    m.sum += x
+    m.sq += x*x
+}
+
+priv fn sigma(m: Moments) -> f64 {
+    if m.n == 0.0 { return 0.0 }
+    std.f64.sqrt(std.num.max(0.0f64,m.sq/m.n-(m.sum/m.n)*(m.sum/m.n)))
+}
+
+@derive(Copy)
+priv struct Correlation {
+    priv a: Moments = Moments {}
+    priv b: Moments = Moments {}
+    priv dot: f64 = 0.0
+}
+
+priv fn observe(mut r: Correlation, x: f32, y: f32) {
+    add(mut r.a,x.to_f64())
+    add(mut r.b,y.to_f64())
+    r.dot += x.to_f64()*y.to_f64()
+}
+
+priv fn corr(r: Correlation) -> f64 {
+    let den = sigma(r.a)*sigma(r.b)
+    if den < 1e-8 { return 0.0 }
+    (r.dot/r.a.n-(r.a.sum/r.a.n)*(r.b.sum/r.b.n))/den
+}
+
+priv fn deviation(a: [f32]) -> f64 {
+    let m = Moments {}
+    for i in 0u64..a.len() { add(mut m,a[i].to_f64()) }
+    sigma(m)
+}
+
+test "visual_deep_article_guards" {
+    assert is_correction_article_xml("<article article-type=\"correction\">")
+    assert is_correction_article_xml("<article id='j' article-type = 'Erratum'>")
+    assert !is_correction_article_xml("<article article-type='research-article'><article-title>Correction</article-title>")
+    assert is_reprint_or_abstract_figure("foo/ga1.jpg","")
+    assert is_reprint_or_abstract_figure("a","Original figure")
+    assert costain("split-channel")
+    assert costain("co-stained")
+    assert skip_mirror("Hi-C")
+}
+
+priv struct Panel {
+    priv name: str
+    priv rect: Rect
+    priv w: u64
+    priv h: u64
+    priv gray: Vec<f32>
+    priv rank: Vec<f32>
+    priv detail: Vec<f32>
+    priv hp_sd: f64
+    priv coarse: Vec<f32>
+    priv rgb: Vec<Vec<f32>>
+    priv active: Vec<bool>
+    priv dark: bool
+    priv color: bool
+    priv split_channels: bool
+    priv symmetric: bool
+    priv valid: Vec<bool>
+    priv f: Features
+    priv dots: Vec<f32>
+    priv bands: Vec<Band>
+    priv patches: Vec<Patch>
+}
+
+priv fn hit(a: Panel, b: Panel, rule: str, score: f64, metrics: str) -> blood_scanner.Hit {
+    let assets = std.json.encode<Vec<str>>([a.name.clone(),b.name.clone()])
+    let xywh = std.json.encode<Vec<Vec<u64>>>([coords(a.rect),coords(b.rect)])
+    let grids: Vec<Vec<u64>> = [[a.w,a.h],[b.w,b.h]]
+    let sizes = std.json.encode<Vec<Vec<u64>>>(grids)
+    let detail = "{\"assets\":$assets,\"xywh\":$xywh,\"analysis_sizes\":$sizes,\"metrics\":$metrics}"
+    let summary = if rule == "blot_rectangular_patch_mask" {
+        "A rectangular area in ${a.name} has nearly constant brightness with textured surroundings on all four sides."
+    } else if rule == "dapi_channel_mismatch" {
+        "One fluorescence channel matches between ${a.name} and ${b.name} while another active channel differs."
+    } else {
+        "Panels in ${a.name} and ${b.name} share image detail ($rule)."
+    }
+    blood_scanner.make_hit(rule,"visual_deep","blood_v1/$rule","medium",std.num.min(1.0f64,score),a.name,
+        summary,detail)
+}
+
+priv fn coarse_grid(src: [f32], w: u64, h: u64) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    for y in 0u64..16 {
+        for x in 0u64..16 {
+            let sum = 0.0f32
+            let count = 0u64
+            for v in y*h/16..(y+1)*h/16 {
+                for u in x*w/16..(x+1)*w/16 {
+                    sum += src[v*w+u]
+                    count += 1
+                }
+            }
+            out.push(sum/count.to_f32())
+        }
+    }
+    out
+}
+
+priv fn text_panel(gray: [f32], w: u64, h: u64, mut dots: Vec<f32>) -> bool {
+    let ink = Vec.new<bool>()
+    let white = 0u64
+    let dark = 0u64
+    for i in 0u64..gray.len() {
+        ink.push(gray[i] < 155.0)
+        if gray[i] > 225.0 { white += 1 }
+        if gray[i] < 155.0 { dark += 1 }
+    }
+    if white*2 < w*h || dark < 12 { return false }
+    let glyphs = Vec.filled<u64>(h+1,0)
+    let area = 0u64
+    let points = Vec.new<u64>()
+    for part in components(move ink,w,h) {
+        let r = part.box
+        if r.w <= 5 && r.h <= 5 && part.count <= 16 && r.x >= 4 && r.y >= 4 && r.x+r.w+4 <= w && r.y+r.h+4 <= h {
+            points.push((r.y+r.h/2)*w+r.x+r.w/2)
+        } else if part.count >= 4 && r.h >= 4 && r.w <= 2*r.h {
+            glyphs[r.h] += 1
+            area += part.count
+        }
+    }
+    if area*3 >= dark {
+        for y in 3u64..h {
+            if glyphs[y-1]+glyphs[y]+glyphs[y+1] >= 6 { return true }
+        }
+    }
+    if points.len() >= 30 && white*10 >= 8*w*h && dark*8 < w*h {
+        dots = Vec.filled<f32>(w*h,0.0)
+        for i in points { dots[i] = 1.0 }
+    }
+    false
+}
+
+priv fn prepare(im: image.Image, name: str, r: Rect, caption: str) -> Option<Panel> {
+    let side = std.num.max(192u64,std.num.max(r.w,r.h))
+    let w = r.w*192/side
+    let h = r.h*192/side
+    if w < 32 || h < 16 { return .None }
+    let rgb = Vec.filled<Vec<f32>>(3,[])
+    let gray = Vec.with_capacity<f32>(w*h)
+    let low = Vec.new<u8>()
+    let high = Vec.new<u8>()
+    let light = 0u64
+    let chroma = 0u64
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let red = 0u64
+            let green = 0u64
+            let blue = 0u64
+            let n = 0u64
+            for v in y*r.h/h..(y+1)*r.h/h {
+                for u in x*r.w/w..(x+1)*r.w/w {
+                    let i = ((r.y+v)*im.w.to_u64()+r.x+u)*4
+                    red += im.pixels[i].to_u64()
+                    green += im.pixels[i+1].to_u64()
+                    blue += im.pixels[i+2].to_u64()
+                    n += 1
+                }
+            }
+            red /= n
+            green /= n
+            blue /= n
+            let lo = std.num.min(red,std.num.min(green,blue))
+            let hi = std.num.max(red,std.num.max(green,blue))
+            let lum = (red+green+blue)/3
+            light += lum
+            chroma += hi-lo
+            gray.push(lum.to_f32())
+            low.push(lo.to_u8())
+            high.push(hi.to_u8())
+            rgb[0].push(red.to_f32())
+            rgb[1].push(green.to_f32())
+            rgb[2].push(blue.to_f32())
+        }
+    }
+    let dots = Vec.new<f32>()
+    if deviation(gray) < 3.0 || text_panel(gray,w,h,mut dots) { return .None }
+    let valid = overlay_mask(gray,low,high,w,h)
+    let smooth = blur(gray,w,h,1)
+    let dog = difference(smooth,blur(smooth,w,h,1))
+    let detail = difference(gray,blur(smooth,w,h,2))
+    let dark = light < 105*w*h
+    let color = chroma > 4*w*h
+    let active = Vec.new<bool>()
+    for c in 0u64..3 { active.push(deviation(rgb[c]) >= 8.0) }
+    let f = features(smooth,dog,valid,w,h)
+    let bands = if !color { find_bands(gray,w,h) } else { [] }
+    let patches = patches_for(detail,valid,w,h)
+    let rank = ranks(gray)
+    let coarse = coarse_grid(gray,w,h)
+    let hp_sd = deviation(detail)
+    .Some(Panel { name: name.clone(), rect: r, w, h, gray: move gray, rank: move rank, detail: move detail,
+        hp_sd, coarse: move coarse, rgb: move rgb, active: move active, dark, color, split_channels: costain(caption),
+        symmetric: skip_mirror(caption), valid: move valid, f: move f, dots: move dots, bands: move bands, patches: move patches })
+}
+
+priv fn shifted(a: [f32], b: [f32], w: u64, h: u64, valid: [bool]) -> f64 {
+    let worst = 0.0f64
+    let dx = std.num.min(17u64,w/3)
+    let dy = std.num.min(17u64,h/3)
+    for k in 0u64..4 {
+        let r = Correlation {}
+        for y in 0u64..h {
+            for x in 0u64..w {
+                let i = y*w+x
+                let j = if k == 0 { y*w+(x+dx)%w } else if k == 1 { y*w+(x+w-dx)%w }
+                    else if k == 2 { ((y+dy)%h)*w+x } else { ((y+h-dy)%h)*w+x }
+                if valid.is_empty() || (valid[i] && valid[j]) { observe(mut r,a[i],b[j]) }
+            }
+        }
+        if r.a.n >= 64.0 { worst = std.num.max(worst,std.f64.abs(corr(r))) }
+    }
+    worst
+}
+
+priv fn interpolate(src: [f32], w: u64, q: Point) -> f32 {
+    let x = q.x.to_u64()
+    let y = q.y.to_u64()
+    let i = y*w+x
+    let u = (q.x-x.to_f64()).to_f32()
+    let v = (q.y-y.to_f64()).to_f32()
+    let top = src[i]+(src[i+1]-src[i])*u
+    let bottom = src[i+w]+(src[i+w+1]-src[i+w])*u
+    top+(bottom-top)*v
+}
+
+priv fn overlap(a: Panel, b: Panel, mirror: bool, mut hits: Vec<blood_scanner.Hit>) {
+    if mirror && (a.symmetric || b.symmetric) { return }
+    let pairs = if mirror { ratio_matches(a.f,b.f,a.f.mirror) } else { ratio_matches(a.f,b.f,a.f.normal) }
+    let (m,n) = ransac(pairs,mirror)
+    if m.is_empty() { return }
+    let aligned = Vec.filled<f32>(a.w*a.h,0.0)
+    let mask = Vec.filled<bool>(a.w*a.h,false)
+    let r = Correlation {}
+    for y in 4u64..a.h-4 {
+        for x in 4u64..a.w-4 {
+            let i = y*a.w+x
+            if !a.valid[i] { continue }
+            let q = warp(m,Point { x:x.to_f64(), y:y.to_f64() })
+            if q.x < 4.0 || q.y < 4.0 || q.x >= b.w.to_f64()-4.0 || q.y >= b.h.to_f64()-4.0 { continue }
+            if !b.valid[(q.y+0.5).to_u64()*b.w+(q.x+0.5).to_u64()] { continue }
+            mask[i] = true
+            aligned[i] = interpolate(b.detail,b.w,q)
+            observe(mut r,a.detail[i],aligned[i])
+        }
+    }
+    let score = corr(r)
+    if r.a.n < 900.0 || score < 0.72 || std.num.min(sigma(r.a),sigma(r.b)) < 2.0 { return }
+    let null = shifted(a.detail,aligned,a.w,a.h,mask)
+    if score-null < 0.38 { return }
+    let rule = if mirror { "mirror_affine_overlap" } else { "sift_overlap" }
+    let matrix = std.json.encode(m)
+    let pixels = r.a.n.to_u64()
+    hits.push(hit(a,b,rule,score,"{\"inliers\":$n,\"matrix\":$matrix,\"pixels\":$pixels,\"zncc\":$score,\"null\":$null}"))
+}
+
+priv struct Band {
+    priv rect: Rect
+    priv rank: Vec<f32>
+    priv hp: Vec<f32>
+    priv inverted: bool
+}
+
+priv fn sample(src: [f32], w: u64, r: Rect, mode: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(1152)
+    for y in 0u64..24 {
+        let v = (2*y+1)*r.h/48
+        let row = r.y + (if mode >= 2 { r.h-1-v } else { v })
+        for x in 0u64..48 {
+            let u = (2*x+1)*r.w/96
+            let col = r.x + (if mode%2 == 1 { r.w-1-u } else { u })
+            out.push(src[row*w+col])
+        }
+    }
+    out
+}
+
+priv fn find_bands(gray: [f32], w: u64, h: u64) -> Vec<Band> {
+    let bands = Vec.new<Band>()
+    for inv in [false,true] {
+        let ink = Vec.new<bool>()
+        for i in 0u64..gray.len() { ink.push(if inv { gray[i] > 150.0 } else { gray[i] < 105.0 }) }
+        for part in components(move ink,w,h) {
+            let b = part.box
+            if b.w < 14 || b.h < 5 || b.h > 42 || b.w*5 < 8*b.h || b.w > 6*b.h ||
+                part.count*2 < b.w*b.h || part.count*100 > 98*b.w*b.h { continue }
+            let dx = b.w/5
+            let dy = b.h/2
+            if b.x < dx || b.y < dy || b.x+b.w+dx > w || b.y+b.h+dy > h { continue }
+            let r = Rect { x:b.x-dx, y:b.y-dy, w:b.w+2*dx, h:b.h+2*dy }
+            let crop = sample(gray,w,r,0)
+            if deviation(crop) < 18.0 { continue }
+            let hp = difference(crop,blur(crop,48,24,2))
+            if deviation(hp) < 2.0 { continue }
+            bands.push(Band { rect:r, rank:ranks(crop), hp:move hp, inverted:inv })
+            if bands.len() >= 12 { return bands }
+        }
+    }
+    bands
+}
+
+priv fn shared_strip(a: Panel, b: Panel, x: Rect, y: Rect, mode: u64) -> bool {
+    let matches = 0u64
+    for lane in [-3i64,-2i64,-1i64,1i64,2i64,3i64] {
+        let p = x.x.to_i64()+lane*x.w.to_i64()
+        let q = y.x.to_i64()+(if mode%2 == 1 { -lane } else { lane })*y.w.to_i64()
+        if p < 0 || q < 0 || p.to_u64()+x.w > a.w || q.to_u64()+y.w > b.w { continue }
+        let left = x
+        let right = y
+        left.x = p.to_u64()
+        right.x = q.to_u64()
+        let u = sample(a.gray,a.w,left,mode)
+        let v = sample(b.gray,b.w,right,0)
+        if deviation(u) > 10.0 && deviation(v) > 10.0 && std.f64.abs(blood_scanner.simd.zncc_f32(u,v)) > 0.97 {
+            matches += 1
+        }
+    }
+    matches >= 3
+}
+
+priv fn compare_bands(a: Panel, b: Panel, mut hits: Vec<blood_scanner.Hit>) {
+    if a.bands.is_empty() || b.bands.is_empty() { return }
+    let full = Rect { x:0, y:0, w:48, h:24 }
+    for i in 0u64..a.bands.len() {
+        for mode in 0u64..4 {
+            let rank = sample(a.bands[i].rank,48,full,mode)
+            let hp = sample(a.bands[i].hp,48,full,mode)
+            for j in 0u64..b.bands.len() {
+                let sign = if a.bands[i].inverted == b.bands[j].inverted { 1.0f64 } else { -1.0f64 }
+                let score = sign*blood_scanner.simd.zncc_f32(rank,b.bands[j].rank)
+                if score < 0.94 { continue }
+                let detail = sign*blood_scanner.simd.zncc_f32(hp,b.bands[j].hp)
+                if detail < 0.91 || detail-shifted(hp,b.bands[j].hp,48,24,[]) < 0.4 { continue }
+                let x = a.bands[i].rect
+                let y = b.bands[j].rect
+                if shared_strip(a,b,x,y,mode) { continue }
+                let boxes = std.json.encode<Vec<Vec<u64>>>([coords(x),coords(y)])
+                hits.push(hit(a,b,"single_band_blot_reuse",(score+detail)*0.5,
+                    "{\"bands\":$boxes,\"orientation\":$mode,\"rank\":$score,\"highpass\":$detail}"))
+                return
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Patch {
+    priv start: u64
+    priv key: u64
+}
+
+priv fn patches_for(hp: [f32], valid: [bool], w: u64, h: u64) -> Vec<Patch> {
+    let out = Vec.new<Patch>()
+    if w < 40 || h < 40 { return out }
+    for y in 4u64..=h-36 {
+        for x in 4u64..=w-36 {
+            let start = y*w+x
+            let center = start+16*w+16
+            let strength = std.f32.abs(hp[center])
+            if strength < 8.0 || !valid[center] { continue }
+            let peak = true
+            for v in 13u64..20 {
+                for u in 13u64..20 {
+                    let j = start+v*w+u
+                    if j != center && std.f32.abs(hp[j]) >= strength {
+                        peak = false
+                        break
+                    }
+                }
+                if !peak { break }
+            }
+            if !peak { continue }
+            let key = 0u64
+            let energy = 0.0f32
+            let good = 0u64
+            for k in 0u64..24 {
+                let i = start+(3+(11*k)%26)*w+3+(7*k)%26
+                let v = hp[i]+hp[i+w]+hp[i+1]+hp[i+w+1]
+                key = key*2+(if v > 0.0 { 1u64 } else { 0u64 })
+                energy += std.f32.abs(v)
+                if valid[i] { good += 1 }
+            }
+            if energy >= 210.0 && good >= 22 { out.push(Patch { start,key }) }
+        }
+    }
+    out.sort_by_key { p => p.key }
+    out
+}
+
+priv fn patch_pixels(a: Panel, start: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(1024)
+    for y in 0u64..32 {
+        for x in 0u64..32 { out.push(a.detail[start+y*a.w+x]) }
+    }
+    out
+}
+
+priv fn compare_patches(a: Panel, b: Panel, same: bool, mut hits: Vec<blood_scanner.Hit>) {
+    let j = 0u64
+    let attempts = 0u64
+    for i in 0u64..a.patches.len() {
+        let p = a.patches[i]
+        while j < b.patches.len() && b.patches[j].key < p.key { j += 1 }
+        let k = j
+        while k < b.patches.len() && b.patches[k].key == p.key {
+            let q = b.patches[k]
+            k += 1
+            let x = p.start%a.w
+            let y = p.start/a.w
+            let u = q.start%b.w
+            let v = q.start/b.w
+            if same && (p.start >= q.start || (x+32 > u && u+32 > x && y+32 > v && v+32 > y)) { continue }
+            attempts += 1
+            if attempts > 48 { return }
+            let left = patch_pixels(a,p.start)
+            let right = patch_pixels(b,q.start)
+            let score = blood_scanner.simd.zncc_f32(left,right)
+            if score < 0.92 || deviation(left) < 5.0 || deviation(right) < 5.0 { continue }
+            let null = shifted(left,right,32,32,[])
+            if score-null < 0.45 { continue }
+            let rule = if same { "intra_panel_clone_stamp" } else { "small_patch_cross_panel_clone" }
+            hits.push(hit(a,b,rule,score,"{\"patches\":[[$x,$y,32,32],[$u,$v,32,32]],\"zncc\":$score,\"null\":$null}"))
+            return
+        }
+    }
+}
+
+priv fn textured_border(a: Panel, r: Rect, fill: f32) -> f64 {
+    let weakest = 255.0f64
+    for side in 0u64..4 {
+        let n = if side < 2 { r.w } else { r.h }
+        let ring = Moments {}
+        let jump = 0.0f64
+        let edge = 0u64
+        for k in 0u64..n {
+            for d in 0u64..4 {
+                let x = if side < 2 { r.x+k } else if side == 2 { r.x-1-d } else { r.x+r.w+d }
+                let y = if side >= 2 { r.y+k } else if side == 0 { r.y-1-d } else { r.y+r.h+d }
+                let v = a.gray[y*a.w+x]
+                add(mut ring,v.to_f64())
+                if d == 0 {
+                    let step = std.f32.abs(v-fill)
+                    jump += step.to_f64()
+                    if step > 4.0 { edge += 1 }
+                }
+            }
+        }
+        if jump < n.to_f64()*5.0 || edge*2 < n { return 0.0 }
+        weakest = std.num.min(weakest,sigma(ring))
+    }
+    weakest
+}
+
+priv fn intensity_profile(gray: [f32]) -> str {
+    let counts = Vec.filled<u64>(256,0)
+    for i in 0u64..gray.len() { counts[gray[i].to_u64()] += 1 }
+    let occupied = 0u64
+    let gaps = 0u64
+    let start = 0u64
+    let end = 0u64
+    for i in 1u64..255 {
+        if counts[i] == 0 { continue }
+        if occupied == 0 { start = i }
+        end = i
+        occupied += 1
+    }
+    if occupied > 1 { gaps = end-start+1-occupied }
+    let clipped = counts[0]+counts[255]
+    let period = 0u64
+    let concentration = 0.0f64
+    if occupied >= 16 && gaps >= 12 {
+        for step in 2u64..=8 {
+            let residues = Vec.filled<u64>(step,0)
+            for i in 1u64..255 { residues[i%step] += counts[i] }
+            for n in residues {
+                let share = n.to_f64()/(gray.len()-clipped).to_f64()
+                if share > concentration {
+                    concentration = share
+                    period = step
+                }
+            }
+        }
+    }
+    "{\"clipped_pixels\":$clipped,\"occupied_interior_levels\":$occupied,\"missing_levels\":$gaps,\"comb_period\":$period,\"comb_share\":$concentration}"
+}
+
+priv fn rectangular_mask(a: Panel, mut hits: Vec<blood_scanner.Hit>) {
+    if a.color || a.hp_sd < 4.0 || !a.dots.is_empty() { return }
+    let heights = Vec.filled<u64>(a.w,0)
+    for y in 4u64..a.h-4 {
+        let x = 4u64
+        while x < a.w-4 {
+            let start = x
+            let fill = a.gray[y*a.w+x]
+            let height = a.h
+            while x < a.w-4 && std.f32.abs(a.gray[y*a.w+x]-fill) <= 1.0 {
+                if std.f32.abs(a.gray[(y-1)*a.w+x]-a.gray[y*a.w+x]) <= 1.0 { heights[x] += 1 } else { heights[x] = 1 }
+                height = std.num.min(height,heights[x])
+                x += 1
+            }
+            if x-start < 12 || height < 10 || (x-start)*height < 180 { continue }
+            let r = Rect { x:start, y:y+1-height, w:x-start, h:height }
+            if r.w > 6*r.h || r.h > 6*r.w { continue }
+            let sd = textured_border(a,r,fill)
+            if sd <= 6.0 { continue }
+            let core = Moments {}
+            for v in r.y..r.y+r.h {
+                for u in r.x..r.x+r.w { add(mut core,a.gray[v*a.w+u].to_f64()) }
+            }
+            let inside = sigma(core)
+            if inside >= 0.5 { continue }
+            let rect = std.json.encode(coords(r))
+            let histogram = intensity_profile(a.gray)
+            hits.push(hit(a,a,"blot_rectangular_patch_mask",0.95,
+                "{\"box\":$rect,\"fill\":$fill,\"inside_sd\":$inside,\"minimum_surround_sd\":$sd,\"histogram\":$histogram}"))
+            return
+        }
+    }
+}
+
+priv fn compare_channels(a: Panel, b: Panel, mut hits: Vec<blood_scanner.Hit>) -> bool {
+    if !(a.dark && b.dark && (a.color || b.color)) { return false }
+    if a.split_channels || b.split_channels { return true }
+    let shared = 0.0f64
+    let other = 1.0f64
+    let common = 0u64
+    let best = 0u64
+    let missing = false
+    for c in 0u64..3 {
+        if a.active[c] != b.active[c] { missing = true }
+        if !a.active[c] || !b.active[c] { continue }
+        common += 1
+        let score = blood_scanner.simd.zncc_f32(a.rgb[c],b.rgb[c])
+        if score > shared {
+            shared = score
+            best = c
+        }
+        other = std.num.min(other,score)
+    }
+    if (missing || a.color != b.color) && shared >= 0.7 { return true }
+    if a.color && b.color && common >= 2 && shared >= 0.82 && other < 0.35 {
+        let null = shifted(a.rgb[best],b.rgb[best],a.w,a.h,[])
+        if shared-null >= 0.38 {
+            hits.push(hit(a,b,"dapi_channel_mismatch",shared,
+                "{\"rgb_channel\":$best,\"zncc\":$shared,\"other_zncc\":$other,\"null\":$null}"))
+        }
+        return true
+    }
+    false
+}
+
+priv fn recolored(a: Panel, b: Panel) -> bool {
+    let changed = 0u64
+    for i in 0u64..a.gray.len() {
+        let lo = 255.0f32
+        let hi = -255.0f32
+        for c in 0u64..3 {
+            let d = a.rgb[c][i]-b.rgb[c][i]
+            lo = std.num.min(lo,d)
+            hi = std.num.max(hi,d)
+        }
+        if hi-lo > 25.0 { changed += 1 }
+    }
+    changed*100 >= 15*a.gray.len()
+}
+
+priv fn edited(a: Panel, b: Panel, global: f64, mut hits: Vec<blood_scanner.Hit>) {
+    for n in [4u64,2u64] {
+        let tiles = Vec.filled<Correlation>(n*n,Correlation {})
+        for y in 0u64..a.h {
+            for x in 0u64..a.w {
+                let i = y*a.w+x
+                observe(mut tiles[(y*n/a.h)*n+x*n/a.w],a.detail[i],b.detail[i])
+            }
+        }
+        for i in 0u64..n*n {
+            let score = corr(tiles[i])
+            if score >= 0.35 || std.num.max(sigma(tiles[i].a),sigma(tiles[i].b)) < 4.0 { continue }
+            let locked = true
+            for j in 0u64..n*n {
+                if i == j { continue }
+                if std.f64.abs((i%n).to_f64()-(j%n).to_f64()) <= 1.0 &&
+                    std.f64.abs((i/n).to_f64()-(j/n).to_f64()) <= 1.0 && corr(tiles[j]) <= 0.9 {
+                    locked = false
+                }
+            }
+            if locked {
+                hits.push(hit(a,b,"partial_edit_and_liquify_tampering",global,
+                    "{\"global_zncc\":$global,\"grid\":$n,\"tile\":$i,\"tile_zncc\":$score}"))
+                return
+            }
+        }
+    }
+}
+
+priv fn compare(a: Panel, b: Panel, mut hits: Vec<blood_scanner.Hit>) {
+    let same_size = a.w == b.w && a.h == b.h
+    if !a.dots.is_empty() || !b.dots.is_empty() {
+        if same_size && !a.dots.is_empty() && !b.dots.is_empty() {
+            let score = blood_scanner.simd.zncc_f32(a.dots,b.dots)
+            if score > 0.88 {
+                let null = shifted(a.dots,b.dots,a.w,a.h,[])
+                if score-null >= 0.35 {
+                    hits.push(hit(a,b,"facs_constellation",score,"{\"zncc\":$score,\"null\":$null}"))
+                }
+            }
+        }
+        return
+    }
+    if same_size && compare_channels(a,b,mut hits) { return }
+    if strip_match(a,b,mut hits) { return }
+    let coarse = blood_scanner.simd.zncc_f32(a.coarse,b.coarse)
+    if coarse >= 0.93 && std.num.min(a.hp_sd,b.hp_sd) < std.num.max(a.hp_sd,b.hp_sd)*0.66 {
+        let left = a.hp_sd
+        let right = b.hp_sd
+        if deviation(a.coarse) > 3.0 && deviation(b.coarse) > 3.0 && coarse-shifted(a.coarse,b.coarse,16,16,[]) > 0.35 {
+            hits.push(hit(a,b,"blurred_or_noisy_reuse",coarse,
+                "{\"coarse_zncc\":$coarse,\"highpass_sd\":[$left,$right]}"))
+        }
+    }
+    let global = if same_size { blood_scanner.simd.zncc_f32(a.detail,b.detail) } else { 0.0f64 }
+    if same_size && (a.color || b.color) && coarse > 0.6 {
+        let rank = blood_scanner.simd.zncc_f32(a.rank,b.rank)
+        if rank > 0.9 && recolored(a,b) && rank-shifted(a.rank,b.rank,a.w,a.h,[]) >= 0.38 {
+            hits.push(hit(a,b,"stain_lut_invariant_reuse",rank,"{\"rank_zncc\":$rank}"))
+        }
+    }
+    if global >= 0.78 && global < 0.99999 { edited(a,b,global,mut hits) }
+    let count = hits.len()
+    overlap(a,b,false,mut hits)
+    if hits.len() == count { overlap(a,b,true,mut hits) }
+    if global < 0.78 && hits.len() == count {
+        compare_bands(a,b,mut hits)
+        compare_patches(a,b,false,mut hits)
+    }
+}
+
+priv fn caption_for(captions: std.json.Cursor, name: str) -> str {
+    if (captions.opt_str(name) ?? .None) is .Some(text) { return text }
+    let slash = name.rfind("/") ?? name.len()
+    let start = if slash < name.len() { slash+1 } else { 0u64 }
+    let base = name[start..name.len()]
+    if (captions.opt_str(base) ?? .None) is .Some(text) { return text }
+    let dot = base.rfind(".") ?? base.len()
+    captions.str_or(base[0..dot],"") ?? ""
+}
+
+pub fn scan_paper_visual_deep(paper_id: str, names: [str], blobs: [Vec<u8>], captions_json: str) -> Vec<blood_scanner.Hit> {
+    let hits = Vec.new<blood_scanner.Hit>()
+    let panels = Vec.new<Panel>()
+    let caps = image.Caps { max_pixels:40_000_000, max_chunks:1_000_000 }
+    let captions = std.json.Cursor.new(captions_json)
+    for i in 0u64..std.num.min(names.len(),blobs.len()) {
+        if panels.len() >= 48 { break }
+        let caption = caption_for(captions,names[i])
+        if is_reprint_or_abstract_figure(names[i],caption) { continue }
+        let .Ok(im) = try image.decode(blobs[i],caps) else { continue }
+        let boxes = Vec.new<Rect>()
+        split(im,Rect { x:0, y:0, w:im.w.to_u64(), h:im.h.to_u64() },0,mut boxes)
+        for r in boxes {
+            if panels.len() >= 48 { break }
+            let .Some(p) = prepare(im,names[i],r,caption) else { continue }
+            rectangular_mask(p,mut hits)
+            compare_patches(p,p,true,mut hits)
+            for j in 0u64..panels.len() { compare(panels[j],p,mut hits) }
+            panels.push(move p)
+        }
+    }
+    hits
+}
+
+priv fn fixture(mode: u64, seed: u64) -> Vec<u8> {
+    let pixels = Vec.new<u8>()
+    for y in 0u64..128 {
+        for x in 0u64..128 {
+            let u = if mode == 1 { (x+121)%128 } else if mode == 2 { y } else if mode == 3 { 127-x } else { x }
+            let v = if mode == 1 { (y+5)%128 } else if mode == 2 { 127-x } else { y }
+            let i = 128*v+u
+            let z = (35+blood_scanner.simd.splitmix64(i+seed)%186).to_u8()
+            let r = z
+            let g = z
+            let b = z
+            if mode == 4 {
+                r = 0
+                g = z/2
+                b = (blood_scanner.simd.splitmix64(i+987654)%160).to_u8()
+            } else if mode == 5 {
+                r = z
+                g = z/2
+                b = z/4
+            } else if mode == 6 {
+                r = z/4
+                g = z/2
+                b = z
+            } else if mode == 7 && x >= 32 && x < 64 && y >= 64 && y < 96 {
+                r = 153
+                g = 153
+                b = 153
+            } else if mode == 8 && x >= 36 && x < 76 && y >= 44 && y < 84 {
+                let val = (35+blood_scanner.simd.splitmix64(i-128*13-17)%186).to_u8()
+                r = val
+                g = val
+                b = val
+            }
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(255)
+        }
+    }
+    image.png.encode(image.Image { w:128, h:128, pixels:move pixels }) ?? []
+}
+
+priv fn contains(hits: [blood_scanner.Hit], rule: str, minimum: f64) -> bool {
+    for i in 0u64..hits.len() {
+        if hits[i].rule == rule && hits[i].score >= minimum { return true }
+    }
+    false
+}
+
+test "visual_deep_translation_rotation_mirror" {
+    for mode in [1u64,2u64,3u64] {
+        let hits = scan_paper_visual_deep("p",["a","b"],[fixture(0,0),fixture(mode,0)],"{}")
+        let rule = if mode == 3 { "mirror_affine_overlap" } else { "sift_overlap" }
+        assert contains(hits,rule,0.99)
+        for h in hits {
+            if h.rule == rule {
+                let metrics = std.json.Cursor.new(h.detail_json).field("metrics") ?? std.json.Cursor.new("{}")
+                assert (metrics.f64_or("null",1.0) ?? 1.0) < 0.15
+                assert (metrics.u64_or("inliers",0) ?? 0) >= 14
+            }
+        }
+    }
+}
+
+test "visual_deep_fluorescence_guards" {
+    let blobs: Vec<Vec<u8>> = [fixture(4,0),fixture(4,43210)]
+    let hits = scan_paper_visual_deep("p",["a","b"],blobs,"{}")
+    assert contains(hits,"dapi_channel_mismatch",0.99)
+    for caption in ["split-channel","co-stained","merged"] {
+        let guarded = scan_paper_visual_deep("p",["fig/a.png","b"],blobs,"{\"a\":\"Cells $caption with marker\"}")
+        assert guarded.is_empty()
+    }
+}
+
+test "visual_deep_rank_recolor" {
+    let hits = scan_paper_visual_deep("p",["a","b"],[fixture(5,0),fixture(6,0)],"{}")
+    assert contains(hits,"stain_lut_invariant_reuse",0.99)
+}
+
+test "visual_deep_mask_and_edit" {
+    let hits = scan_paper_visual_deep("p",["a","b"],[fixture(0,0),fixture(7,0)],"{}")
+    assert contains(hits,"blot_rectangular_patch_mask",0.9)
+    assert contains(hits,"partial_edit_and_liquify_tampering",0.9)
+}
+
+test "visual_deep_patch" {
+    let hits = scan_paper_visual_deep("p",["a","b"],[fixture(0,0),fixture(8,77777)],"{}")
+    assert contains(hits,"small_patch_cross_panel_clone",0.92)
+}
+
+test "visual_deep_independent_texture" {
+    let hits = scan_paper_visual_deep("p",["a","b","c"],[fixture(0,0),fixture(0,34567),fixture(0,87654)],"{}")
+    assert hits.is_empty()
+}
+
+
+priv fn strip_match(a: Panel, b: Panel, mut hits: Vec<blood_scanner.Hit>) -> bool {
+    if a.color || b.color || a.w*2 < a.h*3 || b.w*2 < b.h*3 ||
+        a.bands.is_empty() || b.bands.is_empty() { return false }
+    let best = 0.0f64
+    let orientation = 0u64
+    let tx = 0i64
+    let ty = 0i64
+    for mode in 0u64..4 {
+        for dy in -2i64..=2 {
+            for dx in -4i64..=4 {
+                let rank = Correlation {}
+                let y = 3u64
+                while y+3 < a.h {
+                    let v = ((2*y+1)*b.h/(2*a.h)).to_i64()+dy
+                    let x = 5u64
+                    while x+5 < a.w {
+                        let u = ((2*x+1)*b.w/(2*a.w)).to_i64()+dx
+                        if u >= 0 && v >= 0 && u < b.w.to_i64() && v < b.h.to_i64() {
+                            let j = oriented(b,u.to_u64(),v.to_u64(),mode)
+                            observe(mut rank,a.rank[y*a.w+x],b.rank[j])
+                        }
+                        x += 5
+                    }
+                    y += 3
+                }
+                let score = corr(rank)
+                if std.f64.abs(score) > std.f64.abs(best) {
+                    best = score
+                    orientation = mode
+                    tx = dx
+                    ty = dy
+                }
+            }
+        }
+    }
+    if std.f64.abs(best) < 0.85 { return false }
+    let band = Correlation {}
+    let flank = Correlation {}
+    let aligned = Vec.filled<f32>(a.w*a.h,0.0)
+    let mask = Vec.filled<bool>(a.w*a.h,false)
+    for y in 2u64..a.h-2 {
+        for x in 2u64..a.w-2 {
+            let u = ((2*x+1)*b.w/(2*a.w)).to_i64()+tx
+            let v = ((2*y+1)*b.h/(2*a.h)).to_i64()+ty
+            if u < 2 || v < 2 || u+2 >= b.w.to_i64() || v+2 >= b.h.to_i64() { continue }
+            let i = y*a.w+x
+            let j = oriented(b,u.to_u64(),v.to_u64(),orientation)
+            mask[i] = true
+            aligned[i] = if best < 0.0 { -b.detail[j] } else { b.detail[j] }
+            if y*4 < a.h || y*4 >= 3*a.h {
+                observe(mut flank,a.detail[i],aligned[i])
+            } else {
+                observe(mut band,a.detail[i],aligned[i])
+            }
+        }
+    }
+    let center = corr(band)
+    let outer = corr(flank)
+    let score = std.num.min(center,outer)
+    if center < 0.72 || outer < 0.7 || sigma(flank.a) < 1.5 || sigma(flank.b) < 1.5 { return false }
+    let null = shifted(a.detail,aligned,a.w,a.h,mask)
+    if score-null < 0.32 { return false }
+    hits.push(hit(a,b,"blot_rank_ecc_reuse",score,
+        "{\"orientation\":$orientation,\"dx\":$tx,\"dy\":$ty,\"rank\":$best,\"center\":$center,\"flank\":$outer,\"null\":$null}"))
+    true
+}
+
+priv fn oriented(p: Panel, x: u64, y: u64, mode: u64) -> u64 {
+    let u = if mode%2 == 1 { p.w-1-x } else { x }
+    let v = if mode >= 2 { p.h-1-y } else { y }
+    v*p.w+u
+}
+
+priv fn blot(seed: u64, reverse: bool, common: bool) -> Vec<u8> {
+    let pixels = Vec.new<u8>()
+    for y in 0u64..48 {
+        for x in 0u64..160 {
+            let u = if reverse { 159-x } else { x }
+            let dx = (u%40).to_f64()-19.0
+            let dy = y.to_f64()-23.0
+            let base = if dx*dx+dy*dy*6.0 <= 144.0 { 55u64 } else { 164u64 }
+            let s = if common && u >= 40 && u < 80 { 0u64 } else { seed }
+            let value = (base+blood_scanner.simd.splitmix64(y*160+u+s)%39).to_u8()
+            let v = if reverse { 255-value } else { value }
+            for j in 0u64..3 { pixels.push(v) }
+            pixels.push(255)
+        }
+    }
+    image.png.encode(image.Image { w:160,h:48,pixels:move pixels }) ?? []
+}
+
+test "visual_deep_blot_strip_and_band" {
+    let strip = scan_paper_visual_deep("p",["a","b"],[blot(0,false,false),blot(0,true,false)],"{}")
+    assert contains(strip,"blot_rank_ecc_reuse",0.98)
+    assert !contains(strip,"single_band_blot_reuse",0.0)
+    let band = scan_paper_visual_deep("p",["a","b"],[blot(0,false,true),blot(99999,true,true)],"{}")
+    assert contains(band,"single_band_blot_reuse",0.98)
+}
+
+priv fn scatter(seed: u64) -> Vec<u8> {
+    let pixels = Vec.filled<u8>(128*128*4,255)
+    for k in 0u64..260 {
+        let x = 6+blood_scanner.simd.splitmix64(2*k+seed)%116
+        let y = 6+blood_scanner.simd.splitmix64(2*k+1+seed)%116
+        for j in 0u64..3 { pixels[(y*128+x)*4+j] = 0 }
+    }
+    image.png.encode(image.Image { w:128,h:128,pixels:move pixels }) ?? []
+}
+
+test "visual_deep_scatter" {
+    let hits = scan_paper_visual_deep("p",["a","b","c"],[scatter(0),scatter(0),scatter(60000)],"{}")
+    assert hits.len() == 1
+    assert contains(hits,"facs_constellation",0.99)
+}
+
+priv fn blurred(seed: u64, smooth: bool) -> Vec<u8> {
+    let pixels = Vec.new<u8>()
+    for y in 0u64..128 {
+        for x in 0u64..128 {
+            let value = 24+blood_scanner.simd.splitmix64((y/8)*16+x/8+seed)%141
+            let noise = if smooth { 40u64 } else { blood_scanner.simd.splitmix64(y*128+x+20000)%81 }
+            for c in 0u64..3 { pixels.push((value+noise).to_u8()) }
+            pixels.push(255)
+        }
+    }
+    image.png.encode(image.Image { w:128, h:128, pixels:move pixels }) ?? []
+}
+
+test "visual_deep_noise" {
+    let hits = scan_paper_visual_deep("p",["a","b"],[blurred(123,false),blurred(123,true)],"{}")
+    assert contains(hits,"blurred_or_noisy_reuse",0.97)
+}
+
+test "visual_deep_exclusions" {
+    let blobs: Vec<Vec<u8>> = [fixture(0,0),fixture(3,0)]
+    for caption in ["Hi-C contact map","Original figure","Graphical abstract"] {
+        let hits = scan_paper_visual_deep("p",["a","b"],blobs,"{\"b\":\"$caption\"}")
+        assert hits.is_empty()
+    }
+    let hits = scan_paper_visual_deep("p",["ga1.png","other"],blobs,"{}")
+    assert hits.is_empty()
+    let bad = scan_paper_visual_deep("p",["bad","extra"],[[1,2,3]],"{}")
+    assert bad.is_empty()
+}
+
+test "visual_deep_same_figure" {
+    let pixels = Vec.new<u8>()
+    for y in 0u64..112 {
+        for x in 0u64..230 {
+            let u = if x >= 118 { x-118 } else { x }
+            let value = if u >= 112 { 255u8 } else { (40+blood_scanner.simd.splitmix64(112*y+u)%169).to_u8() }
+            for k in 0u64..3 { pixels.push(value) }
+            pixels.push(255)
+        }
+    }
+    let bytes = image.png.encode(image.Image { w:230,h:112,pixels:move pixels }) ?? []
+    let hits = scan_paper_visual_deep("p",["figure"],[move bytes],"{}")
+    assert contains(hits,"sift_overlap",0.99)
+    assert hits[0].detail_json.contains("[[0,0,112,112],[118,0,112,112]]")
+}
+
+test "visual_deep_quantized_intensities" {
+    let gray: Vec<f32> = [0.0,255.0]
+    for i in 1u64..80 { gray.push((3*i).to_f32()) }
+    let profile = intensity_profile(gray)
+    assert profile.contains("\"clipped_pixels\":2")
+    assert profile.contains("\"comb_period\":3")
+    assert profile.contains("\"comb_share\":1")
+}

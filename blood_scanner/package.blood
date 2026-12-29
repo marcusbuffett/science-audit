@@ -1,0 +1,6 @@
+Package {
+    name: "blood_scanner",
+    version: "0.1.0",
+    entry: "blood_scanner.main",
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "xml", source: .Blood }, Dep { name: "zip", source: .Blood }, Dep { name: "csv", source: .Blood }, Dep { name: "regex", source: .Blood }, Dep { name: "verify", source: .Blood }, Dep { name: "parquet", source: .Blood }, Dep { name: "pdf", source: .Blood }, Dep { name: "blas", source: .Blood }],
+}

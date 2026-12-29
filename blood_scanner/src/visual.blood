@@ -1,0 +1,1170 @@
+namespace blood_scanner.visual
+
+priv fn histogram(gray: [u8]) -> Vec<u64> {
+    let hist = Vec.filled<u64>(256, 0)
+    for i in 0u64..gray.len() {
+        hist[gray[i].to_u64()] += 1
+    }
+    hist
+}
+
+pub fn shannon_entropy(gray: [u8]) -> f64 {
+    let hist = histogram(gray)
+    let bits = 0.0f64
+    for count in hist {
+        if count > 0 {
+            let p = count.to_f64() / gray.len().to_f64()
+            bits -= p * std.f64.log2(p)
+        }
+    }
+    bits
+}
+
+priv fn ranks(gray: [u8]) -> Vec<f32> {
+    let hist = histogram(gray)
+    let lut = Vec.with_capacity<f32>(256)
+    let sum = 0u64
+    for count in hist {
+        lut.push(((sum.to_f64() + 0.5 * count.to_f64()) / gray.len().to_f64() - 0.5).to_f32())
+        sum += count
+    }
+    let out = Vec.with_capacity<f32>(gray.len())
+    for i in 0u64..gray.len() {
+        out.push(lut[gray[i].to_u64()])
+    }
+    out
+}
+
+priv fn area(src: [u8], width: u32, height: u32, channels: u64, nx: u64, ny: u64) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let out = Vec.filled<u8>(nx * ny * channels, 0)
+    if w == 0 || h == 0 || w * h != src.len() / channels {
+        return out
+    }
+    let sums = Vec.filled<u64>(channels, 0)
+    for y in 0u64..ny {
+        let top = y * h
+        let bottom = top + h
+        for x in 0u64..nx {
+            let left = x * w
+            let right = left + w
+            for c in 0u64..channels {
+                sums[c] = 0
+            }
+            for j in top / ny..(bottom + ny - 1) / ny {
+                let dy = std.num.min(bottom, (j + 1) * ny) - std.num.max(top, j * ny)
+                for i in left / nx..(right + nx - 1) / nx {
+                    let dx = std.num.min(right, (i + 1) * nx) - std.num.max(left, i * nx)
+                    let offset = (j * w + i) * channels
+                    for c in 0u64..channels {
+                        sums[c] += dx * dy * src[offset + c].to_u64()
+                    }
+                }
+            }
+            for c in 0u64..channels {
+                out[(y * nx + x) * channels + c] = std.f64.round_ties_even(sums[c].to_f64() / (w * h).to_f64()).to_u8()
+            }
+        }
+    }
+    out
+}
+
+priv fn basis(n: u64, count: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n * count)
+    for k in 0u64..count {
+        let factor = std.f64.sqrt((if k == 0 { 1.0f64 } else { 2.0f64 }) / n.to_f64())
+        let angle = std.f64.PI * k.to_f64() / n.to_f64()
+        for j in 0u64..n {
+            out.push(factor * std.f64.cos(angle * (j.to_f64() + 0.5)))
+        }
+    }
+    out
+}
+
+priv fn dct(src: [f32], w: u64, h: u64, nx: u64, ny: u64) -> Vec<f64> {
+    let bx = basis(w, nx)
+    let by = basis(h, ny)
+    let temp = Vec.with_capacity<f64>(h * nx)
+    for k in 0u64..nx {
+        for y in 0u64..h {
+            let sum = 0.0f64
+            for x in 0u64..w {
+                sum += src[y * w + x].to_f64() * bx[k * w + x]
+            }
+            temp.push(sum)
+        }
+    }
+    let out = Vec.with_capacity<f64>(nx * ny)
+    for j in 0u64..ny {
+        for k in 0u64..nx {
+            let sum = blood_scanner.simd.dot_f64_slice(temp[k*h..(k+1)*h], by[j*h..(j+1)*h])
+            out.push(if std.f64.abs(sum) < 1e-10 { 0.0 } else { sum })
+        }
+    }
+    out
+}
+
+priv fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    (v[(v.len() - 1) / 2] + v[v.len() / 2]) * 0.5
+}
+
+pub fn compute_phash64(gray: [u8], w: u32, h: u32) -> u64 {
+    let small = area(gray, w, h, 1, 32, 32)
+    let values = Vec.with_capacity<f32>(1024)
+    for pixel in small {
+        values.push(pixel.to_f32())
+    }
+    let spectrum = dct(values, 32, 32, 8, 8)
+    let ac = spectrum.slice(1, 64)
+    let threshold = median(mut ac)
+    let bits = 0u64
+    for v in spectrum {
+        bits = bits << 1u64
+        if v > threshold {
+            bits |= 1u64
+        }
+    }
+    bits
+}
+
+pub fn compute_dhash64(gray: [u8], w: u32, h: u32) -> u64 {
+    let small = area(gray, w, h, 1, 9, 8)
+    let bits = 0u64
+    for y in 0u64..8 {
+        for x in 0u64..8 {
+            let i = y * 9 + x
+            bits = bits << 1u64
+            if small[i + 1] > small[i] {
+                bits |= 1u64
+            }
+        }
+    }
+    bits
+}
+
+pub fn extract_blot_dct_int8(gray: [u8], w: u32, h: u32) -> Vec<i8> {
+    let small = area(gray, w, h, 1, 96, 32)
+    let grid = dct(ranks(small), 96, 32, 18, 12)
+    grid[0] = 0.0
+    let rows = Vec.filled<f64>(12, 0.0)
+    let cols = Vec.filled<f64>(18, 0.0)
+    let total = 0.0f64
+    for i in 0u64..216 {
+        let v = std.f64.log1p(6.0 * std.f64.abs(grid[i]))
+        grid[i] = v
+        rows[i / 18] += v
+        cols[i % 18] += v
+        total += v
+    }
+    let features = Vec.with_capacity<f32>(216)
+    for i in 0u64..216 {
+        features.push((grid[i] - rows[i / 18] / 18.0 - cols[i % 18] / 12.0 + total / 216.0).to_f32())
+    }
+    blood_scanner.simd.quantize_l2_int8(features)
+}
+
+test "visual_hashes_entropy" {
+    let ramp = Vec.with_capacity<u8>(256)
+    for i in 0u64..256 {
+        ramp.push(i.to_u8())
+    }
+    assert std.f64.abs(shannon_entropy(ramp) - 8.0) < 1e-9
+    assert shannon_entropy([]) == 0.0
+    assert compute_dhash64(ramp, 16, 16) == std.u64.MAX
+    let uniform = Vec.filled<u8>(1024, 77)
+    assert compute_phash64(uniform, 32, 32) == 0x8000000000000000u64
+    assert compute_dhash64(uniform, 32, 32) == 0
+}
+
+test "visual_blot_dct_reflection_gamma" {
+    let a = Vec.filled<u8>(3072, 0)
+    let b = Vec.filled<u8>(3072, 0)
+    for i in 0u64..3072 {
+        let v = 32 + (blood_scanner.simd.splitmix64(i) % 24) * 9
+        a[i] = v.to_u8()
+        b[i / 96 * 96 + 95 - i % 96] = (v * v / 255).to_u8()
+    }
+    let q = extract_blot_dct_int8(a, 96, 32)
+    assert q.len() == 216
+    assert blood_scanner.simd.norm_sq_i8(q, 0, 216) > 0.0
+    assert q == extract_blot_dct_int8(b, 96, 32)
+}
+
+priv fn grayscale(rgba: [u8]) -> Vec<u8> {
+    let gray = Vec.with_capacity<u8>(rgba.len() / 4)
+    for i in 0u64..rgba.len() / 4 {
+        let j = i * 4
+        let lum = 9798u32 * rgba[j].to_u32() + 19235u32 * rgba[j+1].to_u32() + 3735u32 * rgba[j+2].to_u32()
+        gray.push(((lum + 16384) >> 15u32).to_u8())
+    }
+    gray
+}
+
+priv fn standardize(mut v: Vec<f32>, floor_sd: f64) {
+    let sum = 0.0f64
+    for x in v {
+        sum += x.to_f64()
+    }
+    let mean = sum / v.len().to_f64()
+    let ss = 0.0f64
+    for x in v {
+        let d = x.to_f64() - mean
+        ss += d * d
+    }
+    let sd = std.f64.max(floor_sd, std.f64.sqrt(ss / v.len().to_f64()))
+    for i in 0u64..v.len() {
+        v[i] = ((v[i].to_f64() - mean) / sd).to_f32()
+    }
+}
+
+priv fn equalized_luminance(move gray: Vec<u8>) -> Vec<f32> {
+    let sorted = gray.clone()
+    sorted.sort()
+    let low = sorted[163].to_f64() * 0.17 + sorted[164].to_f64() * 0.83
+    let high = sorted[16219].to_f64() * 0.83 + sorted[16220].to_f64() * 0.17
+    if high > low + 0.001 {
+        for i in 0u64..gray.len() {
+            let v = (gray[i].to_f64() - low) * (255.0 / (high - low))
+            gray[i] = std.f64.clamp(v, 0.0, 255.0).to_u8()
+        }
+    }
+    let lut = Vec.with_capacity<f64>(16384)
+    for tile in 0u64..64 {
+        let counts = Vec.filled<u64>(256, 0)
+        let excess = 0u64
+        for j in 0u64..256 {
+            let i = (tile / 8 * 16 + j / 16) * 128 + tile % 8 * 16 + j % 16
+            let k = gray[i].to_u64()
+            if counts[k] == 2 {
+                excess += 1
+            } else {
+                counts[k] += 1
+            }
+        }
+        if excess > 0 {
+            let step = 256u64 / excess
+            for k in 0u64..excess {
+                counts[k * step] += 1
+            }
+        }
+        let cdf = 0u64
+        for count in counts {
+            cdf += count
+            lut.push(std.f64.round_ties_even(cdf.to_f64() * 255.0 / 256.0))
+        }
+    }
+    let lum = Vec.with_capacity<f32>(16384)
+    for i in 0u64..16384 {
+        let x = std.num.clamp(i % 128, 8u64, 120u64) - 8
+        let y = std.num.clamp(i / 128, 8u64, 120u64) - 8
+        let u = std.num.min(x / 16, 6u64)
+        let v = std.num.min(y / 16, 6u64)
+        let fx = (x - u * 16).to_f64() / 16.0
+        let fy = (y - v * 16).to_f64() / 16.0
+        let j = (v * 8 + u) * 256 + gray[i].to_u64()
+        let top = lut[j] * (1.0 - fx) + lut[j + 256] * fx
+        let bottom = lut[j + 2048] * (1.0 - fx) + lut[j + 2304] * fx
+        lum.push(std.f64.round_ties_even(top * (1.0 - fy) + bottom * fy).to_f32())
+    }
+    standardize(mut lum, 1.0)
+    lum
+}
+
+priv fn lab_curve(t: f64) -> f64 {
+    if t > 0.00885645 { std.f64.cbrt(t) } else { 7.787037 * t + 16.0 / 116.0 }
+}
+
+priv fn quadrant_features(lum: [f32], rgb: [u8]) -> Vec<f32> {
+    let linear = Vec.with_capacity<f64>(256)
+    for k in 0u64..256 {
+        let s = k.to_f64() / 255.0
+        linear.push(if s <= 0.04045 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) })
+    }
+    let out = Vec.with_capacity<f32>(64)
+    for q in 0u64..4 {
+        let hist = Vec.filled<f64>(8, 0.0)
+        let energy = Vec.filled<f32>(4, 0.0)
+        let total = 0.0f64
+        let sa = 0.0f64
+        let sb = 0.0f64
+        let aa = 0.0f64
+        let bb = 0.0f64
+        for j in 0u64..4096 {
+            let x = q % 2 * 64 + j % 64
+            let y = q / 2 * 64 + j / 64
+            let left = if x == 0 { 1u64 } else { x - 1 }
+            let right = if x == 127 { 126u64 } else { x + 1 }
+            let top = if y == 0 { 128u64 } else { (y - 1) * 128 }
+            let bottom = if y == 127 { 126u64 * 128 } else { (y + 1) * 128 }
+            let d1 = lum[bottom + right] - lum[top + left]
+            let d2 = lum[top + right] - lum[bottom + left]
+            let gx = (d1 + d2 + 2.0 * (lum[y * 128 + right] - lum[y * 128 + left])).to_f64()
+            let gy = (d1 - d2 + 2.0 * (lum[bottom + x] - lum[top + x])).to_f64()
+            let mag = std.f64.sqrt(gx * gx + gy * gy)
+            let bin = (std.f64.atan2(gy, gx) * (4.0 / std.f64.PI) + 8.0).to_u64() % 8
+            hist[bin] += mag
+            total += mag
+            energy[j / 2048 * 2 + j % 64 / 32] += (mag / 1024.0).to_f32()
+            let i = (y * 128 + x) * 4
+            let r = linear[rgb[i].to_u64()]
+            let g = linear[rgb[i+1].to_u64()]
+            let b = linear[rgb[i+2].to_u64()]
+            let fx = lab_curve((0.412453*r + 0.357580*g + 0.180423*b) / 0.950456)
+            let fy = lab_curve(0.212671*r + 0.715160*g + 0.072169*b)
+            let fz = lab_curve((0.019334*r + 0.119193*g + 0.950227*b) / 1.088754)
+            let ca = std.f64.round_ties_even(500.0 * (fx - fy)) / 256.0
+            let cb = std.f64.round_ties_even(200.0 * (fy - fz)) / 256.0
+            sa += ca
+            sb += cb
+            aa += ca * ca
+            bb += cb * cb
+        }
+        for value in hist {
+            out.push((2.0 * (value / std.f64.max(total, 1e-6) - 0.125)).to_f32())
+        }
+        standardize(mut energy, 0.5)
+        for v in energy {
+            out.push(v * 0.35)
+        }
+        let ma = sa / 4096.0
+        let mb = sb / 4096.0
+        out.push(ma.to_f32())
+        out.push(std.f64.sqrt(std.f64.max(0.0, aa / 4096.0 - ma * ma)).to_f32())
+        out.push(mb.to_f32())
+        out.push(std.f64.sqrt(std.f64.max(0.0, bb / 4096.0 - mb * mb)).to_f32())
+    }
+    out
+}
+
+priv fn signed_root(x: f64) -> f32 {
+    let v = std.f64.sqrt(std.f64.abs(x)).to_f32()
+    if x < 0.0 { -v } else { v }
+}
+
+priv fn append_block(mut out: Vec<f32>, values: [f32], weight: f32) {
+    let norm = std.f32.sqrt(blood_scanner.simd.dot_f32_slice(values, values))
+    let scale = if norm > 1e-8f32 { weight / norm } else { weight }
+    for i in 0u64..values.len() {
+        out.push(values[i] * scale)
+    }
+}
+
+pub fn extract_panel_embed_512(rgba: [u8], w: u32, h: u32) -> Vec<i8> {
+    let small = area(rgba, w, h, 4, 128, 128)
+    let lum = equalized_luminance(grayscale(small))
+    let half = Vec.with_capacity<f32>(4096)
+    for j in 0u64..4096 {
+        let i = j / 64 * 256 + j % 64 * 2
+        half.push((lum[i] + lum[i+1] + lum[i+128] + lum[i+129]) * 0.25)
+    }
+    let global = Vec.with_capacity<f32>(256)
+    for value in dct(half, 64, 64, 16, 16) {
+        global.push(signed_root(value))
+    }
+    global[0] = 0.0
+    let local = Vec.with_capacity<f32>(192)
+    let tile = Vec.with_capacity<f32>(1024)
+    for k in 0u64..16 {
+        tile.clear()
+        for j in 0u64..1024 {
+            tile.push(lum[(k / 4 * 32 + j / 32) * 128 + k % 4 * 32 + j % 32])
+        }
+        let coeff = dct(tile, 32, 32, 4, 4)
+        for i in 1u64..14 {
+            if i != 11 {
+                local.push(signed_root(coeff[i]))
+            }
+        }
+    }
+    let out = Vec.with_capacity<f32>(512)
+    append_block(mut out, global, 0.55)
+    append_block(mut out, local, 0.70)
+    append_block(mut out, quadrant_features(lum, small), 0.45)
+    blood_scanner.simd.quantize_l2_int8(out)
+}
+
+test "visual_embedding_determinism" {
+    let pixels = Vec.with_capacity<u8>(65536)
+    for i in 0u64..16384 {
+        pixels.push((i % 128).to_u8())
+        pixels.push((i / 128).to_u8())
+        pixels.push((i % 53).to_u8())
+        pixels.push(255)
+    }
+    let q = extract_panel_embed_512(pixels, 128, 128)
+    assert q.len() == 512
+    assert q == extract_panel_embed_512(pixels, 128, 128)
+    assert blood_scanner.simd.norm_sq_i8(q, 0, 256) > 0.0
+    assert blood_scanner.simd.norm_sq_i8(q, 256, 192) > 0.0
+    assert blood_scanner.simd.norm_sq_i8(q, 448, 64) > 0.0
+}
+
+priv fn wide(w: u32, h: u32) -> bool {
+    let ratio = w.to_f64() / h.to_f64()
+    ratio >= 1.8 && ratio <= 10.0
+}
+
+priv fn gutter(im: image.Image, r: blood_scanner.PanelBox, vertical: bool, i: u32) -> bool {
+    let n = if vertical { r.h } else { r.w }
+    let white = true
+    let black = true
+    for j in 0u32..n {
+        let x = r.x + (if vertical { i } else { j })
+        let y = r.y + (if vertical { j } else { i })
+        let k = (y * im.w + x).to_u64() * 4
+        for c in 0u64..3 {
+            let value = im.pixels[k + c]
+            white = white && value >= 246
+            black = black && value <= 9
+        }
+        if !white && !black {
+            return false
+        }
+    }
+    true
+}
+
+priv fn segments(im: image.Image, rect: blood_scanner.PanelBox, depth: u32, mut boxes: blood_scanner.PanelBox.SoA) {
+    if rect.w < 32 || rect.h < 24 {
+        return
+    }
+    let r = rect
+    if depth < 5 {
+        for vertical in [false, true] {
+            let n = if vertical { r.w } else { r.h }
+            let minimum = if vertical { 32u32 } else { 24u32 }
+            let parts = Vec.new<blood_scanner.PanelBox>()
+            let start = 0u32
+            for i in 0u32..=n {
+                if i == n || gutter(im, r, vertical, i) {
+                    if i - start >= minimum {
+                        let sub = r
+                        if vertical {
+                            sub.x += start
+                            sub.w = i - start
+                        } else {
+                            sub.y += start
+                            sub.h = i - start
+                        }
+                        parts.push(sub)
+                    }
+                    start = i + 1
+                }
+            }
+            if parts.len() >= 2 {
+                for part in parts {
+                    segments(im, part, depth + 1, mut boxes)
+                }
+                return
+            }
+            if parts.len() == 1 {
+                r = parts[0]
+            }
+        }
+    }
+    if r.h >= 32 || (r.w >= 72 && wide(r.w, r.h)) {
+        boxes.push(r)
+    }
+}
+
+priv fn crop(im: image.Image, r: blood_scanner.PanelBox) -> Vec<u8> {
+    let width = r.w.to_u64() * 4
+    let bytes = Vec.with_capacity<u8>(width * r.h.to_u64())
+    for y in r.y..r.y + r.h {
+        let start = (y * im.w + r.x).to_u64() * 4
+        bytes.push_bytes(im.pixels[start..start + width])
+    }
+    bytes
+}
+
+priv fn xywh(r: blood_scanner.PanelBox) -> Vec<u32> {
+    [r.x, r.y, r.w, r.h]
+}
+
+priv fn grain(gray: [u8], w: u64, h: u64, start: u64) -> f64 {
+    let weights = [0.00190769f64, 0.01791958, 0.08875624, 0.23180437, 0.31922423, 0.23180437, 0.08875624, 0.01791958, 0.00190769]
+    let horizontal = Vec.with_capacity<f64>(h * 10)
+    for y in 0u64..h {
+        for x in start..start + 10 {
+            let sum = 0.0f64
+            for k in 0u64..9 {
+                sum += weights[k] * gray[y*w + x + k - 4].to_f64()
+            }
+            horizontal.push(sum)
+        }
+    }
+    let detail = Vec.with_capacity<f64>(h * 10)
+    for y in 0u64..h {
+        for j in 0u64..10 {
+            let sum = 0.0f64
+            for k in 0u64..9 {
+                let a = y + k
+                let row = if a < 4 { 4 - a } else if a >= h + 4 { 2 * h + 2 - a } else { a - 4 }
+                sum += weights[k] * horizontal[row * 10 + j]
+            }
+            detail.push(gray[y*w + start + j].to_f64() - sum)
+        }
+    }
+    let center = median(mut detail)
+    for i in 0u64..detail.len() {
+        detail[i] = std.f64.abs(detail[i] - center)
+    }
+    1.4826 * median(mut detail)
+}
+
+priv fn splices(gray: [u8], r: blood_scanner.PanelBox, asset: str, mut hits: Vec<blood_scanner.Hit>) {
+    let w = r.w.to_u64()
+    let h = r.h.to_u64()
+    let profile = Vec.with_capacity<f64>(w)
+    let magnitude = Vec.with_capacity<f64>(w)
+    let column = Vec.with_capacity<f64>(h)
+    for x in 1u64..w {
+        column.clear()
+        for y in 0u64..h {
+            let i = y*w + x
+            column.push(gray[i].to_f64() - gray[i-1].to_f64())
+        }
+        let step = median(mut column)
+        profile.push(step)
+        magnitude.push(std.f64.abs(step))
+    }
+    let threshold = std.f64.max(12.0, 7.0 * median(mut magnitude))
+    let margin = std.num.max(18u64, (w + 9) / 10)
+    for x in margin..=w - margin {
+        let step = profile[x-1]
+        if std.f64.abs(step) <= threshold {
+            continue
+        }
+        let sign = if step > 0.0 { 1.0f64 } else { -1.0f64 }
+        let persistent = for k in 0u64..5 {
+            let count = 0u64
+            for y in 0u64..h {
+                let i = y*w + x
+                let left = if k == 4 { i - 1 } else { i + k - 4 }
+                let right = if k == 4 { i } else { i + k }
+                if sign * (gray[right].to_f64() - gray[left].to_f64()) > 4.0 {
+                    count += 1
+                }
+            }
+            if count * 100 < h * (if k == 4 { 82u64 } else { 80u64 }) {
+                break false
+            }
+        } else { true }
+        if !persistent {
+            continue
+        }
+        let a = grain(gray, w, h, x - 13)
+        let b = grain(gray, w, h, x + 3)
+        let ratio = std.f64.max(a,b) / std.f64.max(0.5, std.f64.min(a,b))
+        if std.f64.min(a,b) > 0.6 && ratio >= 2.6 {
+            let rect = std.json.encode(xywh(r))
+            let detail = "{\"box\":$rect,\"x\":$x,\"step\":$step,\"noise\":[$a,$b],\"variance_ratio\":${ratio * ratio}}"
+            hits.push(blood_scanner.make_hit("vertical_splice", "visual", "blood_v1/vertical_splice", "medium", ratio, asset,
+                "A persistent intensity step at strip column $x coincides with a change in background grain.", detail))
+        }
+    }
+}
+
+priv fn highpass(v: [f32]) -> Vec<f32> {
+    let out = Vec.filled<f32>(1600, 0.0)
+    for y in 1u64..39 {
+        for x in 1u64..39 {
+            let i = y * 40 + x
+            out[i] = v[i] - 0.25 * (v[i-1] + v[i+1] + v[i-40] + v[i+40])
+        }
+    }
+    out
+}
+
+priv fn peripheral(gray: [f32]) -> Vec<f32> {
+    let peaks = Vec.filled<f32>(1600, 0.0)
+    let count = 0u64
+    for y in 2u64..38 {
+        for x in 2u64..38 {
+            if x > 12 && x < 28 && y > 12 && y < 28 {
+                continue
+            }
+            let i = y * 40 + x
+            let v = gray[i] + 4.0
+            if gray[i-1] > v && gray[i+1] > v && gray[i-40] > v && gray[i+40] > v {
+                peaks[i] = 1.0
+                count += 1
+            }
+        }
+    }
+    if count >= 8 && count <= 130 { move peaks } else { [] }
+}
+
+priv struct Channel {
+    name: str
+    detail: Vec<f32>
+}
+
+priv struct Tile {
+    rect: blood_scanner.PanelBox
+    channels: Vec<Channel>
+    rank: Vec<f32>
+    flanks: Vec<f32>
+    peaks: Vec<f32>
+    detail: Vec<f32>
+}
+
+priv fn describe(r: blood_scanner.PanelBox, pixels: [u8]) -> Tile {
+    let small = area(pixels, r.w, r.h, 4, 40, 40)
+    let gray = Vec.with_capacity<f32>(1600)
+    let minimum = Vec.with_capacity<u8>(1600)
+    let dark = 0u64
+    let color = 0u64
+    let tissue = 0u64
+    for i in 0u64..1600 {
+        let a = small[4*i]
+        let b = small[4*i+1]
+        let c = small[4*i+2]
+        let lo = std.num.min(a, std.num.min(b,c))
+        minimum.push(lo)
+        if std.num.max(a, std.num.max(b,c)) - lo > 20 {
+            color += 1
+        }
+        let v = (a.to_f32() + b.to_f32() + c.to_f32()) / 3.0
+        if v < 30.0 {
+            dark += 1
+        }
+        if v >= 12.0 && v < 241.0 {
+            tissue += 1
+        }
+        gray.push(v)
+    }
+    let channels = Vec.new<Channel>()
+    if color > 40 && dark > 320 {
+        let labels = ["R", "G", "B"]
+        for c in 0u64..3 {
+            let excess = Vec.with_capacity<f32>(1600)
+            let active = 0u64
+            let quiet = 0u64
+            for i in 0u64..1600 {
+                let v = small[i*4+c] - minimum[i]
+                excess.push(v.to_f32())
+                if v > 30 {
+                    active += 1
+                }
+                if v < 25 {
+                    quiet += 1
+                }
+            }
+            if active > 20 && quiet > 533 {
+                channels.push(Channel { name: labels[c].clone(), detail: highpass(excess) })
+            }
+        }
+    }
+    let rank = Vec.new<f32>()
+    let flanks = Vec.new<f32>()
+    if r.w > 2 * r.h && color <= 40 && tissue > 800 {
+        rank = ranks(grayscale(small))
+        flanks = highpass(rank)
+        for i in 480u64..1120 {
+            flanks[i] = 0.0
+        }
+    }
+    let detail = if tissue > 533 { highpass(gray) } else { [] }
+    Tile { rect: r, channels: move channels, rank: move rank, flanks: move flanks, peaks: peripheral(gray), detail: move detail }
+}
+
+priv fn transform(v: [f32], mode: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(1600)
+    for i in 0u64..1600 {
+        let x = i % 40
+        let y = i / 40
+        let j = match mode {
+            0 => i
+            1 => y*40 + 39 - x
+            2 => 1599 - i
+            3 => (39-y)*40 + x
+            4 => (39-x)*40 + y
+            5 => x*40 + 39 - y
+            6 => x*40 + y
+            _ => 1599 - x*40 - y
+        }
+        out.push(v[j])
+    }
+    out
+}
+
+priv fn controls(a: [f32], b: [f32], score: f64, runner_up: f64) -> (f64, f64) {
+    let shifted = Vec.filled<f32>(1600, 0.0)
+    let best = runner_up
+    let sum = 0.0f64
+    let ss = 0.0f64
+    for dy in [0u64, 5, 11, 29, 35] {
+        for dx in [0u64, 5, 11, 29, 35] {
+            if dx == 0 && dy == 0 {
+                continue
+            }
+            for i in 0u64..1600 {
+                shifted[i] = b[((i / 40 + dy) % 40) * 40 + (i % 40 + dx) % 40]
+            }
+            let s = blood_scanner.simd.zncc_f32(a, shifted)
+            best = std.f64.max(best, s)
+            sum += s
+            ss += s * s
+        }
+    }
+    let mean = sum / 24.0
+    let sd = std.f64.sqrt(std.f64.max(1e-10, ss / 24.0 - mean * mean))
+    (score - best, (score - mean) / sd)
+}
+
+priv fn pair_hit(a: Tile, b: Tile, names: [str], rule: str, score: f64, metrics: str) -> blood_scanner.Hit {
+    let left = names[a.rect.fig_idx.to_u64()]
+    let right = names[b.rect.fig_idx.to_u64()]
+    let assets = std.json.encode<Vec<str>>([left.clone(), right.clone()])
+    let rects = std.json.encode<Vec<Vec<u32>>>([xywh(a.rect), xywh(b.rect)])
+    let detail = "{\"assets\":$assets,\"xywh\":$rects,\"metrics\":$metrics}"
+    blood_scanner.make_hit(rule, "visual", "blood_v1/$rule", "medium", score, left,
+        "Panels in $left and $right share image detail ($rule).", detail)
+}
+
+priv fn compare(a: Tile, b: Tile, names: [str], views: [Vec<f32>], mut hits: Vec<blood_scanner.Hit>) {
+    let modes = ["identity", "hflip", "rot180", "vflip", "rot90", "rot270", "transpose", "transverse"]
+    if !a.rank.is_empty() && !b.rank.is_empty() {
+        for k in 0u64..3 {
+            let rank = blood_scanner.simd.zncc_f32(transform(a.rank, k), b.rank)
+            if rank > 0.85 {
+                let flanks = blood_scanner.simd.zncc_f32(transform(a.flanks, k), b.flanks)
+                if flanks > 0.65 {
+                    let metrics = "{\"transform\":\"${modes[k]}\",\"rank\":$rank,\"flanks\":$flanks}"
+                    hits.push(pair_hit(a, b, names, "blot_speckle", rank, metrics))
+                    return
+                }
+            }
+        }
+        return
+    }
+    if !a.channels.is_empty() && !b.channels.is_empty() {
+        let dy = std.num.max(a.rect.y,b.rect.y) - std.num.min(a.rect.y,b.rect.y)
+        if a.rect.fig_idx == b.rect.fig_idx && dy < std.num.min(a.rect.h,b.rect.h) / 4 && a.channels.len() != b.channels.len() {
+            return
+        }
+        for ac in a.channels {
+            for bc in b.channels {
+                let score = blood_scanner.simd.zncc_f32(ac.detail, bc.detail)
+                if score > 0.90 {
+                    let metrics = "{\"channels\":[\"${ac.name}\",\"${bc.name}\"],\"zncc\":$score}"
+                    hits.push(pair_hit(a, b, names, "fluorescence", score, metrics))
+                    return
+                }
+            }
+        }
+    }
+    if !views.is_empty() && !b.detail.is_empty() {
+        let best = -1.0f64
+        let second = -1.0f64
+        let mode = 0u64
+        for k in 0u64..views.len() {
+            let score = blood_scanner.simd.zncc_f32(views[k], b.detail)
+            if score > best {
+                second = best
+                best = score
+                mode = k
+            } else {
+                second = std.f64.max(second, score)
+            }
+        }
+        if best > (if mode == 0 { 0.93f64 } else { 0.88f64 }) {
+            let (margin, z) = controls(views[mode], b.detail, best, second)
+            if margin > 0.10 && z > 4.0 {
+                let metrics = "{\"transform\":\"${modes[mode]}\",\"zncc\":$best,\"margin\":$margin,\"z\":$z}"
+                hits.push(pair_hit(a, b, names, "panel_reuse", best, metrics))
+                return
+            }
+        }
+    }
+    if !a.peaks.is_empty() && !b.peaks.is_empty() {
+        let score = blood_scanner.simd.zncc_f32(a.peaks, b.peaks)
+        if score > 0.85 {
+            hits.push(pair_hit(a, b, names, "peripheral_peaks", score, "{\"zncc\":$score}"))
+        }
+    }
+}
+
+priv struct Scan {
+    hits: Vec<blood_scanner.Hit> = []
+    panels: Vec<blood_scanner.PanelExport> = []
+    tiles: Vec<Tile> = []
+}
+
+priv fn collect_panel(paper: str, figure: str, im: image.Image, r: blood_scanner.PanelBox, mut scan: Scan) {
+    let pixels = crop(im, r)
+    let gray = grayscale(pixels)
+    let sum = 0.0f64
+    let ss = 0.0f64
+    let white = 0u64
+    let low = 255u8
+    let high = 0u8
+    let chroma = 0u64
+    let variation = 0u8
+    for i in 0u64..gray.len() {
+        let v = gray[i]
+        sum += v.to_f64()
+        ss += v.to_f64() * v.to_f64()
+        if v > 235 {
+            white += 1
+        }
+        let a = pixels[i*4]
+        let b = pixels[i*4+1]
+        let c = pixels[i*4+2]
+        let lo = std.num.min(a, std.num.min(b,c))
+        let hi = std.num.max(a, std.num.max(b,c))
+        low = std.num.min(low, lo)
+        high = std.num.max(high, hi)
+        chroma += (hi - lo).to_u64()
+        for c in 0u64..3 {
+            let value = pixels[i*4 + c]
+            let first = pixels[c]
+            variation = std.num.max(variation, std.num.max(value,first) - std.num.min(value,first))
+        }
+    }
+    let n = gray.len().to_f64()
+    let mean = sum / n
+    let variance = ss / n - mean * mean
+    if variation < 8 || high - low < 15 || (variance < 4.0 && chroma == 0) {
+        return
+    }
+    let strip = wide(r.w, r.h)
+    let blot = strip && chroma.to_f64() <= 25.0 * n
+    if r.h >= 32 {
+        if blot {
+            splices(gray, r, figure, mut scan.hits)
+        }
+        scan.tiles.push(describe(r, pixels))
+    }
+    if !((r.w >= 52 && r.h >= 52 && r.h.to_f64() <= 3.2 * r.w.to_f64() && r.w <= 10 * r.h) || (strip && r.w >= 72)) {
+        return
+    }
+    if variance < 64.0 || white.to_f64() > 0.78 * n {
+        return
+    }
+    let entropy = shannon_entropy(gray)
+    if entropy < 3.5 {
+        return
+    }
+    let blot_vec = if strip { extract_blot_dct_int8(gray, r.w, r.h) } else { [] }
+    scan.panels.push(blood_scanner.PanelExport {
+        paper_id: paper.clone(), figure: figure.clone(), x: r.x, y: r.y, w: r.w, h: r.h,
+        channel: "rgb", entropy, phash64: compute_phash64(gray, r.w, r.h), dhash64: compute_dhash64(gray, r.w, r.h),
+        is_blot: blot, embed_q8: extract_panel_embed_512(pixels, r.w, r.h), blot_dct_q8: move blot_vec,
+    })
+}
+
+priv fn collect(paper: str, name: str, index: u32, data: [u8], mut scan: Scan) {
+    let caps = image.Caps { max_pixels: 40_000_000u64, max_chunks: 1_000_000u64 }
+    let .Ok(im) = try image.decode(data, caps) else { return }
+    let boxes = blood_scanner.PanelBox.SoA.with_capacity(16)
+    let full = blood_scanner.PanelBox { x: 0, y: 0, w: im.w, h: im.h, fig_idx: index, flags: 0 }
+    segments(im, full, 0, mut boxes)
+    let view_boxes = boxes.view_of()
+    for i in 0u64..boxes.len() {
+        let r = blood_scanner.PanelBox { x: view_boxes.x[i], y: view_boxes.y[i], w: view_boxes.w[i], h: view_boxes.h[i], fig_idx: index, flags: 0 }
+        collect_panel(paper, name, im, r, mut scan)
+    }
+}
+
+priv fn finish(move scan: Scan, names: [str]) -> (Vec<blood_scanner.Hit>, Vec<blood_scanner.PanelExport>) {
+    for i in 0u64..scan.tiles.len() {
+        let views = Vec.new<Vec<f32>>()
+        if !scan.tiles[i].detail.is_empty() && i + 1 < scan.tiles.len() {
+            for mode in 0u64..8 {
+                views.push(transform(scan.tiles[i].detail, mode))
+            }
+        }
+        for j in i+1..scan.tiles.len() {
+            compare(scan.tiles[i], scan.tiles[j], names, views, mut scan.hits)
+        }
+    }
+    (move scan.hits, move scan.panels)
+}
+
+pub fn scan_image_bytes(paper_id: str, figure: str, data: [u8]) -> (Vec<blood_scanner.Hit>, Vec<blood_scanner.PanelExport>) {
+    let scan = Scan {}
+    collect(paper_id, figure, 0, data, mut scan)
+    finish(move scan, [figure.clone()])
+}
+
+pub fn scan_paper_images(paper_id: str, names: [str], blobs: [Vec<u8>]) -> (Vec<blood_scanner.Hit>, Vec<blood_scanner.PanelExport>) {
+    let scan = Scan {}
+    for i in 0u64..std.num.min(names.len(), blobs.len()) {
+        collect(paper_id, names[i], i.to_u32(), blobs[i], mut scan)
+    }
+    finish(move scan, names)
+}
+
+test "visual_real_jpeg" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = "$home/projects/science-audit/corpus_local/papers/PMC11156895/41467_2024_48326_Fig1_HTML.jpg"
+        let present = std.sys.Fs.exists(path) ?? false
+        let data = if present { std.sys.Fs.read(path) ?? [] } else { image.jpeg.encode(fixture(80,80,0,0), 95) ?? [] }
+        let (hits, panels) = scan_image_bytes("PMC11156895", "Fig1", data)
+        assert panels.len() > 0
+        for panel in panels {
+            assert panel.embed_q8.len() == 512
+            assert panel.entropy >= 3.5
+        }
+        std.sys.Stdio.eprintln("Local JPEG present $present, panels ${panels.len()}, candidate hits ${hits.len()}")
+    }
+}
+
+priv struct Packed {
+    dim: u64
+    values: Vec<i8> = []
+    inverse: Vec<f64> = []
+}
+
+priv fn pack(mut block: Packed, data: Vec<i8>) {
+    let offset = block.values.len()
+    let norm = 0.0f64
+    if data.len() == block.dim {
+        block.values.append_copy(data)
+        norm = blood_scanner.simd.norm_sq_i8(block.values, offset, block.dim)
+    } else {
+        for k in 0u64..block.dim {
+            block.values.push(0)
+        }
+    }
+    block.inverse.push(if norm > 0.0 { 1.0 / std.f64.sqrt(norm) } else { 0.0 })
+}
+
+priv fn similarity(block: Packed, i: u64, j: u64) -> f64 {
+    if block.inverse[i] == 0.0 || block.inverse[j] == 0.0 {
+        return -2.0
+    }
+    let score = blood_scanner.simd.cosine_i8(block.values, i * block.dim, block.values, j * block.dim,
+        block.dim, block.inverse[i], block.inverse[j])
+    if score > 1.0 - 1e-14 { 1.0 } else { std.f64.max(-1.0, score) }
+}
+
+priv fn intern(mut ids: Map<str,u32>, key: str) -> u32 {
+    if ids.lookup(key) is .Some(id) {
+        return id
+    }
+    let id = ids.len().to_u32()
+    ids.insert(key.clone(), id)
+    id
+}
+
+@derive(Copy)
+priv struct Candidate {
+    i: u64
+    j: u64
+    score: f64
+    blot: bool
+}
+
+priv fn retain_best(mut pairs: Vec<Candidate>, limit: u64) {
+    pairs.sort_by { a,b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    }
+    if pairs.len() > limit {
+        pairs.truncate(limit)
+    }
+}
+
+pub fn match_panel_corpus(panels: [blood_scanner.PanelExport], min_cosine: f64, max_matches: u64) -> Vec<blood_scanner.PanelMatch> {
+    if max_matches == 0 || panels.len() < 2 {
+        return []
+    }
+    let meta = blood_scanner.PanelMeta.SoA.with_capacity(panels.len())
+    let embeds = Packed { dim: 512 }
+    let blots = Packed { dim: 216 }
+    let papers = Map.new<str,u32>()
+    let figures = Map.new<str,u32>()
+    for i in 0u64..panels.len() {
+        let p = panels[i]
+        let channel = match p.channel {
+            "R" => 1u8
+            "G" => 2u8
+            "B" => 3u8
+            _ => 0u8
+        }
+        meta.push(blood_scanner.PanelMeta {
+            paper_idx: intern(mut papers, p.paper_id), fig_idx: intern(mut figures, p.figure),
+            x: p.x, y: p.y, w: p.w, h: p.h, phash: p.phash64, dhash: p.dhash64,
+            entropy_milli: (std.f64.clamp(p.entropy, 0.0, 8.0) * 1000.0).to_u32(),
+            is_blot: if p.is_blot { 1 } else { 0 }, channel,
+        })
+        pack(mut embeds, p.embed_q8)
+        pack(mut blots, p.blot_dct_q8)
+    }
+    let m = meta.view_of()
+    let pairs = Vec.new<Candidate>()
+    for i in 0u64..panels.len() {
+        for j in i+1..panels.len() {
+            if m.paper_idx[i] == m.paper_idx[j] {
+                continue
+            }
+            let normal = similarity(embeds, i, j)
+            let strip = if m.is_blot[i] == 1 && m.is_blot[j] == 1 { similarity(blots, i, j) } else { -2.0f64 }
+            let score = std.f64.max(normal, strip)
+            if score >= min_cosine && score >= -1.0 {
+                pairs.push(Candidate { i, j, score, blot: strip > normal })
+                if pairs.len() / 2 >= max_matches {
+                    retain_best(mut pairs, max_matches)
+                }
+            }
+        }
+    }
+    retain_best(mut pairs, max_matches)
+    let out = Vec.with_capacity<blood_scanner.PanelMatch>(pairs.len())
+    for pair in pairs {
+        let i = pair.i
+        let j = pair.j
+        out.push(blood_scanner.PanelMatch {
+            paper_a: panels[i].paper_id.clone(), fig_a: panels[i].figure.clone(), box_a: [m.x[i],m.y[i],m.w[i],m.h[i]],
+            paper_b: panels[j].paper_id.clone(), fig_b: panels[j].figure.clone(), box_b: [m.x[j],m.y[j],m.w[j],m.h[j]],
+            cosine: pair.score, phash_dist: blood_scanner.simd.hamming_u64(m.phash[i], m.phash[j]),
+            kind: if pair.blot { "blot_dct" } else { "panel_embed" },
+        })
+    }
+    out
+}
+
+priv fn fixture(w: u32, h: u32, mode: u64, seed: u64) -> image.Image {
+    let pixels = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let u = if mode == 1 || mode == 2 { w - 1 - x } else { x }
+            let v = if mode == 2 { h - 1 - y } else { y }
+            let value = (25 + blood_scanner.simd.splitmix64((v*w + u).to_u64() + seed) % 205).to_u8()
+            pixels.push(value)
+            pixels.push(value)
+            pixels.push(value)
+            pixels.push(255)
+        }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+test "visual_panel_reuse_across_figures" {
+    let original = image.png.encode(fixture(80,80,0,0)) ?? []
+    let unrelated = image.png.encode(fixture(80,80,0,9123)) ?? []
+    for k in 0u64..3 {
+        let target = image.png.encode(fixture(80,80,k,0)) ?? []
+        let (hits, panels) = scan_paper_images("P", ["a", "b", "c"], [original.clone(), move target, unrelated.clone()])
+        assert panels.len() == 3
+        assert hits.len() == 1
+        assert hits[0].rule == "panel_reuse"
+        let labels = ["identity","hflip","rot180"]
+        assert hits[0].detail_json.contains(labels[k])
+        assert hits[0].detail_json.contains("[\"a\",\"b\"]")
+    }
+}
+
+test "visual_vertical_splice" {
+    for change in [true,false] {
+        let im = fixture(160,40,0,0)
+        for i in 0u64..6400 {
+            let right = i % 160 >= 80
+            let base = if right { 160u8 } else { 100u8 }
+            let scale = if right && change { 37u8 } else { 7u8 }
+            let v = base + im.pixels[i*4] % scale
+            for c in 0u64..3 {
+                im.pixels[i*4+c] = v
+            }
+        }
+        let data = image.png.encode(im) ?? []
+        let (hits, panels) = scan_image_bytes("P","strip",data)
+        assert !data.is_empty()
+        assert panels.len() <= 1
+        if change {
+            assert hits.len() == 1
+            assert hits[0].rule == "vertical_splice"
+            assert hits[0].detail_json.contains("\"x\":80")
+        } else {
+            assert hits.is_empty()
+        }
+    }
+}
+
+test "visual_corpus_simd_matching" {
+    let original = image.png.encode(fixture(96,32,0,0)) ?? []
+    let mirror = image.png.encode(fixture(96,32,1,0)) ?? []
+    let (hits, panels) = scan_paper_images("A", ["a","b","c"], [original.clone(),move original,move mirror])
+    assert hits.len() == 3
+    assert hits[1].rule == "blot_speckle"
+    assert panels.len() == 3
+    assert match_panel_corpus(panels, 0.99, 3).is_empty()
+    panels[0].paper_id = "B"
+    let matches = match_panel_corpus(panels, 0.99, 3)
+    assert matches.len() == 2
+    assert matches[0].paper_a == "B" && matches[0].paper_b == "A"
+    assert matches[0].cosine == 1.0 && matches[0].phash_dist == 0
+    assert matches[0].kind == "panel_embed"
+    assert matches[1].kind == "blot_dct"
+    assert matches[1].phash_dist > 0
+    assert match_panel_corpus(panels, 0.99, 1).len() == 1
+    assert match_panel_corpus(panels, 0.99, 0).is_empty()
+    panels[0].embed_q8.clear()
+    panels[0].blot_dct_q8.clear()
+    assert match_panel_corpus(panels, 0.0, 3).is_empty()
+}
+
+test "visual_hashes_opencv_reference" {
+    let gray = Vec.with_capacity<u8>(1024)
+    for i in 0u64..1024 {
+        gray.push(((i*11 + i*i*7 + i/13*5) % 256).to_u8())
+    }
+    assert compute_phash64(gray, 32, 32) == 0x8f6e8baaae19430eu64
+    assert compute_dhash64(gray, 32, 32) == 0xd3b52ea3542c7a57u64
+}
+
+test "visual_within_figure_gutters" {
+    let panel = fixture(64,64,0,0)
+    for fill in [0u8,255u8] {
+        let im = image.Image { w: 132, h: 64, pixels: Vec.filled<u8>(132 * 64 * 4, fill) }
+        for y in 0u64..64 {
+            for x in 0u64..132 {
+                let i = (y*132 + x)*4
+                im.pixels[i+3] = 255
+                if x < 64 || x >= 68 {
+                    let u = if x < 64 { x } else { 131 - x }
+                    im.pixels.copy_from_slice(i, panel.pixels, (y*64 + u)*4, 4)
+                }
+            }
+        }
+        let data = image.bmp_encode(im) ?? []
+        let (hits, panels) = scan_image_bytes("P", "a", data)
+        assert panels.len() == 2
+        assert panels[0].x == 0 && panels[1].x == 68
+        assert hits.len() == 1 && hits[0].rule == "panel_reuse"
+        assert hits[0].detail_json.contains("hflip")
+    }
+}
+
+test "visual_fluorescence_channels" {
+    let red = fixture(40,40,0,0)
+    let green = fixture(40,40,0,0)
+    for i in 0u64..1600 {
+        let j = i*4
+        let signal = if red.pixels[j] > 160 { 180u8 } else { 0u8 }
+        red.pixels[j] = signal
+        red.pixels[j+1] = 0
+        red.pixels[j+2] = 0
+        green.pixels[j] = 0
+        green.pixels[j+1] = signal
+        green.pixels[j+2] = 0
+    }
+    let blobs = [image.gif_encode(red) ?? [], image.gif_encode(green) ?? []]
+    let (hits, panels) = scan_paper_images("P", ["a", "b"], blobs)
+    assert panels.is_empty()
+    assert hits.len() == 1 && hits[0].rule == "fluorescence"
+    assert hits[0].detail_json.contains("[\"R\",\"G\"]")
+}
+
+test "visual_reject_invalid_flat_and_tiny" {
+    let flat = image.Image { w: 80, h: 80, pixels: Vec.filled<u8>(80 * 80 * 4, 140) }
+    let tiny = fixture(20,20,0,0)
+    let blobs: Vec<Vec<u8>> = [[], [0xff, 0xd8, 0xff], image.png.encode(flat) ?? [], image.png.encode(tiny) ?? []]
+    let (hits, panels) = scan_paper_images("P", ["a","b","c","d"], blobs)
+    assert hits.is_empty() && panels.is_empty()
+}

@@ -1,0 +1,830 @@
+namespace blood_scanner.workbook_ext
+
+priv fn disclosure(text: str) -> bool {
+    let words = std.bytes.Bytes.new()
+    words.push_byte(' ')
+    for b in std.bytes.of_str(std.text.ascii_lower_str(text)) {
+        if std.text.is_ascii_alnum(b) { words.push_byte(b) }
+        else if words.view_of()[words.len() - 1] != ' ' { words.push_byte(' ') }
+    }
+    words.push_byte(' ')
+    let s = words.to_str() ?? ""
+    for phrase in [" simulated ", " simulation ", " simulations ", " synthetic data ", " monte carlo ", " bootstrap ", " permutation test ", " in silico "] {
+        if s.contains(phrase) { return true }
+    }
+    false
+}
+
+priv fn jats(src: [u8]) -> bool fails { xml.Error } {
+    let scanner = xml.Scanner.new()
+    scanner.try_push(src)?
+    scanner.finish()
+    let caption = false
+    let supplement = false
+    let text = ""
+    loop {
+        let .Token(t) = scanner.next()? else { break }
+        let buf = scanner.buffer()
+        if t.kind is .StartTag {
+            if t.named(buf, "supplementary-material") { supplement = true }
+            if supplement && t.named(buf, "caption") { caption = true }
+        } else if t.kind is .EndTag {
+            if t.named(buf, "caption") && caption {
+                if disclosure(text) { return true }
+                caption = false
+                text = ""
+            }
+            if t.named(buf, "supplementary-material") { supplement = false }
+        } else if caption && (t.kind is .Text || t.kind is .Cdata) {
+            text.push(xml.decode(t.content(buf)))
+            text.push(" ")
+        }
+    }
+    false
+}
+
+pub fn disclosed_synthetic_xml(xml_text: str) -> bool {
+    if xml_text.len() > 8388608 { return false }
+    if !xml_text.contains("<") { return disclosure(xml_text) }
+    jats(xml_text) ?? false
+}
+
+@derive(Copy)
+priv struct Pcg {
+    hi: u64
+    lo: u64
+    inc_hi: u64
+    inc_lo: u64
+}
+
+@overflow(wrap)
+priv fn draw(mut g: Pcg) -> u64 {
+    let lo = 0x4385df649fccf645u64
+    let hi = 0x2360ed051fc65da4u64
+    let wide = g.lo.mul_wide(lo)
+    let next = wide.lo + g.inc_lo
+    g.hi = wide.hi + g.hi * lo + g.lo * hi + g.inc_hi + (if next < wide.lo { 1u64 } else { 0u64 })
+    g.lo = next
+    (g.hi ^ g.lo).rotate_right(g.hi >> 58)
+}
+
+@overflow(wrap)
+priv fn mix(value: u32, mut hash: u32, multiplier: u32) -> u32 {
+    let v = value ^ hash
+    hash *= multiplier
+    v *= hash
+    v ^ (v >> 16)
+}
+
+@overflow(wrap)
+priv fn generator(seed: u32) -> Pcg {
+    let pool = Vec.filled<u32>(4, 0)
+    let hash = 0x43b0d7e5u32
+    for i in 0u64..4 {
+        pool[i] = mix(if i == 0 { seed } else { 0 }, mut hash, 0x931e8875)
+    }
+    for i in 0u64..4 {
+        for j in 0u64..4 {
+            if i == j { continue }
+            let v = 0xca01f9ddu32 * pool[j] - 0x4973f715u32 * mix(pool[i], mut hash, 0x931e8875)
+            pool[j] = v ^ (v >> 16)
+        }
+    }
+    hash = 0x8b51f9dd
+    let words = Vec.filled<u64>(4, 0)
+    for i in 0u64..8 {
+        let v = mix(pool[i % 4], mut hash, 0x58f38ded)
+        words[i / 2] |= v.to_u64() << (32 * (i % 2))
+    }
+    let g = Pcg { hi: 0, lo: 0, inc_hi: (words[2] << 1) | (words[3] >> 63), inc_lo: (words[3] << 1) | 1 }
+    let _ = draw(mut g)
+    g.lo += words[1]
+    g.hi += words[0] + (if g.lo < words[1] { 1u64 } else { 0u64 })
+    let _ = draw(mut g)
+    g
+}
+
+priv fn uniform(mut g: Pcg) -> f64 {
+    (draw(mut g) >> 11).to_f64() / 9007199254740992.0
+}
+
+priv fn density(x: f64) -> f64 { (-0.5 * x * x).exp() }
+
+priv fn ziggurat() -> Vec<f64> {
+    let x = Vec.filled<f64>(256, 0.0)
+    let area = 0.004928673233974655f64
+    x[255] = 3.654152885361009
+    x[0] = area / density(x[255])
+    for step in 1u64..255 {
+        let j = 255 - step
+        let prev = x[j + 1]
+        x[j] = (-2.0 * (area / prev + density(prev)).ln()).sqrt()
+    }
+    x
+}
+
+priv fn normal(mut g: Pcg, widths: [f64]) -> f64 {
+    loop {
+        let r = draw(mut g)
+        let i = r & 255
+        let bits = (r >> 9) & 0xfffffffffffff
+        let x = bits.to_f64() * widths[i] / 4503599627370496.0
+        if i == 0 {
+            if x >= widths[255] {
+                loop {
+                    let tail = -(-uniform(mut g)).log1p() / widths[255]
+                    if -2.0 * (-uniform(mut g)).log1p() > tail * tail {
+                        let v = widths[255] + tail
+                        return if (bits & 256) != 0 { -v } else { v }
+                    }
+                }
+            }
+        } else {
+            let left = if i == 1 { 0.0 } else { widths[i - 1] }
+            if x >= left {
+                let low = density(widths[i])
+                if low + uniform(mut g) * (density(left) - low) >= density(x) { continue }
+            }
+        }
+        return if (r & 256) != 0 { -x } else { x }
+    }
+}
+
+priv struct Stream {
+    seed: u32
+    gaussian: bool
+    prefix: Vec<f64>
+}
+
+priv fn streams() -> Vec<Stream> {
+    let widths = ziggurat()
+    let out: Vec<Stream> = []
+    for seed in [0u32, 1, 7, 42, 100, 123, 1234, 2020, 2021, 2022, 2023, 2024, 2025, 2026] {
+        for gaussian in [false, true] {
+            let g = generator(seed)
+            let prefix: Vec<f64> = []
+            for _ in 0u64..8 { prefix.push(if gaussian { normal(mut g, widths) } else { uniform(mut g) }) }
+            out.push(Stream { seed, gaussian, prefix: move prefix })
+        }
+    }
+    out
+}
+
+test "workbook_ext_numpy" {
+    let g = generator(42)
+    assert (uniform(mut g) - 0.7739560485559633).abs() < 1e-15
+    let z = generator(2026)
+    let widths = ziggurat()
+    for expected in [-0.7931224751578991f64, 0.24057128353827487, -1.8963263495990657, 1.3957717101086942, 0.6382947409282153, -0.29204748521936347, -0.31194932819017573, 0.30383536777881237] {
+        assert (normal(mut z, widths) - expected).abs() < 1e-12
+    }
+}
+
+test "workbook_ext_disclosure" {
+    assert disclosed_synthetic_xml("<article><supplementary-material><caption>Monte-<italic>Carlo</italic> results</caption></supplementary-material></article>")
+    assert !disclosed_synthetic_xml("<article><body>permutation test</body></article>")
+    assert disclosed_synthetic_xml("in silico")
+}
+
+priv fn emit(mut hits: Vec<blood_scanner.Hit>, asset: str, rule: str, summary: str, json: str) {
+    if hits.len() >= 256 { return }
+    let module = if rule.starts_with("xlsx_") { "container_hidden_history" } else { "source_data" }
+    hits.push(blood_scanner.make_hit(rule, module, "blood_v1/$rule", "high", 0.98, asset, summary, json))
+}
+
+priv fn location(c: blood_scanner.WorkbookColumn, pos: u64) -> str {
+    "{\"sheet\":${std.json.encode<str>(c.sheet)},\"column\":${c.col_idx},\"row\":${c.rows[pos]}}"
+}
+
+priv fn precise(v: f64) -> bool {
+    let q = v * 100.0
+    (q - q.round()).abs() > 1e-7
+}
+
+priv fn variable(x: [f64]) -> bool {
+    let up = false
+    let down = false
+    for i in 1..x.len() {
+        if x[i] > x[i - 1] { up = true }
+        if x[i] < x[i - 1] { down = true }
+    }
+    up && down
+}
+
+priv fn single(asset: str, c: blood_scanner.WorkbookColumn, bank: [Stream], mut hits: Vec<blood_scanner.Hit>) {
+    let x = c.values.view_of()
+    if x.len() >= 8 {
+        for i in 0..x.len() - 7 {
+            for s in bank {
+                let j = 0u64
+                while j < 8 && (x[i + j] - s.prefix[j]).abs() <= 1e-12 { j += 1 }
+                if j < 8 { continue }
+                let method = if s.gaussian { "standard_normal" } else { "random" }
+                emit(mut hits, asset, "pcg64_seeded_stream", "Eight values match PCG64 $method with seed ${s.seed}",
+                    "{\"start\":${location(c, i)},\"method\":\"$method\",\"seed\":${s.seed},\"n\":8}")
+                break
+            }
+        }
+    }
+    if x.len() < 20 { return }
+    let regimes: Vec<i32> = []
+    for v in x {
+        let fine = (v * 10000.0 - (v * 10000.0).round()).abs() > 1e-6
+        let coarse = (v * 10.0 - (v * 10.0).round()).abs() <= 1e-9
+        regimes.push(if fine { 1 } else if coarse { -1 } else { 0 })
+    }
+    let left = 0i32
+    let right = 0i32
+    for i in 0..x.len() {
+        right += regimes[i]
+        if i >= 10 {
+            left += regimes[i - 10]
+            right -= regimes[i - 10]
+        }
+        if i >= 20 { left -= regimes[i - 20] }
+        if i >= 19 && ((left >= 9 && right == -10) || (right >= 9 && left == -10)) && variable(x[i - 19..i + 1]) {
+            let direction = if left > 0 { "falls" } else { "rises" }
+            emit(mut hits, asset, "precision_cliff_splice", "Precision $direction at row ${c.rows[i - 9]}",
+                "{\"boundary\":${location(c, i - 9)},\"direction\":\"$direction\",\"window\":10}")
+            return
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Position {
+    sheet: u64
+    column: u64
+    pos: u64
+}
+
+priv fn pair(asset: str, rule: str, a: blood_scanner.WorkbookColumn, i: u64,
+    b: blood_scanner.WorkbookColumn, j: u64, n: u64, extra: str, mut hits: Vec<blood_scanner.Hit>) {
+    emit(mut hits, asset, rule,
+        "$rule over $n rows in ${a.sheet} column ${a.col_idx} from row ${a.rows[i]} and ${b.sheet} column ${b.col_idx} from row ${b.rows[j]}",
+        "{\"a\":${location(a, i)},\"b\":${location(b, j)},\"n\":$n$extra}")
+}
+
+priv fn permutation(wb: blood_scanner.WorkbookData, p: Position, mut index: Map<u64, Position>, mut hits: Vec<blood_scanner.Hit>) {
+    let b = wb.sheets[p.sheet].columns[p.column]
+    if b.values.len() < 15 { return }
+    let unique: Set<u64> = Set.new()
+    let key = 0u64
+    for v in b.values {
+        if precise(v) { let _ = unique.insert(v.to_bits()) }
+        key ^= blood_scanner.simd.splitmix64(v.to_bits())
+    }
+    if unique.len() < 15 { return }
+    let .Some(q) = index.lookup(key) else {
+        index.insert(key, p)
+        return
+    }
+    let a = wb.sheets[q.sheet].columns[q.column]
+    if a.values.len() != b.values.len() || a.values == b.values { return }
+    let x = a.values.clone()
+    let y = b.values.clone()
+    x.sort_by { u, v => if u < v { .Less } else if u > v { .Greater } else { .Equal } }
+    y.sort_by { u, v => if u < v { .Less } else if u > v { .Greater } else { .Equal } }
+    if x == y { pair(wb.asset, "multiset_permutation_clone", a, 0, b, 0, x.len(), "", mut hits) }
+}
+
+priv fn fraction(v: f64) -> f64 { v - v.floor() }
+
+priv fn matched(a: f64, b: f64, scale: f64, delta: f64, tails: bool) -> bool {
+    if tails { return ((b - a) - (b - a).round()).abs() <= 1e-10 }
+    (b - a * scale - delta).abs() <= 1e-10 + 1e-13 * b.abs()
+}
+
+priv fn compare(wb: blood_scanner.WorkbookData, p: Position, q: Position, tails: bool, mut hits: Vec<blood_scanner.Hit>) {
+    let a = wb.sheets[p.sheet].columns[p.column]
+    let b = wb.sheets[q.sheet].columns[q.column]
+    let x = a.values.view_of()
+    let y = b.values.view_of()
+    let i = p.pos
+    let j = q.pos
+    let same = p.sheet == q.sheet && p.column == q.column
+    if same && j - i < 10 { return }
+    let scale = 1.0f64
+    if !tails {
+        let k = 1u64
+        for h in 2u64..5 {
+            if (x[i + h] - x[i]).abs() > (x[i + k] - x[i]).abs() { k = h }
+        }
+        let dx = x[i + k] - x[i]
+        let dy = y[j + k] - y[j]
+        if dx == 0.0 || dy == 0.0 { return }
+        if (dy - dx).abs() > 1e-10 { scale = dy / dx }
+    }
+    let delta = y[j] - scale * x[i]
+    if !scale.is_finite() || !delta.is_finite() { return }
+    if i > 0 && j > 0 && matched(x[i - 1], y[j - 1], scale, delta, tails) { return }
+    let n = 0u64
+    while i + n < x.len() && j + n < y.len() && (!same || i + n < j) && matched(x[i + n], y[j + n], scale, delta, tails) { n += 1 }
+    if n < 10 { return }
+    let span = x[i..i + n]
+    if tails {
+        let distinct: Set<u64> = Set.new()
+        let count = 0u64
+        for k in 0..n {
+            if precise(span[k]) && precise(y[j + k]) && (span[k] - y[j + k]).abs() > 0.5 {
+                count += 1
+                let _ = distinct.insert((fraction(span[k]) * 1e9).round().to_u64())
+            }
+        }
+        if count >= 10 && distinct.len() * 5 >= n * 4 {
+            pair(wb.asset, "fractional_tail_clone", a, i, b, j, n, ",\"distinct_tails\":${distinct.len()}", mut hits)
+        }
+        return
+    }
+    if !variable(span) || (delta.abs() - 273.15).abs() < 1e-8 { return }
+    let unique: Set<u64> = Set.new()
+    for v in span { let _ = unique.insert(v.to_bits()) }
+    if unique.len() < 8 { return }
+    if scale == 1.0 {
+        pair(wb.asset, "offset_clone_splice", a, i, b, j, n, ",\"delta\":$delta", mut hits)
+    }
+    if !same && n >= 13 && (scale != 1.0 || delta.abs() > 1e-10) {
+        pair(wb.asset, "identical_difference_vectors", a, i, b, j, n, ",\"scale\":$scale,\"steps\":${n - 1}", mut hits)
+    }
+}
+
+priv fn anchors(wb: blood_scanner.WorkbookData, p: Position, tails: bool, mut index: Map<u64, Position>, mut hits: Vec<blood_scanner.Hit>) {
+    let x = wb.sheets[p.sheet].columns[p.column].values.view_of()
+    if x.len() < 10 { return }
+    for i in 0..x.len() - 9 {
+        let denom = 1.0f64
+        if !tails {
+            denom = 0.0
+            for k in 1u64..5 { denom = denom.max((x[i + k] - x[i]).abs()) }
+            if denom == 0.0 { continue }
+        }
+        let key = 0u64
+        for k in 0u64..5 {
+            let v = if tails { fraction(x[i + k]) } else { (x[i + k] - x[i]) / denom }
+            key = blood_scanner.simd.splitmix64(key ^ ((v + 1.0) * 1e7).round().to_u64())
+        }
+        let current = Position { sheet: p.sheet, column: p.column, pos: i }
+        if index.lookup(key) is .Some(prior) { compare(wb, prior, current, tails, mut hits) }
+        else { index.insert(key, current) }
+    }
+}
+
+@derive(Copy)
+priv struct Block {
+    first: Position
+    second: u64
+    third: u64
+}
+
+priv fn coordinate(col: u32, row: u32) -> u64 {
+    (col.to_u64() << 32) | row.to_u64()
+}
+
+priv fn at(wb: blood_scanner.WorkbookData, block: Block, r: u64, j: u64) -> f64 {
+    let p = block.first
+    let sheet = wb.sheets[p.sheet]
+    let row = sheet.columns[p.column].rows[p.pos].to_u64() + r
+    let c = sheet.columns[if j == 0 { p.column } else if j == 1 { block.second } else { block.third }]
+    c.values[row - c.start_row.to_u64()]
+}
+
+priv fn blocks(wb: blood_scanner.WorkbookData, s: u64, mut index: Map<u64, Block>, mut hits: Vec<blood_scanner.Hit>) {
+    let sheet = wb.sheets[s]
+    let columns: Map<u64, u64> = Map.new()
+    for k in 0..sheet.columns.len() {
+        let c = sheet.columns[k]
+        if c.formula_count != 0 || c.values.len() < 6 || disclosure(c.header) { continue }
+        for i in 0..c.values.len() - 5 { columns.insert(coordinate(c.col_idx, c.rows[i]), k) }
+    }
+    let reported: Set<str> = Set.new()
+    for k in 0..sheet.columns.len() {
+        let c = sheet.columns[k]
+        if c.formula_count != 0 || c.values.len() < 6 || disclosure(c.header) { continue }
+        for i in 0..c.values.len() - 5 {
+            let .Some(second) = columns.lookup(coordinate(c.col_idx + 1, c.rows[i])) else { continue }
+            let .Some(third) = columns.lookup(coordinate(c.col_idx + 2, c.rows[i])) else { continue }
+            let block = Block { first: Position { sheet: s, column: k, pos: i }, second, third }
+            let key = 0u64
+            let precise_count = 0u64
+            let turns = false
+            for j in 0u64..3 {
+                let up = false
+                let down = false
+                let prev = 0.0f64
+                for r in 0u64..6 {
+                    let v = at(wb, block, r, j)
+                    if precise(v) { precise_count += 1 }
+                    if r != 0 && v > prev { up = true }
+                    if r != 0 && v < prev { down = true }
+                    prev = v
+                    key = blood_scanner.simd.splitmix64(key ^ v.to_bits())
+                }
+                if up && down { turns = true }
+            }
+            if !turns || precise_count < 12 { continue }
+            let .Some(old) = index.lookup(key) else {
+                index.insert(key, block)
+                continue
+            }
+            let p = old.first
+            if p.sheet == s && p.column == k && p.pos + 6 > i { continue }
+            let equal = true
+            for j in 0u64..3 {
+                for r in 0u64..6 {
+                    if at(wb, old, r, j) != at(wb, block, r, j) { equal = false }
+                }
+            }
+            if equal && reported.insert("${p.sheet}/${p.column}/$k") {
+                pair(wb.asset, "duplicate_replicate_block", wb.sheets[p.sheet].columns[p.column], p.pos, c, i, 6, ",\"columns\":3", mut hits)
+            }
+        }
+    }
+}
+
+pub fn scan_workbook_extended(wb: blood_scanner.WorkbookData, disclosed: bool) -> Vec<blood_scanner.Hit> {
+    let hits: Vec<blood_scanner.Hit> = []
+    if disclosed { return hits }
+    let bank = streams()
+    let sets: Map<u64, Position> = Map.new()
+    let differences: Map<u64, Position> = Map.new()
+    let tails: Map<u64, Position> = Map.new()
+    let matrices: Map<u64, Block> = Map.new()
+    for s in 0..wb.sheets.len() {
+        let sheet = wb.sheets[s]
+        for k in 0..sheet.columns.len() {
+            if hits.len() >= 256 { return hits }
+            let c = sheet.columns[k]
+            if c.values.len() < 8 || c.formula_count > 0 || disclosure(c.header) { continue }
+            let p = Position { sheet: s, column: k, pos: 0 }
+            single(wb.asset, c, bank, mut hits)
+            permutation(wb, p, mut sets, mut hits)
+            anchors(wb, p, false, mut differences, mut hits)
+            anchors(wb, p, true, mut tails, mut hits)
+        }
+        blocks(wb, s, mut matrices, mut hits)
+    }
+    hits
+}
+
+priv fn has(hits: [blood_scanner.Hit], rule: str) -> bool {
+    for h in hits { if h.rule == rule { return true } }
+    false
+}
+
+test "workbook_ext_shift_tail_permutation_and_cliff" {
+    let csv = ""
+    let values = [0.613253f64, 0.223411, 0.843628, 0.325697, 0.893621, 0.683417, 0.962158, 0.724628, 0.983642, 0.734821, 0.138472, 0.378124, 0.812734, 0.731423, 0.128431, 0.918413, 0.263181, 0.738102, 0.909832, 0.284763]
+    for i in 0..values.len() {
+        let v = values[i]
+        let shifted = if i < 2 { 9.0 } else { values[i - 2] + 0.75 }
+        let cliff = if i < 10 { v } else { (v * 10.0).round() / 10.0 }
+        csv.push("$v,$shifted,${v + (i + 1).to_f64()},${values[(i * 7) % 20]},$cliff,${v * 2.5 + 8.0}\n")
+    }
+    let wb = blood_scanner.workbook.parse_csv_bytes("test.csv", csv, false)
+    let hits = scan_workbook_extended(wb, false)
+    assert has(hits, "offset_clone_splice")
+    assert has(hits, "fractional_tail_clone")
+    assert has(hits, "multiset_permutation_clone")
+    assert has(hits, "precision_cliff_splice")
+    assert has(hits, "identical_difference_vectors")
+    assert scan_workbook_extended(wb, true).is_empty()
+}
+
+test "workbook_ext_pcg64_seeded_stream" {
+    let wb = blood_scanner.workbook.parse_csv_bytes("test.csv", "0.7739560485559633\n0.4388784397520523\n0.8585979199113825\n0.6973680290593639\n0.09417734788764953\n0.9756223516367559\n0.761139701990353\n0.7860643052769538", false)
+    let hits = scan_workbook_extended(wb, false)
+    assert hits.len() == 1 && hits[0].rule == "pcg64_seeded_stream"
+    assert hits[0].detail_json.contains("\"seed\":42")
+    let seeds = [0u32, 1, 7, 42, 100, 123, 1234, 2020, 2021, 2022, 2023, 2024, 2025, 2026]
+    let expected = [-48.02827676298692f64, -54.25322276336561, -72.27957604052096, -28.891550995946837,
+        44.18840224296709, 22.011686720389932, 42.36489443281028, -24.52460856887057, 25.240253795244648,
+        -23.819067468180542, 8.520051099871917, 14.640167714440762, -4.7563964105550305, 21.067219889700723]
+    let widths = ziggurat()
+    for i in 0..seeds.len() {
+        let z = generator(seeds[i])
+        let sum = 0.0f64
+        for _ in 0u64..1000 { sum += normal(mut z, widths) }
+        assert (sum - expected[i]).abs() < 1e-10
+    }
+}
+
+test "workbook_ext_matrix_and_control" {
+    let data = "1.123,2.341,3.312\n3.431,2.684,3.765\n2.345,4.567,1.678\n7.531,4.132,1.897\n8.453,1.987,5.642\n6.786,1.254,2.345\n"
+    let wb = blood_scanner.workbook.parse_csv_bytes("test.csv", "$data\n$data", false)
+    assert has(scan_workbook_extended(wb, false), "duplicate_replicate_block")
+    let clean = blood_scanner.workbook.parse_csv_bytes("test.csv", "1,3\n2,4\n3,5\n4,6\n5,7\n6,8\n7,9\n8,10\n9,11\n10,12\n11,13\n12,14\n13,15\n14,16", false)
+    assert scan_workbook_extended(clean, false).is_empty()
+}
+
+test "workbook_ext_mmc3" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("HOME") ?? ""
+        let path = "$root/projects/science-audit/data_tmp/flagship_biomed_w1/downloads/PMC4460190/mmc3.xlsx"
+        let present = try std.sys.Fs.exists(path)
+        assert present.is_ok()
+        if present is .Ok(true) {
+            let wb = blood_scanner.workbook.parse_xlsx_bytes("mmc3.xlsx", std.sys.Fs.read(path) ?? [])
+            let hits = scan_workbook_extended(wb, false)
+            let ok = false
+            for h in hits {
+                if h.rule == "offset_clone_splice" && h.detail_json.contains("\"column\":2,\"row\":28") && h.detail_json.contains("\"column\":7,\"row\":19") && h.detail_json.contains("\"n\":16") { ok = true }
+            }
+            assert ok
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Address {
+    row: u32
+    col: u32
+}
+
+priv fn address(s: str) -> Option<Address> {
+    if s.is_empty() || s.len() > 10 { return .None }
+    let col = 0u32
+    let i = 0u64
+    while i < s.len() && s.byte(i) >= 'A' && s.byte(i) <= 'Z' {
+        col = col * 26 + (s.byte(i) - 'A').to_u32() + 1
+        if col > 16384 { return .None }
+        i += 1
+    }
+    if col == 0 || i >= s.len() || !std.text.is_ascii_digit(s.byte(i)) { return .None }
+    let row = std.num.parse_u32(s[i..s.len()]) ?? 0
+    if row == 0 || row > 1048576 { return .None }
+    .Some(Address { row, col })
+}
+
+priv fn operand(s: str, cells: Map<u64, f64>) -> Option<f64> {
+    if address(s) is .Some(a) { return cells.lookup(coordinate(a.col, a.row)) }
+    if (try std.num.parse_f64(s)) is .Ok(v) { return .Some(v) }
+    .None
+}
+
+priv fn evaluate(formula: str, cells: Map<u64, f64>) -> Option<f64> {
+    if formula.len() > 512 || !formula.starts_with("=") { return .None }
+    let expr = std.text.ascii_upper_str(formula[1..formula.len()].clone()).replace("$$", "").trim()
+    let avg = expr.starts_with("AVERAGE(")
+    if (avg || expr.starts_with("SUM(")) && expr.ends_with(")") {
+        let args = expr[if avg { 8u64 } else { 4u64 }..expr.len() - 1].clone()
+        let total = 0.0f64
+        let count = 0u64
+        for arg in args.split(",") {
+            let parts = arg.split(":")
+            if parts.len() > 2 || parts.is_empty() { return .None }
+            let .Some(a) = address(parts[0].trim()) else { return .None }
+            let .Some(b) = address(parts[parts.len() - 1].trim()) else { return .None }
+            if a.row > b.row || a.col > b.col { return .None }
+            count += (b.row - a.row + 1).to_u64() * (b.col - a.col + 1).to_u64()
+            if count > 4096 { return .None }
+            for row in a.row..=b.row {
+                for col in a.col..=b.col {
+                    let .Some(v) = cells.lookup(coordinate(col, row)) else { return .None }
+                    total += v
+                }
+            }
+        }
+        if count == 0 { return .None }
+        return .Some(if avg { total / count.to_f64() } else { total })
+    }
+    for i in 1..expr.len() {
+        let op = expr.byte(i)
+        if op != '+' && op != '-' && op != '*' && op != '/' { continue }
+        let .Some(a) = operand(expr[0..i].trim(), cells) else { return .None }
+        let .Some(b) = operand(expr[i + 1..expr.len()].trim(), cells) else { return .None }
+        if op == '+' { return .Some(a + b) }
+        if op == '-' { return .Some(a - b) }
+        if op == '*' { return .Some(a * b) }
+        if b == 0.0 { return .None }
+        return .Some(a / b)
+    }
+    .None
+}
+
+priv struct SheetInfo {
+    name: str
+    state: str
+    id: str
+    rel: str
+}
+
+priv struct History {
+    sheets: Vec<SheetInfo>
+    targets: Map<str, str>
+    links: Set<str>
+    chain: Map<str, Vec<u64>>
+    created: str
+    modified: str
+}
+
+priv fn attr(t: xml.Token, buf: [u8], name: str) -> str {
+    if t.attr(buf, name) is .Some(a) { return a.value(buf) }
+    ""
+}
+
+priv fn inspect(path: str, src: [u8], mut history: History) -> str fails { xml.Error } {
+    let scanner = xml.Scanner.new()
+    let pos = 0u64
+    let sheet = ""
+    let text = ""
+    let field = ""
+    let notes = path.starts_with("xl/comments") || path.starts_with("xl/revisions/") || path == "docProps/core.xml"
+    loop {
+        match scanner.next()? {
+            .Eof => { break }
+            .NeedMore => {
+                if pos == src.len() { scanner.finish() }
+                else {
+                    let end = std.num.min(pos + 65536, src.len())
+                    scanner.try_push(src[pos..end])?
+                    pos = end
+                }
+            }
+            .Token(t) => {
+                let buf = scanner.buffer()
+                if t.kind is .StartTag || t.kind is .EmptyTag {
+                    if path == "xl/workbook.xml" && t.named(buf, "sheet") {
+                        history.sheets.push(SheetInfo { name: attr(t, buf, "name"), state: attr(t, buf, "state"),
+                            id: attr(t, buf, "sheetId"), rel: attr(t, buf, "id") })
+                    } else if path == "xl/workbook.xml" && t.named(buf, "externalReference") {
+                        let _ = history.links.insert(attr(t, buf, "id"))
+                    } else if path == "xl/_rels/workbook.xml.rels" && t.named(buf, "Relationship") {
+                        let target = attr(t, buf, "Target")
+                        let full = if target.starts_with("/") { target[1..target.len()].clone() } else { "xl/$target" }
+                        history.targets.insert(attr(t, buf, "Id"), std.path.normalize(full))
+                    } else if path == "xl/calcChain.xml" && t.named(buf, "c") {
+                        let id = attr(t, buf, "i")
+                        if !id.is_empty() { sheet = move id }
+                        if !sheet.is_empty() && address(attr(t, buf, "r")) is .Some(a) {
+                            if !history.chain.contains(sheet) { history.chain.insert(sheet.clone(), []) }
+                            if history.chain.index_of_opt(sheet) is .Some(k) {
+                                let values = history.chain.values_view_mut()
+                                values[k].push(coordinate(a.col, a.row))
+                            }
+                        }
+                    } else if path == "docProps/core.xml" {
+                        field = std.text.from_utf8_slice(t.local(buf)) ?? ""
+                    }
+                } else if t.kind is .EndTag { field = "" }
+                else if notes && (t.kind is .Text || t.kind is .Cdata) {
+                    let value = xml.decode(t.content(buf))
+                    if field == "created" { history.created = value.trim() }
+                    if field == "modified" { history.modified = value.trim() }
+                    text.push(std.text.ascii_lower_str(value))
+                    text.push(" ")
+                }
+            }
+        }
+    }
+    for keyword in ["fabricat", "adjust", "fake", "manual override"] {
+        if text.contains(keyword) { return keyword.clone() }
+    }
+    ""
+}
+
+priv fn audit_sheet(asset: str, sheet: blood_scanner.WorkbookSheet, refs: [u64], mut hits: Vec<blood_scanner.Hit>) -> u64 {
+    let literals: Map<u64, f64> = Map.new()
+    let formulas: Set<u64> = Set.new()
+    let numeric = 0u64
+    for c in sheet.columns {
+        numeric += c.values.len()
+        for i in 0..c.rows.len() {
+            let key = coordinate(c.col_idx, c.rows[i])
+            if !c.formulas[i].is_empty() { let _ = formulas.insert(key) }
+            else if i < c.values.len() { literals.insert(key, c.values[i]) }
+        }
+    }
+    for key in refs {
+        if literals.contains(key) && !formulas.contains(key) {
+            emit(mut hits, asset, "xlsx_calc_chain_mismatch", "Calculation chain points to a literal in ${sheet.name}",
+                "{\"sheet\":${std.json.encode<str>(sheet.name)},\"column\":${key >> 32},\"row\":${key & 0xffffffff}}")
+            break
+        }
+    }
+    for c in sheet.columns {
+        if c.formula_count == 0 { continue }
+        for i in 0..c.rows.len() {
+            if hits.len() >= 256 { return numeric }
+            let expr = c.formulas[i]
+            if expr.is_empty() { continue }
+            let .Ok(cached) = try std.num.parse_f64(c.raw_texts[i]) else { continue }
+            let .Some(expected) = evaluate(expr, literals) else { continue }
+            if !expected.is_finite() || !cached.is_finite() || (cached - expected).abs() <= 1e-12 + 0.01 * expected.abs() { continue }
+            emit(mut hits, asset, "xlsx_cached_vs_literal_tamper", "Cached value $cached differs from $expected in ${sheet.name} row ${c.rows[i]}",
+                "{\"cell\":${location(c, i)},\"formula\":${std.json.encode<str>(expr)},\"cached\":$cached,\"expected\":$expected}")
+        }
+    }
+    numeric
+}
+
+pub fn scan_container_hidden_history(asset: str, zip_bytes: [u8]) -> Vec<blood_scanner.Hit> {
+    let hits: Vec<blood_scanner.Hit> = []
+    let opts = zip.Options { max_entries: 8192, max_archive_bytes: 134217728, max_entry_bytes: 134217728,
+        max_inflated_bytes: 268435456, max_inflate_bytes: 134217728 }
+    let .Ok(z) = try zip.Archive.from_bytes_with(zip_bytes, opts) else { return hits }
+    let history = History { sheets: [], targets: Map.new(), links: Set.new(), chain: Map.new(), created: "", modified: "" }
+    for entry in z.entries() {
+        let path = entry.path
+        if path != "xl/workbook.xml" && path != "xl/_rels/workbook.xml.rels" && path != "docProps/core.xml" && path != "xl/calcChain.xml" &&
+            !path.starts_with("xl/comments") && !path.starts_with("xl/revisions/") { continue }
+        let .Ok(data) = try z.bytes(path, opts) else { continue }
+        let word = inspect(path, data, mut history) ?? ""
+        if !word.is_empty() {
+            emit(mut hits, asset, "xlsx_hidden_formula_comments", "Workbook note contains '$word' in $path",
+                "{\"part\":${std.json.encode<str>(path)},\"keyword\":\"$word\"}")
+        }
+    }
+    if (try std.time.parse_rfc3339(history.created)) is .Ok(created) && (try std.time.parse_rfc3339(history.modified)) is .Ok(modified) && modified.ns < created.ns {
+        emit(mut hits, asset, "xlsx_revision_history", "Modification timestamp precedes creation timestamp",
+            "{\"created\":${std.json.encode<str>(history.created)},\"modified\":${std.json.encode<str>(history.modified)}}")
+    }
+    let linked: Set<str> = Set.new()
+    for id in history.links.items_view() {
+        if history.targets.lookup(id) is .Some(target) { let _ = linked.insert(move target) }
+    }
+    let by_name: Map<str, u64> = Map.new()
+    for i in 0..history.sheets.len() {
+        let info = history.sheets[i]
+        by_name.insert(info.name.clone(), i)
+        let _ = linked.insert(history.targets.get(info.rel) ?? "xl/worksheets/sheet${i + 1}.xml")
+    }
+    for entry in z.entries() {
+        let path = entry.path
+        if !path.ends_with(".xml") || linked.contains(path) { continue }
+        if path.starts_with("xl/externalLinks/") {
+            emit(mut hits, asset, "xlsx_hidden_formula_comments", "Unreferenced external workbook link in $path",
+                "{\"orphaned_link\":${std.json.encode<str>(path)}}")
+        } else if path.starts_with("xl/worksheets/") && !history.sheets.is_empty() {
+            emit(mut hits, asset, "xlsx_orphaned_sheet", "Worksheet part is absent from the workbook list",
+                "{\"part\":${std.json.encode<str>(path)}}")
+        }
+    }
+    let wb = blood_scanner.workbook.parse_xlsx_bytes(asset, zip_bytes)
+    let counts: Map<str, u64> = Map.new()
+    for sheet in wb.sheets {
+        let id = if by_name.lookup(sheet.name) is .Some(k) { history.sheets[k].id.clone() } else { "" }
+        let refs = history.chain.get(id) ?? []
+        counts.insert(sheet.name.clone(), audit_sheet(asset, sheet, refs, mut hits))
+    }
+    for info in history.sheets {
+        let count = counts.get(info.name) ?? 0
+        if info.state == "veryHidden" || (info.state == "hidden" && count >= 20) {
+            emit(mut hits, asset, "xlsx_very_hidden_sheet", "Sheet ${info.name} is ${info.state} with $count numeric cells",
+                "{\"sheet\":${std.json.encode<str>(info.name)},\"state\":\"${info.state}\",\"numeric_cells\":$count}")
+        }
+    }
+    hits
+}
+
+test "workbook_ext_hidden_history" {
+    let z = zip.Archive.new()
+    assert (try z.put("xl/workbook.xml", r#"<workbook><sheets><sheet name="Raw" sheetId="7" state="veryHidden" r:id="rId3"/></sheets></workbook>"#, .Stored)).is_ok()
+    assert (try z.put("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Target="worksheets/sheet7.xml" Id="rId3"/></Relationships>"#, .Stored)).is_ok()
+    assert (try z.put("xl/worksheets/sheet7.xml", r#"<worksheet><row r="1"><c r="A1"><v>4</v></c><c r="B1"><v>6</v></c><c r="C1"><f>A1+B1</f><v>11</v></c><c r="D1" t="str"><f>AVERAGE($A$1:B1)</f><v>7</v></c><c r="E1"><f>SUM(A1:B1)</f><v>10.1</v></c></row></worksheet>"#, .Stored)).is_ok()
+    assert (try z.put("xl/comments1.xml", "<comments><t>Manual override</t></comments>", .Stored)).is_ok()
+    assert (try z.put("xl/calcChain.xml", r#"<calcChain><c r="A1" i="7"/></calcChain>"#, .Stored)).is_ok()
+    let hits = scan_container_hidden_history("hidden.xlsx", z.to_bytes())
+    assert has(hits, "xlsx_very_hidden_sheet")
+    assert has(hits, "xlsx_hidden_formula_comments")
+    assert has(hits, "xlsx_calc_chain_mismatch")
+    let mismatches = 0u64
+    for h in hits { if h.rule == "xlsx_cached_vs_literal_tamper" { mismatches += 1 } }
+    assert mismatches == 2
+}
+
+test "workbook_ext_container_relationships_and_dates" {
+    let z = zip.Archive.new()
+    assert (try z.put("xl/workbook.xml", r#"<workbook><sheets><sheet name="A" state="hidden" r:id="a"/><sheet name="B" state="hidden" r:id="b"/></sheets><externalReferences><externalReference r:id="c"/></externalReferences></workbook>"#, .Stored)).is_ok()
+    assert (try z.put("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="a" Target="worksheets/sheet2.xml"/><Relationship Id="b" Target="worksheets/sheet1.xml"/><Relationship Id="c" Target="externalLinks/externalLink1.xml"/></Relationships>"#, .Stored)).is_ok()
+    let rows = "<worksheet>"
+    for i in 1u64..=20 {
+        rows.push("<row r=\"$i\"><c r=\"A$i\"><v>$i</v></c></row>")
+        if i == 19 { assert (try z.put("xl/worksheets/sheet1.xml", "$rows</worksheet>", .Stored)).is_ok() }
+    }
+    assert (try z.put("xl/worksheets/sheet2.xml", "$rows</worksheet>", .Stored)).is_ok()
+    assert (try z.put("xl/worksheets/sheet3.xml", "<worksheet/>", .Stored)).is_ok()
+    assert (try z.put("xl/externalLinks/externalLink1.xml", "<externalLink/>", .Stored)).is_ok()
+    assert (try z.put("xl/externalLinks/externalLink2.xml", "<externalLink/>", .Stored)).is_ok()
+    assert (try z.put("docProps/core.xml", "<coreProperties><created>2020-02-01T00:00:00Z</created><modified>2019-02-01T00:00:00Z</modified></coreProperties>", .Stored)).is_ok()
+    let hits = scan_container_hidden_history("test.xlsx", z.to_bytes())
+    assert hits.len() == 4
+    assert has(hits, "xlsx_orphaned_sheet")
+    assert has(hits, "xlsx_revision_history")
+    assert has(hits, "xlsx_very_hidden_sheet")
+    assert has(hits, "xlsx_hidden_formula_comments")
+    for h in hits {
+        if h.rule == "xlsx_very_hidden_sheet" { assert h.detail_json.contains("\"sheet\":\"A\"") }
+        if h.rule == "xlsx_hidden_formula_comments" { assert h.detail_json.contains("externalLink2.xml") }
+    }
+    assert scan_container_hidden_history("bad.xlsx", "not a zip").is_empty()
+}
+
+test "workbook_ext_normal_stream_and_interrupted_shift" {
+    let wb = blood_scanner.workbook.parse_csv_bytes("test.csv", "0.30471707975443135\n-1.0399841062404955\n0.7504511958064572\n0.9405647163912139\n-1.9510351886538364\n-1.302179506862318\n0.12784040316728537\n-0.3162425923435822", false)
+    let hits = scan_workbook_extended(wb, false)
+    assert hits.len() == 1 && hits[0].detail_json.contains("standard_normal")
+    let csv = "4,6\n2,4\n1,3\n9,11\n3,5\n5,7\n10,12\n14,16\n6,8\n8,10\n"
+    assert has(scan_workbook_extended(blood_scanner.workbook.parse_csv_bytes("exact.csv", csv, false), false), "offset_clone_splice")
+    let broken = csv.replace("3,5", "3,5.001")
+    assert scan_workbook_extended(blood_scanner.workbook.parse_csv_bytes("broken.csv", broken, false), false).is_empty()
+}

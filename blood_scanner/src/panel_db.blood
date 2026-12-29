@@ -1,0 +1,716 @@
+namespace blood_scanner.panel_db
+
+pub const DEFAULT_MIN_COS_VISUAL: f64 = 0.62
+pub const DEFAULT_MIN_COS_BLOT: f64 = 0.72
+pub const DEFAULT_MAX_PAPER_DEGREE: u32 = 15
+
+pub fn write_index(path: str, magic: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let header = std.bytes.Bytes.new()
+    header.push_str(magic)
+    header.push_u64_le(data.len())
+    let file = std.bytes.Bytes.into_vec(move header)
+    let _ = std.compress.zstd.compress_into(data, mut file)
+    std.sys.Fs.write_atomic(path, file)?
+}
+
+pub fn read_index(path: str, magic: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let mapping = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer { mapping.close() ?? () }
+    let file = mapping.view_of()
+    if file.len() < 16 || std.text.from_utf8_slice(file[0..8])? != magic { fail std.Malformed { at: 0 } }
+    let size = std.bytes.load_u64_le(file, 8)
+    let frame = file[16..file.len()]
+    let .Ok((info,n)) = try std.compress.zstd.scan_frame(frame) else { fail std.Malformed { at: 16 } }
+    if n != frame.len() || size / 32768 > n || (info.content_size ?? size) != size { fail std.Malformed { at: 8 } }
+    let data = std.compress.zstd.decompress(frame, size) ?? []
+    if size == 0 || data.len() != size { fail std.Malformed { at: 16 } }
+    data
+}
+
+pub fn put_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+pub fn read_byte(mut r: std.bytes.Reader) -> u8 fails { std.Malformed } {
+    let .Some(x) = r.u8() else { fail std.Malformed { at: r.pos() } }
+    x
+}
+
+pub fn read32(mut r: std.bytes.Reader) -> u32 fails { std.Malformed } {
+    let .Some(x) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+    x
+}
+
+pub fn read64(mut r: std.bytes.Reader) -> u64 fails { std.Malformed } {
+    let .Some(x) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+    x
+}
+
+pub fn read_text(mut r: std.bytes.Reader) -> str fails { std.Malformed } {
+    let n = read32(mut r)?.to_u64()
+    let .Some(bytes) = r.take(n) else { fail std.Malformed { at: r.pos() } }
+    std.text.from_utf8_slice(bytes)?
+}
+
+pub struct Slab {
+    dim: u64
+    stride: u64
+    values: Vec<i8> = []
+    pub inverse: Vec<f64> = []
+}
+
+pub fn Slab.new(dim: u64) -> Slab {
+    Slab { dim, stride: (dim + 31) / 32 * 32 }
+}
+
+priv fn finish_row(mut s: Slab, off: u64) {
+    for k in s.values.len()..off+s.stride { s.values.push(0) }
+    let norm = blood_scanner.simd.norm_sq_i8(s.values, off, s.dim)
+    s.inverse.push(if norm > 0.0 { 1.0 / std.f64.sqrt(norm) } else { 0.0 })
+}
+
+pub fn Slab.push(mut s: Slab, data: [i8]) {
+    let off = s.values.len()
+    s.values.reserve(s.stride)
+    if data.len() == s.dim {
+        for x in data { s.values.push(x) }
+    }
+    finish_row(mut s, off)
+}
+
+pub fn Slab.cosine(a: Slab, i: u64, b: Slab, j: u64) -> f64 {
+    if a.inverse[i] == 0.0 || b.inverse[j] == 0.0 { return -2.0 }
+    let score = blood_scanner.simd.cosine_i8(a.values, i*a.stride, b.values, j*b.stride, a.dim, a.inverse[i], b.inverse[j])
+    if score >= 1.0 - 1e-14 { 1.0 } else { std.f64.max(-1.0, score) }
+}
+
+pub fn Slab.write_row(s: Slab, i: u64, mut out: std.bytes.Bytes) {
+    let start = i*s.stride
+    for k in start..start+s.dim { out.push_byte((s.values[k].to_i32() & 255).to_u8()) }
+}
+
+pub fn Slab.read_row(mut s: Slab, mut r: std.bytes.Reader) fails { std.Malformed } {
+    let off = s.values.len()
+    s.values.reserve(s.stride)
+    let .Some(data) = r.take(s.dim) else { fail std.Malformed { at: r.pos() } }
+    for b in data {
+        s.values.push(if b < 128 { b.to_i8() } else { (b.to_i32() - 256).to_i8() })
+    }
+    finish_row(mut s, off)
+}
+
+pub fn inspect_parquet_shard(bytes: [u8]) -> (i64, str) {
+    let .Ok(meta) = try parquet.read_metadata_slice(bytes) else { return (-1, "") }
+    for kv in meta.key_value_metadata {
+        if kv.key == "embedder_version" { return (meta.num_rows, kv.value.clone() ?? "") }
+    }
+    (meta.num_rows, "")
+}
+
+pub struct PanelDbPaperMeta {
+    pub paper_id: str
+    pub doi: str
+    pub title: str
+    pub journal: str
+    pub year: u32
+    pub article_type: str
+    pub authors: Vec<str>
+}
+
+priv fn doi_norm(raw: str) -> str {
+    let s = std.text.ascii_lower_str(raw.trim())
+    for prefix in ["https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/", "doi:"] {
+        if s.starts_with(prefix) { return s[prefix.len()..s.len()].trim() }
+    }
+    s
+}
+
+priv fn normalize(raw: str, surname: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    let space = false
+    let data: [u8] = raw
+    for x in data {
+        if std.text.is_ascii_alpha(x) || (!surname && std.text.is_ascii_digit(x)) {
+            if space { b.push_byte(32) }
+            b.push_byte(std.text.ascii_lower(x))
+            space = false
+        } else if !surname && !b.is_empty() { space = true }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn surnames(authors: [str]) -> Vec<str> {
+    let names = Vec.new<str>()
+    for author in authors {
+        let tokens = author.split_whitespace()
+        if tokens.is_empty() { continue }
+        let last = tokens[tokens.len()-1].replace(".", "")
+        let name = if author.contains(",") {
+            normalize(author.split(",")[0], true)
+        } else if last.len() <= 2 && std.text.ascii_upper_str(last) == last {
+            normalize(tokens[0], true)
+        } else { normalize(last, true) }
+        if name.len() >= 2 && !names.contains(name) { names.push(name) }
+    }
+    names
+}
+
+priv fn duplicate_title(a: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    if a == b { return true }
+    if a.len() < 12 || b.len() < 12 { return false }
+    let words = Set.new<str>()
+    for t in a.split_whitespace() { let _ = words.insert(t.clone()) }
+    let count = words.len()
+    let other = Set.new<str>()
+    for t in b.split_whitespace() {
+        let _ = words.insert(t.clone())
+        let _ = other.insert(t.clone())
+    }
+    if (count + other.len() - words.len()) * 100 >= 88 * words.len() { return true }
+    let pairs = Map.new<u16,u32>()
+    for i in 1u64..a.len() {
+        let k = a.byte(i-1).to_u16()*256 + a.byte(i).to_u16()
+        let slot = pairs.ensure(k, 0)
+        let counts = pairs.values_view_mut()
+        counts[slot] += 1
+    }
+    let shared = 0u64
+    for i in 1u64..b.len() {
+        let k = b.byte(i-1).to_u16()*256 + b.byte(i).to_u16()
+        if pairs.index_of_opt(k) is .Some(slot) {
+            if pairs.values_view()[slot] > 0 {
+                shared += 1
+                let counts = pairs.values_view_mut()
+                counts[slot] -= 1
+            }
+        }
+    }
+    200 * shared >= 88 * (a.len() + b.len() - 2)
+}
+
+priv fn excluded(kind: str) -> bool {
+    match kind {
+        "correction" | "erratum" | "retraction" | "retraction-notice" | "corrigendum" | "expression-of-concern" | "editorial-note" => true
+        _ => false
+    }
+}
+
+priv fn reprint(figure: str) -> bool {
+    let name = std.text.ascii_lower_str(figure)
+    if name.contains("figa_html") || name.contains("graphicalabstract") || name.contains("graphical-abstract") || name.contains("graphical_abstract") { return true }
+    for part in name.replace("\\", "/").split("/") {
+        if !part.starts_with("ga") && !part.starts_with("fx") { continue }
+        let i = 2u64
+        while i < part.len() && std.text.is_ascii_digit(part.byte(i)) { i += 1 }
+        if i > 2 && (i == part.len() || (!std.text.is_ascii_alnum(part.byte(i)) && part.byte(i) != 95)) { return true }
+    }
+    false
+}
+
+@derive(Copy)
+pub struct AuthorOverlap {
+    pub shared_authors: u32
+    pub same_lab_group: bool
+}
+
+pub struct PanelDb {
+    pub embedder_version: str
+    papers: Vec<PanelDbPaperMeta> = []
+    ids: Map<str,u32> = Map.new()
+    figures: Map<str,u32> = Map.new()
+    channels: Map<str,u8> = Map.new()
+    panels: blood_scanner.PanelMeta.SoA = blood_scanner.PanelMeta.SoA.new()
+    visual: Slab = Slab.new(512)
+    blot: Slab = Slab.new(216)
+    buckets: Map<u32,Vec<u32>> = Map.new()
+    vector_rows: Vec<u32> = []
+}
+
+pub fn PanelDb.new(embedder_version: str) -> PanelDb {
+    PanelDb { embedder_version: embedder_version.clone() }
+}
+
+pub fn PanelDb.panel_count(db: PanelDb) -> u64 { db.panels.len() }
+pub fn PanelDb.paper_count(db: PanelDb) -> u64 { db.papers.len() }
+
+pub fn PanelDb.author_overlap(db: PanelDb, paper_a: str, paper_b: str) -> AuthorOverlap {
+    let n = 0u32
+    if db.ids.lookup(paper_a) is .Some(a) {
+        if db.ids.lookup(paper_b) is .Some(b) {
+            for name in db.papers[a.to_u64()].authors {
+                if db.papers[b.to_u64()].authors.contains(name) { n += 1 }
+            }
+        }
+    }
+    AuthorOverlap { shared_authors: n, same_lab_group: n > 0 }
+}
+
+priv fn add_meta(mut db: PanelDb, move meta: PanelDbPaperMeta) -> u32 {
+    if db.ids.lookup(meta.paper_id) is .Some(id) { return id }
+    let id = db.papers.len().to_u32()
+    db.ids.insert(meta.paper_id.clone(), id)
+    db.papers.push(move meta)
+    id
+}
+
+priv fn band(hash: u64, part: u64, family: u32) -> u32 {
+    (family * 4 + part.to_u32()) * 65536 + ((hash >> (part*16)) & 65535).to_u32()
+}
+
+priv fn index_row(mut db: PanelDb, row: blood_scanner.PanelMeta) {
+    let i = db.panels.len()
+    db.panels.push(row)
+    if excluded(db.papers[row.paper_idx.to_u64()].article_type) || reprint(db.figures.keys_view()[row.fig_idx.to_u64()]) { return }
+    for p in 0u64..4 {
+        db.buckets.push_entry(band(row.phash,p,0), i.to_u32())
+        db.buckets.push_entry(band(row.dhash,p,1), i.to_u32())
+    }
+    if db.visual.inverse[i] > 0.0 || (row.is_blot == 1 && db.blot.inverse[i] > 0.0) { db.vector_rows.push(i.to_u32()) }
+}
+
+pub fn PanelDb.add_panels(mut db: PanelDb, meta: PanelDbPaperMeta, panels: [blood_scanner.PanelExport]) {
+    let paper_idx = add_meta(mut db, PanelDbPaperMeta {
+        paper_id: meta.paper_id.clone(), doi: doi_norm(meta.doi), title: normalize(meta.title, false),
+        journal: meta.journal.clone(), year: meta.year, article_type: std.text.ascii_lower_str(meta.article_type.trim()),
+        authors: surnames(meta.authors),
+    })
+    for p in panels {
+        db.visual.push(p.embed_q8)
+        db.blot.push(p.blot_dct_q8)
+        let row = blood_scanner.PanelMeta {
+            paper_idx, fig_idx: db.figures.ensure_str(p.figure, 0).to_u32(),
+            x: p.x, y: p.y, w: p.w, h: p.h, phash: p.phash64, dhash: p.dhash64,
+            entropy_milli: std.f64.round(std.f64.clamp(p.entropy,0.0,8.0)*1000.0).to_u32(),
+            is_blot: if p.is_blot { 1 } else { 0 }, channel: db.channels.ensure_str(p.channel, 0).to_u8(),
+        }
+        index_row(mut db, row)
+    }
+}
+
+pub fn merge_panel_dbs(mut dst: PanelDb, src: PanelDb) -> bool {
+    if src.embedder_version != dst.embedder_version { return false }
+    let ids = Vec.new<u32>()
+    for meta in src.papers { ids.push(add_meta(mut dst, meta.clone())) }
+    let p = src.panels.view_of()
+    for i in 0u64..src.panel_count() {
+        let row = blood_scanner.PanelMeta {
+            paper_idx: ids[p.paper_idx[i].to_u64()],
+            fig_idx: dst.figures.ensure_str(src.figures.keys_view()[p.fig_idx[i].to_u64()], 0).to_u32(),
+            channel: dst.channels.ensure_str(src.channels.keys_view()[p.channel[i].to_u64()], 0).to_u8(),
+            x: p.x[i], y: p.y[i], w: p.w[i], h: p.h[i], entropy_milli: p.entropy_milli[i],
+            phash: p.phash[i], dhash: p.dhash[i], is_blot: p.is_blot[i],
+        }
+        dst.visual.push(src.visual.values[i*512..i*512+512])
+        let start = i*src.blot.stride
+        dst.blot.push(src.blot.values[start..start+216])
+        index_row(mut dst, row)
+    }
+    true
+}
+
+pub fn save_panel_db(path: str, db: PanelDb) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    put_text(mut b, db.embedder_version)
+    b.push_u64_le(db.paper_count())
+    for meta in db.papers {
+        put_text(mut b, meta.paper_id)
+        put_text(mut b, meta.doi)
+        put_text(mut b, meta.title)
+        put_text(mut b, meta.journal)
+        b.push_u32_le(meta.year)
+        put_text(mut b, meta.article_type)
+        b.push_u32_le(meta.authors.len().to_u32())
+        for name in meta.authors { put_text(mut b, name) }
+    }
+    b.push_u64_le(db.panel_count())
+    let p = db.panels.view_of()
+    for i in 0u64..db.panel_count() {
+        b.push_u32_le(p.paper_idx[i])
+        put_text(mut b, db.figures.keys_view()[p.fig_idx[i].to_u64()])
+        put_text(mut b, db.channels.keys_view()[p.channel[i].to_u64()])
+        b.push_u32_le(p.x[i])
+        b.push_u32_le(p.y[i])
+        b.push_u32_le(p.w[i])
+        b.push_u32_le(p.h[i])
+        b.push_u32_le(p.entropy_milli[i])
+        b.push_u64_le(p.phash[i])
+        b.push_u64_le(p.dhash[i])
+        b.push_byte(p.is_blot[i])
+        db.visual.write_row(i, mut b)
+        db.blot.write_row(i, mut b)
+    }
+    write_index(path, "BPDB0001", b)?
+}
+
+pub fn PanelDb.save(db: PanelDb, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_panel_db(path, db)?
+}
+
+pub fn load_panel_db(path: str) -> PanelDb needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = read_index(path, "BPDB0001")?
+    let r = std.bytes.Reader.new(bytes)
+    let db = PanelDb.new(read_text(mut r)?)
+    let np = read64(mut r)?
+    for i in 0u64..np {
+        let meta = PanelDbPaperMeta {
+            paper_id: read_text(mut r)?, doi: read_text(mut r)?, title: read_text(mut r)?,
+            journal: read_text(mut r)?, year: read32(mut r)?, article_type: read_text(mut r)?, authors: [],
+        }
+        let n = read32(mut r)?
+        for k in 0u32..n { meta.authors.push(read_text(mut r)?) }
+        if add_meta(mut db, move meta).to_u64() != i { fail std.Malformed { at: r.pos() } }
+    }
+    let count = read64(mut r)?
+    if count > std.u32.MAX.to_u64() { fail std.Malformed { at: r.pos() } }
+    for i in 0u64..count {
+        let paper_idx = read32(mut r)?
+        let figure = read_text(mut r)?
+        let channel = read_text(mut r)?
+        let row = blood_scanner.PanelMeta {
+            paper_idx, fig_idx: db.figures.ensure_str(figure, 0).to_u32(),
+            channel: db.channels.ensure_str(channel, 0).to_u8(),
+            x: read32(mut r)?, y: read32(mut r)?, w: read32(mut r)?, h: read32(mut r)?,
+            entropy_milli: read32(mut r)?, phash: read64(mut r)?, dhash: read64(mut r)?, is_blot: read_byte(mut r)?,
+        }
+        if paper_idx.to_u64() >= np || row.is_blot > 1 || row.entropy_milli > 8000 || db.channels.len() > 256 {
+            fail std.Malformed { at: r.pos() }
+        }
+        db.visual.read_row(mut r)?
+        db.blot.read_row(mut r)?
+        index_row(mut db, row)
+    }
+    if !r.is_empty() { fail std.Malformed { at: r.pos() } }
+    db
+}
+
+pub fn PanelDb.load(path: str) -> PanelDb needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    load_panel_db(path)?
+}
+
+@derive(Copy)
+priv struct Limits {
+    visual: f64
+    blot: f64
+    distance: u32
+    degree: u32
+    matches: u64
+}
+
+@derive(Copy)
+priv struct Pair {
+    i: u64
+    j: u64
+    cosine: f64
+    distance: u32
+    kind: u8
+}
+
+priv fn probe(db: PanelDb, hash: u64, family: u32, limit: u32, first: u64, mut found: Set<u32>) {
+    let m = db.panels.view_of()
+    for p in 0u64..4 {
+        let key = band(hash,p,family)
+        let probes = if limit <= 3 { 1u32 } else { 17u32 }
+        for k in 0u32..probes {
+            let candidate = if k == 0 { key } else { key ^ (1u32 << (k-1)) }
+            if db.buckets.get_view(candidate) is .Some(rows) {
+                for id in rows {
+                    let j = id.to_u64()
+                    if j < first { continue }
+                    let target = if family == 0 { m.phash[j] } else { m.dhash[j] }
+                    if blood_scanner.simd.hamming_u64(hash,target) <= limit { let _ = found.insert(id) }
+                }
+            }
+        }
+    }
+}
+
+priv fn permitted(a: PanelDbPaperMeta, b: PanelDbPaperMeta) -> bool {
+    a.paper_id != b.paper_id && (a.doi.is_empty() || a.doi != b.doi) && !duplicate_title(a.title,b.title)
+}
+
+priv fn search_row(q: PanelDb, db: PanelDb, i: u64, sweep: bool, limits: Limits) -> Vec<Pair> {
+    let out = Vec.new<Pair>()
+    let a = q.panels.view_of()
+    let b = db.panels.view_of()
+    let paper = a.paper_idx[i].to_u64()
+    if excluded(q.papers[paper].article_type) || reprint(q.figures.keys_view()[a.fig_idx[i].to_u64()]) { return out }
+    let first = if sweep { i+1 } else { 0u64 }
+    let rows = Set.new<u32>()
+    if limits.distance < 8 {
+        probe(db,a.phash[i],0,limits.distance,first,mut rows)
+        probe(db,a.dhash[i],1,limits.distance,first,mut rows)
+    } else {
+        for j in first..db.panel_count() {
+            if excluded(db.papers[b.paper_idx[j].to_u64()].article_type) || reprint(db.figures.keys_view()[b.fig_idx[j].to_u64()]) { continue }
+            if blood_scanner.simd.hamming_u64(a.phash[i],b.phash[j]) <= limits.distance ||
+                blood_scanner.simd.hamming_u64(a.dhash[i],b.dhash[j]) <= limits.distance {
+                let _ = rows.insert(j.to_u32())
+            }
+        }
+    }
+    let normal = limits.visual <= 1.0 && q.visual.inverse[i] > 0.0
+    let strip = limits.blot <= 1.0 && a.is_blot[i] == 1 && q.blot.inverse[i] > 0.0
+    if normal || strip {
+        let begin = std.slice.partition_point(db.vector_rows, { id => id.to_u64() < first })
+        for k in begin..db.vector_rows.len() {
+            let id = db.vector_rows[k]
+            let j = id.to_u64()
+            if sweep && a.paper_idx[i] == b.paper_idx[j] { continue }
+            let v = if normal { q.visual.cosine(i,db.visual,j) } else { -2.0f64 }
+            let d = if strip && b.is_blot[j] == 1 { q.blot.cosine(i,db.blot,j) } else { -2.0f64 }
+            if (v >= -1.0 && v >= limits.visual) || (d >= -1.0 && d >= limits.blot) {
+                let _ = rows.insert(id)
+            }
+        }
+    }
+    for id in rows.items_view() {
+        let j = id.to_u64()
+        if !permitted(q.papers[paper], db.papers[b.paper_idx[j].to_u64()]) { continue }
+        let v = q.visual.cosine(i,db.visual,j)
+        let d = if a.is_blot[i] == 1 && b.is_blot[j] == 1 { q.blot.cosine(i,db.blot,j) } else { -2.0f64 }
+        let distance = blood_scanner.simd.hamming_u64(a.phash[i],b.phash[j])
+        let by_visual = v >= -1.0 && v >= limits.visual
+        let by_blot = d >= -1.0 && d >= limits.blot
+        let kind = if by_blot && (!by_visual || d > v) { 1u8 } else if by_visual { 0u8 } else if distance <= limits.distance { 2u8 } else { 3u8 }
+        let best = if kind == 1 { d } else if kind == 0 { v } else { std.f64.max(v,d) }
+        out.push(Pair { i,j,cosine: if best < -1.0 { 0.0 } else { best }, distance,kind })
+    }
+    out
+}
+
+priv fn register(mut papers: Vec<u32>, id: u32, cap: u32) {
+    if papers.len() <= cap.to_u64() && !papers.contains(id) { papers.push(id) }
+}
+
+priv fn search(q: PanelDb, db: PanelDb, sweep: bool, limits: Limits, gather: Vec<u64> -> Vec<Vec<Pair>> from { gather }) -> Vec<blood_scanner.PanelMatch> {
+    if limits.matches == 0 || limits.degree == 0 || db.panel_count() == 0 { return [] }
+    let a = q.panels.view_of()
+    let b = db.panels.view_of()
+    let degree = Vec.filled<Vec<u32>>(q.panel_count(), [])
+    let pairs = Vec.new<Pair>()
+    let start = 0u64
+    while start < q.panel_count() {
+        let indices = Vec.new<u64>()
+        let end = std.num.min(start+128,q.panel_count())
+        for i in start..end { indices.push(i) }
+        let batch = gather(indices)
+        for row in batch {
+            for p in row {
+                register(mut degree[p.i], b.paper_idx[p.j], limits.degree)
+                if sweep { register(mut degree[p.j], a.paper_idx[p.i], limits.degree) }
+                if degree[p.i].len() <= limits.degree.to_u64() && (!sweep || degree[p.j].len() <= limits.degree.to_u64()) {
+                    pairs.push(p)
+                }
+            }
+        }
+        start = end
+    }
+    pairs.sort_by { x,y =>
+        if x.cosine > y.cosine { .Less } else if x.cosine < y.cosine { .Greater }
+        else if x.distance < y.distance { .Less } else if x.distance > y.distance { .Greater } else { .Equal }
+    }
+    let out = Vec.new<blood_scanner.PanelMatch>()
+    for p in pairs {
+        let i = p.i
+        let j = p.j
+        if degree[i].len() > limits.degree.to_u64() || (sweep && degree[j].len() > limits.degree.to_u64()) { continue }
+        out.push(blood_scanner.PanelMatch {
+            paper_a: q.papers[a.paper_idx[i].to_u64()].paper_id.clone(), fig_a: q.figures.keys_view()[a.fig_idx[i].to_u64()].clone(),
+            box_a: [a.x[i],a.y[i],a.w[i],a.h[i]],
+            paper_b: db.papers[b.paper_idx[j].to_u64()].paper_id.clone(), fig_b: db.figures.keys_view()[b.fig_idx[j].to_u64()].clone(),
+            box_b: [b.x[j],b.y[j],b.w[j],b.h[j]],
+            cosine: p.cosine, phash_dist: p.distance,
+            kind: match p.kind { 0 => "panel_embed", 1 => "blot_dct", 2 => "phash", _ => "dhash" },
+        })
+        if out.len() == limits.matches { break }
+    }
+    out
+}
+
+pub fn sweep_panel_db(db: PanelDb, min_cos_visual: f64, min_cos_blot: f64, max_phash_dist: u32, max_paper_degree: u32, max_matches: u64) -> Vec<blood_scanner.PanelMatch> {
+    let limits = Limits { visual: min_cos_visual, blot: min_cos_blot, distance: max_phash_dist, degree: max_paper_degree, matches: max_matches }
+    search(db,db,true,limits) { ids => ids.map { i => search_row(db,db,i,true,limits) } }
+}
+
+pub fn query_panel_db(db: PanelDb, query_paper_id: str, query_panels: [blood_scanner.PanelExport], min_cos_visual: f64, min_cos_blot: f64, max_phash_dist: u32, max_matches: u64) -> Vec<blood_scanner.PanelMatch> {
+    let q = PanelDb.new(db.embedder_version)
+    if db.ids.lookup(query_paper_id) is .Some(idx) { let _ = add_meta(mut q, db.papers[idx.to_u64()].clone()) }
+    q.add_panels(PanelDbPaperMeta { paper_id: query_paper_id.clone(), doi: "", title: "", journal: "", year: 0, article_type: "", authors: [] }, query_panels)
+    let limits = Limits { visual: min_cos_visual, blot: min_cos_blot, distance: max_phash_dist, degree: DEFAULT_MAX_PAPER_DEGREE, matches: max_matches }
+    search(q,db,false,limits) { ids => ids.map { i => search_row(q,db,i,false,limits) } }
+}
+
+pub fn sweep_panel_db_parallel(db: PanelDb, min_cos_visual: f64, min_cos_blot: f64, max_phash_dist: u32, max_paper_degree: u32, max_matches: u64) -> Vec<blood_scanner.PanelMatch> needs { std.tasks.Tasks } {
+    let limits = Limits { visual: min_cos_visual, blot: min_cos_blot, distance: max_phash_dist, degree: max_paper_degree, matches: max_matches }
+    search(db,db,true,limits) { ids =>
+        std.tasks.par_map(ids, { i => search_row(db,db,i,true,limits) })
+    }
+}
+
+priv fn check_file() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("one.bpdb")?
+    let buf = std.bytes.Bytes.new()
+    put_text(mut buf, "hello")
+    write_index(path, "BPDB0001", buf)?
+    let data = read_index(path, "BPDB0001")?
+    let r = std.bytes.Reader.new(data)
+    assert read_text(mut r)? == "hello"
+}
+
+test "panel_db_codec" {
+    provide { std.sys.Host } {
+        let ok: Option<()> = try check_file()
+        assert ok.is_some()
+    }
+    let (rows, _) = inspect_parquet_shard([])
+    assert rows == -1
+}
+
+priv fn paper(id: str) -> PanelDbPaperMeta {
+    PanelDbPaperMeta { paper_id: id.clone(), doi: "", title: "", journal: "Journal", year: 2025, article_type: "research", authors: ["Jane Smith"] }
+}
+
+priv fn panel(hash: u64) -> blood_scanner.PanelExport {
+    blood_scanner.PanelExport {
+        paper_id: "", figure: "Fig 1", x: 3, y: 8, w: 101, h: 73, channel: "rgb", entropy: 6.25,
+        phash64: hash, dhash64: ~hash, is_blot: false, embed_q8: [], blot_dct_q8: [],
+    }
+}
+
+priv fn roundtrip() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("index.bpdb")?
+    let db = PanelDb.new("v1")
+    let one = panel(12)
+    one.embed_q8 = Vec.filled<i8>(512, -128)
+    one.blot_dct_q8 = Vec.filled<i8>(216, 127)
+    one.is_blot = true
+    db.add_panels(paper("a"), [one.clone()])
+    let shard = PanelDb.new("v1")
+    let second = paper("b")
+    second.authors = ["Smith, John", "Smith J"]
+    one.phash64 = 0xffffffffffffffff
+    one.dhash64 = 0
+    shard.add_panels(second, [one.clone()])
+    assert !merge_panel_dbs(mut db, PanelDb.new("v2"))
+    assert merge_panel_dbs(mut db,shard)
+    db.save(path)?
+    let loaded = PanelDb.load(path)?
+    assert loaded.panel_count() == 2 && loaded.paper_count() == 2
+    assert loaded.visual.values == db.visual.values && loaded.blot.values == db.blot.values
+    assert loaded.papers[0].journal == "Journal" && loaded.papers[0].year == 2025
+    let overlap = loaded.author_overlap("a","b")
+    assert overlap.same_lab_group && overlap.shared_authors == 1
+    let hits = sweep_panel_db(loaded,0.85,0.85,3,15,20)
+    assert hits.len() == 1 && hits[0].kind == "panel_embed" && hits[0].cosine == 1.0
+    assert hits[0].box_b[2] == 101
+    let blot = sweep_panel_db(loaded,1.1,0.85,3,15,20)
+    assert blot.len() == 1 && blot[0].kind == "blot_dct"
+    let path2 = dir.join("copy.bpdb")?
+    loaded.save(path2)?
+    let bytes = std.sys.Fs.read(path)?
+    assert bytes == std.sys.Fs.read(path2)?
+    bytes.truncate(bytes.len()-1)
+    std.sys.Fs.write(path2,bytes)?
+    let broken: Option<PanelDb> = try PanelDb.load(path2)
+    assert broken.is_none()
+}
+
+test "panel_db_roundtrip_merge_simd" {
+    provide { std.sys.Host } {
+        let ok: Option<()> = try roundtrip()
+        assert ok.is_some()
+    }
+}
+
+test "panel_db_mih_exact_and_neighbor_bands" {
+    let db = PanelDb.new("v")
+    db.add_panels(paper("a"), [panel(0)])
+    let p = panel(0x0001000100010000)
+    p.dhash64 = 0
+    db.add_panels(paper("b"), [p.clone()])
+    let hits = sweep_panel_db(db,0.62,0.72,3,15,10)
+    assert hits.len() == 1 && hits[0].kind == "phash" && hits[0].phash_dist == 3
+    p.phash64 = 0x0003000300010001
+    assert query_panel_db(db,"b",[p.clone()],0.62,0.72,5,10).is_empty()
+    assert query_panel_db(db,"b",[p.clone()],0.62,0.72,6,10).len() == 1
+    p.phash64 = std.u64.MAX
+    p.dhash64 = std.u64.MAX
+    let d = query_panel_db(db,"b",[p.clone()],0.62,0.72,0,10)
+    assert d.len() == 1 && d[0].kind == "dhash"
+}
+
+test "panel_db_metadata_and_hub_gates" {
+    let db = PanelDb.new("v")
+    let a = paper("a")
+    a.doi = "https://doi.org/10.1/ABC"
+    a.title = "Measurements of a large group of animals in the field"
+    db.add_panels(a,[panel(12)])
+    let b = paper("b")
+    b.doi = "doi: 10.1/abc"
+    db.add_panels(b,[panel(12)])
+    assert sweep_panel_db(db,0.62,0.72,3,15,10).is_empty()
+    let c = paper("c")
+    c.title = "Measurements of a larger group of animals in the field."
+    db.add_panels(c,[panel(12)])
+    let d = paper("d")
+    d.article_type = "Correction"
+    db.add_panels(d,[panel(12)])
+    let hits = sweep_panel_db(db,0.62,0.72,3,15,10)
+    assert hits.len() == 1 && hits[0].paper_a == "b" && hits[0].paper_b == "c"
+    assert query_panel_db(db,"a",[panel(12)],0.62,0.72,3,1).is_empty()
+    let hub = PanelDb.new("v")
+    for i in 0u64..16 { hub.add_panels(paper("p$i"),[panel(11)]) }
+    assert sweep_panel_db(hub,0.62,0.72,3,15,1).len() == 1
+    hub.add_panels(paper("extra"),[panel(11)])
+    assert sweep_panel_db(hub,0.62,0.72,3,15,1).is_empty()
+}
+
+test "panel_db_parallel" {
+    let db = PanelDb.new("v")
+    for i in 0u64..12 { db.add_panels(paper("p$i"),[panel(i)]) }
+    provide { std.tasks.PoolTasks } {
+        assert sweep_panel_db_parallel(db,0.85,0.85,2,15,20) == sweep_panel_db(db,0.85,0.85,2,15,20)
+    }
+}
+
+test "panel_db_parquet_metadata" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("PAR1")
+    bytes.push_bytes([0x15,2,0x19,0x2c,0x48,6])
+    bytes.push_str("schema")
+    bytes.push_bytes([0x15,2,0,0x15,2,0x25,0,0x18,1,120,0,0x16,0,0x19,0x0c,0x19,0x1c,0x18,16])
+    bytes.push_str("embedder_version")
+    bytes.push_bytes([0x18,2,118,49,0,0])
+    let footer = bytes.len()-4
+    bytes.push_u32_le(footer.to_u32())
+    bytes.push_str("PAR1")
+    let (rows, version) = inspect_parquet_shard(bytes)
+    assert rows == 0 && version == "v1"
+}
+
+test "panel_db_missing_and_orthogonal_descriptors" {
+    let db = PanelDb.new("v")
+    let a = panel(0)
+    a.embed_q8 = Vec.filled<i8>(512,0)
+    a.embed_q8[0] = 96
+    a.blot_dct_q8 = Vec.filled<i8>(216,0)
+    a.blot_dct_q8[215] = -63
+    a.is_blot = true
+    db.add_panels(paper("a"),[a.clone()])
+    let b = panel(std.u64.MAX)
+    b.embed_q8 = Vec.filled<i8>(512,0)
+    b.embed_q8[511] = 110
+    b.blot_dct_q8 = a.blot_dct_q8.clone()
+    assert query_panel_db(db,"b",[b.clone()],0.62,0.72,3,1).is_empty()
+    b.is_blot = true
+    let result = query_panel_db(db,"b",[b.clone()],0.62,0.72,3,1)
+    assert result.len() == 1 && result[0].kind == "blot_dct"
+    b.blot_dct_q8.truncate(215)
+    assert query_panel_db(db,"b",[b.clone()],0.62,0.72,3,1).is_empty()
+}

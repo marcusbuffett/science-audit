@@ -1,0 +1,1154 @@
+namespace blood_scanner.domain_forensics
+
+priv fn report(mut out: Vec<blood_scanner.Hit>, asset: str, rule: str, summary: str, fields: str) {
+    out.push(blood_scanner.make_hit(rule, "domain", "blood_v1/$rule", "medium", 0.95, asset, summary, "{$fields}"))
+}
+
+priv fn any(s: str, words: [str]) -> bool {
+    for w in words { if s.contains(w) { return true } }
+    false
+}
+
+priv fn clean(s: str) -> str {
+    std.text.ascii_lower_str(std.text.join(s.split_whitespace(), " ")).replace("−", "-")
+}
+
+priv struct Table {
+    caption: str = ""
+    rows: Vec<Vec<str>> = []
+    merged: bool = false
+}
+
+priv struct Paper {
+    text: str = ""
+    tables: Vec<Table> = []
+}
+
+priv fn read_paper(data: [u8]) -> Paper fails { xml.Error } {
+    let reader = xml.Scanner.new()
+    reader.try_push(data)?
+    reader.finish()
+    let doc = Paper {}
+    let stack: Vec<str> = []
+    let skip = 0u64
+    let table = Table {}
+    let row: Vec<str> = []
+    let cell = ""
+    let in_cell = false
+    let in_table = false
+    let caption = false
+    loop {
+        let .Token { token } = reader.next()? else { break }
+        let buf = reader.buffer()
+        if token.kind is .Text || token.kind is .Cdata {
+            if skip == 0 {
+                let raw = token.content(buf)
+                let t = if token.kind is .Text { xml.decode(raw) } else { std.text.from_utf8_lossy(raw) }
+                if in_cell { cell.push(t) }
+                if caption { table.caption.push(t) }
+                if !in_table { doc.text.push(t) }
+            }
+            continue
+        }
+        if !(token.kind is .StartTag || token.kind is .EndTag || token.kind is .EmptyTag) { continue }
+        let name = std.text.from_utf8_lossy(token.local(buf))
+        if !(token.kind is .EndTag) {
+            stack.push(name.clone())
+            if skip == 0 {
+                match name {
+                    "back" | "ref-list" | "disp-quote" | "code" | "preformat" => skip = stack.len()
+                    "table-wrap" => table = Table {}
+                    "caption" => {
+                        caption = true
+                        table.caption = ""
+                    }
+                    "table" => {
+                        if in_table {
+                            table.merged = true
+                            skip = stack.len()
+                        } else { in_table = true }
+                    }
+                    "tr" => row.clear()
+                    "td" | "th" => {
+                        in_cell = true
+                        cell = ""
+                        for key in ["rowspan", "colspan"] {
+                            if token.attr(buf, key) is .Some(a) {
+                                if a.value(buf) != "1" { table.merged = true }
+                            }
+                        }
+                    }
+                    "p" | "title" | "article-title" | "break" => {
+                        if in_cell { cell.push(" ") } else { doc.text.push(" ") }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !(token.kind is .StartTag) {
+            if stack.is_empty() || stack[stack.len() - 1] != name { return Paper {} }
+            if skip == 0 {
+                match name {
+                    "caption" => caption = false
+                    "td" | "th" => {
+                        row.push(clean(cell))
+                        in_cell = false
+                    }
+                    "tr" => if in_table { table.rows.push(std.mem.take(mut row)) }
+                    "table" => {
+                        in_table = false
+                        table.caption = clean(table.caption)
+                        doc.tables.push(std.mem.replace(mut table, Table {}))
+                    }
+                    "p" | "title" | "article-title" => doc.text.push(" ")
+                    _ => {}
+                }
+            }
+            if stack.len() == skip { skip = 0 }
+            let _ = stack.pop() ?? ""
+        }
+    }
+    if !stack.is_empty() { return Paper {} }
+    doc.text = clean(doc.text)
+    doc
+}
+
+priv fn phrases(mut out: Vec<blood_scanner.Hit>, asset: str, s: str) {
+    if any(s, ["tortured phrase", "paper mill", "papermill", "research integrity", "automated paraphras"]) { return }
+    let found: Vec<str> = []
+    for word in ["counterfeit consciousness", "bosom malignancy", "flag to clamor", "colossal information",
+                 "profound neural", "arbitrary woodland", "irregular backwoods", "glucose resilience", "vein hypertension"] {
+        let pos = 0u64
+        while pos < s.len() {
+            let i = s.find_from(word, pos) ?? s.len()
+            if i == s.len() { break }
+            pos = i + word.len()
+            if (i == 0 || !std.text.is_ascii_alnum(s.byte(i - 1))) &&
+                (pos == s.len() || !std.text.is_ascii_alnum(s.byte(pos))) {
+                found.push(word.clone())
+                break
+            }
+        }
+    }
+    if found.len() >= 2 {
+        report(mut out, asset, "tortured_phrase_marker", "Distinct unusual phrases in article text", "\"phrases\":${std.json.encode(found)}")
+    }
+}
+
+priv fn cluster(label: str) -> str {
+    let key = label.split("(")[0].trim()
+    let s = " $key "
+    if any(s, [" height ", " weight ", " bmi ", "body mass", "waist"]) { return "size" }
+    if any(s, ["pressure", "systolic", "diastolic", " sbp ", " dbp "]) { return "pressure" }
+    if any(s, ["cholesterol", " ldl ", " hdl "]) { return "lipids" }
+    if any(s, ["glucose", "hba1c", "blood sugar"]) { return "glycemia" }
+    if any(s, ["creatinine", "egfr", "filtration rate"]) { return "renal" }
+    if any(s, [" sex ", " male ", " female ", " men ", " women ", "gender"]) { return "sex" }
+    if any(s, [" age ", " aged "]) { return "age" }
+    if any(s, ["hemoglobin", "haemoglobin", "hematocrit", " hgb ", " hb "]) { return "blood" }
+    if any(s, [" ast ", " alt ", "aminotransferase"]) { return "liver" }
+    key
+}
+
+priv fn two_tail(z: f64) -> f64 {
+    std.f64.erfc(z.abs() / 1.4142135623730951)
+}
+
+priv fn normal_score(p: f64) -> f64 {
+    let lo = 0.0f64
+    let hi = 38.0f64
+    let tail = p.min(1.0 - p).max(if p == 1.0 { 1.1102230246251565e-16 } else { 1e-300 })
+    for _ in 0u64..48 {
+        let mid = (lo + hi) / 2.0
+        if two_tail(mid) > 2.0 * tail { lo = mid } else { hi = mid }
+    }
+    if p > 0.5 { -lo } else { lo }
+}
+
+priv fn half_unit(raw: str) -> f64 {
+    if raw.is_empty() { return 0.0 }
+    let token = std.text.ascii_lower_str(raw).split("e")
+    let exponent = if token.len() == 2 { std.num.parse_f64(token[1]) ?? 0.0 } else { 0.0 }
+    let dot = token[0].find(".") ?? token[0].len()
+    let places = if dot < token[0].len() { token[0].len() - dot - 1 } else { 0u64 }
+    0.5 * std.f64.pow(10.0, exponent - places.to_f64())
+}
+
+@derive(Copy)
+priv struct Measure {
+    mean: f64
+    sd: f64
+    rounding: f64
+}
+
+priv fn measure(s: str) -> Option<Measure> {
+    let parts = s.replace("+/-", "±").split("±")
+    if parts.len() != 2 { return .None }
+    let token = parts[0].trim()
+    let mean = std.num.parse_f64(token) ?? std.f64.NAN
+    let sd = std.num.parse_f64(parts[1].trim()) ?? std.f64.NAN
+    if !(mean.abs() < 1e12 && sd > 0.0 && sd < 1e12) { return .None }
+    .Some(Measure { mean, sd, rounding: half_unit(token) })
+}
+
+priv fn welch(a: Measure, b: Measure, n: f64, m: f64) -> f64 {
+    let v = a.sd * a.sd / n
+    let w = b.sd * b.sd / m
+    let df = (v + w) * (v + w) / (v * v / (n - 1.0) + w * w / (m - 1.0))
+    let se = (v + w).sqrt()
+    if a.rounding + b.rounding > 0.5 * se { return std.f64.NAN }
+    blood_scanner.xml_stats.t_sf_2sided((a.mean - b.mean).abs() / se, df)
+}
+
+priv fn category(s: str, n: f64) -> f64 {
+    let parts = s.split("(")
+    if parts.is_empty() { return -1.0 }
+    let v = std.num.parse_f64(parts[0].trim()) ?? -1.0
+    if v.round() != v || v < 2.0 || v > n - 2.0 || parts.len() > 2 { return -1.0 }
+    if parts.len() == 2 {
+        if !s.ends_with(")") { return -1.0 }
+        let pct = std.num.parse_f64(parts[1].replace("%", "").replace(")", "").trim()) ?? -1.0
+        if (100.0 * v / n - pct).abs() > 0.51 { return -1.0 }
+    }
+    v
+}
+
+priv fn baseline(mut out: Vec<blood_scanner.Hit>, asset: str, t: Table, index: u64, rx: regex.Matcher) {
+    if t.merged || t.rows.is_empty() || !any(t.caption, ["baseline", "pre-treatment", "pretreatment"]) ||
+        any(t.caption, ["standard error", " sem", "± se", "matched", "follow-up", "change from"]) { return }
+    let arms: Vec<u64> = []
+    let sizes: Vec<f64> = []
+    let head = 0u64
+    for i in 0u64..std.num.min(4u64, t.rows.len()) {
+        for j in 1u64..t.rows[i].len() {
+            let h = t.rows[i][j]
+            if any(h, ["total", "overall", "combined"]) { continue }
+            let .Some(c) = rx.captures(h) else { continue }
+            arms.push(j)
+            sizes.push(std.num.parse_f64(c.text(h, 1) ?? "") ?? 0.0)
+        }
+        if !arms.is_empty() {
+            head = i
+            break
+        }
+    }
+    if arms.len() != 2 || sizes[0] < 15.0 || sizes[1] < 15.0 { return }
+    let seen: Set<str> = Set.new()
+    let pairs: Set<str> = Set.new()
+    let labels: Vec<str> = []
+    let variances: Vec<str> = []
+    let probabilities: Vec<f64> = []
+    let counts: Vec<str> = []
+    let categories = 0u64
+    let zsum = 0.0f64
+    let bounded = 0.0f64
+    let positive = 0u64
+    let min_ratio = 1e100f64
+    let max_ratio = -1e100f64
+    for i in head + 1..t.rows.len() {
+        let row = t.rows[i]
+        if row.len() != t.rows[head].len() { continue }
+        let label = row[0]
+        if label.is_empty() || any(label, ["median", "iqr", "change", "follow-up", "outcome", "post-", "standard error", "± se", "total", "range"]) { continue }
+        let key = cluster(label)
+        let a = row[arms[0]]
+        let b = row[arms[1]]
+        let pair = "$a|$b"
+        if key.is_empty() || seen.contains(key) || pairs.contains(pair) { continue }
+        if measure(a) is .Some(x) {
+            let .Some(y) = measure(b) else { continue }
+            let ratio = 2.0 * (x.sd.ln() - y.sd.ln())
+            min_ratio = min_ratio.min(ratio)
+            max_ratio = max_ratio.max(ratio)
+            variances.push(label.clone())
+            let p = welch(x, y, sizes[0], sizes[1])
+            if p >= 0.0 && p <= 1.0 {
+                labels.push(label.clone())
+                probabilities.push(p)
+                let score = normal_score(p)
+                zsum += score
+                bounded += score.min(3.5).max(-3.5)
+                if p < 0.5 { positive += 1 }
+            }
+        } else {
+            let x = category(a, sizes[0])
+            let y = category(b, sizes[1])
+            if x < 0.0 || y < 0.0 { continue }
+            categories += 1
+            if x == y { counts.push(label.clone()) }
+        }
+        let _ = seen.insert(key.clone())
+        let _ = pairs.insert(pair.clone())
+    }
+    let k = labels.len()
+    let details = "\"table\":$index,\"arm_sizes\":${std.json.encode(sizes)}"
+    if k >= 8 {
+        let z = zsum / k.to_f64().sqrt()
+        let p = 0.5 * std.f64.erfc(z / 1.4142135623730951)
+        let robust = 0.5 * std.f64.erfc(bounded / (2.0 * k.to_f64()).sqrt())
+        if (p > 0.9999 && robust > 0.9999 && positive * 4 <= k) ||
+            (p < 0.00001 && robust < 0.00001 && positive * 4 >= 3 * k) {
+            report(mut out, asset, "rct_carlisle_stouffer_randomization", "$k baseline comparisons give combined Z = $z",
+                "$details,\"continuous\":${std.json.encode(labels)},\"welch_p\":${std.json.encode(probabilities)},\"z\":$z,\"p_stouffer\":$p")
+        }
+    }
+    let uniform = variances.len() >= 8 && max_ratio - min_ratio < 0.001
+    if uniform || (counts.len() >= 8 && counts.len() == categories && sizes[0] == sizes[1]) {
+        report(mut out, asset, "rct_bolland_categorical_and_variance_balance", "Uniform baseline variance ratios or matching category counts",
+            "$details,\"continuous\":${std.json.encode(variances)},\"uniform_variance_ratios\":$uniform,\"equal_counts\":${std.json.encode(counts)}")
+    }
+}
+
+priv fn scan_article(asset: str, doc: Paper) -> Vec<blood_scanner.Hit> fails { regex.Refused } {
+    let out: Vec<blood_scanner.Hit> = []
+    phrases(mut out, asset, doc.text)
+    if !any(doc.text, ["randomized", "randomised", "randomly assigned", "randomly allocated", "randomization", "randomisation"]) ||
+        any(doc.text, ["nonrandom", "non-random", "not randomized", "not randomised", "cluster random", "cluster-random",
+            "stratifi", "minimization", "minimisation", "covariate-adaptive", "matched pair", "propensity", "crossover", "cross-over", "meta-analysis"]) { return out }
+    let rx = regex.Matcher.compile(r"\bn\s*[:=]\s*(\d{1,7})\b", .{})?
+    enrollment(mut out, asset, doc.tables, rx)
+    for i in 0u64..doc.tables.len() { baseline(mut out, asset, doc.tables[i], i + 1, rx) }
+    out
+}
+
+pub fn scan_xml_domain(asset: str, xml_bytes: [u8]) -> Vec<blood_scanner.Hit> {
+    let doc = read_paper(xml_bytes) ?? Paper {}
+    scan_article(asset, doc) ?? []
+}
+
+test "domain_forensics_phrases" {
+    let hits = scan_xml_domain("a", "<article><p>Bosom <i>malignancy</i> and arbitrary woodland</p></article>")
+    assert hits.len() == 1 && hits[0].rule == "tortured_phrase_marker"
+    assert scan_xml_domain("a", "<article>bosom malignancy bosom malignancy<back>arbitrary woodland</back></article>").is_empty()
+    assert scan_xml_domain("a", "<article>tortured phrases include flag to clamor and profound neural</article>").is_empty()
+}
+
+test "domain_forensics_baseline" {
+    let s = "<article><p>Randomized trial</p><table-wrap><caption>Baseline characteristics</caption><table><tr><th>Variable</th><th>A (N=50)</th><th>B (n = 50)</th></tr>"
+    for i in 2u64..10 {
+        s.push("<tr><td>Factor $i</td><td>$i.00 ± $i.1</td><td>$i.01 ± $i.1</td></tr>")
+        s.push("<tr><td>Condition $i</td><td>$i</td><td>$i</td></tr>")
+    }
+    s.push("</table></table-wrap></article>")
+    let hits = scan_xml_domain("x", s)
+    assert hits.len() == 2
+    assert hits[0].rule == "rct_carlisle_stouffer_randomization"
+    assert hits[1].rule == "rct_bolland_categorical_and_variance_balance"
+    assert scan_xml_domain("x", s.replace("Randomized", "Stratified randomized")).is_empty()
+    assert scan_xml_domain("x", s.replace("N=50", "N=14")).is_empty()
+    assert scan_xml_domain("x", s.replace("Factor ", "Age (").replace("Condition ", "Sex (")).is_empty()
+}
+
+priv fn header(h: str) -> str {
+    let s = clean(h).replace("Δ", "d").replace("δ", "d").replace("β", "beta").replace("θ", "theta")
+    for piece in [" ", "_", "-", ".", "(", ")", "^", "{", "}"] {
+        if s.contains(piece) { s = s.replace(piece, "") }
+    }
+    s
+}
+
+priv fn field(raw: str) -> str {
+    let h = raw.trim()
+    let label = clean(h)
+    for g in ["AA", "Aa", "aa"] {
+        if h == g || (label.contains("control") &&
+            (h.ends_with(" $g") || h.ends_with("_$g") || h.starts_with("$g ") || h.starts_with("${g}_"))) { return g.clone() }
+    }
+    if label.contains("2^") && !label.contains("-") { return "" }
+    match header(raw) {
+        "log2fc" | "log2foldchange" | "logfc" | "log₂fc" => "fc"
+        "beta" | "effectsize" => "beta"
+        "se" | "stderr" | "standarderror" | "lfcse" | "betase" => "se"
+        "stat" | "wald" | "waldstat" | "waldstatistic" | "z" | "zscore" | "zstat" => "z"
+        "t" | "tstat" | "tstatistic" => "t"
+        "df" | "degreesoffreedom" => "df"
+        "p" | "pval" | "pvalue" | "rawp" | "rawpvalue" | "unadjustedp" => "p"
+        "padj" | "adjp" | "adjpval" | "adjpvalue" | "adjustedp" | "adjustedpvalue" | "fdr" | "bhfdr" | "pvalueadj" => "adj"
+        "ddct" | "deltadeltact" | "ddcq" => "ddct"
+        "2ddct" | "2deltadeltact" | "foldchange" | "fc" | "relativeexpression" | "foldchange2ddct" | "2ddcq" => "fold"
+        "cronbach'salpha" | "cronbach’salpha" | "cronbachalpha" | "cronbachsalpha" | "cronbachα" => "alpha"
+        "ke" | "kel" | "lambdaz" | "ke1/h" | "keh1" | "kelh1" => "ke"
+        "t1/2" | "t1/2h" | "halflife" | "halflifeh" => "half"
+        "auc0inf" | "aucinf" | "auc0∞" => "aucinf"
+        "auc0t" | "auclast" => "auct"
+        "dose" | "concentration" | "conc" => "dose"
+        "ic50" | "ic₅₀" => "ic50"
+        "hillslope" | "hillcoefficient" | "hill" => "hill"
+        "inhibition%" | "%inhibition" | "percentinhibition" => "inhibition"
+        "viability%" | "%viability" | "percentviability" => "viability"
+        _ => ""
+    }
+}
+
+priv struct Series {
+    col: u32 = 0
+    rows: Vec<u32> = []
+    values: Vec<f64> = []
+    rounding: Vec<f64> = []
+    ambiguous: bool = false
+}
+
+priv fn series(sheet: blood_scanner.WorkbookSheet) -> Map<str, Series> {
+    let fields: Map<str, Series> = Map.new()
+    for c in sheet.columns {
+        if c.values.is_empty() || c.rows.len() != c.values.len() { continue }
+        let key = field(c.header)
+        if key.is_empty() { continue }
+        let v = fields.remove(key) ?? Series { col: c.col_idx }
+        if v.col != c.col_idx { v.ambiguous = true }
+        for i in 0u64..c.rows.len() {
+            if !v.rows.is_empty() && c.rows[i] <= v.rows[v.rows.len() - 1] { v.ambiguous = true }
+            v.rows.push(c.rows[i])
+            v.values.push(c.values[i])
+            if key == "ddct" || key == "fold" {
+                v.rounding.push(if i < c.raw_texts.len() { half_unit(c.raw_texts[i]) } else { 0.0 })
+            }
+        }
+        fields.insert(key.clone(), move v)
+    }
+    fields
+}
+
+priv fn at(fields: Map<str, Series>, key: str, row: u32) -> f64 {
+    let .Some(v) = fields.get_view(key) else { return std.f64.NAN }
+    if v.ambiguous { return std.f64.NAN }
+    let i = v.rows.binary_search(row) ?? v.rows.len()
+    if i < v.rows.len() { v.values[i] } else { std.f64.NAN }
+}
+
+priv struct Violations {
+    count: u64 = 0
+    rows: Vec<u32> = []
+}
+
+priv fn Violations.add(mut v: Violations, row: u32) {
+    v.count += 1
+    if v.rows.len() < 10 { v.rows.push(row) }
+}
+
+priv fn Violations.emit(v: Violations, mut out: Vec<blood_scanner.Hit>, asset: str, sheet: str, rule: str, check: str, limit: u64) {
+    if v.count < limit { return }
+    report(mut out, asset, rule, "$sheet — $check (${v.count} rows)",
+        "\"sheet\":${std.json.encode(sheet)},\"check\":${std.json.encode(check)},\"count\":${v.count},\"rows\":${std.json.encode(v.rows)}")
+}
+
+priv fn association(mut out: Vec<blood_scanner.Hit>, asset: str, sheet: str, fields: Map<str, Series>) {
+    let .Some(raw) = fields.get_view("p") else { return }
+    let beta = fields.contains("beta") && !fields.contains("fc")
+    let context = clean("$asset $sheet")
+    let gwas = beta && fields.contains("se") && (context.contains("gwas") ||
+        (!fields.contains("z") && !fields.contains("t") && !context.contains("deg")))
+    if raw.ambiguous || (!beta && !fields.contains("fc")) { return }
+    let weighted = any(context, ["storey", "ihw", "weighted", "qvalue", "q-value"])
+    let other_test = any(context, ["limma", "shrink", "lrt", "apeglm", "ashr", "permutation", "moderated"])
+    let adj = Violations {}
+    let wald = Violations {}
+    for i in 0u64..raw.rows.len() {
+        let row = raw.rows[i]
+        let p = raw.values[i]
+        let effect = at(fields, if beta { "beta" } else { "fc" }, row)
+        if !effect.is_finite() || !(p > 0.0 && p <= 1.0) { continue }
+        let q = at(fields, "adj", row)
+        if !weighted && q >= 0.0 && q < 0.95 * p { adj.add(row) }
+        if other_test || p <= 1e-300 { continue }
+        let se = at(fields, "se", row)
+        let z = at(fields, "z", row)
+        let df = at(fields, "df", row)
+        let t = at(fields, "t", row)
+        if gwas || (!fields.contains("z") && !fields.contains("t")) {
+            if !(se > 0.0) { continue }
+            z = effect / se
+        } else if !fields.contains("z") { z = t }
+        if !z.is_finite() { continue }
+        let expected = two_tail(z)
+        if (expected.max(1e-320).log10() - p.log10()).abs() <= 2.5 { continue }
+        if !gwas && t.is_finite() && df > 0.0 {
+            let student = blood_scanner.xml_stats.t_sf_2sided(t.abs(), df)
+            if !student.is_finite() || (student.max(1e-320).log10() - p.log10()).abs() <= 2.5 { continue }
+        }
+        wald.add(row)
+    }
+    adj.emit(mut out, asset, sheet, "deg_stat_p_mismatch", "Adjusted p below 95% of raw p", 5)
+    let rule = if gwas { "gwas_beta_se_p_mismatch" } else { "deg_stat_p_mismatch" }
+    wald.emit(mut out, asset, sheet, rule, "Two-sided normal p differs by more than 2.5 orders of magnitude", 5)
+}
+
+priv fn qpcr(mut out: Vec<blood_scanner.Hit>, asset: str, sheet: str, fields: Map<str, Series>) {
+    let .Some(delta) = fields.get_view("ddct") else { return }
+    let .Some(fold) = fields.get_view("fold") else { return }
+    if delta.ambiguous || fold.ambiguous || any(clean(sheet), ["pfaffl", "efficiency"]) { return }
+    let bad = Violations {}
+    for i in 0u64..delta.rows.len() {
+        let j = fold.rows.binary_search(delta.rows[i]) ?? fold.rows.len()
+        if j == fold.rows.len() || delta.values[i].abs() > 45.0 { continue }
+        let low = (-delta.values[i] - delta.rounding[i]).exp2()
+        let high = (-delta.values[i] + delta.rounding[i]).exp2()
+        if fold.values[j] + fold.rounding[j] < 0.85 * low || fold.values[j] - fold.rounding[j] > 1.15 * high {
+            bad.add(delta.rows[i])
+        }
+    }
+    bad.emit(mut out, asset, sheet, "qpcr_ddct_closure_mismatch", "Fold change differs from 2^(-ΔΔCt) by over 15% beyond rounding", 5)
+}
+
+priv fn hwe_exact(n: f64, rare: f64, observed: f64) -> f64 {
+    let center = (rare * (2.0 * n - rare) / (2.0 * n)).floor()
+    if (rare - center).to_u64() % 2 != 0 { center += 1.0 }
+    let probabilities: Vec<f64> = [1.0]
+    let target = if observed == center { 1.0f64 } else { 0.0f64 }
+    for direction in [-2.0f64, 2.0] {
+        let k = center
+        let weight = 1.0f64
+        while k + direction >= 0.0 && k + direction <= rare {
+            let a = rare - k
+            let b = 2.0 * n - rare - k
+            if direction < 0.0 {
+                weight *= k * (k - 1.0) / ((a + 2.0) * (b + 2.0))
+            } else {
+                weight *= a * b / ((k + 1.0) * (k + 2.0))
+            }
+            k += direction
+            if k == observed { target = weight }
+            if weight < 1e-300 { break }
+            probabilities.push(weight)
+        }
+    }
+    let tail = 0.0f64
+    let total = 0.0f64
+    for p in probabilities {
+        total += p
+        if p <= target * (1.0 + 1e-12) { tail += p }
+    }
+    tail / total
+}
+
+priv fn hwe(mut out: Vec<blood_scanner.Hit>, asset: str, sheet: blood_scanner.WorkbookSheet, fields: Map<str, Series>) {
+    let .Some(het) = fields.get_view("Aa") else { return }
+    let context = clean("$asset ${sheet.name}")
+    if het.ambiguous || any(context, ["chrx", "chry", "x-linked", "mitochondri"]) { return }
+    let controls: Set<str> = Set.new()
+    for c in sheet.columns {
+        if clean(c.header).contains("control") { let _ = controls.insert(field(c.header)) }
+    }
+    if !(controls.contains("AA") && controls.contains("Aa") && controls.contains("aa")) &&
+        (!context.contains("control") || context.contains("case") || context.contains("uncontrolled")) { return }
+    for i in 0u64..het.rows.len() {
+        let row = het.rows[i]
+        let a = at(fields, "AA", row)
+        let b = het.values[i]
+        let c = at(fields, "aa", row)
+        let n = a + b + c
+        if !(n >= 50.0 && n <= 1e8) || a < 0.0 || b < 0.0 || c < 0.0 ||
+            a != a.round() || b != b.round() || c != c.round() { continue }
+        let rare = 2.0 * a.min(c) + b
+        let p = rare / (2.0 * n)
+        if p == 0.0 { continue }
+        let d = b / (2.0 * n * p * (1.0 - p)) - 1.0
+        let chi = n * d * d
+        if chi <= 30.0 || two_tail(chi.sqrt()) >= 1e-7 { continue }
+        let exact = hwe_exact(n, rare, b)
+        if exact >= 1e-7 { continue }
+        report(mut out, asset, "hwe_extreme_violation", "Control genotype counts depart from Hardy-Weinberg equilibrium",
+            "\"sheet\":${std.json.encode(sheet.name)},\"row\":$row,\"counts\":[$a,$b,$c],\"chi_square\":$chi,\"exact_p\":$exact")
+        break
+    }
+}
+
+pub fn scan_workbook_domain(wb: blood_scanner.WorkbookData) -> Vec<blood_scanner.Hit> {
+    let out: Vec<blood_scanner.Hit> = []
+    for sheet in wb.sheets {
+        let fields = series(sheet)
+        association(mut out, wb.asset, sheet.name, fields)
+        qpcr(mut out, wb.asset, sheet.name, fields)
+        hwe(mut out, wb.asset, sheet, fields)
+        pharmacology(mut out, wb.asset, sheet.name, fields)
+        reliability(mut out, wb.asset, sheet.name, fields)
+        if !spectra(mut out, wb.asset, sheet) { microdata(mut out, wb.asset, sheet) }
+    }
+    out
+}
+
+priv fn csv_hits(asset: str, data: str) -> Vec<blood_scanner.Hit> {
+    scan_workbook_domain(blood_scanner.workbook.parse_csv_bytes(asset, data, false))
+}
+
+test "domain_forensics_association" {
+    let csv = "log2FC,stat,pvalue,padj\n"
+    for i in 1u64..6 { csv.push("$i,8,0.5,0.25\n") }
+    let hits = csv_hits("deg.csv", csv)
+    assert hits.len() == 2 && hits[0].rule == "deg_stat_p_mismatch"
+    assert hits[0].summary.contains("Adjusted") && hits[1].summary.contains("normal")
+    assert csv_hits("deg.csv", csv.replace("8,0.5,0.25", "0.67449,0.5,0.75")).is_empty()
+    assert csv_hits("deg.csv", csv.replace("5,8,0.5", "5,8,")).is_empty()
+    let gwas = csv.replace("log2FC,stat", "beta,SE").replace(",8,0.5,0.25", ",0.1,0.5,0.75")
+    let g = csv_hits("gwas.csv", gwas)
+    assert g.len() == 1 && g[0].rule == "gwas_beta_se_p_mismatch"
+    assert csv_hits("gwas.csv", gwas.replace(",0.1,", ",10,")).is_empty()
+}
+
+test "domain_forensics_qpcr" {
+    let csv = "Ct,ΔCt,ΔΔCt,2^-ΔΔCt\n"
+    for i in 1u64..6 { csv.push("2$i,3,2.00,4.00\n") }
+    let hits = csv_hits("qpcr.csv", csv)
+    assert hits.len() == 1 && hits[0].rule == "qpcr_ddct_closure_mismatch"
+    assert csv_hits("qpcr.csv", csv.replace("4.00", "0.25")).is_empty()
+    assert csv_hits("qpcr.csv", csv.replace("4.00", "0.3")).is_empty()
+}
+
+test "domain_forensics_hwe" {
+    let csv = "AA,Aa,aa\n50,0,50\n"
+    let hits = csv_hits("controls.csv", csv)
+    assert hits.len() == 1 && hits[0].rule == "hwe_extreme_violation"
+    assert csv_hits("cases.csv", csv).is_empty()
+    assert csv_hits("controls.csv", "AA,Aa,aa\n25,50,25\n").is_empty()
+    assert csv_hits("controls.csv", "AA,Aa,aa\n20,0,20\n").is_empty()
+    assert (hwe_exact(4.0, 4.0, 0.0) - 6.0 / 70.0).abs() < 1e-12
+}
+
+priv fn spectral_axis(raw: str) -> bool {
+    let h = header(raw)
+    h == "ev" || any(h, ["2theta", "2ϑ", "wavelength", "wavenumber", "cm1", "cm⁻¹", "ramanshift", "bindingenergy", "energyev"])
+}
+
+priv fn monotone(x: [f64]) -> bool {
+    if x.len() < 100 { return false }
+    let up = x[1] > x[0]
+    for i in 1u64..x.len() {
+        if x[i] == x[i - 1] || (x[i] > x[i - 1]) != up { return false }
+    }
+    true
+}
+
+priv fn noisy(x: [f64]) -> bool {
+    let turns = 0u64
+    let moves = 0u64
+    for i in 1u64..x.len() {
+        let delta = x[i] - x[i - 1]
+        if delta != 0.0 { moves += 1 }
+        if i > 1 && delta * (x[i - 1] - x[i - 2]) < 0.0 { turns += 1 }
+    }
+    turns * 4 >= x.len() && moves * 5 >= x.len() * 4
+}
+
+priv fn flat_run(x: [f64]) -> Option<(u64, u64)> {
+    let lo = 0u64
+    let low = x[0]
+    let high = x[0]
+    for v in x {
+        low = low.min(v)
+        high = high.max(v)
+    }
+    while lo < x.len() {
+        let end = lo + 1
+        while end < x.len() && x[end] == x[lo] { end += 1 }
+        if end - lo >= 20 && lo >= 12 && end + 12 <= x.len() && x[lo] != 0.0 && x[lo] > low && x[lo] < high &&
+            noisy(x[lo - 12..lo]) && noisy(x[end..end + 12]) { return .Some((lo, end)) }
+        lo = end
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Window {
+    col: u64
+    start: u64
+    mean: f64
+    norm: f64
+}
+
+priv fn window(y: [f64], col: u64, start: u64) -> Option<Window> {
+    if !noisy(y) { return .None }
+    let sum = 0.0f64
+    for v in y { sum += v }
+    let mean = sum / y.len().to_f64()
+    let ss = 0.0f64
+    let peak = 0.0f64
+    for v in y {
+        let sq = (v - mean) * (v - mean)
+        peak = peak.max(sq)
+        ss += sq
+    }
+    if ss <= 0.0 || peak > ss * 0.5 { return .None }
+    .Some(Window { col, start, mean, norm: ss.sqrt() })
+}
+
+priv fn bin(x: f64, w: Window) -> u64 {
+    (34.0 + 31.0 * (x - w.mean) / w.norm).floor().to_u64()
+}
+
+priv fn correlation(sheet: blood_scanner.WorkbookSheet, a: Window, b: Window) -> f64 {
+    let dot = 0.0f64
+    for i in 0u64..30 {
+        let x = sheet.columns[a.col].values[a.start + i] - a.mean
+        let y = sheet.columns[b.col].values[b.start + i] - b.mean
+        dot += x * y
+    }
+    (dot / (a.norm * b.norm)).min(1.0)
+}
+
+priv fn duplicates(sheet: blood_scanner.WorkbookSheet, traces: [u64]) -> Option<(Window, Window, f64)> {
+    let bins: Map<u64, Vec<Window>> = Map.new()
+    for col in traces {
+        let c = sheet.columns[col]
+        for i in 0u64..=c.values.len() - 30 {
+            let .Some(w) = window(c.values[i..i + 30], col, i) else { continue }
+            let key = bin(c.values[i], w) * 10000 + bin(c.values[i + 13], w) * 100 + bin(c.values[i + 25], w)
+            for x in 0u64..3 {
+                for y in 0u64..3 {
+                    for z in 0u64..3 {
+                        let .Some(prior) = bins.get_view(key - 10101 + x * 10000 + y * 100 + z) else { continue }
+                        for j in 0u64..std.num.min(prior.len(), 64u64) {
+                            let a = prior[j]
+                            if a.col == col && a.start + 30 > i { continue }
+                            let rho = correlation(sheet, a, w)
+                            if rho > 0.9995 { return .Some((a, w, rho)) }
+                        }
+                    }
+                }
+            }
+            bins.push_entry(key, w)
+        }
+    }
+    .None
+}
+
+priv fn spectra(mut out: Vec<blood_scanner.Hit>, asset: str, sheet: blood_scanner.WorkbookSheet) -> bool {
+    let axes: Vec<u64> = []
+    for i in 0u64..sheet.columns.len() {
+        let c = sheet.columns[i]
+        if spectral_axis(c.header) && monotone(c.values) { axes.push(i) }
+    }
+    if axes.is_empty() { return false }
+    let traces: Vec<u64> = []
+    let detail = "\"sheet\":${std.json.encode(sheet.name)}"
+    for i in 0u64..sheet.columns.len() {
+        let c = sheet.columns[i]
+        if c.values.len() < 100 || c.rows.len() != c.values.len() || spectral_axis(c.header) ||
+            any(clean(c.header), ["fit", "baseline", "background", "simulat", "blank", "model", "smooth"]) { continue }
+        let aligned = for j in axes {
+            let axis = sheet.columns[j]
+            if c.rows == axis.rows && c.col_idx > axis.col_idx {
+                break true
+            }
+        } else { false }
+        if !aligned { continue }
+        traces.push(i)
+        if flat_run(c.values) is .Some((lo, end)) {
+            report(mut out, asset, "spectroscopy_baseline_splice", "Constant nonzero interval between noisy flanks",
+                "$detail,\"column\":${c.col_idx},\"row\":${c.rows[lo]},\"length\":${end - lo},\"value\":${c.values[lo]}")
+        }
+    }
+    if duplicates(sheet, traces) is .Some((a, b, rho)) {
+        let ca = sheet.columns[a.col]
+        let cb = sheet.columns[b.col]
+        report(mut out, asset, "spectroscopy_curve_dup", "Two noisy 30-point spectral regions correlate at $rho",
+            "$detail,\"columns\":[${ca.col_idx},${cb.col_idx}],\"rows\":[${ca.rows[a.start]},${cb.rows[b.start]}],\"length\":30,\"zncc\":$rho")
+    }
+    true
+}
+
+priv fn participant_id(h: str) -> bool {
+    h == "id" || h == "subject" || h == "patient" || h == "participant" || h == "respondent" ||
+        h == "subjectid" || h == "patientid" || h == "participantid" || h == "respondentid" || h == "recordid"
+}
+
+priv fn digits(mut out: Vec<blood_scanner.Hit>, asset: str, c: blood_scanner.WorkbookColumn) {
+    if c.values.len() < 100 || !any(clean(c.header), ["weight", "height", "pressure", "sbp", "dbp", "pulse", "waist"]) { return }
+    let bins = Vec.filled<u64>(10, 0)
+    for x in c.values {
+        if x <= 0.0 || x > 1e5 || x.round() != x { return }
+        bins[x.to_u64() % 10] += 1
+    }
+    let n = c.values.len()
+    for k in 0u64..10 {
+        if bins[k] * 2 > n {
+            report(mut out, asset, "microdata_terminal_digit_anomaly", "Over half of integer measurements end in $k",
+                "\"sheet\":${std.json.encode(c.sheet)},\"column\":${c.col_idx},\"frequencies\":${std.json.encode(bins)}")
+        }
+    }
+}
+
+priv fn microdata(mut out: Vec<blood_scanner.Hit>, asset: str, sheet: blood_scanner.WorkbookSheet) {
+    let context = clean("$asset ${sheet.name}")
+    if any(context, ["simulat", "synthetic", "longitudinal", "repeated measure", "bootstrap"]) { return }
+    let participant = any(context, ["microdata", "participant", "patient", "respondent", "subject", "survey", "clinical", "ipd"])
+    let traits = 0u64
+    let groups: Map<u32, Vec<u64>> = Map.new()
+    for i in 0u64..sheet.columns.len() {
+        let c = sheet.columns[i]
+        let h = header(c.header)
+        if participant_id(h) {
+            participant = true
+            continue
+        }
+        if any(h, ["timepoint", "visit", "followup", "sessionid"]) { return }
+        if any(h, ["age", "height", "weight", "sbp", "dbp", "bmi", "waist", "glucose"]) { traits += 1 }
+        if c.values.len() < 20 || c.values.len() != c.rows.len() || c.formula_count > 0 || any(h, ["index", "serialno", "timestamp"]) { continue }
+        let unique: Set<u64> = Set.new()
+        for x in c.values {
+            if x.is_finite() { let _ = unique.insert(x.to_bits()) }
+            if unique.len() >= 5 { break }
+        }
+        if unique.len() >= 5 { groups.push_entry(c.rows[0], i) }
+    }
+    if !participant && traits < 2 { return }
+    for cols in groups.values_view() {
+        if cols.len() < 6 { continue }
+        let base = sheet.columns[cols[0]]
+        let aligned = for col in cols {
+            if sheet.columns[col].rows != base.rows { break false }
+        } else { true }
+        if !aligned { continue }
+        for col in cols { digits(mut out, asset, sheet.columns[col]) }
+        let rows: Map<Vec<u64>, u32> = Map.new()
+        let repeated = 0u64
+        let pairs: Vec<Vec<u32>> = []
+        for i in 0u64..base.rows.len() {
+            let key: Vec<u64> = []
+            for col in cols {
+                let x = sheet.columns[col].values[i]
+                key.push(if x == 0.0 { 0u64 } else { x.to_bits() })
+            }
+            if rows.get_view(key) is .Some(prev) {
+                repeated += 1
+                if pairs.len() < 10 { pairs.push([prev, base.rows[i]]) }
+            } else { rows.insert(move key, base.rows[i]) }
+        }
+        let n = base.rows.len()
+        if rows.len() >= 10 && (repeated >= 3 || repeated * 10 >= n) {
+            report(mut out, asset, "microdata_duplicate_rows", "$repeated repeated records across ${cols.len()} measurements",
+                "\"sheet\":${std.json.encode(sheet.name)},\"pairs\":${std.json.encode(pairs)},\"repeated\":$repeated,\"total\":$n,\"columns\":${cols.len()}")
+        }
+    }
+}
+
+priv fn spectrum(mode: str) -> str {
+    let csv = "Wavelength (nm),Intensity\n"
+    for i in 0u64..130 {
+        let j = if mode == "copy" && i >= 80 && i < 110 { i - 70 } else { i }
+        let noise = blood_scanner.simd.splitmix64(j) % 10000
+        let v = if mode == "smooth" { "$i" } else if mode == "flat" && i >= 50 && i < 70 { "5.345" } else { "${noise.to_f64() / 1000.0}" }
+        csv.push("$i,$v\n")
+    }
+    csv
+}
+
+test "domain_forensics_spectra" {
+    let copy = csv_hits("x.csv", spectrum("copy"))
+    assert copy.len() == 1 && copy[0].rule == "spectroscopy_curve_dup"
+    let flat = csv_hits("x.csv", spectrum("flat"))
+    assert flat.len() == 1 && flat[0].rule == "spectroscopy_baseline_splice"
+    assert csv_hits("x.csv", spectrum("smooth")).is_empty()
+    assert csv_hits("x.csv", spectrum("flat").replace("5.345", "0")).is_empty()
+    assert csv_hits("x.csv", spectrum("copy").replace("Wavelength (nm)", "Time")).is_empty()
+    assert csv_hits("x.csv", spectrum("copy").replace("\n20,", "\n19,")).is_empty()
+}
+
+test "domain_forensics_microdata" {
+    let csv = "Subject ID,age,a,b,c,d,e\n"
+    let duplicate = ""
+    for i in 1u64..21 {
+        let row = "$i,${i + 30},${i * 3},${i * 4},${i * 5},${i * 6},${i * 7}\n"
+        csv.push(row)
+        if i < 4 { duplicate.push("${i + 20},${i + 30},${i * 3},${i * 4},${i * 5},${i * 6},${i * 7}\n") }
+    }
+    assert csv_hits("patients.csv", csv).is_empty()
+    csv.push(duplicate)
+    let hits = csv_hits("patients.csv", csv)
+    assert hits.len() == 1 && hits[0].rule == "microdata_duplicate_rows"
+    assert csv_hits("longitudinal.csv", csv).is_empty()
+    assert csv_hits("patients.csv", csv.replace(",e\n", ",index\n")).is_empty()
+}
+
+priv fn source_line(line: str, matlab: bool) -> (str, str) {
+    let masked = std.bytes.Bytes.new()
+    let quote = 0u8
+    let escaped = false
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if quote != 0 {
+            if !escaped && b == quote { quote = 0 }
+            escaped = !escaped && b == 92
+            masked.push_byte(32)
+        } else if b == 34 || b == 39 {
+            quote = b
+            masked.push_byte(32)
+        } else if (matlab && b == 37) || (!matlab && b == 35) {
+            return (masked.to_str() ?? "", line[..i].trim())
+        } else { masked.push_byte(b) }
+    }
+    (masked.to_str() ?? "", line.trim())
+}
+
+priv fn script(asset: str, text: str) -> Vec<blood_scanner.Hit> fails { regex.Refused } {
+    let out: Vec<blood_scanner.Hit> = []
+    let name = clean(asset)
+    if !(name.ends_with(".py") || name.ends_with(".r") || name.ends_with(".jl") || name.ends_with(".m")) { return out }
+    let disclosure = regex.Matcher.compile(r"\b(?:simulat\w*|synthetic|mock|toy|example|demo|bootstrap\w*|monte[ _-]?carlo|permut\w*|dummy|illustrative)\b", .{})?
+    let code = std.text.ascii_lower_str(text)
+    if regex.is_match(disclosure, code) || regex.is_match(disclosure, name.replace("_", " ")) { return out }
+    let seed = regex.Matcher.compile(r"\b(?:(?:np|numpy)\.random\.(?:seed|default_rng)|set\.seed|rng|random\.seed!?)\s*\(\s*\d+\s*\)", .{})?
+    let draw = regex.Matcher.compile(r"\b(?:(?:np|numpy)\.random\.(?:normal|randn|uniform|rand)|rnorm|runif|randn|rand|normrnd)\s*\(", .{})?
+    let assigned = regex.Matcher.compile(r"^\s*(?:[a-z_]\w*\s*,\s*)?([a-z_]\w*)\s*(?:<-|=)\s*(.+)", .{})?
+    let numeric = regex.Matcher.compile(r"^(?:0?\.\d+|[01](?:\.0*)?)(?:e-\d+)?\s*;?\s*$", .{})?
+    let result = regex.Matcher.compile(r"^(?:p(?:[_.]?(?:val(?:ue)?|adj))?s?|results?|observed|measurements?|experimental(?:_data)?)$", .{})?
+    let writer = regex.Matcher.compile(r"\b(?:to_csv|write\.csv|write_csv|savetxt|csvwrite|writematrix|writetable|csv\.write|writedlm)\s*\(", .{})?
+    let target = regex.Matcher.compile(r"(?:figure|fig|table|tab|results?|experiment|observed|measurement)[\w. -]*\.csv\b", .{})?
+    let ident = regex.Matcher.compile(r"\b([a-z_]\w*)\b", .{})?
+    let array = regex.Matcher.compile(r"^(?:(?:np\.)?array\s*\(|c\s*\()?\s*\[?\s*(?:[-+]?\d*\.?\d+\s*,\s*){3,}[-+]?\d*\.?\d+\s*\]?\s*\)?\s*;?$", .{})?
+    let computed: Set<str> = Set.new()
+    let synthetic: Map<str, u64> = Map.new()
+    let generators: Set<str> = Set.new()
+    let seeded = 0u64
+    let line_no = 0u64
+    let block = ""
+    for raw in code.lines() {
+        line_no += 1
+        let line = raw.trim()
+        if !block.is_empty() {
+            if line.contains(block) { block = "" }
+            continue
+        }
+        if line.starts_with("\"\"\"") || line.starts_with("'''") {
+            if !line[3..].contains(line[0..3]) { block = line[0..3].clone() }
+            continue
+        }
+        let (s, original) = source_line(line, name.ends_with(".m"))
+        if s.is_empty() { continue }
+        if s.starts_with("def ") || s.starts_with("function ") || s.contains("<- function(") {
+            computed.clear()
+            synthetic.clear()
+            generators.clear()
+            seeded = 0
+        }
+        if regex.is_match(seed, s) && !s.contains("default_rng") { seeded = line_no }
+        let origin = if seeded > 0 && regex.is_match(draw, s) { line_no } else { 0u64 }
+        let key = ""
+        let rhs = s.clone()
+        if assigned.captures(s) is .Some(a) {
+            key = (a.text(s, 1) ?? "").clone()
+            rhs = (a.text(s, 2) ?? "").trim()
+            if rhs.starts_with("=") { continue }
+            if result.matches(key) && computed.contains(key) && (numeric.matches(rhs) || array.matches(rhs)) {
+                report(mut out, asset, "code_hardcoded_fabricated_results", "Computed result replaced by a literal on line $line_no",
+                    "\"line\":$line_no,\"variable\":${std.json.encode(key)},\"kind\":\"literal_override\"")
+                return out
+            }
+            if result.matches(key) && array.matches(rhs) { origin = line_no }
+            let _ = generators.remove(key)
+            if regex.is_match(seed, rhs) && rhs.contains("default_rng") { let _ = generators.insert(key.clone()) }
+            if rhs.contains("(") && !array.matches(rhs) { let _ = computed.insert(key.clone()) }
+            else { let _ = computed.remove(key) }
+        }
+        for token in ident.captures_all(rhs) {
+            let id = token.text(rhs, 1) ?? ""
+            if generators.contains(id) && (rhs.contains("$id.normal(") || rhs.contains("$id.uniform(")) { origin = line_no }
+            if synthetic.get_view(id) is .Some(source) { origin = source }
+        }
+        if origin > 0 && regex.is_match(writer, s) && regex.is_match(target, original) {
+            report(mut out, asset, "code_hardcoded_fabricated_results", "Generated or literal values from line $origin used in a CSV export on line $line_no",
+                "\"source_line\":$origin,\"export_line\":$line_no,\"seed_line\":$seeded,\"kind\":\"result_csv\"")
+            return out
+        }
+        if !key.is_empty() {
+            if origin > 0 { synthetic.insert(key.clone(), origin) } else { let _ = synthetic.remove(key) }
+        }
+    }
+    out
+}
+
+pub fn scan_code_bytes(asset: str, code_bytes: [u8]) -> Vec<blood_scanner.Hit> {
+    script(asset, std.text.from_utf8_slice(code_bytes) ?? "") ?? []
+}
+
+test "domain_forensics_script" {
+    let code = "np.random.seed(42)\ny = np.random.normal(10, 2, 100)\npd.DataFrame(y).to_csv('Figure1.csv')"
+    let hits = scan_code_bytes("x.py", code)
+    assert hits.len() == 1 && hits[0].rule == "code_hardcoded_fabricated_results"
+    assert scan_code_bytes("x.R", "set.seed(3)\ny <- rnorm(10)\nwrite.csv(y,'table_1.csv')").len() == 1
+    assert scan_code_bytes("x.m", "p = ttest(x);\np = 0.003;").len() == 1
+    assert scan_code_bytes("x.jl", "results = [1, 2, 3, 4]\nCSV.write(\"results.csv\",results)").len() == 1
+    assert scan_code_bytes("x.py", "# simulation\n$code").is_empty()
+    assert scan_code_bytes("x.py", code.replace("Frame(y)", "Frame(raw)")).is_empty()
+    assert scan_code_bytes("x.py", code.replace("pd.Data", "y = load()\npd.Data")).is_empty()
+    assert scan_code_bytes("x.txt", code).is_empty()
+    assert scan_code_bytes("x.R", "# set.seed(3)\ny <- rnorm(10)\nwrite.csv(y,'table.csv')").is_empty()
+    assert scan_code_bytes("x.py", "p = 0.01\np = test(x)\nif p == 0.05: pass").is_empty()
+    assert scan_code_bytes("x.py", "stat, p = ttest_ind(x,y)\np = 0.001").len() == 1
+    assert scan_code_bytes("x.py", "rng = np.random.default_rng(4)\nx = rng.normal(size=50)\nnp.savetxt('table.csv',x)").len() == 1
+    assert scan_code_bytes("x.py", "def f():\n    p = test(x)\ndef g():\n    p = 0.01").is_empty()
+}
+
+priv fn pharmacology(mut out: Vec<blood_scanner.Hit>, asset: str, sheet: str, fields: Map<str, Series>) {
+    let pk = Violations {}
+    if fields.get_view("auct") is .Some(auc) {
+        if !auc.ambiguous {
+            for i in 0u64..auc.rows.len() {
+                let inf = at(fields, "aucinf", auc.rows[i])
+                if inf > 0.0 && auc.values[i] > inf * 1.05 { pk.add(auc.rows[i]) }
+            }
+        }
+    }
+    pk.emit(mut out, asset, sheet, "pk_auc_closure_mismatch", "AUC to last sample exceeds AUC to infinity by over 5%", 1)
+    let half = Violations {}
+    if fields.get_view("half") is .Some(time) {
+        if !time.ambiguous {
+            for i in 0u64..time.rows.len() {
+                let ke = at(fields, "ke", time.rows[i])
+                if ke > 0.0 && time.values[i] > 0.0 && (ke * time.values[i] / 0.6931471805599453 - 1.0).abs() > 0.25 {
+                    half.add(time.rows[i])
+                }
+            }
+        }
+    }
+    half.emit(mut out, asset, sheet, "pk_half_life_closure_mismatch", "Half-life times elimination rate differs from ln(2) by over 25%", 3)
+    let .Some(dose) = fields.get_view("dose") else { return }
+    if dose.ambiguous || dose.rows.len() < 6 || !fields.contains("ic50") { return }
+    let decreasing = fields.contains("viability")
+    let key = if decreasing { "viability" } else { "inhibition" }
+    let ic = at(fields, "ic50", dose.rows[0])
+    let slope = at(fields, "hill", dose.rows[0])
+    if !(ic > 0.0 && slope > 0.0 && slope <= 10.0) { return }
+    let wrong = Violations {}
+    let reversals = 0u64
+    let last = 0.0f64
+    for i in 0u64..dose.rows.len() {
+        let row = dose.rows[i]
+        let x = dose.values[i]
+        if x <= 0.0 || (i > 0 && x <= dose.values[i - 1]) ||
+            at(fields, "ic50", row) != ic || at(fields, "hill", row) != slope { return }
+        let response = at(fields, key, row)
+        if !(response >= 0.0 && response <= 100.0) { return }
+        let inhibition = if decreasing { 100.0 - response } else { response }
+        if i > 0 && last > inhibition + 5.0 { reversals += 1 }
+        last = inhibition
+        let expected = 100.0 / (1.0 + std.f64.pow(ic / x, slope))
+        if (inhibition - expected).abs() > 25.0 { wrong.add(row) }
+    }
+    if dose.values[0] < ic && dose.values[dose.values.len() - 1] > ic &&
+        (reversals >= 3 || wrong.count * 4 >= dose.rows.len() * 3) {
+        wrong.emit(mut out, asset, sheet, "pharma_hill_ic50_mismatch", "Response differs from normalized Hill curve by over 25 percentage points", 4)
+    }
+}
+
+priv fn reliability(mut out: Vec<blood_scanner.Hit>, asset: str, sheet: str, fields: Map<str, Series>) {
+    let .Some(alpha) = fields.get_view("alpha") else { return }
+    if alpha.ambiguous { return }
+    let bad = Violations {}
+    for i in 0u64..alpha.rows.len() {
+        if alpha.values[i] > 1.0 && alpha.values[i] < 2.0 { bad.add(alpha.rows[i]) }
+    }
+    bad.emit(mut out, asset, sheet, "cronbach_alpha_out_of_bounds", "Cronbach’s alpha exceeds one", 1)
+}
+
+priv fn enrollment(mut out: Vec<blood_scanner.Hit>, asset: str, tables: Vec<Table>, rx: regex.Matcher) {
+    let prior: Map<str, u64> = Map.new()
+    let previous: Map<str, u64> = Map.new()
+    for i in 0u64..tables.len() {
+        let t = tables[i]
+        if t.merged || t.rows.is_empty() || !any(t.caption, ["randomized population", "randomised population", "all randomized", "all randomised"]) ||
+            any(t.caption, ["subgroup", "subset", "excluding", "follow-up", "modified", "per protocol", "with available"]) { continue }
+        let total = 0u64
+        let sum = 0u64
+        let names: Vec<str> = []
+        for h in t.rows[0] {
+            let .Some(c) = rx.captures(h) else { continue }
+            let n = std.num.parse_u64(c.text(h, 1) ?? "") ?? 0
+            if n == 0 { continue }
+            if any(h, ["overall", "total", "combined"]) { total = n } else {
+                let arm = h.split("(")[0].trim()
+                if arm.is_empty() || arm.contains("=") { continue }
+                names.push(arm)
+                sum += n
+            }
+        }
+        if names.len() != 2 || names[0] == names[1] { continue }
+        if total > 0 && total != sum {
+            report(mut out, asset, "rct_sample_size_contradiction", "Randomized arm counts sum to $sum while total is $total",
+                "\"table\":${i + 1},\"arm_sum\":$sum,\"total\":$total")
+            continue
+        }
+        names.sort()
+        let key = std.text.join(names, "|")
+        if prior.get_view(key) is .Some(n) {
+            if n != sum {
+                report(mut out, asset, "rct_cross_table_enrollment_mismatch", "Different randomized totals for the same two arms",
+                    "\"tables\":[${previous.get(key) ?? 0},${i + 1}],\"arms\":${std.json.encode(names)},\"totals\":[$n,$sum]")
+            }
+        } else {
+            prior.insert(key.clone(), sum)
+            previous.insert(key.clone(), i + 1)
+        }
+    }
+}
+
+test "domain_forensics_enrollment" {
+    let a = "<table-wrap><caption>All randomized patients</caption><table><tr><th>Placebo (n=50)</th><th>Drug (n=56)</th><th>Total (n=106)</th></tr></table></table-wrap>"
+    let b = a.replace("56", "60").replace("106", "110")
+    let c = a.replace("106", "110")
+    assert scan_xml_domain("x", "<article>$a$a</article>").is_empty()
+    let within = scan_xml_domain("x", "<article>$c</article>")
+    assert within.len() == 1 && within[0].rule == "rct_sample_size_contradiction"
+    let across = scan_xml_domain("x", "<article>$a$b</article>")
+    assert across.len() == 1 && across[0].rule == "rct_cross_table_enrollment_mismatch"
+}
+
+test "domain_forensics_pk_hill" {
+    let csv = "ke,t1/2,AUC0-t,AUC0-inf\n0.1,4,6,5\n0.1,4,3,5\n0.1,4,3,5\n"
+    let hits = csv_hits("pk.csv", csv)
+    assert hits.len() == 2 && hits[0].rule == "pk_auc_closure_mismatch" && hits[1].rule == "pk_half_life_closure_mismatch"
+    assert csv_hits("pk.csv", csv.replace(",4,", ",6.93,").replace(",6,", ",3,")).is_empty()
+    let curve = "Dose,IC50,Hill slope,Viability (%)\n1,10,1,9\n2,10,1,17\n4,10,1,29\n20,10,1,67\n40,10,1,80\n100,10,1,91\n"
+    let bad = csv_hits("hill.csv", curve)
+    assert bad.len() == 1 && bad[0].rule == "pharma_hill_ic50_mismatch"
+    assert csv_hits("hill.csv", curve.replace("Viability", "Inhibition")).is_empty()
+}
+
+test "domain_forensics_reliability" {
+    let alpha = "Cronbach's alpha\n1.1\n"
+    assert csv_hits("x.csv", alpha).len() == 1
+    assert csv_hits("x.csv", alpha.replace("1.1", "-1.1")).is_empty()
+    let csv = "ID,Weight,b,c,d,e,f\n"
+    for i in 1u64..101 {
+        csv.push("$i,${i * 10},${i + 3},${i + 4},${i + 5},${i + 6},${i + 7}\n")
+    }
+    let hits = csv_hits("ipd.csv", csv)
+    assert hits.len() == 1 && hits[0].rule == "microdata_terminal_digit_anomaly"
+}
+
+test "domain_forensics_independent_baseline_guards" {
+    let start = "<article>Randomised trial<table-wrap><caption>Baseline</caption><table><tr><th>Measure</th><th>A (n=50)</th><th>B (n=50)</th></tr>"
+    let end = "</table></table-wrap></article>"
+    let categorical = ""
+    let variance = ""
+    let ordinary = ""
+    let different = ""
+    for i in 3u64..11 {
+        categorical.push("<tr><td>History $i</td><td>$i (${2 * i}%)</td><td>$i (${2 * i}%)</td></tr>")
+        variance.push("<tr><td>Index $i</td><td>$i.00 ± 5.00</td><td>$i.70 ± 5.00</td></tr>")
+        ordinary.push("<tr><td>Index $i</td><td>$i.00 ± 5.00</td><td>$i.70 ± $i.00</td></tr>")
+        different.push("<tr><td>Index $i</td><td>$i.00 ± 5.00</td><td>${i + 9}.00 ± $i.00</td></tr>")
+    }
+    let a = scan_xml_domain("trial", "$start$categorical$end")
+    assert a.len() == 1 && a[0].rule == "rct_bolland_categorical_and_variance_balance"
+    let b = scan_xml_domain("trial", "$start$variance$end")
+    assert b.len() == 1 && b[0].rule == "rct_bolland_categorical_and_variance_balance"
+    assert scan_xml_domain("trial", "$start$ordinary$end").is_empty()
+    let c = scan_xml_domain("trial", "$start$different$end")
+    assert c.len() == 1 && c[0].rule == "rct_carlisle_stouffer_randomization"
+    assert (normal_score(0.025) - 1.95996398454).abs() < 1e-9
+}
+
+test "domain_forensics_ten_percent_and_sparse_data" {
+    let csv = "Participant ID,a,b,c,d,e,f\n"
+    for i in 0u64..20 {
+        let j = i % 18
+        csv.push("$i,$j,${j + 1},${j + 2},${j + 3},${j + 4},${j + 5}\n")
+    }
+    let hits = csv_hits("data.csv", csv)
+    assert hits.len() == 1 && hits[0].rule == "microdata_duplicate_rows"
+    assert csv_hits("data.csv", csv.replace("Participant ID", "Time")).is_empty()
+    let g = "beta,z,pvalue\n1,8,0.25\n2,8,0.25\n3,,0.25\n4,8,0.25\n5,8,0.25\n6,8,0.25\n"
+    let deg = csv_hits("deg.csv", g)
+    assert deg.len() == 1 && deg[0].rule == "deg_stat_p_mismatch"
+    assert deg[0].detail_json.contains("[2,3,5,6,7]")
+}

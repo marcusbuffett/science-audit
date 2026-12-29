@@ -1,0 +1,58 @@
+# Zero-Python batch scanner image: Blood compute engine + audited Rust worker shell.
+
+FROM rust:1.100.1-bookworm AS rust-builder
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+RUN cargo build --release -p science-audit-batch-worker \
+ && strip target/release/science-audit-batch-worker
+
+FROM debian:bookworm-slim AS blood-builder
+ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_CPU=x86-64-v3
+ENV BLOOD_CPU=${BLOOD_CPU}
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl clang lld git \
+ && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    arch=$(uname -m); \
+    case "$arch" in \
+      x86_64) host=linux-x86_64 ;; \
+      aarch64) host=linux-arm64 ;; \
+      *) echo "unsupported arch $arch" >&2; exit 1 ;; \
+    esac; \
+    archive="blood-${BLOOD_VERSION}-${host}.tar.gz"; \
+    base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"; \
+    curl -fsSL "${base}/${archive}" -o "/tmp/${archive}"; \
+    curl -fsSL "${base}/SHA256SUMS.txt" -o /tmp/SHA256SUMS.txt; \
+    (cd /tmp && grep "  ${archive}\$" SHA256SUMS.txt | sha256sum -c -); \
+    mkdir -p /opt/blood; \
+    tar -xzf "/tmp/${archive}" -C /opt/blood; \
+    rm -f "/tmp/${archive}" /tmp/SHA256SUMS.txt
+ENV PATH="/opt/blood:${PATH}"
+WORKDIR /build/blood_scanner
+COPY blood_scanner/ ./
+RUN blood check \
+ && blood test \
+ && blood build --release -o /build/blood_scanner_bin
+
+FROM debian:bookworm-slim AS runtime
+WORKDIR /app
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=rust-builder /build/target/release/science-audit-batch-worker /usr/local/bin/science-audit-batch-worker
+COPY --from=blood-builder /build/blood_scanner_bin /usr/local/bin/blood_scanner
+COPY gencode.v47.transcripts.fa.gz gencode.vM36.transcripts.fa.gz ./
+COPY sscd_disc_mixup_fp32.onnx /app/models/sscd_disc_mixup_fp32.onnx
+ENV GENCODE=/app/gencode.v47.transcripts.fa.gz \
+    GENCODE_MOUSE=/app/gencode.vM36.transcripts.fa.gz \
+    SSCD_ONNX_PATH=/app/models/sscd_disc_mixup_fp32.onnx \
+    BLOOD_SCANNER_BIN=/usr/local/bin/blood_scanner
+RUN echo "cffa0e4c05569bc7741f8c2f9cf3147ae4962151173ab5ee45abc07c52659060  $GENCODE" | sha256sum -c - \
+ && echo "ff41fcc246732018ad6b28245175905c2b88c3f561642141b35e26301a08c401  $GENCODE_MOUSE" | sha256sum -c - \
+ && echo "84e9ca3564c4805db02072fb47611f5503cfa8e51be9117990e08a6686f51437  $SSCD_ONNX_PATH" | sha256sum -c -
+USER 65532:65532
+RUN /usr/local/bin/science-audit-batch-worker smoke --blood-bin /usr/local/bin/blood_scanner \
+ && /usr/local/bin/blood_scanner check-sscd "$SSCD_ONNX_PATH"
+ENTRYPOINT ["/usr/local/bin/science-audit-batch-worker", "run"]

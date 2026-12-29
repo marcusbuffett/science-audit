@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/scanners",
     "crates/api",
+    "crates/batch-worker",
 ]
 
 [workspace.package]

@@ -1,0 +1,298 @@
+namespace blood_scanner.fcs_raw
+
+priv struct Tube {
+    name: str
+    channels: Vec<str>
+    events: Vec<f64>
+    count: u64
+}
+
+priv fn offset(data: [u8], i: u64) -> u64 {
+    let s = (std.text.from_utf8_slice(data[i..i + 8]) ?? "").trim()
+    if s.is_empty() { return 0 }
+    std.num.parse_u64(s) ?? std.u64.MAX
+}
+
+priv fn metadata(text: [u8]) -> Map<str, str> {
+    let fields: Map<str, str> = Map.new()
+    let i = 1u64
+    while i < text.len() {
+        let start = i
+        while i < text.len() && text[i] != text[0] { i += 1 }
+        if i == text.len() || i == start { break }
+        let key = std.text.ascii_upper_str((std.text.from_utf8_slice(text[start..i]) ?? "").trim())
+        i += 1
+        let value = std.bytes.Bytes.new()
+        while i < text.len() {
+            let b = text[i]
+            i += 1
+            if b == text[0] {
+                if i == text.len() || text[i] != b { break }
+                i += 1
+            }
+            value.push_byte(b)
+        }
+        if key.starts_with("$$") { fields.insert(move key, (value.to_str() ?? "").trim()) }
+    }
+    fields
+}
+
+priv fn number(fields: Map<str, str>, key: str) -> u64 {
+    std.num.parse_u64(fields.get(key) ?? "") ?? 0
+}
+
+priv fn parse(name: str, data: [u8]) -> Option<Tube> {
+    if data.len() < 58 { return .None }
+    let magic = std.text.from_utf8_slice(data[0..6]) ?? ""
+    if magic != "FCS2.0" && magic != "FCS3.0" && magic != "FCS3.1" { return .None }
+    let start = offset(data, 10)
+    let end = offset(data, 18)
+    if start < 58 || start >= end || end >= data.len() || end - start > 4194304 { return .None }
+    let fields = metadata(data[start..end + 1])
+    let first = offset(data, 26)
+    let last = offset(data, 34)
+    if first == 0 { first = number(fields, "$$BEGINDATA") }
+    if last == 0 { last = number(fields, "$$ENDDATA") }
+    let n = number(fields, "$$TOT")
+    let p = number(fields, "$$PAR")
+    if first <= end || first > last || last >= data.len() || n == 0 || p == 0 || p > 1024 { return .None }
+    if !std.text.eq_ignore_ascii_case(fields.get("$$MODE") ?? "L", "L") { return .None }
+    let order = (fields.get("$$BYTEORD") ?? "").replace(" ", "")
+    let le = order == "1,2" || order == "1,2,3,4"
+    if !le && order != "4,3,2,1" && order != "2,1" { return .None }
+    let kind = std.text.ascii_upper_str(fields.get("$$DATATYPE") ?? "")
+    let channels: Vec<str> = []
+    let widths: Vec<u64> = []
+    let stride = 0u64
+    for j in 1..=p {
+        let bits = number(fields, "$$P${j}B")
+        if !((kind == "I" && (bits == 16 || bits == 32)) || (kind == "F" && bits == 32) || (kind == "D" && bits == 64)) { return .None }
+        widths.push(bits / 8)
+        channels.push(fields.get("$$P${j}N") ?? "P$j")
+        stride += bits / 8
+    }
+    let size = last - first + 1
+    if size % stride != 0 || size / stride != n { return .None }
+    let events = Vec.with_capacity<f64>(n * p)
+    let pos = first
+    for _ in 0..n {
+        for w in widths {
+            let x = 0.0f64
+            if w == 2 {
+                x = (if le { std.bytes.load_u16_le(data, pos) } else { std.bytes.load_u16_be(data, pos) }).to_f64()
+            } else if w == 4 {
+                let bits = if le { std.bytes.load_u32_le(data, pos) } else { std.bytes.load_u32_be(data, pos) }
+                x = if kind == "F" { std.f32.from_bits(bits).to_f64() } else { bits.to_f64() }
+            } else {
+                x = std.f64.from_bits(if le { std.bytes.load_u64_le(data, pos) } else { std.bytes.load_u64_be(data, pos) })
+            }
+            if !x.is_finite() { return .None }
+            events.push(if x == 0.0 { 0.0 } else { x })
+            pos += w
+        }
+    }
+    .Some(Tube { name: name.clone(), channels: move channels, count: n, events: move events })
+}
+
+priv fn periodic(t: Tube, mut hits: Vec<blood_scanner.Hit>) {
+    if t.count < 100 { return }
+    let p = t.channels.len()
+    let prefix = Vec.filled<u64>(t.count, 0)
+    for j in 0..p {
+        let label = std.text.ascii_lower_str(t.channels[j])
+        if label.starts_with("time") || label == "event" || label == "index" || label == "event number" { continue }
+        let d = t.events[j + p] - t.events[j]
+        let linear = d != 0.0 && d.is_finite()
+        let k = 0u64
+        for i in 1..t.count {
+            let v = t.events[i * p + j]
+            if v - t.events[(i - 1) * p + j] != d { linear = false }
+            while k > 0 && t.events[k * p + j] != v { k = prefix[k - 1] }
+            if t.events[k * p + j] == v { k += 1 }
+            prefix[i] = k
+        }
+        let period = t.count - k
+        if !linear && (period < 2 || period > t.count / 4) { continue }
+        let detail = if linear { "\"step\":$d" } else { "\"period\":$period" }
+        let rule = "fcs_synthetic_periodic_channel"
+        hits.push(blood_scanner.make_hit(rule, "fcs_raw", "blood_v1/$rule", "high", 0.96, t.name,
+            "Exact ${if linear { "linear progression" } else { "repetition" }} in ${t.channels[j]} over ${t.count} events",
+            "{\"channel\":${j + 1},\"name\":${std.json.encode<str>(t.channels[j])},\"events\":${t.count},$detail}"))
+    }
+}
+
+priv fn equal(a: Tube, i: u64, b: Tube, j: u64, n: u64) -> bool {
+    let p = a.channels.len()
+    for k in 0..n * p {
+        if a.events[i * p + k] != b.events[j * p + k] { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn windows(t: Tube, n: u64) -> Vec<u64> {
+    let hashes: Vec<u64> = []
+    let factor = 1u64
+    let base = 0x9e3779b97f4a7c15u64
+    let h = 0u64
+    let p = t.channels.len()
+    let ring = Vec.filled<u64>(n, 0)
+    for _ in 0..n { factor *= base }
+    for i in 0..t.count {
+        let row = 0u64
+        for j in 0..p { row = row * base + blood_scanner.simd.splitmix64(t.events[i * p + j].to_bits()) }
+        h = h * base + row - ring[i % n] * factor
+        ring[i % n] = row
+        if i + 1 >= n { hashes.push(h) }
+    }
+    hashes
+}
+
+priv fn report(a: Tube, i: u64, b: Tube, j: u64, n: u64, mut hits: Vec<blood_scanner.Hit>) {
+    let rule = if a.name == b.name { "fcs_duplicate_event_block" } else { "fcs_cross_file_event_reuse" }
+    hits.push(blood_scanner.make_hit(rule, "fcs_raw", "blood_v1/$rule", "high", 0.96, a.name,
+        "$n identical events starting at ${a.name} event ${i + 1} and ${b.name} event ${j + 1}",
+        "{\"files\":[${std.json.encode<str>(a.name)},${std.json.encode<str>(b.name)}],\"first_events_1_based\":[${i + 1},${j + 1}],\"events\":$n,\"channels\":${a.channels.len()}}"))
+}
+
+priv fn varied(t: Tube, i: u64, n: u64) -> bool {
+    let seen: Vec<u64> = []
+    for row in i..i + n {
+        let fresh = true
+        for other in seen {
+            if equal(t, row, t, other, 1) {
+                fresh = false
+                break
+            }
+        }
+        if fresh { seen.push(row) }
+        if seen.len() >= 10 { return true }
+    }
+    false
+}
+
+priv fn compare(a: Tube, b: Tube, idx: Map<u64, u64>, keys: [u64], n: u64, mut hits: Vec<blood_scanner.Hit>) {
+    if a.channels.len() != b.channels.len() { return }
+    if a.name != b.name && a.count == b.count && equal(a, 0, b, 0, a.count) {
+        report(a, 0, b, 0, a.count, mut hits)
+        return
+    }
+    for j in 0..keys.len() {
+        let .Some(i) = idx.lookup(keys[j]) else { continue }
+        if a.name == b.name && i + n > j { continue }
+        if !equal(a, i, b, j, n) { continue }
+        if !varied(a, i, n) { continue }
+        let len = n
+        while i + len < a.count && j + len < b.count && (a.name != b.name || i + len < j) && equal(a, i + len, b, j + len, 1) { len += 1 }
+        report(a, i, b, j, len, mut hits)
+        return
+    }
+}
+
+pub fn scan_fcs_files(names: [str], blobs: [Vec<u8>]) -> Vec<blood_scanner.Hit> {
+    let hits: Vec<blood_scanner.Hit> = []
+    let tubes: Vec<Tube> = []
+    for i in 0..std.num.min(names.len(), blobs.len()) {
+        if parse(names[i], blobs[i]) is .Some(t) {
+            periodic(t, mut hits)
+            tubes.push(move t)
+        }
+    }
+    for n in [100u64, 200u64] {
+        let keys: Vec<Vec<u64>> = []
+        for t in tubes { keys.push(windows(t, n)) }
+        for i in 0..tubes.len() {
+            let idx: Map<u64, u64> = Map.new()
+            for j in 0..keys[i].len() {
+                if !idx.contains(keys[i][j]) { idx.insert(keys[i][j], j) }
+            }
+            if n == 100 { compare(tubes[i], tubes[i], idx, keys[i], n, mut hits) }
+            else {
+                for j in i + 1..tubes.len() {
+                    if tubes[i].name != tubes[j].name { compare(tubes[i], tubes[j], idx, keys[j], n, mut hits) }
+                }
+            }
+        }
+    }
+    hits
+}
+
+priv fn fixture(start: u64, repeat: bool, periodic_channel: bool) -> Vec<u8> {
+    let text = r"|$TOT|300|$PAR|2|$DATATYPE|F|$BYTEORD|1,2,3,4|$P1B|32|$P1N|FSC-A|$P2B|32|$P2N|Time|"
+    let out = std.bytes.Bytes.new()
+    out.push_str("FCS3.1    ")
+    for x in [58u64, 57 + text.len(), 58 + text.len(), 2457 + text.len(), 0, 0] {
+        let s = "$x"
+        for _ in s.len()..8 { out.push_byte(' ') }
+        out.push_str(s)
+    }
+    out.push_str(text)
+    for i in 0u64..300 {
+        let k = start + (if repeat && i >= 200 { i - 183 } else { i })
+        let value = if periodic_channel { k % 7 } else { blood_scanner.simd.splitmix64(k) % 100000 }
+        out.push_u32_le(value.to_f32().to_bits())
+        out.push_u32_le(k.to_f32().to_bits())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "fcs_raw_duplicate_and_clean" {
+    let clean = scan_fcs_files(["clean.fcs"], [fixture(0, false, false)])
+    assert clean.is_empty()
+    let dup = scan_fcs_files(["repeat.fcs"], [fixture(0, true, false)])
+    assert dup.len() == 1 && dup[0].rule == "fcs_duplicate_event_block"
+    assert dup[0].detail_json.contains("[18,201]")
+}
+
+test "fcs_raw_cross_file_and_periodic" {
+    let hits = scan_fcs_files(["a.fcs", "b.fcs"], [fixture(0, false, false), fixture(100, false, false)])
+    assert hits.len() == 1 && hits[0].rule == "fcs_cross_file_event_reuse"
+    assert hits[0].detail_json.contains("[101,1]")
+    let periodic_hits = scan_fcs_files(["p.fcs"], [fixture(0, false, true)])
+    assert periodic_hits.len() == 1 && periodic_hits[0].rule == "fcs_synthetic_periodic_channel"
+    assert periodic_hits[0].detail_json.contains("\"period\":7")
+    let truncated = fixture(0, false, true)
+    let _ = truncated.pop() ?? 0
+    assert scan_fcs_files(["bad.fcs"], [move truncated]).is_empty()
+}
+
+priv fn mixed(version: str, constant: bool) -> Vec<u8> {
+    let text = r"|$TOT|300|$PAR|2|$MODE|L|$DATATYPE|I|$BYTEORD|4,3,2,1|$P1B|16|$P1N|FL||A|$P2B|32|$P2N|Time|$BEGINDATA|256|$ENDDATA|2055|"
+    let out = std.bytes.Bytes.new()
+    out.push_str("$version    ")
+    for x in [58u64, 57 + text.len(), 0, 0, 0, 0] {
+        let s = "$x"
+        for _ in s.len()..8 { out.push_byte(' ') }
+        out.push_str(s)
+    }
+    out.push_str(text)
+    while out.len() < 256 { out.push_byte(' ') }
+    for i in 0u64..300 {
+        out.push_u16_be(if constant { 0 } else { (1000 + 3 * i).to_u16() })
+        out.push_u32_be(if constant { 0 } else { (100000 + i).to_u32() })
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "fcs_raw_mixed_endian_and_zero_offsets" {
+    let data = mixed("FCS2.0", false)
+    let tube = parse("tube.fcs", data)
+    assert tube.is_some()
+    let .Some(t) = tube else { return }
+    assert t.channels[0] == "FL|A"
+    assert t.events[598] == 1897.0 && t.events[599] == 100299.0
+    let hits = scan_fcs_files(["a.fcs", "b.fcs"], [move data, mixed("FCS3.0", false)])
+    assert hits.len() == 3
+    assert hits[0].rule == "fcs_synthetic_periodic_channel"
+    assert hits[0].detail_json.contains("\"step\":3")
+    assert hits[2].rule == "fcs_cross_file_event_reuse" && hits[2].detail_json.contains("\"events\":300")
+    assert scan_fcs_files(["empty.fcs"], [mixed("FCS3.0", true)]).is_empty()
+}
+
+test "fcs_raw_invalid_header_and_no_overlap" {
+    let data = fixture(0, false, false)
+    for i in 10u64..18 { data[i] = '9' }
+    assert parse("bad.fcs", data).is_none()
+    assert parse("short.fcs", "FCS2.0").is_none()
+    assert scan_fcs_files(["a.fcs", "b.fcs"], [fixture(0, false, false), fixture(101, false, false)]).is_empty()
+}
