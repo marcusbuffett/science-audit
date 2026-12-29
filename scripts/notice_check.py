@@ -5,7 +5,7 @@ Checks:
   1. PubMed E-utilities (esummary + elink) via a cross-process file lock & token bucket
      (3 req/s without NCBI_API_KEY, 9 req/s with NCBI_API_KEY).
   2. Europe PMC Article Status Monitor (resilient when general search returns 503) + core record.
-  3. Crossref work record + reverse updates (`filter=update-to:<doi>`).
+  3. Crossref work record + reverse updates (`filter=updates:<doi>`).
 
 Caches JSON results for 12 hours in ~/.cache/notice_cache/ so concurrent Stage-1,
 Stage-2, and Stage-3 waves never duplicate upstream requests or trigger HTTP 429s.
@@ -218,8 +218,44 @@ def check_pubmed_batch(client: httpx.Client, pmids: list[str]) -> dict[str, Any]
     return results
 
 
+def _crossref_updates(doi: str, work: dict[str, Any], items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the work type separate from the editorial actions on this DOI."""
+    notices: dict[str, dict[str, Any]] = {}
+    for item in items:
+        notice_doi = item.get("DOI")
+        if not notice_doi:
+            continue
+        # One notice can update multiple papers in different ways.
+        links = item.get("update-to") or []
+        matching = [link for link in links if (link.get("DOI") or "").lower() == doi.lower()]
+        if links and not matching:
+            continue
+        notices[notice_doi.lower()] = {
+            "doi": notice_doi,
+            "type": item.get("type"),
+            "title": (item.get("title") or [""])[0][:140],
+            "update_types": sorted({link["type"] for link in matching if link.get("type")}),
+        }
+
+    # The original can still supply the action if the reverse query failed or
+    # returned only its first page. Its own update-to links point the other way.
+    if (work.get("DOI") or "").lower() == doi.lower():
+        for link in work.get("updated-by") or []:
+            notice_doi = link.get("DOI")
+            if not notice_doi:
+                continue
+            notice = notices.setdefault(notice_doi.lower(), {
+                "doi": notice_doi, "type": None, "title": "", "update_types": [],
+            })
+            if link.get("type") and link["type"] not in notice["update_types"]:
+                notice["update_types"].append(link["type"])
+                notice["update_types"].sort()
+    return list(notices.values())
+
+
 def check_crossref(client: httpx.Client, doi: str) -> dict[str, Any]:
-    cached = _read_cache("crossref", doi.lower())
+    cache_kind = "crossref_v2"
+    cached = _read_cache(cache_kind, doi.lower())
     if cached is not None:
         return cached
     work = _get_json(client, f"https://api.crossref.org/works/{doi}", "crossref", 0.15)
@@ -232,18 +268,16 @@ def check_crossref(client: httpx.Client, doi: str) -> dict[str, Any]:
         params={"filter": f"updates:{doi}", "rows": 10},
     )
     rev_items = ((rev.get("message") or {}).get("items") or []) if isinstance(rev, dict) else []
+    updates = _crossref_updates(doi, msg, rev_items)
     rec = {
         "doi": doi,
         "update_to": msg.get("update-to", []),
-        "updated_by_count": len(rev_items),
-        "updated_by": [
-            {"doi": x.get("DOI"), "type": x.get("type"), "title": (x.get("title") or [""])[0][:140]}
-            for x in rev_items
-        ],
+        "updated_by_count": len(updates),
+        "updated_by": updates,
         "relation_keys": list((msg.get("relation") or {}).keys()),
         "error": work.get("_error") or rev.get("_error"),
     }
-    _write_cache("crossref", doi.lower(), rec)
+    _write_cache(cache_kind, doi.lower(), rec)
     return rec
 
 
