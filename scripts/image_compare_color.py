@@ -19,10 +19,10 @@ from typing import Any
 import cv2
 import numpy as np
 
-# RMS difference (0–1 scale) below which panels already look alike: ~15/255, well above JPEG noise.
-MIN_RMS_DIFFERENCE = 0.06
+MIN_RMS_DIFFERENCE = 0.025
 # The fit must remove at least this much RMS error and explain at least this share of A's variance.
-MIN_RMS_IMPROVEMENT = 0.035
+MIN_RMS_IMPROVEMENT = 0.012
+HUBER_DELTA = 0.08
 MIN_R2 = 0.5
 # A simpler model is preferred unless a richer one cuts the residual by more than this factor.
 SIMPLER_TOLERANCE = 1.15
@@ -45,10 +45,26 @@ def _warp(img_a, img_b, matrix):
     return warped, mask
 
 
-def _shared_pixels(img_a: np.ndarray, img_b: np.ndarray, matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
-    """RGB samples (N×3, 0–1) of A and of B warped into A, over their eroded common region."""
-    warped, mask = _warp(img_a, img_b, matrix)
-    return _sample_overlap(img_a, warped, mask)
+def _interior(mask):
+    return cv2.erode(mask.astype(np.uint8), np.ones((9, 9), np.uint8),
+                     borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+
+
+def _fit_mask(a, b, mask):
+    region = _interior(mask)
+    if region.sum() < MIN_PIXELS:
+        return np.zeros_like(region)
+    if any(cv2.mean(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), region.astype(np.uint8))[0] < 0.45 * 255
+           for img in (a, b)):
+        for img in (a, b):
+            region &= cv2.inRange(img, (235, 235, 235), (255, 255, 255)) == 0
+    if region.any():
+        difference = cv2.absdiff(a, b).max(axis=2)
+        values = difference[region]
+        median, tail = np.percentile(values, [50, 95])
+        threshold = max(2 * HUBER_DELTA * 255, tail, median + 3 * np.median(np.abs(values - median)))
+        region &= difference <= threshold
+    return region
 
 
 def _sample_overlap(img_a, warped, mask):
@@ -65,12 +81,35 @@ def _rms(x: np.ndarray, y: np.ndarray) -> float:
     return float(np.sqrt(np.mean((x - y) ** 2)))
 
 
+def _huber_weights(residual):
+    return HUBER_DELTA / np.maximum(HUBER_DELTA, np.abs(residual))
+
+
+def _robust_fit(design, target, ridge=0.0):
+    def solve(x, y):
+        if ridge:
+            penalty = np.diag([ridge, ridge, ridge, 0.0])
+            return np.linalg.solve(x.T @ x + penalty, x.T @ y)
+        return np.linalg.lstsq(x, y, rcond=None)[0]
+
+    coef = solve(design, target)
+    for _ in range(2):
+        residual = design @ coef - target
+        if residual.ndim == 2:
+            residual = np.max(np.abs(residual), axis=1)
+        weights = np.sqrt(_huber_weights(residual))
+        if weights.min() == 1:
+            break
+        coef = solve(design * weights[:, None], target * weights if target.ndim == 1 else target * weights[:, None])
+    return coef
+
+
 def _fit_shared(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """a_c ≈ g·b_c + o for all channels → 3×4 matrix [W | offset]."""
     x = b.reshape(-1)
     y = a.reshape(-1)
     design = np.stack([x, np.ones_like(x)], axis=1)
-    (g, o), *_ = np.linalg.lstsq(design, y, rcond=None)
+    g, o = _robust_fit(design, y)
     out = np.zeros((3, 4))
     out[range(3), range(3)] = g
     out[:, 3] = o
@@ -81,7 +120,7 @@ def _fit_per_channel(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     out = np.zeros((3, 4))
     for c in range(3):
         design = np.stack([b[:, c], np.ones(len(b))], axis=1)
-        (g, o), *_ = np.linalg.lstsq(design, a[:, c], rcond=None)
+        g, o = _robust_fit(design, a[:, c])
         out[c, c] = g
         out[c, 3] = o
     return out
@@ -90,10 +129,7 @@ def _fit_per_channel(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 def _fit_full(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     design = np.concatenate([b, np.ones((len(b), 1))], axis=1)
     # A touch of ridge keeps near-collinear channels (greyscale panels) from producing wild mixes.
-    lam = 1e-3 * len(b)
-    gram = design.T @ design + lam * np.diag([1.0, 1.0, 1.0, 0.0])
-    coef = np.linalg.solve(gram, design.T @ a)  # 4×3
-    return coef.T
+    return _robust_fit(design, a, ridge=1e-3 * len(b)).T
 
 
 def _apply(model: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -175,7 +211,7 @@ def _unmix_single_channel(a: np.ndarray, b: np.ndarray, ch: int) -> np.ndarray |
     return model
 
 
-def _isolate(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, str] | None:
+def _isolate(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, str, int | None] | None:
     for pixels in (a, b):
         luminance = pixels @ [0.2126, 0.7152, 0.0722]
         if luminance.mean() > 0.45 or np.median(luminance) >= 0.35:
@@ -190,17 +226,15 @@ def _isolate(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, str] | None:
         return None
     names = np.array(["red", "green", "blue"])
     model = np.zeros((3, 4))
+    ch = None
     if shared.sum() == 1:
         ch = int(np.flatnonzero(shared)[0])
-        unmixed = _unmix_single_channel(a, b, ch)
-        if unmixed is not None:
-            return unmixed, f"Unmix shared {names[ch]} stain"
         model[:, :3] = shared
         note = f"Isolate shared {names[ch]} channel"
     else:
         model[:, :3] = np.diag(shared)
         note = f"Hide differing {names[different][0]} channel (compare shared {' + '.join(names[shared])})"
-    return model, note
+    return model, note, ch
 
 
 def _fit_gamma(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -215,15 +249,18 @@ def _fit_gamma(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         if b[:, c].std() < 0.02:
             continue
         levels = np.rint(b[:, c] * 255).astype(int)
-        counts = np.bincount(levels, minlength=256)
-        used = counts > 0
-        x = np.bincount(levels, weights=b[:, c], minlength=256)[used] / counts[used]
-        y = np.bincount(levels, weights=a[:, c], minlength=256)[used] / counts[used]
-        weights = np.sqrt(counts[used])
-
-        fit = least_squares(residual, curves[c], args=(x, y, weights), bounds=([0.05, 0.25, -0.5], [6, 4, 0.5]))
-        if fit.success:
+        weights = np.ones(len(levels))
+        for _ in range(2):
+            counts = np.bincount(levels, weights, minlength=256)
+            used = counts > 0
+            x, y = (np.bincount(levels, weights * values, minlength=256)[used] / counts[used]
+                    for values in (b[:, c], a[:, c]))
+            fit = least_squares(residual, curves[c], args=(x, y, np.sqrt(counts[used])),
+                                bounds=([0.05, 0.25, -0.5], [6, 4, 0.5]))
+            if not fit.success:
+                break
             curves[c] = fit.x.round(6)
+            weights = _huber_weights(residual(curves[c], b[:, c], a[:, c], 1))
     amp, exp, off = curves.T
     return curves, np.clip(amp * b**exp + off, 0, 1)
 
@@ -240,14 +277,22 @@ def _fit_table(a, b):
         def bins(weights, lo=lo):
             return np.bincount(lo, weights, minlength=15)
 
-        diag = np.r_[bins((1-t)**2), 0] + np.r_[0, bins(t*t)]
-        cross = bins(t*(1-t))
-        gram = np.diag(diag) + np.diag(cross, 1) + np.diag(cross, -1)
-        rhs = np.r_[bins((1-t)*a[:, c]), 0] + np.r_[0, bins(t*a[:, c])]
-        knots = np.linalg.solve(gram + len(x)*0.0002*(penalty.T @ penalty) + 1e-7*np.eye(16), rhs)
-        knots = knots.clip(0, 1).round(6)
+        weights = np.ones_like(t)
+        for _ in range(2):
+            diag = np.r_[bins(weights*(1-t)**2), 0] + np.r_[0, bins(weights*t*t)]
+            cross = bins(weights*t*(1-t))
+            gram = np.diag(diag) + np.diag(cross, 1) + np.diag(cross, -1)
+            y = weights * a[:, c]
+            rhs = np.r_[bins((1-t)*y), 0] + np.r_[0, bins(t*y)]
+            knots = np.linalg.solve(gram + len(x)*0.0002*(penalty.T @ penalty) + 1e-7*np.eye(16), rhs)
+            knots = knots.clip(0, 1).round(6)
+            corrected[:, c] = knots[lo]*(1-t) + knots[lo+1]*t
+            weights = _huber_weights(corrected[:, c] - a[:, c])
+        slopes = np.diff(knots)
+        signs = np.sign(slopes[np.abs(slopes) > 0.01])
+        if np.count_nonzero(np.diff(signs)) > 2 or np.abs(slopes).sum() > 2.1:
+            return None
         curves[name] = knots.tolist()
-        corrected[:, c] = knots[lo]*(1-t) + knots[lo+1]*t
     return curves, corrected
 
 
@@ -291,7 +336,10 @@ def _tone(a: np.ndarray, b: np.ndarray, *, isolated: bool, nonlinear: bool) -> d
                     bases.append(np.tile(np.r_[weights, -low] / (high - low), (3, 1)))
         for base in bases:
             linear = _apply(base, b)
-            knots, corrected = _fit_table(a, linear)
+            fit = _fit_table(a, linear)
+            if fit is None:
+                continue
+            knots, corrected = fit
             score = _rms(a, corrected)
             if score >= error or baseline - score < max(0.015, 0.12 * baseline):
                 continue
@@ -321,28 +369,40 @@ def _detail(img):
     return gray - cv2.GaussianBlur(gray, (0, 0), 2)
 
 
-def _blur_match(a, b, mask):
-    region = cv2.erode(mask.astype(np.uint8), np.ones((37, 37), np.uint8))
+def _project(img, steps):
+    if sc := steps.get("shared_channels"):
+        matrix = np.reshape(sc["fe_color_matrix_a"], (4, 5))[:3, :3][::-1, ::-1]
+        return cv2.transform(img, matrix)
+    return img
+
+
+def _blur_match(a, b, region):
     count = region.sum()
     if count < MIN_PIXELS:
         return None
-    sa, sb = (_detail(img)[region > 0].std() for img in (a, b))
-    if max(sa, sb) < 1.55 * min(sa, sb) or max(sa, sb) == 0:
+    da, db = (_detail(img)[region] for img in (a, b))
+    sa, sb = da.std(), db.std()
+    if min(sa, sb) == 0 or max(sa, sb) < 1.18 * min(sa, sb):
         return None
-    target, sharp, soft = ("a", a, b) if sa > sb else ("b", b, a)
+    target, sharp, soft, reference = ("a", a, b, db) if sa > sb else ("b", b, a, da)
+    valid = region.astype(np.uint8)
 
     def rms(img):
-        return cv2.norm(img, soft, cv2.NORM_L2, region) / (255 * np.sqrt(3 * count))
+        return cv2.norm(img, soft, cv2.NORM_L2, valid) / (255 * np.sqrt(3 * count))
 
     before = rms(sharp)
 
     def score(i):
         return rms(cv2.GaussianBlur(sharp, (0, 0), i / 10)), i
 
-    _, coarse = min(map(score, range(6, 61, 6)))
-    error, best = min(map(score, range(max(6, coarse-5), min(61, coarse+6))))
+    _, coarse = min(map(score, [4, *range(6, 61, 6)]))
+    error, best = min(map(score, range(max(4, coarse-5), min(61, coarse+6))))
     sigma = best / 10
-    if before - error < max(0.008, 0.1 * before):
+    if before - error < max(0.006, 0.08 * before):
+        return None
+    blurred = cv2.GaussianBlur(sharp, (0, 0), sigma)
+    detail = _detail(blurred)[region]
+    if not detail.std() or np.corrcoef(detail, reference)[0, 1] < np.corrcoef(da, db)[0, 1] + 0.012:
         return None
     other = "B" if target == "a" else "A"
     return {"target": target, "sigma": sigma,
@@ -351,7 +411,12 @@ def _blur_match(a, b, mask):
 
 def estimate_blur_match(img_a, img_b, matrix, *, homography=None):
     transform = np.asarray(matrix) if homography is None else np.reshape(homography, (3, 3))
-    return _blur_match(img_a, *_warp(img_a, img_b, transform))
+    warped, mask = _warp(img_a, img_b, transform)
+    region = _fit_mask(img_a, warped, mask)
+    blur = _blur_match(img_a, warped, region)
+    if blur and _improves(img_a, warped, mask, region, {}, {"blur_match": blur}):
+        return blur
+    return None
 
 
 def _remap(img, grid):
@@ -406,6 +471,84 @@ def _soften(a, b, blur):
     return a, cv2.GaussianBlur(b, (0, 0), blur["sigma"])
 
 
+def estimate_diff_boxes(
+    img_a: np.ndarray, warped: np.ndarray, mask: np.ndarray, steps: dict[str, Any]
+) -> list[dict[str, Any]] | None:
+    """Detect localized edited/replaced regions over a tightly matching shared field."""
+    overlap_px = int(mask.sum())
+    if overlap_px < MIN_PIXELS * 4:
+        return None
+    err_vals = _overlap_errors(steps, img_a, warped, mask)
+    bg_cut = float(np.percentile(err_vals, 75))
+    bg_rms = float(np.sqrt(max(err_vals[err_vals <= bg_cut].mean(), 0.0)))
+    total_se = float(err_vals.sum())
+    if bg_rms > 0.045 or total_se <= 1e-8 or float(np.sqrt(err_vals.mean())) < max(0.045, 2.0 * bg_rms):
+        return None
+
+    h, w = img_a.shape[:2]
+    err_map = np.zeros((h, w), dtype=np.float32)
+    err_map[mask] = np.sqrt(np.maximum(err_vals, 0.0)).astype(np.float32)
+    sigma = max(2.0, min(h, w) / 140.0)
+    smooth = cv2.GaussianBlur(err_map, (0, 0), sigma)
+    thr = max(0.16, 4.5 * bg_rms)
+    hot = ((smooth >= thr) & mask).astype(np.uint8)
+    k = max(5, int(min(h, w) // 45) | 1)
+    closed = cv2.morphologyEx(hot, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
+    closed = cv2.morphologyEx(closed, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+    min_area = max(250, int(0.004 * overlap_px))
+    max_area = int(0.35 * overlap_px)
+    cands: list[tuple[float, int, int, int, int, int]] = []
+    for idx in range(1, num):
+        area = int(stats[idx, cv2.CC_STAT_AREA])
+        if area < min_area or area > max_area:
+            continue
+        bx = int(stats[idx, cv2.CC_STAT_LEFT])
+        by = int(stats[idx, cv2.CC_STAT_TOP])
+        bw = int(stats[idx, cv2.CC_STAT_WIDTH])
+        bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+        comp_mask = labels == idx
+        comp_se = float((err_map[comp_mask] ** 2).sum())
+        comp_rms = float(np.sqrt(comp_se / max(area, 1)))
+        if comp_rms < max(0.18, 4.5 * bg_rms):
+            continue
+        cands.append((comp_se, area, bx, by, bw, bh))
+    if not cands:
+        return None
+    cands.sort(key=lambda item: item[0], reverse=True)
+    picked = cands[:4]
+    covered_se = sum(c[0] for c in picked)
+    covered_area = sum(c[1] for c in picked)
+    if covered_se < 0.55 * total_se or covered_area > 0.40 * overlap_px:
+        return None
+
+    pad = max(4, min(12, min(h, w) // 80))
+    rects: list[list[int]] = []
+    for _, _, bx, by, bw, bh in picked:
+        x0 = max(0, bx - pad)
+        y0 = max(0, by - pad)
+        x1 = min(w, bx + bw + pad)
+        y1 = min(h, by + bh + pad)
+        rects.append([x0, y0, x1, y1])
+    # Merge overlapping padded boxes
+    merged: list[list[int]] = []
+    for r in rects:
+        for m in merged:
+            if not (r[2] < m[0] or r[0] > m[2] or r[3] < m[1] or r[1] > m[3]):
+                m[0], m[1] = min(m[0], r[0]), min(m[1], r[1])
+                m[2], m[3] = max(m[2], r[2]), max(m[3], r[3])
+                break
+        else:
+            merged.append(r)
+    boxes = []
+    for idx, (x0, y0, x1, y1) in enumerate(merged[:4], start=1):
+        bw, bh = x1 - x0, y1 - y0
+        if bw > 0 and bh > 0:
+            label = "Differing area" if len(merged) == 1 else f"Differing area {idx}"
+            boxes.append({"x": int(x0), "y": int(y0), "w": int(bw), "h": int(bh), "label": label})
+    return boxes or None
+
+
 def estimate_photometric_steps(img_a: np.ndarray, img_b: np.ndarray, matrix: np.ndarray) -> dict[str, Any]:
     result = {}
     matrix = np.asarray(matrix, dtype=np.float64)
@@ -414,22 +557,30 @@ def estimate_photometric_steps(img_a: np.ndarray, img_b: np.ndarray, matrix: np.
         result["local_warp"] = grid
         warped = _remap(warped, grid)
         mask &= _remap(mask.astype(np.uint8), grid) > 0
-    pixels = _sample_overlap(img_a, warped, mask)
+    region = _fit_mask(img_a, warped, mask)
+    pixels = _sample_overlap(img_a, warped, region)
     if pixels is None:
         return {}
     color = _color_steps(*pixels)
-    blur = _blur_match(img_a, warped, mask) if result else estimate_blur_match(img_a, img_b, matrix)
+    blur = _blur_match(_project(img_a, color), _project(warped, color), region)
     if blur:
-        softened = _sample_overlap(*_soften(img_a, warped, blur), mask)
+        softened = _sample_overlap(*_soften(img_a, warped, blur), region)
         combined = _color_steps(*softened)
         before = _color_rms(color, *pixels)
         after = _color_rms(combined, *softened)
-        if before - after >= max(0.008, 0.1 * before):
-            return result | {"blur_match": blur} | combined
-    return result | color
+        if before - after >= max(0.006, 0.08 * before):
+            candidate = {"blur_match": blur} | combined
+            if _improves(img_a, warped, mask, region, color, candidate):
+                color = candidate
+    if color and not _improves(img_a, warped, mask, region, {}, color):
+        color = {}
+    out = result | color
+    if boxes := estimate_diff_boxes(img_a, warped, mask, out):
+        out["diff_boxes"] = boxes
+    return out
 
 
-def _color_rms(align, a, b):
+def _render_errors(align, a, b):
     def apply(values, pixels):
         model = np.reshape(values, (4, 5))[:3, [0, 1, 2, 4]]
         return _apply(model, pixels)
@@ -445,24 +596,51 @@ def _color_rms(align, a, b):
         if table := cm.get("table"):
             for i, c in enumerate("rgb"):
                 b[:, i] = np.interp(b[:, i], np.linspace(0, 1, len(table[c])), table[c])
-    return _rms(a, b)
+    return np.mean((a - b) ** 2, axis=1)
 
 
-def _color_steps(a, b):
-    result = {}
-    isolation = _isolate(a, b)
-    if isolation is not None:
-        model, note = isolation
-        result["shared_channels"] = {
-            "fe_color_matrix_a": _fe_matrix(model),
-            "fe_color_matrix_b": _fe_matrix(model),
-            "note": note,
-        }
-        a, b = _apply(model, a), _apply(model, b)
-    color = _tone(a, b, isolated=isolation is not None, nonlinear=True)
-    if color:
+def _color_rms(align, a, b):
+    return float(np.sqrt(_render_errors(align, a, b).mean()))
+
+
+def _overlap_errors(align, img_a, warped, mask):
+    a, b = _soften(img_a, warped, align.get("blur_match"))
+    return _render_errors(align, a[mask][:, ::-1] / 255.0, b[mask][:, ::-1] / 255.0)
+
+
+def _improves(img_a, warped, mask, region, before, after):
+    old = _overlap_errors(before, img_a, warped, mask)
+    new = _overlap_errors(after, img_a, warped, mask)
+    interior = region[mask]
+    return new.mean() <= old.mean() and new[interior].mean() < old[interior].mean()
+
+
+def _isolated_steps(a, b, model, note):
+    matrix = _fe_matrix(model)
+    result = {"shared_channels": {"fe_color_matrix_a": matrix, "fe_color_matrix_b": matrix, "note": note}}
+    if color := _tone(_apply(model, a), _apply(model, b), isolated=True, nonlinear=True):
         result["color_match"] = color
     return result
+
+
+def _color_steps(a, b, *, isolation_only=False):
+    isolation = _isolate(a, b)
+    if isolation is None:
+        if isolation_only:
+            return {}
+        color = _tone(a, b, isolated=False, nonlinear=True)
+        return {"color_match": color} if color else {}
+
+    model, note, ch = isolation
+    axis = _isolated_steps(a, b, model, note)
+    if ch is not None:
+        unmixed = _unmix_single_channel(a, b, ch)
+        if unmixed is not None:
+            name = ("red", "green", "blue")[ch]
+            candidate = _isolated_steps(a, b, unmixed, f"Unmix shared {name} stain")
+            if _color_rms(candidate, a, b) <= _color_rms(axis, a, b):
+                return candidate
+    return axis
 
 
 def estimate_color_match(img_a: np.ndarray, img_b: np.ndarray, matrix: np.ndarray) -> dict[str, Any] | None:
@@ -470,10 +648,15 @@ def estimate_color_match(img_a: np.ndarray, img_b: np.ndarray, matrix: np.ndarra
 
     ``img_a``/``img_b`` are BGR uint8 arrays; ``matrix`` is the 2×3 cv2 affine mapping B pixels to A pixels.
     """
-    pixels = _shared_pixels(img_a, img_b, np.asarray(matrix, dtype=np.float64))
+    warped, mask = _warp(img_a, img_b, np.asarray(matrix, dtype=np.float64))
+    region = _fit_mask(img_a, warped, mask)
+    pixels = _sample_overlap(img_a, warped, region)
     if pixels is None:
         return None
-    return _tone(*pixels, isolated=False, nonlinear=False)
+    color = _tone(*pixels, isolated=False, nonlinear=False)
+    if color and _improves(img_a, warped, mask, region, {}, {"color_match": color}):
+        return color
+    return None
 
 
 estimate_photometric_match = estimate_photometric_steps
@@ -486,44 +669,62 @@ def refine_subpixel_translation(
     if matrix.shape != (2, 3) or not np.isfinite(matrix).all() or abs(np.linalg.det(matrix[:, :2])) < 1e-6:
         return unchanged
     warped, mask = _warp(img_a, img_b, matrix)
-    samples = _sample_overlap(img_a, warped, mask)
+    region = _fit_mask(img_a, warped, mask)
+    samples = _sample_overlap(img_a, warped, region)
     if samples is None:
         return unchanged
-    isolation = _isolate(*samples)
-    projection = isolation[0] if isolation else np.eye(3, 4)
-    weights = projection[:, :3].mean(axis=0)[::-1].astype(np.float32)
-    try:
-        _, shift = cv2.findTransformECC(
-            cv2.transform(warped.astype(np.float32), weights[None, :]),
-            cv2.transform(img_a.astype(np.float32), weights[None, :]),
-            np.eye(2, 3, dtype=np.float32),
-            cv2.MOTION_TRANSLATION,
-            (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 20, 1e-5),
-            mask.astype(np.uint8),
-        )
-    except cv2.error:
-        return unchanged
-    candidate = matrix.astype(np.float64)
-    candidate[:, 2] = (candidate[:, 2] + shift[:, 2]).round(5)
-    dx, dy = (candidate[:, 2] - matrix[:, 2]).tolist()
-    if not np.hypot(dx, dy) <= max_shift:
-        return unchanged
-    shifted, valid = _warp(img_a, img_b, candidate)
-    common = mask & valid
-    if common.sum() < MIN_PIXELS:
-        return unchanged
-    def project(img):
-        return cv2.transform(img, projection[:, :3][:, ::-1])
+    steps = _color_steps(*samples, isolation_only=True)
+    target, source = _project(img_a, steps), _project(warped, steps)
+    template = source.mean(axis=2, dtype=np.float32)
+    reference = target.mean(axis=2, dtype=np.float32)
+    h, w = img_a.shape[:2]
+    corners = np.array([[0, 0], [0, h-1], [w-1, 0], [w-1, h-1]])
+    identity = np.eye(2, 3, dtype=np.float32)
+    best = matrix
+    correction = identity
+    for motion in (cv2.MOTION_TRANSLATION, cv2.MOTION_AFFINE):
+        if motion == cv2.MOTION_AFFINE:
+            residual = cv2.norm(target, source, cv2.NORM_L2, region.astype(np.uint8))
+            if residual < 0.025 * 255 * np.sqrt(3 * region.sum()):
+                break
+        try:
+            _, delta = cv2.findTransformECC(
+                template, reference,
+                correction.copy(), motion,
+                (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 30, 1e-5),
+                region.astype(np.uint8),
+            )
+        except cv2.error:
+            continue
+        if not np.isfinite(delta).all() or np.linalg.norm(delta[:, :2] - identity[:, :2], ord=2) > 0.03:
+            continue
+        displacements = corners @ (delta - identity)[:, :2].T + delta[:, 2]
+        if np.linalg.norm(displacements, axis=1).max() > min(max_shift, 2.5):
+            continue
+        candidate = delta @ np.vstack([matrix, [0, 0, 1]])
+        candidate[:, 2] = candidate[:, 2].round(5)
+        shifted, valid = _warp(img_a, img_b, candidate)
+        common = region & _interior(valid)
+        if common.sum() < MIN_PIXELS:
+            continue
+        proposed = _project(shifted, steps)
+        valid_pixels = common.astype(np.uint8)
+        before = cv2.norm(target, source, cv2.NORM_L2, valid_pixels)
+        after = cv2.norm(target, proposed, cv2.NORM_L2, valid_pixels)
+        gain = (before - after) / (255 * np.sqrt(3 * common.sum()))
+        required = min_rms_gain if motion == cv2.MOTION_TRANSLATION else max(0.004, min_rms_gain)
+        if gain <= 0 or gain < required:
+            continue
+        full = (mask & valid).astype(np.uint8)
+        if cv2.norm(target, proposed, cv2.NORM_L2, full) > cv2.norm(target, source, cv2.NORM_L2, full):
+            continue
+        best, correction, source, region = candidate, delta, proposed, common
+        mask &= valid
+    dx, dy = (best[:, 2] - matrix[:, 2]).tolist()
+    return best, (dx, dy)
 
-    target = project(img_a)
-    region = common.astype(np.uint8)
-    before = cv2.norm(target, project(warped), cv2.NORM_L2, region)
-    after = cv2.norm(target, project(shifted), cv2.NORM_L2, region)
-    gain = (before - after) / (255 * np.sqrt(3 * common.sum()))
-    return (candidate, (dx, dy)) if gain > 0 and gain >= min_rms_gain else unchanged
 
-
-def overlap_rms_change(img_a, img_b, original, updated):
+def overlap_metrics(img_a, img_b, original, updated):
     def warp(align):
         matrix = np.asarray(align["matrix"], dtype=float).reshape(3, 2).T
         if "homography" in align:
@@ -537,11 +738,22 @@ def overlap_rms_change(img_a, img_b, original, updated):
     before, mask = warp(original)
     after, valid = warp(updated)
     common = mask & valid
-    if common.sum() < MIN_PIXELS:
+    interior = _interior(common)[common]
+    count = interior.sum()
+    if count < MIN_PIXELS:
         return None
+    keep = int(0.95 * count)
 
-    def rendered_rms(align, warped):
-        pixels = (img[common][:, ::-1] / 255.0 for img in _soften(img_a, warped, align.get("blur_match")))
-        return _color_rms(align, *pixels)
+    def measure(align, warped):
+        errors = _overlap_errors(align, img_a, warped, common)
+        trimmed = np.partition(errors[interior], keep - 1)[:keep]
+        return float(np.sqrt(errors.mean())), float(np.sqrt(trimmed.mean()))
 
-    return rendered_rms(original, before), rendered_rms(updated, after)
+    return measure(original, before), measure(updated, after)
+
+
+def overlap_rms_change(img_a, img_b, original, updated):
+    metrics = overlap_metrics(img_a, img_b, original, updated)
+    if metrics is None:
+        return None
+    return metrics[0][0], metrics[1][0]

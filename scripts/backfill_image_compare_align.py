@@ -32,7 +32,7 @@ from scripts.audit_db import connect
 from scripts.image_compare_align import valid_homography, validate_image_compare_align
 from scripts.image_compare_color import (
     estimate_photometric_steps,
-    overlap_rms_change,
+    overlap_metrics,
     refine_subpixel_translation,
 )
 
@@ -349,12 +349,10 @@ def attach_color_match(res: dict[str, Any], img_a: np.ndarray, img_b: np.ndarray
     align = res["align"].copy()
     if "homography" in align:
         M = np.reshape(align["homography"], (3, 3))
-        shift = (0.0, 0.0)
     else:
-        M, shift = refine_subpixel_translation(img_a, img_b, M)
-    if shift != (0.0, 0.0):
-        align["matrix"] = [*m[:4], *M[:, 2].tolist()]
-    for key in ("local_warp", "blur_match", "shared_channels", "color_match"):
+        M, _ = refine_subpixel_translation(img_a, img_b, M)
+        align["matrix"] = M.T.ravel().tolist()
+    for key in ("local_warp", "blur_match", "shared_channels", "color_match", "diff_boxes"):
         align.pop(key, None)
     align.update(estimate_photometric_steps(img_a, img_b, M))
     if errors := validate_image_compare_align(align):
@@ -404,20 +402,32 @@ def process_row(row: dict[str, Any], save_preview_dir: Path | None = None, photo
         img_b = load_image(url_b)
         if img_a is None or img_b is None:
             return fid, {"ok": False, "skip": "decode_failed"}
-        if photometric_only:
-            original = ic["align"]
+        original = ic.get("align")
+        if photometric_only or original is not None:
             if errors := validate_image_compare_align(original):
                 return fid, {"ok": False, "error": ", ".join(errors)}
             if img_a.shape[:2] != (original["a_h"], original["a_w"]) or img_b.shape[:2] != (original["b_h"], original["b_w"]):
                 return fid, {"ok": False, "skip": "dimension_mismatch"}
+        if photometric_only:
             res = {"ok": True, "align": original}
         else:
             res = estimate_alignment(img_a, img_b)
         attach_color_match(res, img_a, img_b)
-        if photometric_only and res["align"] != original:
-            res["rms"] = overlap_rms_change(img_a, img_b, original, res["align"])
-            if res["rms"] is None:
+        if original is not None:
+            if not res["ok"]:
+                return fid, {"ok": False, "skip": "retain_existing_alignment"}
+            metrics = overlap_metrics(img_a, img_b, original, res["align"])
+            if metrics is None:
                 return fid, {"ok": False, "skip": "insufficient_overlap"}
+            (full, trimmed), (new_full, new_trimmed) = metrics
+            gain = trimmed - new_trimmed
+            drops_isolation = "shared_channels" in original and "shared_channels" not in res["align"]
+            if (gain < -0.001 or (new_full - full > 0.003 and gain < 0.010)
+                    or (drops_isolation and new_full > full)):
+                res.update(ok=False, skip="regression", align=original)
+                new_full, new_trimmed = full, trimmed
+            res["rms"] = (full, new_full)
+            res["trimmed"] = (trimmed, new_trimmed)
         if save_preview_dir and res.get("ok"):
             save_preview_dir.mkdir(parents=True, exist_ok=True)
             m = res["align"]["matrix"]
@@ -502,26 +512,28 @@ def main() -> None:
             fid, res = fut.result()
             results[fid] = res
 
+    originals = {row["id"]: row["ic"] for row in rows}
     if args.photometric_only:
-        originals = {row["id"]: row["ic"] for row in rows}
         valid = {fid: r["align"] for fid, r in results.items() if r["ok"]}
         changed = sorted(fid for fid in valid if valid[fid] != originals[fid]["align"])
         for fid, r in sorted(results.items()):
-            if not r["ok"]:
+            if not r["ok"] and not (args.ids and "rms" in r):
                 print(f"#{fid}: {r.get('skip') or r['error']}")
         for fid in args.ids or []:
             if fid not in results:
                 print(f"#{fid}: no existing alignment")
-            elif fid in valid:
-                a = valid[fid]
+            elif "rms" in results[fid]:
+                a = results[fid]["align"]
                 cm = a.get("color_match", {})
-                rms = results[fid].get("rms")
+                rms = results[fid]["rms"]
+                trimmed = results[fid]["trimmed"]
                 delta = np.subtract(a["matrix"][4:], originals[fid]["align"]["matrix"][4:])
-                change = f"RMS {rms[0]:.6f} → {rms[1]:.6f}" if rms else "unchanged"
+                status = results[fid].get("skip", "changed" if fid in changed else "unchanged")
                 print(
                     f"#{fid}: {a.get('shared_channels', {}).get('note', 'all channels')}"
                     f" | {cm.get('note', 'no tone correction')}"
-                    f" | shift ({delta[0]:+.5f}, {delta[1]:+.5f}) px | {change}"
+                    f" | shift ({delta[0]:+.5f}, {delta[1]:+.5f}) px | {status}"
+                    f" | RMS {rms[0]:.6f} → {rms[1]:.6f} | trimmed95 {trimmed[0]:.6f} → {trimmed[1]:.6f}"
                 )
         print(
             f"Total: {len(rows)} | Changed: {len(changed)} | Unchanged: {len(valid) - len(changed)}"
@@ -605,9 +617,9 @@ def main() -> None:
                                 'true'::jsonb,
                                 true
                             )
-                            WHERE id = %s
+                            WHERE id = %s AND evidence_json #> '{reader_brief,image_compare}' = %s::jsonb
                             """,
-                            (json.dumps(res["align"]), fid),
+                            (json.dumps(res["align"]), fid, json.dumps(originals[fid])),
                         )
                     else:
                         cur.execute(
@@ -619,11 +631,11 @@ def main() -> None:
                                 'false'::jsonb,
                                 true
                             )
-                            WHERE id = %s
+                            WHERE id = %s AND evidence_json #> '{reader_brief,image_compare}' = %s::jsonb
                             """,
-                            (fid,),
+                            (fid, json.dumps(originals[fid])),
                         )
-                    updated += 1
+                    updated += cur.rowcount
             conn.commit()
         print(f"Committed alignment updates for {updated} findings.")
 

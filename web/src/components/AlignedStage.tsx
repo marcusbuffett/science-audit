@@ -1,5 +1,5 @@
 import { useLayoutEffect, useEffect, useId, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
 import type { Frame, Gamma, ToneTable, Rect, StageLayout, TransformPlan } from './imageTransform'
 
 import { inverseProjective, cssMatrix3d, sampleTable } from './imageTransform'
@@ -138,8 +138,7 @@ function prepareWarp(plan: TransformPlan, img: HTMLImageElement) {
   }
 }
 
-function useWarpCanvas(plan: TransformPlan, url: string, frame: Frame, enabled: boolean, onError?: () => void) {
-  const ref = useRef<HTMLCanvasElement>(null)
+function useWarpRenderer(plan: TransformPlan, url: string, frame: Frame, enabled: boolean, onError?: () => void) {
   const [cache, setCache] = useState<{ url: string; plan: TransformPlan; draw: ReturnType<typeof prepareWarp> }>()
   useEffect(() => {
     if (!enabled || !plan.localWarp) return
@@ -157,10 +156,46 @@ function useWarpCanvas(plan: TransformPlan, url: string, frame: Frame, enabled: 
     return () => { img.onload = img.onerror = null }
   }, [enabled, plan, url])
   const draw = cache?.url === url && cache.plan === plan ? cache.draw : undefined
+  return frame.warpT > 0.001 ? draw : undefined
+}
+
+function WarpCanvas({ draw, frame, style, viewport }: {
+  draw: (frame: Frame) => ImageData
+  frame: Frame
+  style: CSSProperties
+  viewport: Rect
+}) {
+  const ref = useRef<HTMLCanvasElement>(null)
   useLayoutEffect(() => {
-    if (ref.current && draw) ref.current.getContext('2d')?.putImageData(draw(frame), 0, 0)
+    ref.current?.getContext('2d')?.putImageData(draw(frame), 0, 0)
   }, [draw, frame])
-  return draw && frame.warpT > 0.001 ? ref : null
+  return <canvas ref={ref} width={Math.ceil(viewport.w)} height={Math.ceil(viewport.h)} style={style} />
+}
+
+function editPatches({ align, viewport }: TransformPlan, frame: Frame) {
+  const [s, , , , tx, ty] = frame.alignedB
+  const lift = 1 - frame.pasteT
+  const scale = 1 + 0.07 * lift
+  const dy = -16 * lift
+  return (align.diff_boxes ?? []).flatMap((box, i) => {
+    const normalized = box.x + box.w <= 1 && box.y + box.h <= 1
+    const sx = normalized ? align.a_w : 1
+    const sy = normalized ? align.a_h : 1
+    const left = Math.max(viewport.x, box.x * sx)
+    const top = Math.max(viewport.y, box.y * sy)
+    const w = s * (Math.min(viewport.x + viewport.w, (box.x + box.w) * sx) - left)
+    const h = s * (Math.min(viewport.y + viewport.h, (box.y + box.h) * sy) - top)
+    if (w <= 0 || h <= 0) return []
+    const x = tx + left * s, y = ty + top * s
+    const dx = (1 - scale) * (x + w / 2)
+    const offsetY = dy + (1 - scale) * (y + h / 2)
+    return [{
+      x, y, w, h,
+      label: box.label || `Edit ${i + 1}`,
+      transform: `translate(${dx} ${offsetY}) scale(${scale})`,
+      cssTransform: `translateY(${100 * dy / h}%) scale(${scale})`,
+    }]
+  })
 }
 
 function useBakedFilteredUrls(
@@ -265,8 +300,12 @@ export function AlignedStage({
 }) {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '')
   const { align } = plan
-  const { a, b, merge } = frame
-  const warpCanvas = useWarpCanvas(plan, panelBUrl, frame, !nested, onError)
+  const { a, b, merge, pasteT, showPasteOverlay } = frame
+  const patches = merge > 0 ? editPatches(plan, frame) : []
+  const pasting = pasteT < 1
+  const patchOpacity = Math.min(1, pasteT * 1.4)
+  const shadow = `rgba(15, 23, 42, ${0.35 * (1 - pasteT)})`
+  const warpCanvas = useWarpRenderer(plan, panelBUrl, frame, !nested, onError)
   const sigma = (plan.blurMatch?.sigma ?? 0) * frame.blurT
   const blurA = plan.blurMatch?.target === 'a' ? sigma : 0
   const blurB = plan.blurMatch?.target === 'b' ? sigma : 0
@@ -314,7 +353,8 @@ export function AlignedStage({
   )
   const outlineVisible = frame.outlineOpacity > 0.02
   const teal = '#076e66'
-  const split = merge > 0.02 && frame.b.clip.x > frame.a.clip.x + 0.01 && frame.b.opacity > 0.99
+  const split = frame.pos > plan.steps.length - 2 && merge > 0.02 &&
+    b.clip.x > a.clip.x + 0.01 && b.opacity > 0.99
 
   const wideCurtain = frame.curtain.w >= layout.full.w * 0.72
   const mergedLeftX = wideCurtain ? frame.curtain.x : layout.full.x
@@ -373,22 +413,25 @@ export function AlignedStage({
           </g>
         </g>
       )}
-      {merge === 1 && align.diff_boxes && (
-        <g pointerEvents="none">
-          <clipPath id={`${uid}-diff`}><rect x={a.clip.x} y={a.clip.y} width={a.clip.w} height={a.clip.h} /></clipPath>
-          <g clipPath={`url(#${uid}-diff)`}>
-            {align.diff_boxes.map(({ x, y, w, h, label }, i) => {
-              const normalized = x+w <= 1 && y+h <= 1
-              const sx = a.matrix[0] * (normalized ? align.a_w : 1)
-              const sy = a.matrix[3] * (normalized ? align.a_h : 1)
-              return <rect key={i} x={a.matrix[4]+sx*x} y={a.matrix[5]+sy*y} width={sx*w} height={sy*h}
-                stroke="#d97706" strokeWidth="1.8" strokeDasharray="5 3" fill="none">
-                {label && <title>{label}</title>}
-              </rect>
-            })}
+      {showPasteOverlay && patches.map(({ x, y, w, h, label, transform }, i) => {
+        const pillWidth = Math.min(layout.width, 14 + label.length * 6.6)
+        const pillX = Math.max(0, Math.min(x, layout.width - pillWidth))
+        const pillY = y - 21 >= frame.curtain.y ? y - 21 : Math.min(y + h + 3, frame.curtain.y + frame.curtain.h - 18)
+        return (
+          <g key={i} transform={transform} pointerEvents="none" opacity={patchOpacity}>
+            <rect x={x} y={y} width={w} height={h} stroke="#d97706" strokeWidth="1.8"
+              strokeDasharray="5 3" fill="none" opacity={pasting ? 1 : 0.85}>
+              <title>{label}</title>
+            </rect>
+            {plan.steps[frame.activeIndex].kind === 'paste' && (
+              <g transform={`translate(${pillX} ${pillY})`}>
+                <rect width={pillWidth} height="18" rx="9" fill="#fef3c7" />
+                <text x={pillWidth / 2} y="13" textAnchor="middle" fontSize="11" fill="#92400e">{label}</text>
+              </g>
+            )}
           </g>
-        </g>
-      )}
+        )
+      })}
       {outlineVisible && [frame.outlineA, frame.outlineB].map((poly, i) => poly.length > 2 && (
         <g key={i} opacity={frame.outlineOpacity} fill="none" pointerEvents="none" clipPath={`url(#${uid}-${i ? 'bo' : 'ao'})`}>
           <polygon points={points(poly)} stroke="#fffcf4" strokeWidth="3.4" strokeLinejoin="round" opacity="0.85" />
@@ -411,56 +454,40 @@ export function AlignedStage({
     </>
   )
 
-  if (nested) {
-    return (
-      <g>
-        <defs>
-          <clipPath id={`${uid}-a`}><rect x={a.clip.x} y={a.clip.y} width={a.clip.w} height={a.clip.h} /></clipPath>
-          <clipPath id={`${uid}-b`}><rect x={b.clip.x} y={b.clip.y} width={b.clip.w} height={b.clip.h} /></clipPath>
-          <clipPath id={`${uid}-ao`}><rect x={layout.a.x} y={layout.a.y} width={layout.a.w} height={layout.a.h} /></clipPath>
-          <clipPath id={`${uid}-bo`}><rect x={layout.b.x} y={layout.b.y} width={layout.b.w} height={layout.b.h} /></clipPath>
-          {filters}
-        </defs>
-
-        {labelNodes}
-        {frameBg}
-
-        <g clipPath={`url(#${uid}-a)`}>
-          <image href={panelAUrl} x={0} y={0} width={align.a_w} height={align.a_h}
-            transform={matrixAttr(a.matrix)} preserveAspectRatio="none" filter={filterA} onError={onError} />
-        </g>
-        {b.opacity > 0.005 && b.clip.w > 0.01 && (
-          <g clipPath={`url(#${uid}-b)`} opacity={b.opacity}>
-            <image href={panelBUrl} x={0} y={0} width={align.b_w} height={align.b_h}
-              transform={matrixAttr(b.matrix)} preserveAspectRatio="none"
-              filter={filterB} onError={onError} />
-          </g>
-        )}
-
-        {vectorOverlay}
-      </g>
-    )
-  }
-
-  const renderPanel = (
-    side: 'a' | 'b',
-    url: string,
-    natW: number,
-    natH: number,
-    clip: Rect,
-    matrix: readonly number[],
-    opacity: number,
-    filter: string | undefined,
-    baked: { isolatedUrl: string | null; finalUrl: string | null },
-    channelT: number,
-    colorT: number,
-    H?: number[],
-  ) => {
+  const renderPanel = (side: 'a' | 'b', patchIndex?: number) => {
+    const isB = side === 'b'
+    const panel = isB ? b : a
+    const patch = patchIndex === undefined ? undefined : patches[patchIndex]
+    const clip = patch ?? panel.clip
+    const matrix = patch && !isB ? frame.alignedB : panel.matrix
+    const opacity = patch ? (isB ? patchOpacity : merge) : panel.opacity
     if (opacity <= 0.005 || clip.w <= 0.01 || clip.h <= 0.01) return null
+    const url = isB ? panelBUrl : panelAUrl
+    const natW = isB ? align.b_w : align.a_w
+    const natH = isB ? align.b_h : align.a_h
+    const filter = isB ? filterB : filterA
+    const moving = isB && patch
+    if (nested) {
+      const id = patch ? `${uid}-${side}-${patchIndex}` : `${uid}-${side}`
+      return (
+        <g key={id} opacity={opacity} transform={moving ? patch.transform : undefined}>
+          <clipPath id={id}><rect x={clip.x} y={clip.y} width={clip.w} height={clip.h} /></clipPath>
+          {moving && <rect x={clip.x} y={clip.y + 5} width={clip.w} height={clip.h} fill={shadow} />}
+          <g clipPath={`url(#${id})`}>
+            <image href={url} x={0} y={0} width={natW} height={natH} transform={matrixAttr(matrix)}
+              preserveAspectRatio="none" filter={filter} onError={onError} />
+          </g>
+        </g>
+      )
+    }
+    const baked = isB ? bakedB : bakedA
+    const channelT = plan.sharedChannels ? frame.channelT : 0
+    const colorT = isB && plan.colorMatch ? frame.colorT : 0
+    const H = isB ? b.homography : undefined
     const blur = side === 'a' ? blurA : blurB
     const displayScale = stageWidth / layout.width
     const cssBlur = blur ? `blur(${(blur * displayScale).toFixed(2)}px)` : undefined
-    const imgStyle = (extraFilter?: string, layerOpacity?: number) => ({
+    const imgStyle = (layerOpacity?: number) => ({
       position: 'absolute' as const,
       display: 'block',
       left: `${((matrix[4] - clip.x) / clip.w) * 100}%`,
@@ -478,7 +505,7 @@ export function AlignedStage({
         height: natH,
         transform: `scale(${stageWidth / layout.width}) ${cssMatrix3d(H)}`,
       }),
-      filter: [H && blur ? `blur(${blur}px)` : cssBlur, extraFilter].filter(Boolean).join(' ') || undefined,
+      filter: H && blur ? `blur(${blur}px)` : cssBlur,
       opacity: layerOpacity,
     })
 
@@ -487,9 +514,9 @@ export function AlignedStage({
     const useBaked =
       (!needsChannel || Boolean(baked.isolatedUrl)) && (!needsColor || Boolean(baked.finalUrl))
 
-    let layers: Array<{ key: string; src: string; opacity?: number; filter?: string }>
+    let layers: Array<{ key: string; src: string; opacity?: number }>
     if (!useBaked) {
-      layers = [{ key: url, src: url, filter }]
+      layers = [{ key: url, src: url }]
     } else if (needsColor && baked.finalUrl) {
       if (colorT >= 0.999) {
         layers = [{ key: `${url}-fin`, src: baked.finalUrl }]
@@ -515,9 +542,13 @@ export function AlignedStage({
 
     return (
       <div
+        key={`${side}-${patchIndex ?? 'base'}`}
         style={{
           position: 'absolute',
           overflow: 'hidden',
+          filter: !useBaked && !(isB && warpCanvas) ? filter : undefined,
+          transform: moving ? patch.cssTransform : undefined,
+          boxShadow: moving ? `0 5px 8px ${shadow}` : undefined,
           pointerEvents: 'none',
           left: `${(clip.x / layout.width) * 100}%`,
           top: `${(clip.y / layout.height) * 100}%`,
@@ -527,9 +558,14 @@ export function AlignedStage({
         }}
       >
         {side === 'b' && warpCanvas ? (
-          <canvas ref={warpCanvas} width={Math.ceil(plan.viewport.w)} height={Math.ceil(plan.viewport.h)}
-            style={{ position: 'absolute', width: `${100 * plan.viewport.w * frame.alignedB[0] / clip.w}%`,
-              height: '100%', right: 0, top: 0, filter: blurB ? `blur(${blurB * frame.alignedB[0] * displayScale}px)` : undefined }} />
+          <WarpCanvas draw={warpCanvas} frame={frame} viewport={plan.viewport} style={{
+            position: 'absolute',
+            left: `${100 * (frame.alignedB[4] + plan.viewport.x * frame.alignedB[0] - clip.x) / clip.w}%`,
+            top: `${100 * (frame.alignedB[5] + plan.viewport.y * frame.alignedB[3] - clip.y) / clip.h}%`,
+            width: `${100 * plan.viewport.w * frame.alignedB[0] / clip.w}%`,
+            height: `${100 * plan.viewport.h * frame.alignedB[3] / clip.h}%`,
+            filter: blurB ? `blur(${blurB * frame.alignedB[0] * displayScale}px)` : undefined,
+          }} />
         ) : layers.map((layer) => (
           <img
             key={layer.key}
@@ -538,10 +574,35 @@ export function AlignedStage({
             draggable={false}
             decoding="async"
             onError={layer.src === url ? onError : undefined}
-            style={imgStyle(layer.filter, layer.opacity)}
+            style={imgStyle(layer.opacity)}
           />
         ))}
       </div>
+    )
+  }
+
+  const panels = (
+    <>
+      {renderPanel('a')}
+      {renderPanel('b')}
+      {(merge < 1 || pasting) && patches.map((_, i) => renderPanel('a', i))}
+      {pasting && patches.map((_, i) => renderPanel('b', i))}
+    </>
+  )
+
+  if (nested) {
+    return (
+      <g>
+        <defs>
+          <clipPath id={`${uid}-ao`}><rect x={layout.a.x} y={layout.a.y} width={layout.a.w} height={layout.a.h} /></clipPath>
+          <clipPath id={`${uid}-bo`}><rect x={layout.b.x} y={layout.b.y} width={layout.b.w} height={layout.b.h} /></clipPath>
+          {filters}
+        </defs>
+        {labelNodes}
+        {frameBg}
+        {panels}
+        {vectorOverlay}
+      </g>
     )
   }
 
@@ -584,31 +645,7 @@ export function AlignedStage({
         {frameBg}
       </svg>
 
-      {renderPanel(
-        'a', panelAUrl,
-        align.a_w,
-        align.a_h,
-        a.clip,
-        a.matrix,
-        a.opacity,
-        filterA,
-        bakedA,
-        plan.sharedChannels ? frame.channelT : 0,
-        0,
-      )}
-      {renderPanel(
-        'b', panelBUrl,
-        align.b_w,
-        align.b_h,
-        b.clip,
-        b.matrix,
-        b.opacity,
-        filterB,
-        bakedB,
-        plan.sharedChannels ? frame.channelT : 0,
-        plan.colorMatch ? frame.colorT : 0,
-        b.homography,
-      )}
+      {panels}
 
       <svg
         viewBox={`0 0 ${layout.width} ${layout.height}`}
