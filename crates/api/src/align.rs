@@ -75,6 +75,13 @@ pub struct LocalWarp {
     pub peak_px: f64,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct ShadingMatch {
+    pub grid_w: usize,
+    pub grid_h: usize,
+    pub gain: Vec<f64>,
+}
+
 /// Rows written before `color_match` existed carry only the first six keys and stay valid.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AlignSpec {
@@ -89,6 +96,7 @@ pub struct AlignSpec {
     pub local_warp: Option<LocalWarp>,
     pub shared_channels: Option<SharedChannels>,
     pub color_match: Option<ColorMatch>,
+    pub shading_match: Option<ShadingMatch>,
 }
 
 impl AlignSpec {
@@ -122,11 +130,19 @@ impl AlignSpec {
                 }
             }
         }
-        for key in ["blur_match", "local_warp"] {
+        for key in ["blur_match", "local_warp", "shading_match"] {
             if let Some(step) = raw.get(key) {
                 if !step.is_object() || step.get("note").is_some() && step["note"].as_str()?.chars().count() > 160 {
                     return None;
                 }
+            }
+        }
+        if let Some(sh) = &spec.shading_match {
+            if !(2..=9).contains(&sh.grid_w) || !(2..=9).contains(&sh.grid_h)
+                || sh.gain.len() != sh.grid_w * sh.grid_h
+                || sh.gain.iter().any(|x| !x.is_finite() || !(0.25..=4.0).contains(x))
+            {
+                return None;
             }
         }
         if let Some(blur) = &spec.blur_match {
@@ -469,6 +485,9 @@ pub fn plan(spec: &AlignSpec) -> Option<AlignPlan> {
     if spec.color_match.is_some() {
         parts.push("tone matched".into());
     }
+    if spec.shading_match.is_some() {
+        parts.push("lighting matched".into());
+    }
     Some(AlignPlan {
         viewport,
         summary: parts.join(", "),
@@ -505,6 +524,7 @@ mod tests {
             local_warp: None,
             shared_channels: None,
             color_match: None,
+            shading_match: None,
         }
     }
     fn rot(deg: f64) -> [f64; 4] {

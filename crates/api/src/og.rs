@@ -1049,6 +1049,7 @@ fn compare_art(ic: &Value, a: &Panel, b: &Panel) -> CompareArt {
         .and_then(AlignSpec::parse)
         .and_then(|mut spec| {
             spec.local_warp = None;
+            spec.shading_match = None;
             align::plan(&spec).map(|plan| (spec, plan))
         });
 

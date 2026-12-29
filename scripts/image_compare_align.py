@@ -63,7 +63,7 @@ def validate_image_compare_align(align: Any) -> list[str]:
                             and 0 <= box["y"] <= align["a_h"] - box["h"]
                             and isinstance(box.get("label", ""), str) and len(box.get("label", "")) <= 40):
                         errors.append("align.diff_boxes: invalid panel A box")
-    for key in ("blur_match", "local_warp"):
+    for key in ("blur_match", "local_warp", "shading_match"):
         if key not in align:
             continue
         step = align[key]
@@ -77,6 +77,12 @@ def validate_image_compare_align(align: Any) -> list[str]:
             sigma = step.get("sigma")
             if step.get("target") not in ("a", "b") or not _num(sigma) or not 0.3 <= sigma <= 8:
                 errors.append("align.blur_match: invalid target or sigma")
+        elif key == "shading_match":
+            w, h, gain = (step.get(k) for k in ("grid_w", "grid_h", "gain"))
+            if not (all(isinstance(n, int) and not isinstance(n, bool) and 2 <= n <= 9 for n in (w, h))
+                    and isinstance(gain, list) and len(gain) == w * h
+                    and all(_num(x) and 0.25 <= x <= 4.0 for x in gain)):
+                errors.append("align.shading_match: invalid grid or gain")
         else:
             w, h, peak = (step.get(k) for k in ("grid_w", "grid_h", "peak_px"))
             if not (all(isinstance(n, int) and 2 <= n <= 24 for n in (w, h))

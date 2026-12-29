@@ -39,6 +39,7 @@ export interface ColorMatch {
 
 export type BlurMatch = { target: 'a' | 'b'; sigma: number; note?: string }
 export type LocalWarp = { grid_w: number; grid_h: number; dx: number[]; dy: number[]; peak_px: number; note?: string }
+export type ShadingMatch = { grid_w: number; grid_h: number; gain: number[]; note?: string }
 
 export interface ImageCompareAlign {
   a_w: number
@@ -54,6 +55,7 @@ export interface ImageCompareAlign {
   blur_match?: BlurMatch
   shared_channels?: SharedChannels
   color_match?: ColorMatch
+  shading_match?: ShadingMatch
 }
 
 export const IDENTITY: Mat6 = [1, 0, 0, 1, 0, 0]
@@ -131,6 +133,12 @@ export function parseImageCompareAlign(raw: unknown): ImageCompareAlign | null {
       if (!gamma || !['r', 'g', 'b'].every(c => validCurve(gamma[c]))) return null
     }
     if (cm.note !== undefined && (typeof cm.note !== 'string' || cm.note.length > 160)) return null
+  }
+  if (o.shading_match !== undefined) {
+    const sh = o.shading_match as ShadingMatch
+    if (!sh || ![sh.grid_w, sh.grid_h].every(n => Number.isInteger(n) && n >= 2 && n <= 9) ||
+        !validNote(sh.note) || !Array.isArray(sh.gain) || sh.gain.length !== sh.grid_w * sh.grid_h ||
+        !sh.gain.every(v => finite(v) && v >= 0.25 && v <= 4)) return null
   }
   return o as unknown as ImageCompareAlign
 }
@@ -307,7 +315,7 @@ export function decompose(m: Mat6): Decomposition {
 
 // ── steps & plan ─────────────────────────────────────────────────────────────
 
-export type TransformStepKind = 'original' | 'flip' | 'rotate' | 'scale' | 'perspective' | 'crop' | 'warp' | 'blur' | 'channels' | 'color' | 'paste' | 'compare'
+export type TransformStepKind = 'original' | 'flip' | 'rotate' | 'scale' | 'perspective' | 'crop' | 'warp' | 'blur' | 'channels' | 'color' | 'shading' | 'paste' | 'compare'
 export interface TransformStep { kind: TransformStepKind; label: string; detail: string }
 
 export interface Overlap {
@@ -336,6 +344,7 @@ export interface TransformPlan {
   blurMatch: BlurMatch | null
   sharedChannels: SharedChannels | null
   colorMatch: ColorMatch | null
+  shadingMatch: ShadingMatch | null
   steps: TransformStep[]
 }
 
@@ -439,12 +448,13 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
   const blurMatch = align.blur_match ?? null
   const sharedChannels = align.shared_channels ?? null
   const colorMatch = align.color_match ?? null
+  const shadingMatch = align.shading_match ?? null
   const steps: TransformStep[] = [{
     kind: 'original', label: 'Original',
     detail: 'Both panels as published, with the region they share outlined',
   }]
   if (!overlap) {
-    return { align, decomposition, used, overlap, viewport: { x: 0, y: 0, w: align.a_w, h: align.a_h }, localWarp, blurMatch, sharedChannels, colorMatch, steps }
+    return { align, decomposition, used, overlap, viewport: { x: 0, y: 0, w: align.a_w, h: align.a_h }, localWarp, blurMatch, sharedChannels, colorMatch, shadingMatch, steps }
   }
   if (used.flip !== 'none') {
     steps.push({
@@ -488,6 +498,12 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
       detail: colorMatch.note ? `Adjust panel B: ${colorMatch.note}` : "Match panel B's brightness and colour to panel A",
     })
   }
+  if (shadingMatch) {
+    steps.push({
+      kind: 'shading', label: 'Match lighting',
+      detail: shadingMatch.note || 'Even out lighting gradient across panel B',
+    })
+  }
   if (edits) steps.push({
     kind: 'paste', label: 'Edited regions',
     detail: edits === 1 ? '1 localized region differs on panel B' : `${edits} localized regions differ on panel B`,
@@ -496,7 +512,7 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
     kind: 'compare', label: 'Slide to compare',
     detail: 'Drag the divider to check which structures line up and which differ',
   })
-  return { align, decomposition, used, overlap, viewport: overlap.viewport, localWarp, blurMatch, sharedChannels, colorMatch, steps }
+  return { align, decomposition, used, overlap, viewport: overlap.viewport, localWarp, blurMatch, sharedChannels, colorMatch, shadingMatch, steps }
 }
 
 export function buildTransformSteps(align: ImageCompareAlign): TransformStep[] {
@@ -521,6 +537,7 @@ export function summarizeAlignment(plan: TransformPlan): string {
     else if (s.kind === 'blur') parts.push('blur matched')
     else if (s.kind === 'channels') parts.push('shared channels isolated')
     else if (s.kind === 'color') parts.push('tone matched')
+    else if (s.kind === 'shading') parts.push('lighting matched')
     else if (s.kind === 'paste') parts.push('edited regions outlined in amber')
   }
   return parts.length ? parts.join(', ') : 'same framing'
@@ -579,6 +596,7 @@ export interface Frame {
   alignedB: Mat6
   channelT: number
   colorT: number
+  shadingT: number
   pasteT: number
   showPasteOverlay: boolean
   /** Stage x of the wipe divider (only meaningful when merge > 0). */
@@ -736,6 +754,7 @@ export function computeFrame(
     alignedB: lerpMat(toFrame(frameB), A6, m),
     channelT: tchan,
     colorT: tcol,
+    shadingT: stepT(plan, 'shading', pos),
     pasteT,
     showPasteOverlay,
     splitX,

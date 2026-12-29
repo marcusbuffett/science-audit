@@ -350,9 +350,9 @@ def attach_color_match(res: dict[str, Any], img_a: np.ndarray, img_b: np.ndarray
     if "homography" in align:
         M = np.reshape(align["homography"], (3, 3))
     else:
-        M, _ = refine_subpixel_translation(img_a, img_b, M)
+        M, _ = refine_subpixel_translation(img_a, img_b, M, max_shift=6.0)
         align["matrix"] = M.T.ravel().tolist()
-    for key in ("local_warp", "blur_match", "shared_channels", "color_match", "diff_boxes"):
+    for key in ("local_warp", "blur_match", "shared_channels", "color_match", "shading_match", "diff_boxes"):
         align.pop(key, None)
     align.update(estimate_photometric_steps(img_a, img_b, M))
     if errors := validate_image_compare_align(align):

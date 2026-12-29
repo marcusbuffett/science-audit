@@ -1,6 +1,6 @@
 import { useLayoutEffect, useEffect, useId, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
-import type { Frame, Gamma, ToneTable, Rect, StageLayout, TransformPlan } from './imageTransform'
+import type { Frame, Gamma, ShadingMatch, ToneTable, Rect, StageLayout, TransformPlan } from './imageTransform'
 
 import { inverseProjective, cssMatrix3d, sampleTable } from './imageTransform'
 
@@ -24,6 +24,20 @@ function applyMatrix(m: readonly number[], r: number, g: number, b: number, a: n
   ]
 }
 
+function sampleShading(shading: ShadingMatch, u: number, v: number) {
+  const gx = clamp01(u) * (shading.grid_w - 1)
+  const gy = clamp01(v) * (shading.grid_h - 1)
+  const ix = Math.min(Math.floor(gx), shading.grid_w - 2)
+  const iy = Math.min(Math.floor(gy), shading.grid_h - 2)
+  const fx = gx - ix
+  const fy = gy - iy
+  const k = iy * shading.grid_w + ix
+  const g = shading.gain
+  const top = g[k] * (1 - fx) + g[k + 1] * fx
+  const bot = g[k + shading.grid_w] * (1 - fx) + g[k + shading.grid_w + 1] * fx
+  return top * (1 - fy) + bot * fy
+}
+
 function renderFilteredCanvas(
   source: CanvasImageSource,
   w: number,
@@ -32,6 +46,7 @@ function renderFilteredCanvas(
   colorMatrix: readonly number[] | null,
   gamma: Gamma | null,
   table?: ToneTable,
+  shading?: ShadingMatch | null,
 ): string | null {
   if (!w || !h || typeof document === 'undefined') return null
   const canvas = document.createElement('canvas')
@@ -46,16 +61,22 @@ function renderFilteredCanvas(
   } catch {
     return null
   }
-  colorPixels(imageData, channelMatrix, colorMatrix, gamma, table)
+  colorPixels(imageData, channelMatrix, colorMatrix, gamma, table, shading)
   ctx.putImageData(imageData, 0, 0)
   return canvas.toDataURL('image/png')
 }
 
 function colorPixels(imageData: ImageData, channelMatrix: readonly number[] | null,
-  colorMatrix: readonly number[] | null, gamma: Gamma | null, table?: ToneTable) {
-  if (!channelMatrix && !colorMatrix && !gamma && !table) return
+  colorMatrix: readonly number[] | null, gamma: Gamma | null, table?: ToneTable,
+  shading?: ShadingMatch | null, shadingT = 1) {
+  const useShading = Boolean(shading && shadingT > 0.001)
+  if (!channelMatrix && !colorMatrix && !gamma && !table && !useShading) return
   const d = imageData.data
-  for (let i = 0; i < d.length; i += 4) {
+  const w = imageData.width
+  const h = imageData.height
+  const invW = w > 1 ? 1 / (w - 1) : 0
+  const invH = h > 1 ? 1 / (h - 1) : 0
+  for (let i = 0, p = 0; i < d.length; i += 4, p++) {
     let r = d[i] / 255
     let g = d[i + 1] / 255
     let b = d[i + 2] / 255
@@ -71,6 +92,12 @@ function colorPixels(imageData: ImageData, channelMatrix: readonly number[] | nu
       r = sampleTable(table.r, r)
       g = sampleTable(table.g, g)
       b = sampleTable(table.b, b)
+    }
+    if (useShading && shading) {
+      const gain = 1 + (sampleShading(shading, (p % w) * invW, Math.floor(p / w) * invH) - 1) * shadingT
+      r = clamp01(r * gain)
+      g = clamp01(g * gain)
+      b = clamp01(b * gain)
     }
     d[i] = Math.round(r * 255)
     d[i + 1] = Math.round(g * 255)
@@ -111,12 +138,17 @@ function prepareWarp(plan: TransformPlan, img: HTMLImageElement) {
   let finished = false
   return (frame: Frame) => {
     const final = frame.warpT === 1 && (!plan.sharedChannels || frame.channelT === 1) &&
-      (!plan.colorMatch || frame.colorT === 1)
+      (!plan.colorMatch || frame.colorT === 1) && (!plan.shadingMatch || frame.shadingT === 1)
     if (finished && final) return output
     finished = final
     const dst = output.data
     const stride = source.width
-    for (let i = 0; i < dst.length; i += 4) {
+    const shading = plan.shadingMatch
+    const shadingT = shading ? frame.shadingT : 0
+    const invBW = source.width > 1 ? 1 / (source.width - 1) : 0
+    const invBH = source.height > 1 ? 1 / (source.height - 1) : 0
+    const gainMap = shading && shadingT > 0.001 ? new Float32Array(w * height) : null
+    for (let i = 0, p = 0; i < dst.length; i += 4, p++) {
       const x = map[i] + frame.warpT * map[i+2], y = map[i+1] + frame.warpT * map[i+3]
       const scale = 1 / (g*x + h*y + z)
       const u = (xx*x + xy*y + tx)*scale - 0.5, v = (yx*x + yy*y + ty)*scale - 0.5
@@ -124,6 +156,7 @@ function prepareWarp(plan: TransformPlan, img: HTMLImageElement) {
         dst[i+3] = 0
         continue
       }
+      if (gainMap && shading) gainMap[p] = 1 + (sampleShading(shading, u * invBW, v * invBH) - 1) * shadingT
       const ix = Math.floor(u), iy = Math.floor(v)
       const fx = u-ix, fy = v-iy
       const top = 4*(iy*stride+ix), bottom = top + 4*stride
@@ -134,6 +167,15 @@ function prepareWarp(plan: TransformPlan, img: HTMLImageElement) {
     }
     const { channelMatrix, filterMatrix, gamma, table } = frame.b
     colorPixels(output, channelMatrix, filterMatrix, gamma, table)
+    if (gainMap) {
+      for (let i = 0, p = 0; i < dst.length; i += 4, p++) {
+        if (!dst[i + 3]) continue
+        const s = gainMap[p]
+        dst[i] = Math.round(clamp01((dst[i] / 255) * s) * 255)
+        dst[i + 1] = Math.round(clamp01((dst[i + 1] / 255) * s) * 255)
+        dst[i + 2] = Math.round(clamp01((dst[i + 2] / 255) * s) * 255)
+      }
+    }
     return output
   }
 }
@@ -205,28 +247,34 @@ function useBakedFilteredUrls(
   colorMatrix: readonly number[] | null,
   gamma: Gamma | null,
   table?: ToneTable,
-): { isolatedUrl: string | null; finalUrl: string | null } {
+  shading?: ShadingMatch | null,
+): { isolatedUrl: string | null; finalUrl: string | null; shadedUrl: string | null } {
   const hasChannel = Boolean(channelMatrix)
   const hasColor = Boolean(colorMatrix || gamma || table)
   const isoKey = hasChannel ? `${url}|c:${channelMatrix!.join(',')}` : null
   const finKey = hasColor
     ? `${url}|c:${channelMatrix ? channelMatrix.join(',') : ''}|m:${colorMatrix ? colorMatrix.join(',') : ''}|t:${JSON.stringify(table)}|g:${gamma ? [...gamma.r, ...gamma.g, ...gamma.b].join(',') : ''}`
     : null
+  const shKey = shading
+    ? `${finKey || isoKey || url}|s:${shading.grid_w}x${shading.grid_h}:${shading.gain.join(',')}`
+    : null
 
-  const [baked, setBaked] = useState<{ iso: string | null; fin: string | null }>(() => ({
+  const [baked, setBaked] = useState<{ iso: string | null; fin: string | null; sh: string | null }>(() => ({
     iso: isoKey ? (bakedFilterCache.get(isoKey) ?? null) : null,
     fin: finKey ? (bakedFilterCache.get(finKey) ?? null) : null,
+    sh: shKey ? (bakedFilterCache.get(shKey) ?? null) : null,
   }))
 
   useEffect(() => {
-    if (!enabled || (!isoKey && !finKey) || typeof fetch === 'undefined' || typeof createImageBitmap === 'undefined') {
-      setBaked({ iso: null, fin: null })
+    if (!enabled || (!isoKey && !finKey && !shKey) || typeof fetch === 'undefined' || typeof createImageBitmap === 'undefined') {
+      setBaked({ iso: null, fin: null, sh: null })
       return
     }
     const cachedIso = isoKey ? (bakedFilterCache.get(isoKey) ?? null) : null
     const cachedFin = finKey ? (bakedFilterCache.get(finKey) ?? null) : null
-    if ((!isoKey || cachedIso) && (!finKey || cachedFin)) {
-      setBaked({ iso: cachedIso, fin: cachedFin })
+    const cachedSh = shKey ? (bakedFilterCache.get(shKey) ?? null) : null
+    if ((!isoKey || cachedIso) && (!finKey || cachedFin) && (!shKey || cachedSh)) {
+      setBaked({ iso: cachedIso, fin: cachedFin, sh: cachedSh })
       return
     }
     const ac = new AbortController()
@@ -245,29 +293,30 @@ function useBakedFilteredUrls(
           const nextFin = finKey
             ? (bakedFilterCache.get(finKey) ?? renderFilteredCanvas(bitmap, bitmap.width, bitmap.height, channelMatrix, colorMatrix, gamma, table))
             : null
-          if (isoKey && nextIso) {
-            if (bakedFilterCache.size >= BAKED_CACHE_LIMIT) bakedFilterCache.clear()
-            bakedFilterCache.set(isoKey, nextIso)
+          const nextSh = shKey
+            ? (bakedFilterCache.get(shKey) ?? renderFilteredCanvas(bitmap, bitmap.width, bitmap.height, channelMatrix, colorMatrix, gamma, table, shading))
+            : null
+          for (const [k, v] of [[isoKey, nextIso], [finKey, nextFin], [shKey, nextSh]] as const) {
+            if (k && v) {
+              if (bakedFilterCache.size >= BAKED_CACHE_LIMIT) bakedFilterCache.clear()
+              bakedFilterCache.set(k, v)
+            }
           }
-          if (finKey && nextFin) {
-            if (bakedFilterCache.size >= BAKED_CACHE_LIMIT) bakedFilterCache.clear()
-            bakedFilterCache.set(finKey, nextFin)
-          }
-          setBaked({ iso: nextIso, fin: nextFin })
+          setBaked({ iso: nextIso, fin: nextFin, sh: nextSh })
         } finally {
           bitmap.close()
         }
       } catch {
-        if (!cancelled) setBaked({ iso: null, fin: null })
+        if (!cancelled) setBaked({ iso: null, fin: null, sh: null })
       }
     })()
     return () => {
       cancelled = true
       ac.abort()
     }
-  }, [enabled, url, isoKey, finKey])
+  }, [enabled, url, isoKey, finKey, shKey])
 
-  return { isolatedUrl: baked.iso, finalUrl: baked.fin }
+  return { isolatedUrl: baked.iso, finalUrl: baked.fin, shadedUrl: baked.sh }
 }
 
 /**
@@ -317,6 +366,7 @@ export function AlignedStage({
     plan.colorMatch?.fe_color_matrix ?? null,
     plan.colorMatch?.gamma ?? null,
     plan.colorMatch?.table,
+    plan.shadingMatch,
   )
   const filterA = a.filterMatrix || (nested && blurA) ? `url(#${uid}-a-tone)` : undefined
   const filterB = b.channelMatrix || b.filterMatrix || b.gamma || b.table || (nested && blurB) ? `url(#${uid}-b-tone)` : undefined
@@ -472,6 +522,7 @@ export function AlignedStage({
     const baked = isB ? bakedB : bakedA
     const channelT = plan.sharedChannels ? frame.channelT : 0
     const colorT = isB && plan.colorMatch ? frame.colorT : 0
+    const shadingT = isB && plan.shadingMatch ? frame.shadingT : 0
     const H = isB ? b.homography : undefined
     const blur = side === 'a' ? blurA : blurB
     const displayScale = stageWidth / layout.width
@@ -500,12 +551,25 @@ export function AlignedStage({
 
     const needsChannel = channelT > 0.001
     const needsColor = colorT > 0.001
+    const needsShading = shadingT > 0.001
     const useBaked =
-      (!needsChannel || Boolean(baked.isolatedUrl)) && (!needsColor || Boolean(baked.finalUrl))
+      (!needsChannel || Boolean(baked.isolatedUrl)) &&
+      (!needsColor || Boolean(baked.finalUrl)) &&
+      (!needsShading || Boolean(baked.shadedUrl))
 
     let layers: Array<{ key: string; src: string; opacity?: number }>
     if (!useBaked) {
       layers = [{ key: url, src: url }]
+    } else if (needsShading && baked.shadedUrl) {
+      if (shadingT >= 0.999) {
+        layers = [{ key: `${url}-sh`, src: baked.shadedUrl }]
+      } else {
+        const under = (needsColor && baked.finalUrl) || (needsChannel && baked.isolatedUrl) || url
+        layers = [
+          { key: `${url}-under`, src: under },
+          { key: `${url}-sh`, src: baked.shadedUrl, opacity: shadingT },
+        ]
+      }
     } else if (needsColor && baked.finalUrl) {
       if (colorT >= 0.999) {
         layers = [{ key: `${url}-fin`, src: baked.finalUrl }]
