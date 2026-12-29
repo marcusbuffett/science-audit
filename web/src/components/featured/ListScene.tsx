@@ -161,7 +161,6 @@ function ImageStepPlayer({
   const [targetStep, setTargetStep] = useState(0)
   const [displayPos, setDisplayPos] = useState(0)
   const [stepping, setStepping] = useState(false)
-  const [compareMode, setCompareMode] = useState<'split' | 'fade'>('split')
   const [compareSplit, setCompareSplit] = useState(0.5)
   const [legacyFade, setLegacyFade] = useState(false)
   const posRef = useRef(0)
@@ -210,7 +209,6 @@ function ImageStepPlayer({
   const labelB = spec ? spec.labelB : plan.source === 'crops' ? shortLabel(pair.panel_b_label) : undefined
   const alignedFade = spec ? spec.alignedFade : undefined
   const hasLegacyFade = !steps && Boolean(alignedFade || pair.overlay_aligned)
-  const onCompare = Boolean(steps && steps[targetStep]?.kind === 'compare')
 
   function startWalkthrough() {
     if (!steps) return
@@ -236,7 +234,8 @@ function ImageStepPlayer({
           interactive={Boolean(steps)}
           stepIndex={displayPos}
           compareSplit={compareSplit}
-          compareMode={compareMode}
+          compareMode="split"
+          onSplitChange={setCompareSplit}
         />
       </ForesightLink>
       {steps ? (
@@ -263,34 +262,6 @@ function ImageStepPlayer({
               <Play size={11} aria-hidden="true" />
             </button>
           </div>
-          {onCompare && (
-            <div className="scene-compare-bar">
-              <div className="scene-mode-tabs" role="group" aria-label="Compare mode">
-                <button
-                  type="button"
-                  className={'scene-mode-btn' + (compareMode === 'split' ? ' active' : '')}
-                  onClick={() => setCompareMode('split')}
-                >
-                  Split
-                </button>
-                <button
-                  type="button"
-                  className={'scene-mode-btn' + (compareMode === 'fade' ? ' active' : '')}
-                  onClick={() => setCompareMode('fade')}
-                >
-                  Fade
-                </button>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={Math.round(compareSplit * 100)}
-                aria-label={compareMode === 'split' ? 'Split wipe position' : 'Overlay opacity'}
-                onChange={e => setCompareSplit(Number(e.target.value) / 100)}
-              />
-            </div>
-          )}
         </div>
       ) : hasLegacyFade ? (
         <div className="scene-controls" role="group" aria-label="Image comparison view">

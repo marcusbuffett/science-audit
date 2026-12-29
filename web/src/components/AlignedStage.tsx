@@ -557,40 +557,13 @@ export function AlignedStage({
       (!needsColor || Boolean(baked.finalUrl)) &&
       (!needsShading || Boolean(baked.shadedUrl))
 
-    let layers: Array<{ key: string; src: string; opacity?: number }>
-    if (!useBaked) {
-      layers = [{ key: url, src: url }]
-    } else if (needsShading && baked.shadedUrl) {
-      if (shadingT >= 0.999) {
-        layers = [{ key: `${url}-sh`, src: baked.shadedUrl }]
-      } else {
-        const under = (needsColor && baked.finalUrl) || (needsChannel && baked.isolatedUrl) || url
-        layers = [
-          { key: `${url}-under`, src: under },
-          { key: `${url}-sh`, src: baked.shadedUrl, opacity: shadingT },
-        ]
-      }
-    } else if (needsColor && baked.finalUrl) {
-      if (colorT >= 0.999) {
-        layers = [{ key: `${url}-fin`, src: baked.finalUrl }]
-      } else {
-        const under = needsChannel && baked.isolatedUrl ? baked.isolatedUrl : url
-        layers = [
-          { key: `${url}-under`, src: under },
-          { key: `${url}-fin`, src: baked.finalUrl, opacity: colorT },
-        ]
-      }
-    } else if (needsChannel && baked.isolatedUrl) {
-      if (channelT >= 0.999) {
-        layers = [{ key: `${url}-iso`, src: baked.isolatedUrl }]
-      } else {
-        layers = [
-          { key: url, src: url },
-          { key: `${url}-iso`, src: baked.isolatedUrl, opacity: channelT },
-        ]
-      }
-    } else {
-      layers = [{ key: url, src: url }]
+    const layers: Array<{ key: string; src: string; opacity?: number; sync?: boolean }> = [
+      { key: `${url}-base`, src: url },
+    ]
+    if (useBaked) {
+      if (baked.isolatedUrl) layers.push({ key: `${url}-iso`, src: baked.isolatedUrl, opacity: channelT, sync: true })
+      if (baked.finalUrl) layers.push({ key: `${url}-fin`, src: baked.finalUrl, opacity: colorT, sync: true })
+      if (baked.shadedUrl) layers.push({ key: `${url}-sh`, src: baked.shadedUrl, opacity: shadingT, sync: true })
     }
 
     return (
@@ -625,7 +598,7 @@ export function AlignedStage({
             src={layer.src}
             alt=""
             draggable={false}
-            decoding="async"
+            decoding={layer.sync ? 'sync' : 'async'}
             onError={layer.src === url ? onError : undefined}
             style={imgStyle(layer.opacity)}
           />

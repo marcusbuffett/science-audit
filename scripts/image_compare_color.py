@@ -226,30 +226,52 @@ def _unmix_single_channel(a: np.ndarray, b: np.ndarray, ch: int) -> np.ndarray |
     return model
 
 
-def _isolate(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, str, int | None] | None:
+def _isolate(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray, str, int | None] | None:
     for pixels in (a, b):
         luminance = pixels @ [0.2126, 0.7152, 0.0722]
         if luminance.mean() > 0.45 or np.median(luminance) >= 0.35:
             return None
+    names = np.array(["red", "green", "blue"])
     sa, sb = a.std(axis=0), b.std(axis=0)
     covariance = ((a - a.mean(axis=0)) * (b - b.mean(axis=0))).mean(axis=0)
     correlation = np.divide(covariance, sa * sb, out=np.zeros(3), where=sa * sb > 0)
     shared = (correlation >= 0.72) & (np.minimum(sa, sb) >= 0.03)
     rms = np.sqrt(np.mean((a - b) ** 2, axis=0))
     different = (correlation <= 0.58) & (np.maximum(sa, sb) >= 0.035) & (rms >= 0.035)
-    if not shared.any() or not different.any():
+    if shared.any() and different.any():
+        model = np.zeros((3, 4))
+        ch = None
+        if shared.sum() == 1:
+            ch = int(np.flatnonzero(shared)[0])
+            model[:, :3] = shared
+            note = f"Isolate shared {names[ch]} channel"
+        else:
+            model[:, :3] = np.diag(shared)
+            note = f"Hide differing {names[different][0]} channel (compare shared {' + '.join(names[shared])})"
+        return model, model, note, ch
+
+    if shared.any():
         return None
-    names = np.array(["red", "green", "blue"])
-    model = np.zeros((3, 4))
-    ch = None
-    if shared.sum() == 1:
-        ch = int(np.flatnonzero(shared)[0])
-        model[:, :3] = shared
-        note = f"Isolate shared {names[ch]} channel"
-    else:
-        model[:, :3] = np.diag(shared)
-        note = f"Hide differing {names[different][0]} channel (compare shared {' + '.join(names[shared])})"
-    return model, note, ch
+    # Cross-channel single-stain match (e.g. panel A green vs panel B red + blue DAPI)
+    best = (0.72, -1, -1)
+    for ca in range(3):
+        if sa[ca] < 0.03:
+            continue
+        for cb in range(3):
+            if ca == cb or sb[cb] < 0.03:
+                continue
+            r = float(np.mean((a[:, ca] - a[:, ca].mean()) * (b[:, cb] - b[:, cb].mean())) / (sa[ca] * sb[cb]))
+            if r > best[0]:
+                best = (r, ca, cb)
+    if best[1] < 0:
+        return None
+    _, ca, cb = best
+    model_a = np.zeros((3, 4))
+    model_b = np.zeros((3, 4))
+    model_a[:, ca] = 1.0
+    model_b[:, cb] = 1.0
+    note = f"Isolate shared stain (panel A {names[ca]} vs panel B {names[cb]})"
+    return model_a, model_b, note, None
 
 
 def _fit_gamma(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -387,9 +409,10 @@ def _detail(img):
     return gray - cv2.GaussianBlur(gray, (0, 0), 2)
 
 
-def _project(img, steps):
+def _project(img, steps, side="a"):
     if sc := steps.get("shared_channels"):
-        matrix = np.reshape(sc["fe_color_matrix_a"], (4, 5))[:3, :3][::-1, ::-1]
+        key = "fe_color_matrix_b" if side == "b" else "fe_color_matrix_a"
+        matrix = np.reshape(sc[key], (4, 5))[:3, :3][::-1, ::-1]
         return cv2.transform(img, matrix)
     return img
 
@@ -667,7 +690,7 @@ def estimate_photometric_steps(img_a: np.ndarray, img_b: np.ndarray, matrix: np.
     if pixels is None:
         return {}
     color = _color_steps(*pixels)
-    blur = _blur_match(_project(img_a, color), _project(warped, color), region)
+    blur = _blur_match(_project(img_a, color, "a"), _project(warped, color, "b"), region)
     if blur:
         softened = _sample_overlap(*_soften(img_a, warped, blur), region)
         combined = _color_steps(*softened)
@@ -736,10 +759,16 @@ def _improves(img_a, warped, mask, region, before, after):
     return new.mean() <= old.mean() and new[interior].mean() < old[interior].mean()
 
 
-def _isolated_steps(a, b, model, note):
-    matrix = _fe_matrix(model)
-    result = {"shared_channels": {"fe_color_matrix_a": matrix, "fe_color_matrix_b": matrix, "note": note}}
-    if color := _tone(_apply(model, a), _apply(model, b), isolated=True, nonlinear=True):
+def _isolated_steps(a, b, model_a, note, model_b=None):
+    model_b = model_a if model_b is None else model_b
+    result = {
+        "shared_channels": {
+            "fe_color_matrix_a": _fe_matrix(model_a),
+            "fe_color_matrix_b": _fe_matrix(model_b),
+            "note": note,
+        }
+    }
+    if color := _tone(_apply(model_a, a), _apply(model_b, b), isolated=True, nonlinear=True):
         result["color_match"] = color
     return result
 
@@ -752,8 +781,8 @@ def _color_steps(a, b, *, isolation_only=False):
         color = _tone(a, b, isolated=False, nonlinear=True)
         return {"color_match": color} if color else {}
 
-    model, note, ch = isolation
-    axis = _isolated_steps(a, b, model, note)
+    model_a, model_b, note, ch = isolation
+    axis = _isolated_steps(a, b, model_a, note, model_b=model_b)
     if ch is not None:
         unmixed = _unmix_single_channel(a, b, ch)
         if unmixed is not None:
@@ -795,7 +824,7 @@ def refine_subpixel_translation(
     if samples is None:
         return unchanged
     steps = _color_steps(*samples, isolation_only=True)
-    target, source = _project(img_a, steps), _project(warped, steps)
+    target, source = _project(img_a, steps, "a"), _project(warped, steps, "b")
 
     def _to_ecc(img, reg, high_pass=False):
         g = img.mean(axis=2, dtype=np.float32)
@@ -849,7 +878,7 @@ def refine_subpixel_translation(
         common = region & _interior(valid)
         if common.sum() < MIN_PIXELS:
             continue
-        proposed = _project(shifted, steps)
+        proposed = _project(shifted, steps, "b")
         if tone_mismatch:
             ref_n = _to_ecc(target, common, high_pass=True)
             src_n = _to_ecc(source, common, high_pass=True)

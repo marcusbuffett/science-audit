@@ -831,7 +831,7 @@ function wrapCaption(text: string, max: number, lines = 2): string[] {
 // identically) → merged wipe frame. `imageTransform` owns every number; this only chooses the layout.
 function AlignedCrops({
   pair, plan, onError, labelA, labelB, progress,
-  interactive, stepIndex = 0, compareSplit = 0.5, compareMode = 'split', svgOnly,
+  interactive, stepIndex = 0, compareSplit = 0.5, compareMode = 'split', onSplitChange, svgOnly,
 }: {
   pair: ImageCompareData
   plan: TransformPlan
@@ -843,6 +843,7 @@ function AlignedCrops({
   stepIndex?: number
   compareSplit?: number
   compareMode?: 'fade' | 'split'
+  onSplitChange?: (wipe: number) => void
   svgOnly?: boolean
 }) {
   const { steps } = plan
@@ -872,7 +873,18 @@ function AlignedCrops({
   )
 
   if (!svgOnly) {
-    return (
+    const canDrag = Boolean(
+      interactive && onSplitChange && compareMode === 'split'
+      && frame.merge > 0.5 && frame.pos > steps.length - 2
+    )
+    const dragTo = (clientX: number, el: HTMLDivElement) => {
+      if (!onSplitChange) return
+      const r = el.getBoundingClientRect()
+      const left = r.left + (frame.curtain.x / layout.width) * r.width
+      const width = (frame.curtain.w / layout.width) * r.width
+      if (width > 0) onSplitChange(Math.max(0, Math.min(1, (clientX - left) / width)))
+    }
+    const stage = (
       <AlignedStage
         panelAUrl={pair.panel_a_url}
         panelBUrl={pair.panel_b_url}
@@ -884,6 +896,58 @@ function AlignedCrops({
         onError={onError}
         overlay={footer}
       />
+    )
+    if (!canDrag) return stage
+    return (
+      <div style={{ position: 'relative' }}>
+        {stage}
+        <div
+          className="ic-wipe-hit"
+          onClick={e => { e.preventDefault(); e.stopPropagation() }}
+          onPointerDown={e => {
+            e.preventDefault()
+            e.stopPropagation()
+            e.currentTarget.setPointerCapture(e.pointerId)
+            dragTo(e.clientX, e.currentTarget)
+          }}
+          onPointerMove={e => {
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.preventDefault()
+              e.stopPropagation()
+              dragTo(e.clientX, e.currentTarget)
+            }
+          }}
+        >
+          <div
+            className="ic-wipe-handle"
+            role="slider"
+            tabIndex={0}
+            aria-label="Wipe position: panel A on the left, panel B on the right"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(wipe * 100)}
+            aria-valuetext={`Divider at ${Math.round(wipe * 100)}%`}
+            style={{
+              left: `${(frame.splitX / layout.width) * 100}%`,
+              top: `${(frame.curtain.y / layout.height) * 100}%`,
+              height: `${(frame.curtain.h / layout.height) * 100}%`,
+            }}
+            onKeyDown={e => {
+              if (!onSplitChange) return
+              const step = e.shiftKey ? 0.1 : 0.02
+              const next = e.key === 'ArrowLeft' || e.key === 'ArrowDown' ? wipe - step
+                : e.key === 'ArrowRight' || e.key === 'ArrowUp' ? wipe + step
+                  : e.key === 'Home' ? 0 : e.key === 'End' ? 1 : null
+              if (next === null) return
+              e.preventDefault()
+              e.stopPropagation()
+              onSplitChange(Math.max(0, Math.min(1, next)))
+            }}
+          >
+            <span className="ic-wipe-knob" style={{ width: 28, height: 28, fontSize: 11 }} aria-hidden="true">‹ ›</span>
+          </div>
+        </div>
+      </div>
     )
   }
 
@@ -902,7 +966,7 @@ function AlignedCrops({
 // Catalogued findings use the labels above. Findings loaded from the database
 // pass labelA, labelB and alignedFade instead, so no catalog entry is needed.
 export function PairedCrops({ id, progress, pair, onError, labelA, labelB, alignedFade,
-  interactive, stepIndex, compareSplit, compareMode, svgOnly }: {
+  interactive, stepIndex, compareSplit, compareMode, onSplitChange, svgOnly }: {
   id: number
   progress: number
   pair: ImageCompareData
@@ -914,6 +978,7 @@ export function PairedCrops({ id, progress, pair, onError, labelA, labelB, align
   stepIndex?: number
   compareSplit?: number
   compareMode?: 'fade' | 'split'
+  onSplitChange?: (wipe: number) => void
   /** Render pure SVG <image> tags for offline Remotion video export only. Web renders HTML <img> to avoid iOS Safari SVG texture-swap bugs. */
   svgOnly?: boolean
 }) {
@@ -949,7 +1014,7 @@ export function PairedCrops({ id, progress, pair, onError, labelA, labelB, align
       pair={pair} plan={plan} onError={onError} labelA={a} labelB={b}
       progress={progress} interactive={interactive}
       stepIndex={stepIndex} compareSplit={compareSplit} compareMode={compareMode}
-      svgOnly={svgOnly}
+      onSplitChange={onSplitChange} svgOnly={svgOnly}
     />
   }
 

@@ -82,8 +82,6 @@ ZERO_TP_RULES: tuple[str, ...] = (
 )
 
 IMAGE_PRIORITY_RULES: tuple[str, ...] = (
-    "batch_v21/single_band_blot_reuse",
-    "batch_v21/small_patch_cross_panel_clone",
     "batch_v21/asift_stretched_reuse",
     "batch_v21/blurred_or_noisy_reuse",
     "batch_v21/perspective_and_specimen_rephoto",
@@ -845,7 +843,13 @@ def _rule_reviews(conn) -> dict[str, dict[str, Any]]:
                                  ELSE f.promoted_at END,
                             sh.claimed_at, sh.created_at
                         ) >= NOW() - INTERVAL '14 days'
-                   END AS recent
+                   END AS recent,
+                   COALESCE(
+                       CASE WHEN sh.status = 'dismissed'
+                            THEN (sh.source_metadata->>'dismissed_at')::timestamptz
+                            ELSE f.promoted_at END,
+                       sh.claimed_at, sh.created_at
+                   ) >= NOW() - INTERVAL '48 hours' AS recent_48h
             FROM scanner_hits sh
             LEFT JOIN resets r ON r.scanner_name = sh.scanner_name
             LEFT JOIN (
@@ -858,7 +862,9 @@ def _rule_reviews(conn) -> dict[str, dict[str, Any]]:
         SELECT scanner_name, COUNT(*) AS reviewed,
                COUNT(*) FILTER (WHERE status = 'promoted') AS promoted,
                COUNT(*) FILTER (WHERE recent) AS reviewed_14d,
-               COUNT(*) FILTER (WHERE recent AND status = 'promoted') AS promoted_14d
+               COUNT(*) FILTER (WHERE recent AND status = 'promoted') AS promoted_14d,
+               COUNT(*) FILTER (WHERE recent_48h) AS reviewed_48h,
+               COUNT(*) FILTER (WHERE recent_48h AND status = 'promoted') AS promoted_48h
         FROM reviewed GROUP BY scanner_name ORDER BY scanner_name
         """,
         (reset_names, reset_ts),
@@ -868,14 +874,18 @@ def _rule_reviews(conn) -> dict[str, dict[str, Any]]:
         name = row["scanner_name"]
         recent = row["reviewed_14d"]
         promoted = row["promoted_14d"]
+        recent_48h = row["reviewed_48h"]
+        promoted_48h = row["promoted_48h"]
         reason = None
         if name not in CIRCUIT_BREAKER_EXEMPT_RULES:
             if row["reviewed"] >= 25 and not row["promoted"]:
                 reason = "No promotions in 25+ reviews overall"
             elif recent >= 25 and not promoted:
                 reason = "No promotions in 25+ reviews over 14d"
-            elif recent >= 60 and promoted * 100 < recent * 3:
-                reason = "Below 3% in 60+ reviews over 14d"
+            elif recent >= 60 and promoted * 100 < recent * 4:
+                reason = "Below 4% in 60+ reviews over 14d"
+            elif recent_48h >= 80 and promoted_48h * 100 < recent_48h * 2:
+                reason = "Below 2% in 80+ reviews over 48h"
         reviews[name] = {**row, "reason": reason}
     return reviews
 

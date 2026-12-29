@@ -1227,6 +1227,13 @@ function PairedBars({ spec, progress }: { spec: PairedBarsSpec; progress: number
   const startY = n === 2 ? 73 : n === 3 ? 67 : 64
   const subH = n === 2 ? 14 : n === 3 ? 11 : 9
   const subGap = n === 4 ? 2.5 : 3.5
+  const showP05 =
+    maxValue > 0.05 &&
+    (/\bp\b|p-value|p value/i.test(`${seriesA} ${seriesB} ${title} ${result}`) ||
+      /0\.05/.test(`${result} ${detail} ${note ?? ''}`))
+  const p05X = showP05 ? barX + (0.05 / maxValue) * barW : null
+  const p05Top = startY - 4
+  const p05Bottom = startY + (n - 1) * rowStep + subH * 2 + subGap + 4
   const label = [
     `${title}, ${source}.`,
     `${seriesA} vs ${seriesB}.`,
@@ -1277,6 +1284,16 @@ function PairedBars({ spec, progress }: { spec: PairedBarsSpec; progress: number
           </g>
         )
       })}
+
+      {p05X !== null && (
+        <g pointerEvents="none">
+          <line x1={p05X} y1={p05Top} x2={p05X} y2={p05Bottom} stroke="#6e6576" strokeWidth="1.2" strokeDasharray="3 2.5" />
+          <text x={Math.max(barX + 18, Math.min(barX + barW - 18, p05X))} y={Math.min(184, p05Bottom + 11)}
+            textAnchor="middle" fontFamily="IBM Plex Mono, monospace" fontSize="9.5" fontWeight="600" fill="#6e6576">
+            p = 0.05
+          </text>
+        </g>
+      )}
 
       <path d="M18 189H342" stroke="#d4cdbc" />
       <g opacity={0.25 + 0.75 * done}>

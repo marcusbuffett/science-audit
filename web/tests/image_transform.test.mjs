@@ -102,34 +102,34 @@ test('decompose reconstructs arbitrary affine matrices (shear included)', () => 
 test('steps include only the transforms a matrix actually needs, in order', () => {
   assert.deepEqual(kinds(align([1, 0, 0, 1, 40, 30])), ['original', 'crop', 'compare'], 'pure shift')
   assert.deepEqual(kinds(REAL[10111]), ['original', 'rotate', 'crop', 'compare'], '#10111')
-  assert.deepEqual(kinds(REAL[10245]), ['original', 'flip', 'scale', 'crop', 'compare'], '#10245 mirrored')
+  assert.deepEqual(kinds(REAL[10245]), ['original', 'flip', 'scale', 'compare'], '#10245 mirrored')
   assert.deepEqual(kinds(REAL[10248]), ['original', 'scale', 'crop', 'compare'], '#10248 stretched')
   assert.deepEqual(kinds(REAL[10246]), ['original', 'rotate', 'scale', 'crop', 'compare'], '#10246 rot90')
-  assert.deepEqual(kinds(REAL[10240]), ['original', 'crop', 'compare'], '#10240 near-exact')
-  assert.deepEqual(kinds(align([-1, 0, 0, 1, 200, 0])), ['original', 'flip', 'crop', 'compare'])
+  assert.deepEqual(kinds(REAL[10240]), ['original', 'compare'], '#10240 near-exact skips tiny Align step')
+  assert.deepEqual(kinds(align([-1, 0, 0, 1, 200, 0])), ['original', 'flip', 'compare'])
   assert.ok(kinds(align([0.9, 0.1, 0.1, -0.9, 100, 80])).includes('flip'), 'mirror with a slight skew')
 })
 
 test('step labels read like instructions', () => {
   const labels = a => buildTransformSteps(a).map(s => s.label)
   assert.deepEqual(labels(REAL[10111]), ['Original', 'Rotate 8.9° CW', 'Crop overlap', 'Slide to compare'])
-  assert.deepEqual(labels(align([-1, 0, 0, 1, 200, 0])), ['Original', 'Mirror', 'Align', 'Slide to compare'])
-  assert.deepEqual(labels(align([...rot(180), 200, 150])), ['Original', 'Rotate 180°', 'Align', 'Slide to compare'])
+  assert.deepEqual(labels(align([-1, 0, 0, 1, 200, 0])), ['Original', 'Mirror', 'Slide to compare'])
+  assert.deepEqual(labels(align([...rot(180), 200, 150])), ['Original', 'Rotate 180°', 'Slide to compare'])
   assert.deepEqual(labels(align([...rot(90), 150, 0], { b_w: 150, b_h: 200 }))[1], 'Rotate 90° CW')
   assert.equal(labels(REAL[10248])[1], 'Stretch 0.98× × 1.11×')
   assert.equal(labels(align([2, 0, 0, 2, 0, 0], { b_w: 100, b_h: 75 }))[1], 'Scale 2×')
 })
 
-test('rotation and scale below their thresholds are folded into the crop step', () => {
+test('rotation and scale below their thresholds are folded into the compare step when overlap is near-complete', () => {
   const small = align([...rot(0.6).map(v => v * 1.02), 4, 3])
-  assert.deepEqual(kinds(small), ['original', 'crop', 'compare'])
+  assert.deepEqual(kinds(small), ['original', 'compare'])
   const plan = buildTransformPlan(small)
   assert.equal(plan.used.angleDeg, 0)
   assert.equal(plan.used.sx, 1)
 })
 
-test('crop is labelled "Align" when the panels already share most of their pixels', () => {
-  assert.equal(buildTransformSteps(REAL[10240])[1].label, 'Align')
+test('crop step appears only when overlap trims meaningfully', () => {
+  assert.deepEqual(buildTransformSteps(REAL[10240]).map(s => s.label), ['Original', 'Slide to compare'])
   assert.equal(buildTransformSteps(align([1, 0, 0, 1, 80, 0]))[1].label, 'Crop overlap')
 })
 
@@ -143,8 +143,8 @@ test('color step appears only when color_match is present', () => {
 
 test('summarizeAlignment names what was done to panel B', () => {
   assert.equal(summarizeAlignment(buildTransformPlan(REAL[10111])), 'rotated 8.9° clockwise, cropped to overlap')
-  assert.match(summarizeAlignment(buildTransformPlan(REAL[10245])), /^mirrored, scaled, /)
-  assert.equal(summarizeAlignment(buildTransformPlan({ ...REAL[10240], matrix: [1, 0, 0, 1, 0, 0] })), 'aligned')
+  assert.match(summarizeAlignment(buildTransformPlan(REAL[10245])), /^mirrored, scaled/)
+  assert.equal(summarizeAlignment(buildTransformPlan({ ...REAL[10240], matrix: [1, 0, 0, 1, 0, 0] })), 'same framing')
   assert.equal(summarizeAlignment(buildTransformPlan(REAL[10246])), 'rotated 90° counter-clockwise, scaled, cropped to overlap', 'near-quarter turns read as 90°')
 })
 
@@ -221,7 +221,7 @@ test('at the crop step every landmark sits at the same stage pixel in both panel
   for (const [id, a] of Object.entries(REAL)) {
     const plan = buildTransformPlan(a)
     const cropIdx = plan.steps.findIndex(s => s.kind === 'crop')
-    for (const pos of [cropIdx, plan.steps.length - 1]) {
+    for (const pos of [...(cropIdx >= 0 ? [cropIdx] : []), plan.steps.length - 1]) {
       const f = computeFrame(plan, pos, LAYOUT)
       const v = plan.overlap.viewport
       for (const [fx, fy] of [[0.1, 0.1], [0.5, 0.5], [0.9, 0.3], [0.2, 0.8]]) {
@@ -407,8 +407,8 @@ test('local reversal precedes blur and rejects invalid measurements', () => {
   const blur = { target: 'b', sigma: 2.5 }
   const row = align([1,0,0,1,0,0], { local_warp: warp, blur_match: blur })
   const plan = buildTransformPlan(parseImageCompareAlign(row))
-  assert.deepEqual(kinds(row), ['original','crop','warp','blur','compare'])
-  const frame = computeFrame(plan, 2.5, stageLayout(600,300))
+  assert.deepEqual(kinds(row), ['original','warp','blur','compare'])
+  const frame = computeFrame(plan, 1.5, stageLayout(600,300))
   near(frame.warpT, 1)
   near(frame.blurT, 0.5)
   for (const field of [{ dx: [] }, { grid_h: 2.1 }, { peak_px: 41 }, { dy: [0, Infinity, 0, 0] }])

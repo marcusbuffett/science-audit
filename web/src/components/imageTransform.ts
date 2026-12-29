@@ -473,13 +473,10 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
   if (H) steps.push({ kind: 'perspective', label: 'Tilt perspective', detail: 'Adjust the viewing angle of panel B to match panel A' })
   const cropNeeded = overlap.fracA < CROP_MAX_FRACTION || overlap.fracB < CROP_MAX_FRACTION
   const edits = align.diff_boxes?.length ?? 0
-  const sameFrame = overlap.fracA >= 1 - 1e-6 && overlap.fracB >= 1 - 1e-6
-  if (!edits || !sameFrame) steps.push({
+  if (cropNeeded) steps.push({
     kind: 'crop',
-    label: cropNeeded ? 'Crop overlap' : 'Align',
-    detail: cropNeeded
-      ? `Frame both panels on the region they share (${Math.round(overlap.fracA * 100)}% of panel A)`
-      : 'Lay panel B onto panel A so both share the same frame',
+    label: 'Crop overlap',
+    detail: `Frame both panels on the region they share (${Math.round(overlap.fracA * 100)}% of panel A)`,
   })
   if (localWarp) steps.push({
     kind: 'warp', label: 'Reverse local warp',
