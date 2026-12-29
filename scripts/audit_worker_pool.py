@@ -359,10 +359,11 @@ Your job is to perform a complete, primary-source forensic audit of ONE single c
      (For cross-paper hits with a partner paper ID in `evidence_json`, run `fetch_paper_source.py` for BOTH papers!)
    - Only fall back to live publisher URLs for files not returned by `fetch_paper_source.py`. **Never dismiss a hit solely for an HTTP 503 / bot-block if `fetch_paper_source.py` has not been run first.**
    - For `.xlsx` Source Data: inspect BOTH `openpyxl(..., data_only=False)` (live formulas!) AND `data_only=True`.
-   - For wrong-target primers, siRNAs, shRNAs, or probes (`wrong_target_reagent`): ALWAYS build `explainer_spec` with `build_reagent_target_spec` (`kind: "reagent_target"`), never `averages/derived`.
+   - For wrong-target primers, siRNAs, shRNAs, or probes (`wrong_target_reagent`): ALWAYS build `explainer_spec` with `build_reagent_target_spec` (`kind: "reagent_target"`), never `averages`.
    - For impossible bounds, ceilings, floors, mass/patient conservation violations, or reported-vs-limit contradictions (`impossible_statistics` / `miscalculation_or_reporting`): use `build_bound_limit_spec` (`kind: "bound_check"`, `variant: "limit"`). For reversed group comparisons or unequal benchmark inputs: use `build_paired_bars_spec` (`kind: "bound_check"`, `variant: "paired_bars"`).
    - For swapped figure/table labels or values: use `build_table_swap_spec` (`kind: "table_check"`, `variant: "swap"`). For copied/corrupted multi-row tables, wrong-winner rankings, or boolean logic/branch mismatches: use `build_table_breakdown_spec` (`kind: "table_check"`, `variant: "breakdown"`) with true proportional `scope` counts rather than tiny sliver bars.
-   - For misidentified cell lines (`cell_line_misidentification` / `legacy_cell_line`): build an `explainer_spec` with `build_table_breakdown_spec` or `build_reagent_target_spec` comparing claimed tissue vs Cellosaurus registry identity and affected figures.
+   - For misidentified cell lines (`cell_line_misidentification` / `legacy_cell_line`): use `build_table_breakdown_spec` or `build_reagent_target_spec` (NEVER `averages`), OR omit `explainer_spec` and flag `explainer_template_gap`.
+   - **If NO existing explainer template genuinely fits this finding:** do NOT shoehorn it into `averages` or an unrelated chart! Omit `explainer_spec` and include top-level `"explainer_template_gap": {{"reason": "<why existing templates don't fit>", "suggested_template": "<short name of what would visualize it well>"}}` so it is logged for periodic template review.
    - Fast-dismiss genuine benign patterns (explicitly labeled Average/Mean/Median/CI/SE/Total columns even above blank rows; legitimate normalization/unit/baseline shifts `SD(X-c)=SD(X)`; `1/60` DMS/bin or `1/256` float32 quantization; `45°` `atan2` angles; shared controls replotted with identical means; minor single-sheet `STDEV`-includes-mean slips).
    - For live Excel `=RAND()`/`=RANDBETWEEN()` formulas: grade isolated 1–2 cell formulas with negligible impact on summary statistics or skipped by downstream calculations as `medium` (below retention bar — dismiss rather than promoting as `high`/`critical`). For genuine systemic or figure-impacting volatile formulas, ALWAYS build `explainer_spec` with `build_volatile_formula_spec` (`kind: "volatile_formula"`), never `averages/derived`.
    - For analysis-code bugs (R/Python script errors, wrong regression formula, stale hardcoded parameters, filter/unit bugs, train/test split leakage): ALWAYS build `explainer_spec` with `build_code_value_shift_spec` or `build_code_split_leak_spec` (`kind: "code_proof"` — plain-English animated metric shift or split-leakage grid, NO raw code inside the animation!) AND include a static `reader_brief.code_diff` object (`file`, `commit`, `lines: [{{line, kind: "context"|"removed"|"added", code}}]`, `explanation`, `metrics: [{{label, before, after, note}}]`) so the finding detail page displays the exact code diff below the explainer.
@@ -400,8 +401,8 @@ def build_s2_prompt(worker_id: str, model: str, finding: dict[str, Any], scratch
     # Truncate gigantic scripts/outputs only if >25k chars; keep full finding data in a file in scratch_dir
     finding_file = scratch_dir / "claimed_finding.json"
     finding_file.write_text(json.dumps(finding, indent=2, default=str), encoding="utf-8")
-    return f"""You are **{worker_id}** (Independent Adversarial Stage-2 Cross-Model Verifier, model `{model}`) operating inside `{REPO_ROOT}`.
-Your job is to adversarially verify ONE single Stage-1 finding (`finding_id={fid}`, staged by `{finding.get('stage1_model')}` / `{finding.get('stage1_family')}`) from fresh primary sources and commit your verdict via `{QUEUE_CLI} commit-s2`. Do NOT write raw SQL.
+    return f"""You are **{worker_id}** (Independent Adversarial Stage-2 Verifier, model `{model}`) operating inside `{REPO_ROOT}`.
+Your job is to independently and adversarially verify ONE single Stage-1 finding (`finding_id={fid}`, staged by `{finding.get('stage1_model')}` / `{finding.get('stage1_family')}`) in a completely fresh session from primary sources and commit your verdict via `{QUEUE_CLI} commit-s2`. Do NOT write raw SQL.
 
 ### Scratch & Claimed Finding
 - Full claimed finding JSON (read this first!): `{finding_file}`
@@ -429,6 +430,7 @@ Your job is to adversarially verify ONE single Stage-1 finding (`finding_id={fid
    - For live Excel `=RAND()`/`=RANDBETWEEN()` findings: downgrade isolated 1–2 cell formulas with negligible summary/figure impact to `medium`, and require `kind: "volatile_formula"` (`build_volatile_formula_spec`) for any confirmed `critical`/`high` live-`RAND()` finding.
    - For analysis-code / split-leakage findings: require `kind: "code_proof"` (`build_code_value_shift_spec` or `build_code_split_leak_spec`, plain English, no raw code in the animation) plus static `reader_brief.code_diff` (`file`, `commit`, `lines`, `explanation`, `metrics`) on the detail page.
    - For image reuse findings: verify `reader_brief.image_compare` uses **unaltered** published crops in their **exact original orientation and tone** (never pre-flipped/pre-rotated/recolored) and that `commit-s2` succeeds with a verified `image_compare.align` transform so the explainer animates every step (flip, rotate, scale, crop, color) in order.
+   - Check whether `reader_brief.explainer_spec` genuinely fits the finding; if Stage 1 shoehorned it into an inappropriate template (e.g. `averages` for a cell line or reagent) and no existing template fits, remove `explainer_spec` in `finding_updates` and set top-level `"explainer_template_gap": {{"reason": "...", "suggested_template": "..."}}`.
 4. **Commit Atomically via `{QUEUE_CLI} commit-s2`:**
    Write JSON to `{payload_path}`:
    ```json
@@ -698,7 +700,7 @@ class WorkerPoolSupervisor:
                     remaining = int(cfg.get("s1_target", 0)) - self._active_by_stage("s1")
                     if self.max_tasks > 0:
                         remaining = min(remaining, self.max_tasks - (self.total_completed + self.total_failed + len(self.slots)))
-                    spawned = self._spawn_s1_batch(cfg, max(1, min(remaining, 8))) > 0
+                    spawned = self._spawn_s1_batch(cfg, max(1, min(remaining, 10))) > 0
                 else:
                     spawned = spawn(cfg)
             except Exception:
@@ -905,7 +907,10 @@ class WorkerPoolSupervisor:
             scratch.mkdir(parents=True, exist_ok=True)
             prompt = build_s2_prompt(worker_id, pcfg["model"], finding, scratch)
             timeout_sec = int(cfg.get("s2_timeout_sec", 1200))
-            cmd, env = build_provider_cmd(provider, pcfg, prompt, timeout_sec=timeout_sec)
+            s2_pcfg = dict(pcfg)
+            if provider == "codex" and cfg.get("s2_codex_effort"):
+                s2_pcfg["effort"] = str(cfg["s2_codex_effort"])
+            cmd, env = build_provider_cmd(provider, s2_pcfg, prompt, timeout_sec=timeout_sec)
             log_file = WORKER_LOG_DIR / f"{worker_id}.log"
             log_fh = log_file.open("w", encoding="utf-8")
             proc = subprocess.Popen(

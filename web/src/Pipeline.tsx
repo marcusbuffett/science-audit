@@ -60,9 +60,9 @@ function PipelineStages({ data }: { data: PipelineStats }) {
     {
       step: 'Stage 3',
       name: 'Adversarial Review',
-      actor: 'Independent second model (Claude)',
+      actor: 'Independent adversarial agent',
       summary:
-        'A separate model family re-downloads primary files, writes independent verification scripts from scratch, tests every benign explanation, and confirms, downgrades, or dismisses each finding.',
+        'A fresh adversarial agent re-downloads primary files, writes independent verification scripts from scratch, tests every benign explanation, and confirms, downgrades, or dismisses each finding.',
       metric: `${percent(v.s2_confirm_pct)} confirmed`,
       detail: `${number(v.s2_confirmed)} of ${number(v.s2_reviewed)} checked · ${number(v.under_review)} in review`,
       timing: `Median ${minutes(t.s1_to_s2_median_min)}`,
@@ -180,7 +180,7 @@ function Dashboard({ data }: { data: PipelineStats }) {
       <div><dt>Stage 4 · Published findings</dt><dd>{number(confirmed.reduce((n, row) => n + row.n, 0))}</dd>
         {number(confirmed.find(row => row.effective_severity === 'critical')?.n ?? 0)} critical · {number(v.under_review)} awaiting adversarial review</div>
       <div><dt>Stage 3 · Adversarial confirmation</dt><dd>{percent(v.s2_confirm_pct)}</dd>
-        {number(v.s2_confirmed)} of {number(v.s2_reviewed)} cross-model checks</div>
+        {number(v.s2_confirmed)} of {number(v.s2_reviewed)} adversarial checks</div>
       <div><dt>Stage 2 → 3 · Median turnaround</dt><dd>{minutes(t.s1_to_s2_median_min)}</dd>
         Primary audit to adversarial review ({number(t.s1_to_s2_n)} reviews, 7d)</div>
     </dl>

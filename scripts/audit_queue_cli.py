@@ -809,6 +809,76 @@ def validate_reader_brief(rb: Any) -> list[str]:
     return errs
 
 
+def validate_explainer_fit(issue_type: str, spec: dict[str, Any] | None) -> list[str]:
+    if not isinstance(spec, dict):
+        return []
+    kind = str(spec.get("kind") or "").strip()
+    it = (issue_type or "").strip()
+    if it == "wrong_target_reagent" and kind == "averages":
+        return [
+            "wrong_target_reagent cannot use kind='averages'; use build_reagent_target_spec "
+            "or omit explainer_spec and set explainer_template_gap"
+        ]
+    if it in ("legacy_cell_line", "cell_line_misidentification") and kind == "averages":
+        return [
+            f"{it} cannot use kind='averages'; use build_table_breakdown_spec / build_reagent_target_spec "
+            "or omit explainer_spec and set explainer_template_gap"
+        ]
+    if it in ("unexplained_image_duplication", "image_duplication") and kind not in ("paired_crops", ""):
+        return [
+            f"{it} cannot use kind={kind!r}; use build_paired_crops_spec "
+            "or omit explainer_spec and set explainer_template_gap"
+        ]
+    return []
+
+
+def _parse_template_gap(raw: Any, *, worker: str, model: str) -> tuple[dict[str, Any] | None, list[str]]:
+    if raw is None:
+        return None, []
+    if isinstance(raw, str):
+        reason = raw.strip()
+        if not reason:
+            return None, []
+        return {
+            "reason": reason,
+            "suggested_template": "",
+            "flagged_by": worker,
+            "model": model,
+            "flagged_at": datetime.now(timezone.utc).isoformat(),
+        }, []
+    if not isinstance(raw, dict):
+        return None, ["explainer_template_gap must be an object with 'reason' (and optional 'suggested_template')"]
+    reason = str(raw.get("reason") or "").strip()
+    if not reason:
+        return None, ["explainer_template_gap.reason is required"]
+    return {
+        "reason": reason,
+        "suggested_template": str(raw.get("suggested_template") or "").strip(),
+        "flagged_by": worker,
+        "model": model,
+        "flagged_at": datetime.now(timezone.utc).isoformat(),
+    }, []
+
+
+TEMPLATE_GAPS_LOG = REPO_ROOT / "data_tmp" / "worker_pool" / "explainer_template_gaps.jsonl"
+
+
+def _log_template_gap(finding_id: int, paper_id: str, issue_type: str, title: str, gap: dict[str, Any]) -> None:
+    try:
+        TEMPLATE_GAPS_LOG.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "finding_id": finding_id,
+            "paper_id": paper_id,
+            "issue_type": issue_type,
+            "title": title[:180],
+            **gap,
+        }
+        with TEMPLATE_GAPS_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, default=str) + "\n")
+    except OSError:
+        pass
+
+
 def validate_explainer_bun(spec: dict[str, Any]) -> list[str]:
     """Validate explainer_spec against the real frontend TypeScript parser via Bun (no temp files)."""
     bun_bin = shutil.which("bun") or str(Path.home() / ".bun" / "bin" / "bun")
@@ -1260,11 +1330,18 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
         if isinstance(rb, dict) and rb.get("image_compare") is not None:
             _, align_errs = ensure_image_compare_align(rb, require_align=is_image_reuse)
             errors.extend(align_errs)
+        gap_info, gap_errs = _parse_template_gap(
+            payload.get("explainer_template_gap") or (rb.get("explainer_template_gap") if isinstance(rb, dict) else None),
+            worker=args.worker,
+            model=args.model,
+        )
+        errors.extend(gap_errs)
         if spec is not None:
             py_errs = validate_explainer_spec(spec)
             errors.extend(f"python explainer_spec: {e}" for e in py_errs)
             if not py_errs:
                 errors.extend(validate_explainer_bun(spec))
+            errors.extend(validate_explainer_fit(payload.get("issue_type") or "", spec))
 
     if errors:
         print(json.dumps({"ok": False, "errors": errors}, indent=2))
@@ -1468,6 +1545,9 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
                             {"url": b_u, "kind": "crop_b", "label": str(ic_vp.get("panel_b_label") or "Panel B")},
                         ]
 
+            s1_meta: dict[str, Any] = {"stage1_model": args.model, "stage1_family": model_family(args.model)}
+            if gap_info is not None:
+                s1_meta["explainer_template_gap"] = gap_info
             # Omit generated columns has_visual_proof and search_tsv
             cur.execute(
                 """
@@ -1516,7 +1596,7 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
                     script_sha,
                     bool(payload.get("vlm_visual_verified", False)),
                     args.hit_id,
-                    json.dumps({"stage1_model": args.model, "stage1_family": model_family(args.model)}),
+                    json.dumps(s1_meta),
                     is_embargoed,
                     embargo_reason,
                     is_embargoed,
@@ -1561,6 +1641,9 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
                 )
         conn.commit()
 
+    if gap_info is not None:
+        _log_template_gap(finding_id, paper_id, issue_type, payload["title"].strip(), gap_info)
+
     print(
         json.dumps(
             {
@@ -1600,6 +1683,7 @@ def cmd_claim_s2(args: argparse.Namespace) -> int:
                            COALESCE(p.journal_canonical, '') AS journal,
                            COALESCE(p.citations, 0) AS cites,
                            (SELECT r.reviewer_model FROM reviews r WHERE r.finding_id = f.id ORDER BY r.id ASC LIMIT 1) AS s1_model,
+                           (SELECT r.reviewer_agent FROM reviews r WHERE r.finding_id = f.id ORDER BY r.id ASC LIMIT 1) AS s1_agent,
                            (SELECT COUNT(*) FROM reviews r WHERE r.finding_id = f.id) AS n_reviews
                     FROM findings f
                     LEFT JOIN papers p ON p.pmcid = f.paper_id
@@ -1628,17 +1712,20 @@ def cmd_claim_s2(args: argparse.Namespace) -> int:
                     FOR UPDATE OF f SKIP LOCKED
                     LIMIT 40
                 )
-                SELECT id, s1_model, n_reviews
+                SELECT id, s1_model, s1_agent, n_reviews
                 FROM eligible
                 """,
                 (lease_min, list(IMAGE_PRIORITY_RULES), PRESTIGIOUS_KEYS),
             )
             picked_id = None
             picked_s1_model = None
+            require_diff_family = bool(getattr(args, "require_different_family", False))
             for row in cur.fetchall():
                 if int(row["n_reviews"]) != 1:
                     continue
-                if model_family(row["s1_model"]) == claimer_family:
+                if row["s1_agent"] == args.worker:
+                    continue
+                if require_diff_family and model_family(row["s1_model"]) == claimer_family:
                     continue
                 picked_id = int(row["id"])
                 picked_s1_model = row["s1_model"]
@@ -1747,7 +1834,7 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
             cur.execute(
                 """
                 SELECT f.id, f.paper_id, f.category_canonical, f.issue_type, f.effective_verdict, f.cross_model_verified,
-                       f.verification_script, f.verification_sha256, f.evidence_json,
+                       f.title, f.verification_script, f.verification_sha256, f.evidence_json, f.source_metadata,
                        f.has_visual_proof, f.has_catalog_explainer,
                        f.is_embargoed, f.embargo_reason, p.pmid, p.doi, p.is_embargoed AS paper_embargoed
                 FROM findings f
@@ -1772,7 +1859,7 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
                 return 2
 
             cur.execute(
-                "SELECT id, reviewer_model FROM reviews WHERE finding_id = %s ORDER BY id ASC",
+                "SELECT id, reviewer_agent, reviewer_model FROM reviews WHERE finding_id = %s ORDER BY id ASC",
                 (args.finding_id,),
             )
             revs = cur.fetchall()
@@ -1788,7 +1875,17 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
                 return 2
 
             s1_family = model_family(revs[0]["reviewer_model"])
-            if s1_family == s2_family:
+            if revs[0]["reviewer_agent"] == args.worker:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "errors": [f"self-review violation: worker {args.worker!r} cannot verify its own Stage-1 finding"],
+                        }
+                    )
+                )
+                return 2
+            if getattr(args, "require_different_family", False) and s1_family == s2_family:
                 print(
                     json.dumps(
                         {
@@ -1868,6 +1965,16 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
                     if align_errs:
                         print(json.dumps({"ok": False, "errors": align_errs}))
                         return 2
+                s2_gap, s2_gap_errs = _parse_template_gap(
+                    payload.get("explainer_template_gap") or updates.get("explainer_template_gap"),
+                    worker=args.worker,
+                    model=args.model,
+                )
+                if s2_gap_errs:
+                    print(json.dumps({"ok": False, "errors": s2_gap_errs}))
+                    return 2
+                existing_meta = f_row["source_metadata"] if isinstance(f_row["source_metadata"], dict) else {}
+                has_gap_flag = s2_gap is not None or bool(existing_meta.get("explainer_template_gap"))
                 if spec_chk is not None:
                     py_errs = validate_explainer_spec(spec_chk)
                     if py_errs:
@@ -1876,6 +1983,10 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
                     bun_errs = validate_explainer_bun(spec_chk)
                     if bun_errs:
                         print(json.dumps({"ok": False, "errors": bun_errs}))
+                        return 2
+                    fit_errs = validate_explainer_fit(updates.get("issue_type") or f_row["issue_type"] or "", spec_chk)
+                    if fit_errs:
+                        print(json.dumps({"ok": False, "errors": fit_errs}))
                         return 2
                 will_have_explainer = (
                     spec_chk is not None
@@ -1890,6 +2001,7 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
                 if (
                     is_public_headline
                     and not will_have_explainer
+                    and not has_gap_flag
                     and not getattr(args, "allow_no_explainer", False)
                 ):
                     print(
@@ -1898,14 +2010,15 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
                                 "ok": False,
                                 "errors": [
                                     "public critical/high confirmation requires reader_brief.explainer_spec "
-                                    "(build via scripts/explainer_spec_builder.py) or visual proof; "
-                                    "pass --allow-no-explainer only if no template fits (finding stays held "
-                                    "out of public counts/newest until an explainer is added)"
+                                    "(build via scripts/explainer_spec_builder.py), visual proof, OR "
+                                    "explainer_template_gap: {\"reason\": ..., \"suggested_template\": ...} when no template fits"
                                 ],
                             }
                         )
                     )
                     return 2
+            else:
+                s2_gap = None
 
             cur.execute("SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM reviews")
             review_id = int(cur.fetchone()["next_id"])
@@ -1914,6 +2027,8 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
             cc["stage"] = 2
             cc["model"] = args.model
             cc["model_family"] = s2_family
+            cc["stage1_family"] = s1_family
+            cc["same_model_adversarial"] = s1_family == s2_family
 
             cur.execute(
                 """
@@ -1935,16 +2050,19 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
                 ),
             )
 
+            meta_expr = "COALESCE(source_metadata, '{}'::jsonb) - 's2_lease'"
             set_parts = [
                 "effective_verdict = %s",
                 "effective_severity = %s",
                 "cross_model_verified = TRUE",
                 "verification_sha256 = %s",
                 "category_canonical = %s",
-                "source_metadata = COALESCE(source_metadata, '{}'::jsonb) - 's2_lease'",
+                f"source_metadata = {meta_expr}" + (" || jsonb_build_object('explainer_template_gap', %s::jsonb)" if s2_gap is not None else ""),
                 "updated_at = NOW()",
             ]
             set_vals: list[Any] = [verdict, final_sev, final_sha, category]
+            if s2_gap is not None:
+                set_vals.append(json.dumps(s2_gap))
 
             # Defense-in-depth NIH embargo guard on confirmation.
             s2_embargo = bool(f_row["is_embargoed"] or f_row["paper_embargoed"])
@@ -2027,6 +2145,9 @@ def cmd_commit_s2(args: argparse.Namespace) -> int:
                 cur.execute(f"UPDATE papers SET {', '.join(p_parts)} WHERE pmcid = %s", p_vals)
 
         conn.commit()
+
+    if s2_gap is not None:
+        _log_template_gap(args.finding_id, str(f_row["paper_id"]), str(f_row["issue_type"] or ""), str(f_row["title"] or ""), s2_gap)
 
     # Fresh-connection readback check
     with connect() as conn2:
@@ -2206,6 +2327,7 @@ def cmd_claim_explainer(args: argparse.Namespace) -> int:
                       AND NOT f.has_explainer
                       AND (f.source_metadata->'explainer_lease'->>'claimed_at') IS NULL
                       AND (f.source_metadata->'explainer_skip'->>'reason') IS NULL
+                      AND (f.source_metadata->'explainer_template_gap'->>'reason') IS NULL
                       AND (
                           f.issue_type <> 'unexplained_image_duplication'
                           OR (
@@ -2280,7 +2402,7 @@ def cmd_commit_explainer(args: argparse.Namespace) -> int:
     with connect() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                """SELECT f.evidence_json->'reader_brief' AS rb, f.is_embargoed OR p.is_embargoed AS embargoed
+                """SELECT f.issue_type, f.evidence_json->'reader_brief' AS rb, f.is_embargoed OR p.is_embargoed AS embargoed
                    FROM findings f JOIN papers p ON p.pmcid = f.paper_id
                    WHERE f.id = %s FOR UPDATE OF f""",
                 (args.finding_id,),
@@ -2288,6 +2410,10 @@ def cmd_commit_explainer(args: argparse.Namespace) -> int:
             frow = cur.fetchone()
             if not frow:
                 print(json.dumps({"ok": False, "errors": [f"finding {args.finding_id} not found"]}))
+                return 2
+            fit_errs = validate_explainer_fit(frow["issue_type"] or "", spec)
+            if fit_errs:
+                print(json.dumps({"ok": False, "errors": fit_errs}))
                 return 2
             rb = frow["rb"] if isinstance(frow["rb"], dict) else {}
             if spec.get("kind") == "paired_crops":
@@ -2332,7 +2458,14 @@ def cmd_commit_explainer(args: argparse.Namespace) -> int:
 
 
 def cmd_skip_explainer(args: argparse.Namespace) -> int:
-    """Release an explainer lease and mark finding skipped if no valid data explainer can be built."""
+    """Release an explainer lease and mark finding skipped / template-gap if no valid data explainer can be built."""
+    gap = {
+        "reason": args.reason,
+        "suggested_template": getattr(args, "suggested_template", "") or "",
+        "flagged_by": args.worker,
+        "model": "",
+        "flagged_at": datetime.now(timezone.utc).isoformat(),
+    }
     with connect() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -2341,7 +2474,7 @@ def cmd_skip_explainer(args: argparse.Namespace) -> int:
                 SET source_metadata = (COALESCE(source_metadata, '{}'::jsonb) - 'explainer_lease')
                                       || %s::jsonb
                 WHERE id = %s
-                RETURNING id
+                RETURNING id, paper_id, issue_type, title
                 """,
                 (
                     json.dumps(
@@ -2349,8 +2482,9 @@ def cmd_skip_explainer(args: argparse.Namespace) -> int:
                             "explainer_skip": {
                                 "worker": args.worker,
                                 "reason": args.reason,
-                                "skipped_at": datetime.now(timezone.utc).isoformat(),
-                            }
+                                "skipped_at": gap["flagged_at"],
+                            },
+                            "explainer_template_gap": gap,
                         }
                     ),
                     args.finding_id,
@@ -2361,7 +2495,27 @@ def cmd_skip_explainer(args: argparse.Namespace) -> int:
                 print(json.dumps({"ok": False, "errors": [f"finding {args.finding_id} not found"]}))
                 return 2
         conn.commit()
-    print(json.dumps({"ok": True, "skipped": args.finding_id, "reason": args.reason}))
+    _log_template_gap(int(row["id"]), str(row["paper_id"]), str(row["issue_type"] or ""), str(row["title"] or ""), gap)
+    print(json.dumps({"ok": True, "skipped": args.finding_id, "reason": args.reason, "suggested_template": gap["suggested_template"]}))
+    return 0
+
+
+def cmd_template_gaps(args: argparse.Namespace) -> int:
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, paper_id, issue_type, effective_verdict, effective_severity, title,
+                       source_metadata->'explainer_template_gap' AS gap
+                FROM findings
+                WHERE source_metadata->'explainer_template_gap' IS NOT NULL
+                ORDER BY id DESC
+                LIMIT %s
+                """,
+                (int(args.limit),),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+    print(json.dumps({"count": len(rows), "gaps": rows}, indent=2, default=str))
     return 0
 
 
@@ -2705,6 +2859,7 @@ def build_parser() -> argparse.ArgumentParser:
     c2.add_argument("--model", required=True)
     c2.add_argument("--lease-minutes", type=int, default=35)
     c2.add_argument("--private-scope", default="", help="Claim only private findings matching this scope (e.g. public_biotech)")
+    c2.add_argument("--require-different-family", action="store_true", help="Require a different model family than Stage 1")
     c2.set_defaults(func=cmd_claim_s2)
 
     m2 = sub.add_parser("commit-s2")
@@ -2715,6 +2870,7 @@ def build_parser() -> argparse.ArgumentParser:
     m2.add_argument("--allow-nih-public", action="store_true", help="Do not auto-embargo NIH-funded findings")
     m2.add_argument("--no-nih-check", action="store_true", help="Skip live NIH funding check")
     m2.add_argument("--allow-no-explainer", action="store_true", help="Allow confirming a critical/high public finding without explainer_spec/visual proof (held out of public counts/newest until added)")
+    m2.add_argument("--require-different-family", action="store_true", help="Require a different model family than Stage 1")
     m2.set_defaults(func=cmd_commit_s2)
 
     ce = sub.add_parser("claim-explainer")
@@ -2733,7 +2889,12 @@ def build_parser() -> argparse.ArgumentParser:
     se.add_argument("--worker", required=True)
     se.add_argument("--finding-id", type=int, required=True)
     se.add_argument("--reason", required=True)
+    se.add_argument("--suggested-template", default="")
     se.set_defaults(func=cmd_skip_explainer)
+
+    tg = sub.add_parser("template-gaps")
+    tg.add_argument("--limit", type=int, default=50)
+    tg.set_defaults(func=cmd_template_gaps)
 
     cd = sub.add_parser("claim-discovery")
     cd.add_argument("--worker", required=True)

@@ -413,7 +413,7 @@ pub async fn methodology_page(State(state): State<AppState>) -> Response {
             }
             let meta = Meta {
                 title: "Methodology — Audit Science".to_owned(),
-                description: "How Audit Science screens published papers using deterministic scanners, reproducible verification scripts, and independent cross-model review.".to_owned(),
+                description: "How Audit Science screens published papers using deterministic scanners, reproducible verification scripts, and independent adversarial review.".to_owned(),
                 url: format!("{}/methodology", st.base_url),
                 image: format!("{}/og/default.png", st.base_url),
                 image_alt: "Audit Science methodology".to_owned(),

@@ -688,7 +688,7 @@ export function Methodology() {
         files from PubMed Central or the publisher, verifies whether the discrepancy reaches the
         published figures or text, reproduces the result with a standalone script, and checks PubMed
         and Crossref for published corrections, expressions of concern, or retractions. Next, an
-        independent adversarial reviewer from a different model family re-checks the primary sources
+        independent adversarial reviewer in a fresh session re-checks the primary sources
         and tries to disprove the finding by testing alternative explanations.
       </p>
       <p>
