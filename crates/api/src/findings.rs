@@ -38,7 +38,7 @@ const ITEM_COLUMNS: &str = "f.id, f.paper_id, p.title AS paper_title, p.doi AS p
     f.lay_why_it_matters, f.visual_proofs, f.has_visual_proof, f.created_at,
     p.has_correction, p.has_expression_of_concern,
     CASE WHEN p.has_correction THEN f.evidence_json #>> '{reader_brief,correction_status}' END AS correction_status,
-    CASE WHEN f.has_visual_proof THEN f.evidence_json #> '{reader_brief,image_compare}' END AS image_compare,
+    CASE WHEN f.has_image_compare OR f.has_visual_proof THEN f.evidence_json #> '{reader_brief,image_compare}' END AS image_compare,
     f.evidence_json #> '{reader_brief,explainer_spec}' AS explainer_spec";
 const JOIN: &str = " FROM findings f JOIN papers p ON f.paper_id = p.pmcid";
 const PUBLIC_FINDING_FILTER: &str = "f.effective_verdict = 'confirmed' AND f.effective_severity IN ('critical', 'high') AND f.issue_type <> 'legacy_cell_line' AND NOT f.is_embargoed AND f.has_explainer";
