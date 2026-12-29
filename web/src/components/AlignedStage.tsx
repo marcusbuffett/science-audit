@@ -413,25 +413,14 @@ export function AlignedStage({
           </g>
         </g>
       )}
-      {showPasteOverlay && patches.map(({ x, y, w, h, label, transform }, i) => {
-        const pillWidth = Math.min(layout.width, 14 + label.length * 6.6)
-        const pillX = Math.max(0, Math.min(x, layout.width - pillWidth))
-        const pillY = y - 21 >= frame.curtain.y ? y - 21 : Math.min(y + h + 3, frame.curtain.y + frame.curtain.h - 18)
-        return (
-          <g key={i} transform={transform} pointerEvents="none" opacity={patchOpacity}>
-            <rect x={x} y={y} width={w} height={h} stroke="#d97706" strokeWidth="1.8"
-              strokeDasharray="5 3" fill="none" opacity={pasting ? 1 : 0.85}>
-              <title>{label}</title>
-            </rect>
-            {plan.steps[frame.activeIndex].kind === 'paste' && (
-              <g transform={`translate(${pillX} ${pillY})`}>
-                <rect width={pillWidth} height="18" rx="9" fill="#fef3c7" />
-                <text x={pillWidth / 2} y="13" textAnchor="middle" fontSize="11" fill="#92400e">{label}</text>
-              </g>
-            )}
-          </g>
-        )
-      })}
+      {showPasteOverlay && patches.map(({ x, y, w, h, label, transform }, i) => (
+        <g key={i} transform={transform} pointerEvents="none" opacity={patchOpacity}>
+          <rect x={x} y={y} width={w} height={h} stroke="#fbbf24" strokeWidth="1.15"
+            strokeDasharray="4 3" fill="none" opacity={pasting ? 1 : 0.85}>
+            <title>{label}</title>
+          </rect>
+        </g>
+      ))}
       {outlineVisible && [frame.outlineA, frame.outlineB].map((poly, i) => poly.length > 2 && (
         <g key={i} opacity={frame.outlineOpacity} fill="none" pointerEvents="none" clipPath={`url(#${uid}-${i ? 'bo' : 'ao'})`}>
           <polygon points={points(poly)} stroke="#fffcf4" strokeWidth="3.4" strokeLinejoin="round" opacity="0.85" />
