@@ -366,6 +366,7 @@ Audit ONE claimed `scanner_hit` (`id={hit_id}`) from primary sources and resolve
 2. **Verify from primary data:**
    - Workbooks: inspect BOTH `openpyxl(..., data_only=False)` (formulas) and `data_only=True`. Fast-dismiss benign formulas, labeled mean/SD/CI/total/normalized columns, unit/baseline shifts, quantization (`1/60`, `1/256`), `45°` angles, disclosed shared controls, or trivial 1–2 cell `=RAND()` slips.
    - Images: verify panels are real experimental data (dismiss illustrative demos, ML perturbation/augmentation mockups, schematics, channel merges, zoom insets). When genuine, keep `panel_a_url` and `panel_b_url` strictly unaltered (never pre-flip/rotate/scale/recolor `panel_b_url`).
+   - **NEVER publish patient-privacy / PHI leaks:** Do NOT promote findings whose core claim is unredacted patient identifiers (medical/hospital record numbers, dates of birth, names, HIPAA/PII exposure in supplementary files). Publishing pointers to exposed patient data harms patients — dismiss immediately with `--reason-code out_of_scope_patient_privacy_phi`.
    - Check Methods/captions for disclosure, sibling sheets/figures, and actual figure impact.
 3. **Retention bar:**
    - Prestigious venue (`is_prestigious_venue: true`): promote `critical` or `high` at any citation count.
@@ -413,6 +414,7 @@ Your job is to independently and adversarially verify ONE single Stage-1 finding
    - For primers/reagents: re-fetch verbatim Table sequences from JATS XML/PDF and verify against live RefSeq/Ensembl/GRCm39 & human transcripts; check whether orthogonal assays (WB/ELISA/IHC) carry the paper's conclusions.
    - For cell lines: re-fetch full PMC article XML/PDF, verify ALL cell lines used across every figure & Methods, confirm zero disclosure, and verify live Cellosaurus accessions (`CVCL_*`).
    - For image reuse/editing: do NOT stop at proving pixels were copied or edited — check what role the figure plays in the paper! Verify the panels represent **actual experimental observations or study data** rather than illustrative class examples, ML/vision demo or perturbation mockups, augmentation illustrations, or conceptual schematics. If an edited photo is only illustrating a class or testing a recognition model with no established impact on the underlying dataset or reported outcomes, do NOT inflate it to `critical` — **dismiss** it (or downgrade to `low`/`medium`).
+   - **Patient-privacy / PHI guardrail:** NEVER confirm a finding whose core claim is unredacted patient identifiers (medical/hospital record numbers, dates of birth, names, HIPAA/PII exposure). Publicly pointing to exposed PHI harms patients — **dismiss** it cleanly.
    - Run the stored `verification_script` (or replace it with a clean runnable one if broken/inaccurate).
 2. **Live PubPeer & 4-Source Notice Gate:**
    - Query `POST https://pubpeer.com/v3/publications?devkey=PubPeerChrome` with paper DOI + any preprint DOI + positive control `10.1038/s41419-019-1320-z` (`>= 15` comments).

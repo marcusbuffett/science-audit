@@ -8,7 +8,7 @@ import { Finding4751 } from './Finding4751'
 import { Offsets, offsetsCatalog } from './Offsets'
 import { Gut } from './Gut'
 import { Tumors } from './Tumors'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Play, RotateCcw } from 'lucide-react'
 import type { Item } from '../../api'
 import { ForesightLink } from '../ForesightLink'
@@ -25,7 +25,7 @@ import { Midpoint } from './Midpoint'
 import { Averages, averagesCatalog } from './Averages'
 import { Survival } from './Survival'
 import { PairedCrops, pairedCropsCatalog } from './PairedCrops'
-import { buildTransformPlan, parseImageCompareAlign } from '../imageTransform'
+import { buildTransformPlan, parseImageCompareAlign, timelineAt, timelineDurationMs } from '../imageTransform'
 import { DynamicExplainer, parseExplainerSpec } from './DynamicExplainer'
 import type { DynamicExplainerSpec } from './DynamicExplainer'
 
@@ -151,58 +151,108 @@ function ImageStepPlayer({
 }) {
   const reduced = useReducedMotion()
   const align = pair.align
-  const steps = useMemo(() => {
+  const transformPlan = useMemo(() => {
     const parsed = parseImageCompareAlign(align)
-    const plan = parsed ? buildTransformPlan(parsed) : null
-    return plan && plan.steps.length > 1 ? plan.steps : null
+    const built = parsed ? buildTransformPlan(parsed) : null
+    return built && built.steps.length > 1 ? built : null
   }, [align])
+  const steps = transformPlan?.steps ?? null
   const lastStep = steps ? steps.length - 1 : 0
 
-  const [targetStep, setTargetStep] = useState(0)
-  const [displayPos, setDisplayPos] = useState(0)
-  const [stepping, setStepping] = useState(false)
+  const [targetStep, setTargetStep] = useState(() => reduced ? lastStep : 0)
+  const [displayPos, setDisplayPos] = useState(() => reduced ? lastStep : 0)
   const [compareSplit, setCompareSplit] = useState(0.5)
   const [legacyFade, setLegacyFade] = useState(false)
-  const posRef = useRef(0)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const posRef = useRef(reduced ? lastStep : 0)
+  const rafRef = useRef(0)
+  const autoStarted = useRef(false)
 
-  // Smoothly ease displayPos toward targetStep whenever the user clicks a step pill.
-  useEffect(() => {
+  const setPosition = useCallback((p: number) => {
+    posRef.current = p
+    setDisplayPos(p)
+  }, [])
+
+  const stop = useCallback(() => {
+    cancelAnimationFrame(rafRef.current)
+    rafRef.current = 0
+  }, [])
+
+  const jumpTo = useCallback((nextTarget: number) => {
     if (!steps) return
+    stop()
+    autoStarted.current = true
+    setTargetStep(nextTarget)
     if (reduced) {
-      posRef.current = targetStep
-      setDisplayPos(targetStep)
+      setPosition(nextTarget)
       return
     }
     const from = posRef.current
-    if (Math.abs(from - targetStep) < 0.001) return
-    const dist = Math.abs(targetStep - from)
+    if (Math.abs(from - nextTarget) < 0.001) return
+    const dist = Math.abs(nextTarget - from)
     const duration = Math.min(900, Math.max(320, dist * 380))
     const start = performance.now()
-    let frame = 0
-    function tick(now: number) {
+    const tick = (now: number) => {
       const raw = Math.min(1, Math.max(0, (now - start) / duration))
       const eased = raw * raw * (3 - 2 * raw)
-      const next = from + (targetStep - from) * eased
-      posRef.current = next
-      setDisplayPos(next)
-      if (raw < 1) frame = requestAnimationFrame(tick)
+      setPosition(from + (nextTarget - from) * eased)
+      if (raw < 1) rafRef.current = requestAnimationFrame(tick)
     }
-    frame = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(frame)
-  }, [targetStep, reduced, steps])
+    rafRef.current = requestAnimationFrame(tick)
+  }, [reduced, setPosition, steps, stop])
 
-  // Optional click-triggered sequential walkthrough (never auto-plays on scroll).
-  useEffect(() => {
-    if (!stepping || !steps) return
-    if (targetStep >= lastStep) {
-      setStepping(false)
+  const startWalkthrough = useCallback(() => {
+    if (!transformPlan) return
+    stop()
+    autoStarted.current = true
+    if (reduced) {
+      setPosition(lastStep)
+      setTargetStep(lastStep)
+      setCompareSplit(0.5)
       return
     }
-    const timer = window.setTimeout(() => {
-      setTargetStep(s => Math.min(lastStep, s + 1))
-    }, reduced ? 450 : 950)
-    return () => window.clearTimeout(timer)
-  }, [stepping, targetStep, lastStep, reduced, steps])
+    const duration = timelineDurationMs(transformPlan)
+    const start = performance.now()
+    const tick = (now: number) => {
+      const p = Math.min(1, Math.max(0, (now - start) / duration))
+      const s = timelineAt(transformPlan, p)
+      setPosition(s.pos)
+      setTargetStep(Math.min(lastStep, Math.round(s.pos)))
+      setCompareSplit(s.wipe)
+      if (p < 1) rafRef.current = requestAnimationFrame(tick)
+    }
+    rafRef.current = requestAnimationFrame(tick)
+  }, [transformPlan, lastStep, reduced, setPosition, stop])
+
+  useEffect(() => {
+    if (!transformPlan) return
+    if (reduced) {
+      stop()
+      setPosition(lastStep)
+      setTargetStep(lastStep)
+      setCompareSplit(0.5)
+      return
+    }
+    const el = rootRef.current
+    if (!el || autoStarted.current || typeof IntersectionObserver === 'undefined') return
+    const io = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting) && !autoStarted.current) {
+        autoStarted.current = true
+        io.disconnect()
+        startWalkthrough()
+      }
+    }, { threshold: 0.6 })
+    io.observe(el)
+    return () => io.disconnect()
+  }, [transformPlan, lastStep, reduced, setPosition, startWalkthrough, stop])
+
+  useEffect(() => stop, [stop])
+
+  const handleSplitChange = useCallback((wipe: number) => {
+    stop()
+    autoStarted.current = true
+    setCompareSplit(wipe)
+  }, [stop])
 
   const spec = plan.source === 'spec' && plan.spec.kind === 'paired_crops' ? plan.spec : null
   const labelA = spec ? spec.labelA : plan.source === 'crops' ? shortLabel(pair.panel_a_label) : undefined
@@ -210,17 +260,8 @@ function ImageStepPlayer({
   const alignedFade = spec ? spec.alignedFade : undefined
   const hasLegacyFade = !steps && Boolean(alignedFade || pair.overlay_aligned)
 
-  function startWalkthrough() {
-    if (!steps) return
-    posRef.current = 0
-    setDisplayPos(0)
-    setTargetStep(0)
-    setStepping(true)
-    window.setTimeout(() => setTargetStep(1), 60)
-  }
-
   return (
-    <div className="record-media">
+    <div className="record-media" ref={rootRef}>
       <ForesightLink className={'scene' + (steps || hasLegacyFade ? ' scene-with-controls' : '')}
         to={'/finding/' + item.id}>
         <PairedCrops
@@ -235,7 +276,7 @@ function ImageStepPlayer({
           stepIndex={displayPos}
           compareSplit={compareSplit}
           compareMode="split"
-          onSplitChange={setCompareSplit}
+          onSplitChange={handleSplitChange}
         />
       </ForesightLink>
       {steps ? (
@@ -247,7 +288,7 @@ function ImageStepPlayer({
                 type="button"
                 aria-pressed={targetStep === i}
                 className={'scene-step-btn' + (targetStep === i ? ' active' : '')}
-                onClick={() => { setStepping(false); setTargetStep(i) }}
+                onClick={() => jumpTo(i)}
               >
                 {step.label}
               </button>

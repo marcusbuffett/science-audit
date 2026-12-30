@@ -466,6 +466,13 @@ ACCUSATORY_RE = re.compile(
     r"intentionally|dishonest\w*|malicious\w*|misconduct|cheating|deceiv\w*|plagiari\w*)\b",
     re.IGNORECASE,
 )
+PHI_EXPOSURE_RE = re.compile(
+    r"\b(?:unredacted|medical record numbers?|hospital record numbers?|mrns?|dates? of birth|"
+    r"patient names?|patients['’]?\s+full\s+names?|hipaa|personally identifiable|"
+    r"protected health information|patient identifiers?|"
+    r"re-?identif\w*\s+patients?|exposes?\s+(?:patient|participant|full\s+names?))\b",
+    re.IGNORECASE,
+)
 JARGON_RE = re.compile(
     r"\b(?:batch_v\d+|scanner_hits|sibling_escalation|fractional_tail_null_scored|cross_panel_sd_scaling|"
     r"any_position_midpoint_and_sd_mean|replicate_equals_mean|within_column_shifted_tails|"
@@ -616,6 +623,13 @@ def lint_copy(payload: dict[str, Any]) -> list[str]:
         j = JARGON_RE.search(text)
         if j:
             errors.append(f"internal scanner jargon {j.group(0)!r} in {path}")
+        if path in ("title", "lay_title", "summary", "lay_summary"):
+            phi = PHI_EXPOSURE_RE.search(text)
+            if phi:
+                errors.append(
+                    f"patient-privacy/PHI disclosure {phi.group(0)!r} in {path}: "
+                    "never publish findings pointing to exposed patient identifiers/PHI; dismiss with out_of_scope_patient_privacy_phi"
+                )
     return errors
 
 
