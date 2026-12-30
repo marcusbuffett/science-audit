@@ -617,7 +617,7 @@ def build_provider_cmd(
             "--effort",
             effort,
             "--cwd",
-            str(REPO_ROOT),
+            str(workdir or REPO_ROOT),
             "--timeout",
             str(timeout_sec),
         ]
@@ -757,6 +757,11 @@ class WorkerPoolSupervisor:
                 s1_pcfg["model"] = str(cfg["s1_codex_model"])
             if cfg.get("s1_codex_effort"):
                 s1_pcfg["effort"] = str(cfg["s1_codex_effort"])
+        elif provider == "agy":
+            if cfg.get("s1_agy_model"):
+                s1_pcfg["model"] = str(cfg["s1_agy_model"])
+            if cfg.get("s1_agy_effort"):
+                s1_pcfg["effort"] = str(cfg["s1_agy_effort"])
         prompt = build_s1_prompt(worker_id, s1_pcfg["model"], hit, scratch)
         timeout_sec = int(cfg.get("s1_timeout_sec", 1080))
         cmd, env = build_provider_cmd(
@@ -764,7 +769,7 @@ class WorkerPoolSupervisor:
             s1_pcfg,
             prompt,
             timeout_sec=timeout_sec,
-            workdir=scratch if provider == "codex" else None,
+            workdir=scratch if provider in ("codex", "agy") else None,
         )
         skip_rules = set(cfg.get("s1_prescreen_skip_rules") or [])
         if (
@@ -920,6 +925,8 @@ class WorkerPoolSupervisor:
             s2_pcfg = dict(pcfg)
             if provider == "codex" and cfg.get("s2_codex_effort"):
                 s2_pcfg["effort"] = str(cfg["s2_codex_effort"])
+            elif provider == "agy" and cfg.get("s2_agy_effort"):
+                s2_pcfg["effort"] = str(cfg["s2_agy_effort"])
             cmd, env = build_provider_cmd(provider, s2_pcfg, prompt, timeout_sec=timeout_sec)
             log_file = WORKER_LOG_DIR / f"{worker_id}.log"
             log_fh = log_file.open("w", encoding="utf-8")
@@ -1284,6 +1291,7 @@ class WorkerPoolSupervisor:
             for slot in list(self.slots.values()):
                 if slot.proc.poll() is None:
                     slot.proc.kill()
+                release_failed_worker_lease(slot.stage, slot.slot_id)
                 try:
                     slot.log_fh.close()
                 except Exception:
