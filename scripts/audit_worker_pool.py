@@ -218,7 +218,9 @@ RATE_LIMIT_PATTERNS = (
     "overloaded",
     "capacity",
 )
-MAX_QUOTA_COOLDOWN_SEC = 7200.0
+MAX_QUOTA_COOLDOWN_SEC = 18000.0
+QUOTA_POLL_INTERVAL_SEC = 180.0
+AI_QUOTA_BIN = shutil.which("ai-quota") or str(Path.home() / ".local" / "bin" / "ai-quota")
 QUEUE_CLI_TIMEOUT_SEC = 30
 IDLE_CLAIM_BACKOFF_MAX_SEC = 60.0
 AUTH_ERROR_PATTERNS = (
@@ -653,6 +655,10 @@ class ProviderHealth:
     last_error: str = ""
     completed: int = 0
     failed: int = 0
+    quota_cap_paused: bool = False
+    quota_used_pct: float | None = None
+    quota_remaining_pct: float | None = None
+    quota_reset_at: str | None = None
 
 
 class WorkerPoolSupervisor:
@@ -669,6 +675,103 @@ class WorkerPoolSupervisor:
         self._queue_calls = 0
         self._idle_delay: dict[str, float] = {}
         self._idle_until: dict[str, float] = {}
+        self._last_quota_poll = 0.0
+
+    def _refresh_quota_caps(self, cfg: dict[str, Any], force: bool = False) -> None:
+        now = time.time()
+        interval = float(cfg.get("quota_poll_interval_sec", QUOTA_POLL_INTERVAL_SEC))
+        if not force and (now - self._last_quota_poll) < interval:
+            return
+        self._last_quota_poll = now
+        if not Path(AI_QUOTA_BIN).exists():
+            return
+        try:
+            proc = subprocess.run(
+                [AI_QUOTA_BIN, "--json"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if proc.returncode != 0 or not (proc.stdout or "").strip():
+                return
+            payload = json.loads(proc.stdout)
+        except Exception:
+            return
+
+        provs_cfg = cfg.get("providers") or {}
+        agy_emails: set[str] = set()
+        for gdir in (provs_cfg.get("agy") or {}).get("gemini_dirs") or discover_agy_gemini_dirs():
+            agy_emails |= _agy_dir_emails(Path(gdir))
+
+        matched: dict[str, list[dict[str, Any]]] = {}
+        for entry in payload.get("providers") or []:
+            label = str(entry.get("provider") or "")
+            low = label.lower()
+            buckets = entry.get("buckets") or []
+            if low.startswith("codex"):
+                matched["codex"] = buckets
+            elif low.startswith("claude"):
+                matched["claude"] = buckets
+            elif "antigravity" in low:
+                if agy_emails and any(em in low for em in agy_emails):
+                    matched["agy"] = [b for b in buckets if str(b.get("name") or "").lower().startswith("gemini")]
+
+        for pname, buckets in matched.items():
+            pcfg = provs_cfg.get(pname) or {}
+            h = self._get_health(pname)
+            if not buckets:
+                continue
+            worst = min(buckets, key=lambda b: float(b.get("remaining_pct", 100.0)))
+            rem = float(worst.get("remaining_pct", 100.0))
+            used = round(max(0.0, 100.0 - rem), 1)
+            reset_iso = worst.get("reset_at")
+            h.quota_remaining_pct = round(rem, 1)
+            h.quota_used_pct = used
+            h.quota_reset_at = reset_iso
+
+            max_used = float(pcfg.get("max_used_pct", 100.0))
+            min_rem = max(0.0, 100.0 - max_used)
+            if rem <= min_rem + 1e-6:
+                was_paused = h.quota_cap_paused
+                h.quota_cap_paused = True
+                h.last_error = f"quota_cap_{used:.1f}%_limit_{max_used:.0f}%"
+                if reset_iso:
+                    try:
+                        rdt = datetime.fromisoformat(str(reset_iso).replace("Z", "+00:00"))
+                        reset_delay = (rdt - datetime.now(timezone.utc)).total_seconds() + 30.0
+                        if reset_delay > 0:
+                            h.cooldown_until = max(h.cooldown_until, now + min(MAX_QUOTA_COOLDOWN_SEC, reset_delay))
+                    except Exception:
+                        pass
+                if not was_paused:
+                    append_event(
+                        {
+                            "event": "quota_cap_pause",
+                            "provider": pname,
+                            "used_pct": used,
+                            "remaining_pct": round(rem, 1),
+                            "max_used_pct": max_used,
+                            "reset_at": reset_iso,
+                        }
+                    )
+            else:
+                if h.quota_cap_paused:
+                    h.quota_cap_paused = False
+                    h.cooldown_until = 0.0
+                    h.probing = False
+                    h.last_error = ""
+                    append_event(
+                        {
+                            "event": "quota_cap_resume",
+                            "provider": pname,
+                            "used_pct": used,
+                            "remaining_pct": round(rem, 1),
+                        }
+                    )
+                elif h.cooldown_until > now and h.last_error.startswith("rate_limit_backoff") and rem > min_rem + 2.0:
+                    h.cooldown_until = 0.0
+                    h.probing = False
+                    h.last_error = ""
 
     def _claim(self, cli_args: list[str]) -> tuple[int, dict[str, Any]]:
         self._queue_calls += 1
@@ -738,7 +841,7 @@ class WorkerPoolSupervisor:
             if not Path(pcfg["bin"]).exists():
                 continue
             h = self._get_health(pname)
-            if h.cooldown_until > now:
+            if h.quota_cap_paused or h.cooldown_until > now:
                 continue
             max_active = 1 if h.probing else int(pcfg.get("max_concurrency", 20))
             active_now = self._active_by_provider(pname) + (extra_active.get(pname, 0) if extra_active else 0)
@@ -772,8 +875,11 @@ class WorkerPoolSupervisor:
             workdir=scratch if provider in ("codex", "agy") else None,
         )
         skip_rules = set(cfg.get("s1_prescreen_skip_rules") or [])
+        codex_h = self._get_health("codex")
+        codex_ok_for_prescreen = (not codex_h.quota_cap_paused) and (codex_h.cooldown_until <= time.time())
         if (
             cfg.get("s1_prescreen_enabled")
+            and codex_ok_for_prescreen
             and hit.get("scanner_name") not in skip_rules
             and str(hit.get("paper_id") or "").startswith("PMC")
         ):
@@ -1233,6 +1339,10 @@ class WorkerPoolSupervisor:
                     "cooldown_remaining_sec": max(0, round(h.cooldown_until - now, 1)),
                     "last_error": h.last_error,
                     "active": self._active_by_provider(pname),
+                    "quota_cap_paused": h.quota_cap_paused,
+                    "quota_used_pct": h.quota_used_pct,
+                    "quota_remaining_pct": h.quota_remaining_pct,
+                    "quota_reset_at": h.quota_reset_at,
                 }
                 for pname, h in self.health.items()
             },
@@ -1267,6 +1377,7 @@ class WorkerPoolSupervisor:
         try:
             while self.running:
                 cfg = load_config()
+                self._refresh_quota_caps(cfg)
                 self._reap_finished()
 
                 if self.max_tasks > 0 and (self.total_completed + self.total_failed) >= self.max_tasks:
