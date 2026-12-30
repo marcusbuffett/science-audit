@@ -57,6 +57,16 @@ CIRCUIT_BREAKER_EXEMPT_RULES: tuple[str, ...] = ()
 CIRCUIT_BREAKER_RESET_AFTER: dict[str, str] = {
     "batch_v17/code_leakage_or_bug": "2026-12-27T23:45:00Z",
     "batch_v18/social_science_replication_forensics": "2026-12-27T23:45:00Z",
+    "batch_v3/sift_overlap": "2026-12-30T15:25:00Z",
+    "batch_v7/fraction_pct_mismatch": "2026-12-30T15:25:00Z",
+    "batch_v3/duplicate_column": "2026-12-30T15:25:00Z",
+    "batch_v12/mirror_affine_overlap": "2026-12-30T15:25:00Z",
+    "batch_v13/blot_rank_ecc_reuse": "2026-12-30T15:25:00Z",
+    "batch_v21/stain_lut_invariant_reuse": "2026-12-30T15:25:00Z",
+    "batch_v21/small_patch_cross_panel_clone": "2026-12-30T15:25:00Z",
+    "batch_v21/single_band_blot_reuse": "2026-12-30T15:25:00Z",
+    "batch_v21/partial_edit_and_liquify_tampering": "2026-12-30T15:25:00Z",
+    "batch_v11/vector_dot_phantom_pvalue": "2026-12-30T15:25:00Z",
 }
 
 ZERO_TP_RULES: tuple[str, ...] = (
@@ -947,7 +957,15 @@ def _rule_reviews(conn) -> dict[str, dict[str, Any]]:
                 FROM findings WHERE source_hit_id IS NOT NULL GROUP BY source_hit_id
             ) f ON f.source_hit_id = sh.id
             WHERE sh.status IN ('promoted', 'dismissed')
-              AND (r.reset_after IS NULL OR sh.created_at >= r.reset_after)
+              AND (
+                  r.reset_after IS NULL
+                  OR COALESCE(
+                      CASE WHEN sh.status = 'dismissed'
+                           THEN (sh.source_metadata->>'dismissed_at')::timestamptz
+                           ELSE f.promoted_at END,
+                      sh.claimed_at, sh.created_at
+                  ) >= r.reset_after
+              )
         )
         SELECT scanner_name, COUNT(*) AS reviewed,
                COUNT(*) FILTER (WHERE status = 'promoted') AS promoted,
@@ -1132,6 +1150,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                            sh.paper_id,
                            sh.scanner_name,
                            sh.score,
+                           sh.expected_impact,
                            COALESCE(NULLIF(g.journal, ''), p.journal_canonical, '') AS journal,
                            COALESCE(g.citations, p.citations, 0) AS cites,
                            CASE
@@ -1152,20 +1171,27 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                     LEFT JOIN grade_s_candidates g ON g.pmcid = sh.paper_id
                     LEFT JOIN papers p ON p.pmcid = sh.paper_id
                     WHERE {' AND '.join(where_clauses)}
-                    ORDER BY rule_tier ASC, venue_tier ASC, cites DESC, sh.score DESC, sh.id DESC
+                    ORDER BY (sh.expected_impact IS NOT NULL) DESC,
+                             sh.expected_impact DESC NULLS LAST,
+                             rule_tier ASC, venue_tier ASC, cites DESC, sh.score DESC, sh.id DESC
                     LIMIT %s
                 ),
                 ranked AS (
                     SELECT DISTINCT ON (paper_id) *
                     FROM raw_ranked
-                    ORDER BY paper_id, rule_tier ASC, venue_tier ASC, cites DESC, score DESC, id DESC
+                    ORDER BY paper_id,
+                             (expected_impact IS NOT NULL) DESC,
+                             expected_impact DESC NULLS LAST,
+                             rule_tier ASC, venue_tier ASC, cites DESC, score DESC, id DESC
                 ),
                 picked AS (
                     SELECT sh.id
                     FROM scanner_hits sh
                     JOIN ranked r ON r.id = sh.id
                     WHERE sh.status = 'new'
-                    ORDER BY r.rule_tier ASC, r.venue_tier ASC, r.cites DESC, sh.score DESC, sh.id DESC
+                    ORDER BY (r.expected_impact IS NOT NULL) DESC,
+                             r.expected_impact DESC NULLS LAST,
+                             r.rule_tier ASC, r.venue_tier ASC, r.cites DESC, sh.score DESC, sh.id DESC
                     FOR UPDATE OF sh SKIP LOCKED
                     LIMIT %s
                 ),
@@ -2540,6 +2566,7 @@ def cmd_claim_discovery(args: argparse.Namespace) -> int:
                 WITH picked AS (
                     SELECT g.pmcid
                     FROM grade_s_candidates g
+                    LEFT JOIN paper_risk_profiles prp ON prp.pmcid = g.pmcid
                     WHERE g.scan_status = 'scanned_clean'
                       AND {FETCHABLE_SOURCE_SQL}
                       AND NOT COALESCE(g.is_private, FALSE)
@@ -2554,7 +2581,9 @@ def cmd_claim_discovery(args: argparse.Namespace) -> int:
                           WHERE f.paper_id = g.pmcid
                              OR (g.pmid IS NOT NULL AND g.pmid <> '' AND f.paper_id = 'PMID' || g.pmid)
                       )
-                    ORDER BY (
+                    ORDER BY (prp.expected_impact_prescan IS NOT NULL) DESC,
+                             prp.expected_impact_prescan DESC NULLS LAST,
+                             (
                                  g.corpus_source = 'springer_nature'
                                  OR g.journal LIKE 'Nat %%'
                                  OR g.journal IN ('Nature', 'Science', 'Cell', 'Sci Adv', 'eLife', 'EMBO J', 'EMBO Rep', 'Cell Rep')
