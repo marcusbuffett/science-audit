@@ -57,16 +57,16 @@ CIRCUIT_BREAKER_EXEMPT_RULES: tuple[str, ...] = ()
 CIRCUIT_BREAKER_RESET_AFTER: dict[str, str] = {
     "batch_v17/code_leakage_or_bug": "2026-12-27T23:45:00Z",
     "batch_v18/social_science_replication_forensics": "2026-12-27T23:45:00Z",
-    "batch_v3/sift_overlap": "2026-12-30T15:25:00Z",
-    "batch_v7/fraction_pct_mismatch": "2026-12-30T15:25:00Z",
-    "batch_v3/duplicate_column": "2026-12-30T15:25:00Z",
-    "batch_v12/mirror_affine_overlap": "2026-12-30T15:25:00Z",
-    "batch_v13/blot_rank_ecc_reuse": "2026-12-30T15:25:00Z",
-    "batch_v21/stain_lut_invariant_reuse": "2026-12-30T15:25:00Z",
-    "batch_v21/small_patch_cross_panel_clone": "2026-12-30T15:25:00Z",
-    "batch_v21/single_band_blot_reuse": "2026-12-30T15:25:00Z",
-    "batch_v21/partial_edit_and_liquify_tampering": "2026-12-30T15:25:00Z",
-    "batch_v11/vector_dot_phantom_pvalue": "2026-12-30T15:25:00Z",
+    "batch_v3/sift_overlap": "2026-12-30T15:36:00Z",
+    "batch_v7/fraction_pct_mismatch": "2026-12-30T15:36:00Z",
+    "batch_v3/duplicate_column": "2026-12-30T15:36:00Z",
+    "batch_v12/mirror_affine_overlap": "2026-12-30T15:36:00Z",
+    "batch_v13/blot_rank_ecc_reuse": "2026-12-30T15:36:00Z",
+    "batch_v21/stain_lut_invariant_reuse": "2026-12-30T15:36:00Z",
+    "batch_v21/small_patch_cross_panel_clone": "2026-12-30T15:36:00Z",
+    "batch_v21/single_band_blot_reuse": "2026-12-30T15:36:00Z",
+    "batch_v21/partial_edit_and_liquify_tampering": "2026-12-30T15:36:00Z",
+    "batch_v11/vector_dot_phantom_pvalue": "2026-12-30T15:36:00Z",
 }
 
 ZERO_TP_RULES: tuple[str, ...] = (
@@ -957,6 +957,10 @@ def _rule_reviews(conn) -> dict[str, dict[str, Any]]:
                 FROM findings WHERE source_hit_id IS NOT NULL GROUP BY source_hit_id
             ) f ON f.source_hit_id = sh.id
             WHERE sh.status IN ('promoted', 'dismissed')
+              AND NOT (
+                  sh.status = 'dismissed'
+                  AND COALESCE(sh.source_metadata->>'dismiss_reason', '') LIKE 'prescreen%%'
+              )
               AND (
                   r.reset_after IS NULL
                   OR COALESCE(
@@ -986,14 +990,14 @@ def _rule_reviews(conn) -> dict[str, dict[str, Any]]:
         promoted_48h = row["promoted_48h"]
         reason = None
         if name not in CIRCUIT_BREAKER_EXEMPT_RULES:
-            if row["reviewed"] >= 25 and not row["promoted"]:
-                reason = "No promotions in 25+ reviews overall"
-            elif recent >= 25 and not promoted:
-                reason = "No promotions in 25+ reviews over 14d"
-            elif recent >= 60 and promoted * 100 < recent * 4:
-                reason = "Below 4% in 60+ reviews over 14d"
-            elif recent_48h >= 80 and promoted_48h * 100 < recent_48h * 2:
-                reason = "Below 2% in 80+ reviews over 48h"
+            if row["reviewed"] >= 60 and not row["promoted"]:
+                reason = "No promotions in 60+ full-agent reviews overall"
+            elif recent >= 60 and not promoted:
+                reason = "No promotions in 60+ full-agent reviews over 14d"
+            elif recent >= 80 and promoted * 100 < recent * 4:
+                reason = "Below 4% in 80+ full-agent reviews over 14d"
+            elif recent_48h >= 100 and promoted_48h * 100 < recent_48h * 2:
+                reason = "Below 2% in 100+ full-agent reviews over 48h"
         reviews[name] = {**row, "reason": reason}
     return reviews
 
