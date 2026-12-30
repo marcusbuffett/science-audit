@@ -123,7 +123,7 @@ def fetch_openalex_retractions(client: httpx.Client, dois: list[str]) -> dict[st
         batch = unique[i : i + 50]
         params: dict[str, Any] = {
             "filter": "doi:" + "|".join(batch),
-            "select": "doi,is_retracted,type,ids",
+            "select": "doi,is_retracted,is_pulled,pull_notice_works,type,ids",
             "per-page": 100,
             "mailto": "audit@audit.science",
         }
@@ -143,6 +143,8 @@ def fetch_openalex_retractions(client: httpx.Client, dois: list[str]) -> dict[st
                         m = re.search(r"(\d+)/?$", raw_pmid)
                         results[d] = {
                             "is_retracted": bool(item.get("is_retracted")),
+                            "is_pulled": bool(item.get("is_pulled")),
+                            "pull_notice_works": item.get("pull_notice_works") or [],
                             "type": item.get("type"),
                             "pmid": m.group(1) if m else None,
                         }
@@ -292,7 +294,7 @@ def merge_notice_signals(
 ) -> tuple[bool, bool, bool, dict[str, Any]]:
     """Combine all available notice channels into (is_retracted, has_correction, has_eoc, audit_payload)."""
     rw_ret, rw_corr, rw_eoc = classify_rw_records(rw_records or [])
-    oa_ret = bool((openalex or {}).get("is_retracted"))
+    oa_ret = bool((openalex or {}).get("is_retracted")) or bool((openalex or {}).get("is_pulled"))
     pm_ret = bool((pubmed or {}).get("is_retracted"))
     pm_corr = bool((pubmed or {}).get("has_correction"))
     pm_eoc = bool((pubmed or {}).get("has_expression_of_concern"))
@@ -323,6 +325,10 @@ def merge_notice_signals(
     }
     if rw_records:
         payload["retraction_watch"] = rw_records
+    if openalex and (openalex.get("is_pulled") or openalex.get("pull_notice_works")):
+        payload["openalex_is_pulled"] = bool(openalex.get("is_pulled"))
+        if openalex.get("pull_notice_works"):
+            payload["openalex_pull_notice_works"] = openalex["pull_notice_works"]
     if pubmed and pubmed.get("notice_links"):
         payload["pubmed_notice_links"] = pubmed["notice_links"]
     if crossref and (crossref.get("updated_by") or crossref.get("relation_notice_keys")):
