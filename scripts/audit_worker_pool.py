@@ -131,7 +131,6 @@ def ensure_headless_codex_home() -> Path:
         'sandbox_mode = "danger-full-access"\n'
         'model = "gpt-6.3-astra"\n'
         'model_reasoning_effort = "medium"\n'
-        'service_tier = "priority"\n'
         'model_provider = "openai-http"\n\n'
         "[model_providers.openai-http]\n"
         'name = "OpenAI"\n'
@@ -189,6 +188,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "poll_interval_sec": 2.0,
     "s1_prestigious_only": False,
     "s1_min_cites": 0,
+    "s1_rules": [],
+    "s1_codex_model": "",
+    "s1_codex_effort": "",
     "s1_fallback_rules": [],
     "s1_fallback_prestigious_only": False,
     "s1_prescreen_enabled": False,
@@ -327,71 +329,59 @@ def run_queue_cli(cli_args: list[str], timeout: int = QUEUE_CLI_TIMEOUT_SEC) -> 
 def build_s1_prompt(worker_id: str, model: str, hit: dict[str, Any], scratch_dir: Path) -> str:
     hit_id = hit["id"]
     payload_path = scratch_dir / "promote_payload.json"
-    hit_json = json.dumps(hit, indent=2, default=str)
+    hit_file = scratch_dir / "claimed_hit.json"
+    hit_file.write_text(json.dumps(hit, indent=2, default=str), encoding="utf-8")
+    compact_meta = {
+        "id": hit_id,
+        "paper_id": hit.get("paper_id"),
+        "scanner_name": hit.get("scanner_name"),
+        "score": hit.get("score"),
+        "summary": str(hit.get("summary") or "")[:300],
+        "journal": hit.get("journal"),
+        "citations": hit.get("citations"),
+        "is_prestigious_venue": hit.get("is_prestigious_venue"),
+    }
     sibling_note = ""
     if hit.get("scanner_name") == "batch_v15/sibling_escalation":
         sibling_note = (
-            "\n### Positive-Hit Sibling Escalation Notice\n"
-            "- This paper ALREADY has confirmed finding(s) listed in `evidence_json.existing_findings`.\n"
-            "- Verify that THIS anomaly occurs on a **distinct figure, workbook, or sheet** NOT already covered by the existing finding(s).\n"
-            "- If it merely duplicates an already-reported sheet/figure, dismiss with `--reason-code already_covered_by_existing_finding`.\n"
-            "- If it is a genuinely distinct, high-impact secondary anomaly on an untouched figure/workbook, set `\"allow_second_finding_on_paper\": true` at the top level of your promote-s1 payload JSON!\n"
+            "\n- Sibling escalation: paper already has finding(s) in `claimed_hit.json`. Verify this anomaly is on a distinct figure/sheet/workbook (else dismiss `already_covered_by_existing_finding`), and set `\"allow_second_finding_on_paper\": true` if promoting.\n"
         )
-    return f"""You are **{worker_id}** (Stage-1 Forensic Auditor, model `{model}`) operating inside `{REPO_ROOT}`.
-Your job is to perform a complete, primary-source forensic audit of ONE single claimed `scanner_hit` (`id={hit_id}`) and resolve it via `{QUEUE_CLI}` (`promote-s1` OR `dismiss-s1`). Do NOT write raw SQL. Do NOT reply with a long essay — your DB write via `{QUEUE_CLI}` IS your output.
+    return f"""You are **{worker_id}** (Stage-1 Forensic Auditor, model `{model}`).
+Audit ONE claimed `scanner_hit` (`id={hit_id}`) from primary sources and resolve it via `{QUEUE_CLI}` (`promote-s1` OR `dismiss-s1`). No raw SQL. No repo edits. Never print `.env.local` secrets.
 
-### Scratch & Environment
-- Scratch directory (use ONLY this for downloads/temp files): `{scratch_dir}`
-- Python interpreter: `{PYTHON_BIN}`
-- Read `{REPO_ROOT}/AGENTS.md` first if needed. Never print or expose `.env.local` secrets. Never modify repository files or leave temp files in `web/`.
-{sibling_note}
-### Claimed Hit (Already Atomically Claimed For You)
-```json
-{hit_json}
-```
+### Claimed Hit & Scratch
+- Full hit JSON: `{hit_file}`
+- Summary: `{json.dumps(compact_meta, default=str)}`
+- Scratch dir (all downloads/temps): `{scratch_dir}`
+- Python: `{PYTHON_BIN}`{sibling_note}
 
-### Audit Protocol
-1. **Primary-Source Download & Dual-Mode Verification:**
-   - **ALWAYS run our zero-503 primary-source fetcher FIRST** before hitting publisher URLs directly (it pulls pre-staged GCS publisher Source Data bundles `staged_gcs_prefix`, PMC Open Access S3 XML/PDF/MOESM `.xlsx` files, and Europe PMC/Crossref metadata without hitting Springer/Nature 503 bot-blocks):
-     ```bash
-     {PYTHON_BIN} {REPO_ROOT}/scripts/fetch_paper_source.py --paper-id {hit.get('paper_id')} --out {scratch_dir}/sources
-     ```
-     (For cross-paper hits with a partner paper ID in `evidence_json`, run `fetch_paper_source.py` for BOTH papers!)
-   - Only fall back to live publisher URLs for files not returned by `fetch_paper_source.py`. **Never dismiss a hit solely for an HTTP 503 / bot-block if `fetch_paper_source.py` has not been run first.**
-   - For `.xlsx` Source Data: inspect BOTH `openpyxl(..., data_only=False)` (live formulas!) AND `data_only=True`.
-   - For wrong-target primers, siRNAs, shRNAs, or probes (`wrong_target_reagent`): ALWAYS build `explainer_spec` with `build_reagent_target_spec` (`kind: "reagent_target"`), never `averages`.
-   - For impossible bounds, ceilings, floors, mass/patient conservation violations, or reported-vs-limit contradictions (`impossible_statistics` / `miscalculation_or_reporting`): use `build_bound_limit_spec` (`kind: "bound_check"`, `variant: "limit"`). For reversed group comparisons or unequal benchmark inputs: use `build_paired_bars_spec` (`kind: "bound_check"`, `variant: "paired_bars"`).
-   - For swapped figure/table labels or values: use `build_table_swap_spec` (`kind: "table_check"`, `variant: "swap"`). For copied/corrupted multi-row tables, wrong-winner rankings, or boolean logic/branch mismatches: use `build_table_breakdown_spec` (`kind: "table_check"`, `variant: "breakdown"`) with true proportional `scope` counts rather than tiny sliver bars.
-   - For misidentified cell lines (`cell_line_misidentification` / `legacy_cell_line`): use `build_table_breakdown_spec` or `build_reagent_target_spec` (NEVER `averages`), OR omit `explainer_spec` and flag `explainer_template_gap`.
-   - **If NO existing explainer template genuinely fits this finding:** do NOT shoehorn it into `averages` or an unrelated chart! Omit `explainer_spec` and include top-level `"explainer_template_gap": {{"reason": "<why existing templates don't fit>", "suggested_template": "<short name of what would visualize it well>"}}` so it is logged for periodic template review.
-   - Fast-dismiss genuine benign patterns (explicitly labeled Average/Mean/Median/CI/SE/Total columns even above blank rows; legitimate normalization/unit/baseline shifts `SD(X-c)=SD(X)`; `1/60` DMS/bin or `1/256` float32 quantization; `45°` `atan2` angles; shared controls replotted with identical means; minor single-sheet `STDEV`-includes-mean slips).
-   - For live Excel `=RAND()`/`=RANDBETWEEN()` formulas: grade isolated 1–2 cell formulas with negligible impact on summary statistics or skipped by downstream calculations as `medium` (below retention bar — dismiss rather than promoting as `high`/`critical`). For genuine systemic or figure-impacting volatile formulas, ALWAYS build `explainer_spec` with `build_volatile_formula_spec` (`kind: "volatile_formula"`), never `averages/derived`.
-   - For analysis-code bugs (R/Python script errors, wrong regression formula, stale hardcoded parameters, filter/unit bugs, train/test split leakage): ALWAYS build `explainer_spec` with `build_code_value_shift_spec` or `build_code_split_leak_spec` (`kind: "code_proof"` — plain-English animated metric shift or split-leakage grid, NO raw code inside the animation!) AND include a static `reader_brief.code_diff` object (`file`, `commit`, `lines: [{{line, kind: "context"|"removed"|"added", code}}]`, `explanation`, `metrics: [{{label, before, after, note}}]`) so the finding detail page displays the exact code diff below the explainer.
-   - For image reuse (`unexplained_image_duplication` / `image_duplication`): FIRST verify the panels represent **actual experimental observations or study data** (microscopy, blots, gels, tissue, clinical scans, experimental plates) — **dismiss** illustrative class examples, ML/computer-vision demo or perturbation mockups, augmentation illustrations, and conceptual/schematic figures unless the edit compromises the actual dataset or reported results (never grade illustrative/demo figures as `critical`). When genuine, ALWAYS populate `reader_brief.image_compare` with **unaltered** primary-source crops (`panel_a_url`, `panel_b_url`) in their **exact original published orientation and tone** — NEVER pre-flip, pre-rotate, pre-mirror, pre-scale, or recolor `panel_b_url`! Also set `explainer_spec` via `build_paired_crops_spec(...)`. `promote-s1` automatically computes and verifies `image_compare.align` + `color_match` so every image reuse animates every transformation (flip, rotate, scale, crop, color) in order before comparing.
-   - For genuine anomalies: check whether sibling sheets/workbooks share the pattern, verify whether the published figure actually plots these exact numbers, recompute any affected p-values, and verify ZERO disclosure in Methods/legends.
-2. **Retention Bar:**
-   - **Prestigious venue** (`is_prestigious_venue: true` — Nature*, Cell*, Science*, eLife, PLOS Biology, EMBO*, NAR, Genome Biol, PLOS Genet/Pathog, JCI, PNAS): promote **`critical` AND `high`** at ANY citation count.
-   - **Standard venue (`< 50` live OpenAlex citations):** promote **`critical` ONLY**. (`>= 50c` retains `critical` + `high`.)
-3. **Live PubPeer & 4-Source Notice Gate (MANDATORY before promoting):**
-   - Query `POST https://pubpeer.com/v3/publications?devkey=PubPeerChrome` with JSON `{{"dois": [<paper_doi>, <any_preprint_doi>, "10.1038/s41419-019-1320-z"]}}`. Positive control `10.1038/s41419-019-1320-z` MUST return `>= 15` comments. Dismiss if the exact anomaly is already reported on PubPeer.
-   - Check Crossref (forward & reverse `updates:`), OpenAlex (live citation count!), Europe PMC, and live publisher HTML for retractions, corrections, or EoCs.
-4. **Resolve via `{QUEUE_CLI}` (EXACTLY ONE of these two commands):**
-   - **If false positive / benign / below retention bar / already on PubPeer:**
-     ```bash
-     {PYTHON_BIN} {QUEUE_CLI} dismiss-s1 --worker {worker_id} --hit-id {hit_id} --reason-code <short_code> --note "<concise verified reason>"
-     ```
-     This command is complete as written: `--reason-code` is any short snake_case label, and `{{"ok": true, ...}}` is the committed readback. Do not read the CLI source or `--help` for it.
-   - **If genuine & meets retention bar:**
-     First run `{PYTHON_BIN} {QUEUE_CLI} contract` once: it prints every required field, allowed value and `explainer_spec` builder signature. Use it instead of reading the CLI or builder source.
-     Write a JSON payload to `{payload_path}` with keys:
-     `paper_id`, `paper` (`doi`, `pmid`, `title`, `authors`, `journal_canonical`, `year`, `citations`, `url`, `is_retracted`, `has_correction`, `has_expression_of_concern`, `notice_details`), `pubpeer` (`positive_control_count`, `comment_count`, `url`), `category_canonical`, `issue_type`, `initial_severity`, `conclusion_impact`, `title`, `summary`, `lay_title`, `lay_summary`, `lay_what_happened`, `lay_why_it_matters`, `verification_script` (standalone runnable Python reproducing the exact proof live!), `verification_output` (exact stdout from running it), `rationale`, `counter_checks_json`, `evidence_json` (must contain canonical `reader_brief` with `paper_overview`, `what_we_found_title`, `what_we_found`, `scope_tone`, `scope_verdict`, `scope_explanation`, `visual`; AND an `explainer_spec` built with `scripts/explainer_spec_builder.py`!).
-     Then commit atomically via:
+### Protocol
+1. **Fetch primary sources first** (handles GCS staged bundles, PMC S3, Europe PMC without 503 blocks):
+   ```bash
+   {PYTHON_BIN} {REPO_ROOT}/scripts/fetch_paper_source.py --paper-id {hit.get('paper_id')} --out {scratch_dir}/sources
+   ```
+   (For cross-paper hits, fetch both papers. Never dismiss solely for HTTP 503 without running this first.)
+2. **Verify from primary data:**
+   - Workbooks: inspect BOTH `openpyxl(..., data_only=False)` (formulas) and `data_only=True`. Fast-dismiss benign formulas, labeled mean/SD/CI/total/normalized columns, unit/baseline shifts, quantization (`1/60`, `1/256`), `45°` angles, disclosed shared controls, or trivial 1–2 cell `=RAND()` slips.
+   - Images: verify panels are real experimental data (dismiss illustrative demos, ML perturbation/augmentation mockups, schematics, channel merges, zoom insets). When genuine, keep `panel_a_url` and `panel_b_url` strictly unaltered (never pre-flip/rotate/scale/recolor `panel_b_url`).
+   - Check Methods/captions for disclosure, sibling sheets/figures, and actual figure impact.
+3. **Retention bar:**
+   - Prestigious venue (`is_prestigious_venue: true`): promote `critical` or `high` at any citation count.
+   - Standard venue: `< 50` live OpenAlex citations → `critical` ONLY; `>= 50` citations → `critical` or `high`.
+4. **If false positive / benign / below bar:** dismiss immediately (no need to call `contract`):
+   ```bash
+   {PYTHON_BIN} {QUEUE_CLI} dismiss-s1 --worker {worker_id} --hit-id {hit_id} --reason-code <snake_case> --note "<concise verified reason>"
+   ```
+5. **Only if genuine & meets bar:**
+   - Run mandatory live PubPeer (`POST https://pubpeer.com/v3/publications?devkey=PubPeerChrome` with `[paper_doi, "10.1038/s41419-019-1320-z"]`, positive control >= 15 comments) + 4-source notice check (Crossref, OpenAlex citations, Europe PMC, publisher HTML). Dismiss if already on PubPeer.
+   - Run `{PYTHON_BIN} {QUEUE_CLI} contract` once for the exact schema, copy rules, and `explainer_spec` builders (if no template fits, omit `explainer_spec` and set top-level `"explainer_template_gap": {{"reason": "...", "suggested_template": "..."}}`).
+   - Write `{payload_path}` and commit via:
      ```bash
      {PYTHON_BIN} {QUEUE_CLI} promote-s1 --worker {worker_id} --model {model} --hit-id {hit_id} --payload {payload_path}
      ```
-     (Note: `promote-s1` validates copy neutrality, zero jargon, Python+Bun `explainer_spec`, and auto-hashes `verification_script`. If it prints validation errors, fix `{payload_path}` and re-run until `"ok": true`!)
+     Fix any validation errors and re-run until `"ok": true`.
 
-End your turn with a single-line JSON summary: `{{"hit_id": {hit_id}, "action": "promoted|dismissed", "finding_id": null_or_int, "note": "..."}}`.
+End with a single-line JSON: `{{"hit_id": {hit_id}, "action": "promoted|dismissed", "finding_id": null_or_int, "note": "..."}}`.
 """
 
 
@@ -570,6 +560,7 @@ def build_provider_cmd(
     prompt: str,
     *,
     timeout_sec: int = 1080,
+    workdir: Path | None = None,
 ) -> tuple[list[str], dict[str, str] | None]:
     global _AGY_DIR_RR
     binary = pcfg["bin"]
@@ -599,20 +590,21 @@ def build_provider_cmd(
         codex_home = ensure_headless_codex_home()
         env = os.environ.copy()
         env["CODEX_HOME"] = str(codex_home)
-        return (
-            [
-                binary,
-                "exec",
-                "-m",
-                model,
-                "-c",
-                f"model_reasoning_effort={effort}",
-                "--dangerously-bypass-approvals-and-sandbox",
-                "--skip-git-repo-check",
-                prompt,
-            ],
-            env,
-        )
+        cmd = [
+            binary,
+            "exec",
+            "-m",
+            model,
+            "-c",
+            f"model_reasoning_effort={effort}",
+            "--ephemeral",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--skip-git-repo-check",
+        ]
+        if workdir is not None:
+            cmd.extend(["-C", str(workdir)])
+        cmd.append(prompt)
+        return (cmd, env)
     if provider == "agy":
         gdirs = pcfg.get("gemini_dirs") or discover_agy_gemini_dirs()
         cmd = [
@@ -759,9 +751,21 @@ class WorkerPoolSupervisor:
     def _launch_s1_hit(self, cfg: dict[str, Any], worker_id: str, provider: str, pcfg: dict[str, Any], hit: dict[str, Any]) -> None:
         scratch = Path(f"/tmp/{worker_id}")
         scratch.mkdir(parents=True, exist_ok=True)
-        prompt = build_s1_prompt(worker_id, pcfg["model"], hit, scratch)
+        s1_pcfg = dict(pcfg)
+        if provider == "codex":
+            if cfg.get("s1_codex_model"):
+                s1_pcfg["model"] = str(cfg["s1_codex_model"])
+            if cfg.get("s1_codex_effort"):
+                s1_pcfg["effort"] = str(cfg["s1_codex_effort"])
+        prompt = build_s1_prompt(worker_id, s1_pcfg["model"], hit, scratch)
         timeout_sec = int(cfg.get("s1_timeout_sec", 1080))
-        cmd, env = build_provider_cmd(provider, pcfg, prompt, timeout_sec=timeout_sec)
+        cmd, env = build_provider_cmd(
+            provider,
+            s1_pcfg,
+            prompt,
+            timeout_sec=timeout_sec,
+            workdir=scratch if provider == "codex" else None,
+        )
         skip_rules = set(cfg.get("s1_prescreen_skip_rules") or [])
         if (
             cfg.get("s1_prescreen_enabled")
@@ -804,7 +808,7 @@ class WorkerPoolSupervisor:
             slot_id=worker_id,
             stage="s1",
             provider=provider,
-            model=pcfg["model"],
+            model=s1_pcfg["model"],
             item_id=int(hit["id"]),
             proc=proc,
             scratch_dir=scratch,
@@ -819,7 +823,7 @@ class WorkerPoolSupervisor:
                 "stage": "s1",
                 "worker_id": worker_id,
                 "provider": provider,
-                "model": pcfg["model"],
+                "model": s1_pcfg["model"],
                 "hit_id": hit["id"],
                 "paper_id": hit["paper_id"],
                 "rule": hit["scanner_name"],
@@ -842,6 +846,12 @@ class WorkerPoolSupervisor:
         by_worker = {wid: (prov, pcfg) for wid, prov, pcfg in assignments}
         wids = [wid for wid, _, _ in assignments]
         cli_args = ["claim-s1", "--worker", wids[0], "--workers", ",".join(wids), "--limit", str(len(wids))]
+        if cfg.get("s1_rules"):
+            s1_rules = cfg["s1_rules"]
+            if isinstance(s1_rules, list):
+                s1_rules = ",".join(str(r).strip() for r in s1_rules if str(r).strip())
+            if s1_rules:
+                cli_args.extend(["--rules", str(s1_rules)])
         if cfg.get("s1_prestigious_only"):
             cli_args.append("--prestigious-only")
         if int(cfg.get("s1_min_cites") or 0) > 0:

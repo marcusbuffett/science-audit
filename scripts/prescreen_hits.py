@@ -250,8 +250,15 @@ def find_relevant_paragraphs(paragraphs: list[str], needles: list[str], max_char
 
 def extract_hit_fields(hit: dict[str, Any]) -> dict[str, Any]:
     ev = hit.get("evidence_json") or {}
-    nested = ev.get("evidence_json") if isinstance(ev.get("evidence_json"), dict) else {}
-    merged = {**ev, **nested}
+    nested_ev = ev.get("evidence") if isinstance(ev.get("evidence"), dict) else {}
+    nested_ej = ev.get("evidence_json") if isinstance(ev.get("evidence_json"), dict) else {}
+    merged = {**ev, **nested_ev, **nested_ej}
+    if "a" not in merged and isinstance(merged.get("assets"), list) and isinstance(merged.get("xywh"), list):
+        assets = merged["assets"]
+        xywh = merged["xywh"]
+        if len(assets) >= 2 and len(xywh) >= 2 and isinstance(xywh[0], list) and isinstance(xywh[1], list):
+            merged["a"] = [assets[0], xywh[0]]
+            merged["b"] = [assets[1], xywh[1]]
     return merged
 
 
@@ -267,6 +274,11 @@ def is_image_hit(scanner_name: str, ev: dict[str, Any]) -> bool:
             "vertical_splice",
             "facs_constellation",
             "sub_band_clone",
+            "panel_reuse",
+            "fluorescence",
+            "peripheral_peaks",
+            "blot_speckle",
+            "blot_rectangular_patch_mask",
         )
     ):
         return True
@@ -685,6 +697,8 @@ def build_evidence_pack(hit: dict[str, Any], workdir: Path) -> tuple[str, list[P
             for oe in ev["other_examples"][:10]
         ]
 
+    if not attached_images and not extra_text_blocks:
+        return "", [], meta_info
     prompt_parts = [
         SYSTEM_INSTRUCTIONS,
         "",
@@ -693,21 +707,21 @@ def build_evidence_pack(hit: dict[str, Any], workdir: Path) -> tuple[str, list[P
         f"Title: {xml_info['title'] or hit.get('title') or ''}",
     ]
     if xml_info["abstract"]:
-        prompt_parts.append(f"Abstract: {xml_info['abstract']}")
+        prompt_parts.append(f"Abstract: {xml_info['abstract'][:600]}")
     if xml_info["data_availability"]:
-        prompt_parts.append(f"Data availability / supplementary notes: {xml_info['data_availability']}")
+        prompt_parts.append(f"Data availability / supplementary notes: {xml_info['data_availability'][:800]}")
     if caption_blocks:
-        prompt_parts.append("\n=== FIGURE / SUPPLEMENT CAPTIONS ===\n" + "\n\n".join(caption_blocks))
+        prompt_parts.append("\n=== FIGURE / SUPPLEMENT CAPTIONS ===\n" + "\n\n".join(c[:1200] for c in caption_blocks))
     if rel_paras:
-        prompt_parts.append("\n=== RELEVANT RESULTS / METHODS EXCERPTS ===\n" + rel_paras)
+        prompt_parts.append("\n=== RELEVANT RESULTS / METHODS EXCERPTS ===\n" + rel_paras[:1200])
     prompt_parts.append(
         "\n=== SCANNER HIT ===\n"
         f"Scanner rule: {scanner_name}\n"
         f"Summary: {hit.get('summary') or ''}\n"
-        f"Metrics JSON: {json.dumps(compact_ev, default=str)[:3500]}"
+        f"Metrics JSON: {json.dumps(compact_ev, default=str)[:2400]}"
     )
     if extra_text_blocks:
-        prompt_parts.append("\n=== EXTRACTED ASSET DATA ===\n" + "\n\n".join(extra_text_blocks))
+        prompt_parts.append("\n=== EXTRACTED ASSET DATA ===\n" + "\n\n".join(extra_text_blocks)[:5500])
     if attached_images:
         names = ", ".join(p.name for p in attached_images)
         prompt_parts.append(
