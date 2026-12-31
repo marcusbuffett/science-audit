@@ -1,0 +1,180 @@
+{
+  "paper_id": "PMC13323733",
+  "doi": "10.1038/s41467-026-72185-2",
+  "pmid": "42031785",
+  "preprint_doi": "10.1101/2024.11.05.24316779",
+  "title": "Integrating common and rare variants improves polygenic risk prediction across diverse populations",
+  "journal_canonical": "Nature Communications",
+  "venue_tier": "flagship",
+  "year": 2026,
+  "published_date": "2026-04-24",
+  "citations": {
+    "crossref": 8,
+    "openalex": 34,
+    "europepmc": 25
+  },
+  "category_canonical": "miscalculation_or_reporting",
+  "issue_type": "miscalculation_or_reporting",
+  "initial_severity": "high",
+  "conclusion_impact": "methodological_concern",
+  "title_technical": "Every 99% bootstrap CI bound for pairwise R2/AUC comparisons in the real-data Source Data sheets (120/120 bound columns, 2,976 values) is identical to the matching 95% bound",
+  "summary": "In the published Source Data workbook (41467_2026_72185_MOESM6_ESM.xlsx), every 99% confidence bound reported for a pairwise R2 or AUC comparison between RICE and an alternative PRS method equals the matching 95% bound exactly: 120 of 120 comparison bound columns across 10 header blocks in Figures 4, 7 and Supplementary Figures 7, 12 and 19 (2,976 populated values, all identical at full precision). In the same workbook, all 108 non-comparison bound columns (beta, R2, AUC for individual estimates) have distinct 99% bounds, and the 36 comparison bound columns in the simulation blocks of Figure 3 and Supplementary Figure 1 are also wider at 99%. The Methods state that pairwise differences in R2 or AUC were tested at the 95% and 99% confidence levels using 10,000 bootstrap resamples.",
+  "lay_title": "Reported 99% confidence limits for pairwise R2/AUC comparisons are the same numbers as the 95% limits",
+  "lay_summary": "A 2026 Nature Communications study of a new polygenic risk score (RICE) says it compared RICE with the best existing method at both the 95% and 99% confidence levels. In the real-data Source Data, every 99% confidence bound for those comparisons is an exact copy of the 95% bound (120 of 120 columns; 2,976 values). The simulation results in the same file have properly wider 99% bounds, and the 99% bounds for the individual estimates are distinct from the 95% bounds, so the identical columns are confined to the real-data pairwise comparisons.",
+  "lay_what_happened": "The paper compares RICE with other polygenic risk scores by bootstrapping the difference in R2 (continuous traits) or AUC (binary traits) and lists 95% and 99% bounds in its Source Data workbook. In the UK Biobank and All of Us real-data sheets (Figures 4, 7; Supplementary Figures 7, 12, 19), each column of 99% bounds repeats the 95% column exactly - for example in Figure 4, the BMI/EUR comparison RICE vs CT has a lower 95% bound of 0.0239937734418387 and an identical lower 99% bound of 0.0239937734418387 across all 24 populated rows. The same file's simulation comparison columns (Figure 3; Supplementary Figure 1) are different and wider at 99% (e.g., 0.00382541683170217 at 95% versus 0.00047159486185478 at 99%), and the 99% bounds for beta, R2 and AUC estimates themselves are distinct from their 95% bounds.",
+  "lay_why_it_matters": "The Methods section states that pairwise differences in R2 or AUC were tested at the 95% and 99% confidence levels and that exact confidence bounds are provided in the Source Data. The distributed 99% columns for those real-data pairwise comparisons are numerically identical to the 95% columns, so they cannot represent independent 99% bootstrap intervals. The 95% bounds and the beta-based significance markers remain usable; the anomaly concerns the 99%-level pairwise comparison bounds in the Source Data.",
+  "verification_script": "#!/usr/bin/env python3\n\"\"\"Deterministic check for Source Data confidence-bound columns (PMC13323733).\n\nQuestion: in the published Source Data workbook of\n10.1038/s41467-026-72185-2, are the 99% bootstrap CI bound columns for\npairwise R2/AUC comparisons (headers containing \"_vs_\") the same numbers as\nthe matching 95% bound columns?\n\nMethod: read every header block in every sheet that contains a pair of\ncolumns whose names differ only by the \"_95\" / \"_99\" suffix, collect the\nnumeric values the two columns carry on the same rows, and check whether the\ntwo columns are identical value-for-value.  No formulas are evaluated; the\nworkbook's stored values are compared directly.\n\nUsage:\n    python verify.py [41467_2026_72185_MOESM6_ESM.xlsx]\n\nIf no path is supplied the workbook is downloaded from the PMC Open Access\nS3 bucket into the current directory.\n\"\"\"\nimport hashlib\nimport sys\nimport urllib.request\nfrom pathlib import Path\n\nfrom openpyxl import load_workbook\n\nSOURCE_URL = \"https://pmc-oa-opendata.s3.amazonaws.com/PMC13323733.1/41467_2026_72185_MOESM6_ESM.xlsx\"\nSOURCE_NAME = \"41467_2026_72185_MOESM6_ESM.xlsx\"\nEXPECTED_SHA256 = \"ae40f0ea6fc4a6d33314327cee0dcacd2a4b49a01dadfbf631b2be68ba008076\"\n\n\ndef fetch(path: str | None) -> Path:\n    p = Path(path) if path else Path(SOURCE_NAME)\n    if not p.exists():\n        print(f\"downloading {SOURCE_URL} -> {p}\")\n        urllib.request.urlretrieve(SOURCE_URL, p)\n    return p\n\n\ndef header_blocks(rows):\n    \"\"\"Yield (header_row_index, headers, data_rows) for each CI-bound block.\"\"\"\n    hdr_idx = [\n        i\n        for i, r in enumerate(rows)\n        if r\n        and any(isinstance(c, str) and c.endswith(\"_95\") for c in r)\n        and any(isinstance(c, str) and c.endswith(\"_99\") for c in r)\n    ]\n    for pos, hi in enumerate(hdr_idx):\n        end = hdr_idx[pos + 1] if pos + 1 < len(hdr_idx) else len(rows)\n        headers = [str(c) if c is not None else \"\" for c in rows[hi]]\n        yield hi, headers, rows[hi + 1 : end]\n\n\ndef main() -> int:\n    path = fetch(sys.argv[1] if len(sys.argv) > 1 else None)\n    digest = hashlib.sha256(path.read_bytes()).hexdigest()\n    print(f\"file={path.name}\")\n    print(f\"sha256={digest}\")\n    print(f\"sha256_matches_expected={digest == EXPECTED_SHA256}\")\n    if digest != EXPECTED_SHA256:\n        print(\"ERROR: file hash differs from the published Source Data file; aborting.\")\n        return 2\n\n    wb = load_workbook(path, data_only=True, read_only=True)\n\n    comparison_pairs = []   # (sheet, header_row, h95, h99, n_values, identical)\n    own_pairs = []          # non-comparison bound pairs (beta / own R2 / AUC)\n    example_same = None\n    example_diff = None\n\n    for sheet in wb.sheetnames:\n        rows = list(wb[sheet].iter_rows(values_only=True))\n        for hi, headers, block in header_blocks(rows):\n            idx = {h: j for j, h in enumerate(headers)}\n            for h95 in headers:\n                if not h95.endswith(\"_95\"):\n                    continue\n                h99 = h95[:-3] + \"_99\"\n                if h99 not in idx:\n                    continue\n                j95, j99 = idx[h95], idx[h99]\n                vals_same = True\n                n = 0\n                first = None\n                for r in block:\n                    if len(r) <= max(j95, j99):\n                        continue\n                    a, b = r[j95], r[j99]\n                    if isinstance(a, (int, float)) and isinstance(b, (int, float)):\n                        n += 1\n                        if first is None:\n                            first = (r[0], r[1] if len(r) > 1 else None, a, b)\n                        if a != b:\n                            vals_same = False\n                if not n:\n                    continue\n                rec = (sheet, hi + 1, h95, h99, n, vals_same, first)\n                if \"_vs_\" in h95:\n                    comparison_pairs.append(rec)\n                    if vals_same and example_same is None:\n                        example_same = rec\n                    if (not vals_same) and example_diff is None:\n                        example_diff = rec\n                else:\n                    own_pairs.append(rec)\n\n    # ---- report -----------------------------------------------------------\n    blocks = {}\n    for sheet, hi, h95, h99, n, same, _ in comparison_pairs:\n        b = blocks.setdefault((sheet, hi), {\"identical\": 0, \"different\": 0, \"pairs\": []})\n        b[\"identical\" if same else \"different\"] += 1\n        b[\"pairs\"].append((h95, n, same))\n\n    print(\"\\nheader blocks containing pairwise comparison (_vs_) 95%/99% bound pairs:\")\n    for (sheet, hi), b in sorted(blocks.items()):\n        n_rows = sorted({n for _, n, _ in b[\"pairs\"]})\n        state = \"ALL IDENTICAL\" if b[\"different\"] == 0 else (\n            \"ALL DIFFERENT\" if b[\"identical\"] == 0 else \"MIXED\"\n        )\n        print(\n            f\"  {sheet:<24} header row {hi:<4} comparison bound pairs: \"\n            f\"identical={b['identical']:<3} differing={b['different']:<3} \"\n            f\"({state}; populated rows per pair: {n_rows})\"\n        )\n\n    ident = [r for r in comparison_pairs if r[5]]\n    diff = [r for r in comparison_pairs if not r[5]]\n    print(\n        f\"\\ncomparison bound pairs overall: {len(comparison_pairs)} \"\n        f\"(identical 95/99: {len(ident)}, differing: {len(diff)})\"\n    )\n    print(\n        \"paired comparison values in identical pairs: \"\n        f\"{sum(r[4] for r in ident)} identical out of {sum(r[4] for r in ident)}\"\n    )\n    own_same = [r for r in own_pairs if r[5]]\n    print(\n        f\"non-comparison bound pairs (beta / R2 / AUC shown for each estimate): \"\n        f\"{len(own_pairs)} total, {len(own_same)} identical, \"\n        f\"{len(own_pairs) - len(own_same)} differ as expected for a 99% vs 95% interval\"\n    )\n\n    if example_same:\n        sheet, hi, h95, h99, n, _, (trait, ancestry, a, b) = example_same\n        print(\n            f\"\\nexample (identical, {sheet} header row {hi}): {trait} {ancestry}\\n\"\n            f\"  {h95} = {a!r}\\n  {h99} = {b!r}\\n  identical={a == b}  ({n} populated rows)\"\n        )\n    if example_diff:\n        sheet, hi, h95, h99, n, _, (trait, ancestry, a, b) = example_diff\n        print(\n            f\"\\ncontrast (differing, {sheet} header row {hi}): {trait} / {h99.replace('_99', '_95')}\\n\"\n            f\"  {h95} = {a!r}\\n  {h99} = {b!r}\\n  differs={a != b}, 99% bound is wider  ({n} populated rows)\"\n        )\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n",
+  "verification_output": "file=41467_2026_72185_MOESM6_ESM.xlsx\nsha256=ae40f0ea6fc4a6d33314327cee0dcacd2a4b49a01dadfbf631b2be68ba008076\nsha256_matches_expected=True\n\nheader blocks containing pairwise comparison (_vs_) 95%/99% bound pairs:\n  Figure 3                 header row 69   comparison bound pairs: identical=0   differing=12  (ALL DIFFERENT; populated rows per pair: [12])\n  Figure 4                 header row 5    comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [24])\n  Figure 7                 header row 5    comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [36])\n  Supplementary Figure 1   header row 189  comparison bound pairs: identical=0   differing=12  (ALL DIFFERENT; populated rows per pair: [36])\n  Supplementary Figure 1   header row 581  comparison bound pairs: identical=0   differing=12  (ALL DIFFERENT; populated rows per pair: [48])\n  Supplementary Figure 12  header row 5    comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [20])\n  Supplementary Figure 12  header row 89   comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [20])\n  Supplementary Figure 12  header row 193  comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [24])\n  Supplementary Figure 12  header row 317  comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [24])\n  Supplementary Figure 19  header row 5    comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [36])\n  Supplementary Figure 7   header row 5    comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [20])\n  Supplementary Figure 7   header row 89   comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [20])\n  Supplementary Figure 7   header row 193  comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [24])\n\ncomparison bound pairs overall: 156 (identical 95/99: 120, differing: 36)\npaired comparison values in identical pairs: 2976 identical out of 2976\nnon-comparison bound pairs (beta / R2 / AUC shown for each estimate): 108 total, 0 identical, 108 differ as expected for a 99% vs 95% interval\n\nexample (identical, Figure 4 header row 5): BMI EUR\n  R2_raw_RICE_vs_CT_Lower_95 = 0.0239937734418387\n  R2_raw_RICE_vs_CT_Lower_99 = 0.0239937734418387\n  identical=True  (24 populated rows)\n\ncontrast (differing, Figure 3 header row 69): RICE / R2_raw_RICE_vs_CT_Lower_95\n  R2_raw_RICE_vs_CT_Lower_95 = 0.00382541683170217\n  R2_raw_RICE_vs_CT_Lower_99 = 0.00047159486185478\n  differs=True, 99% bound is wider  (12 populated rows)\n",
+  "rationale": "Primary-source check of the published Source Data (MOESM6) only, using stored values with no formulas. The comparison between each '_95' and '_99' column was done value-for-value on the rows where both columns are populated, grouped by each header block in the workbook. 120 of 120 pairwise-comparison bound columns in the real-data blocks (Figure 4; Figure 7; Supplementary Figures 7, 12 and 19) are identical to their 95% counterparts (2,976 values, zero differences). In the same workbook 108 of 108 non-comparison bound columns differ between 95% and 99%, and 36 of 36 comparison bound columns in the simulation blocks (Figure 3; Supplementary Figure 1) differ and widen at 99%, which shows the pattern is specific to the real-data comparison columns rather than a general convention of reporting identical bounds. Checked for notices on 2026-12-31: Crossref lists no correction/retraction/EoC for 10.1038/s41467-026-72185-2, Europe PMC lists no correction (only the 2024 medRxiv preprint), PubPeer returns no comments for the article DOI or preprint DOI (positive control 10.1038/s41419-019-1320-z returns 17). The anomaly was not found in the audited status record (audit.science shows audited_clean as of this check). Scope note: the significance stars we tested in the main Figure 4 Data reproduce from the RICE-RV beta confidence bounds; the finding is limited to the 99% pairwise comparison bound columns.",
+  "evidence_json": {
+    "source_file": "41467_2026_72185_MOESM6_ESM.xlsx",
+    "source_url": "https://pmc-oa-opendata.s3.amazonaws.com/PMC13323733.1/41467_2026_72185_MOESM6_ESM.xlsx",
+    "xlsx_sha256": "ae40f0ea6fc4a6d33314327cee0dcacd2a4b49a01dadfbf631b2be68ba008076",
+    "affected_sheets": [
+      "Figure 4",
+      "Figure 7",
+      "Supplementary Figure 7",
+      "Supplementary Figure 12",
+      "Supplementary Figure 19"
+    ],
+    "comparison_bound_pairs_identical": 120,
+    "comparison_bound_pairs_total_real_data": 120,
+    "paired_values_identical": 2976,
+    "simulation_comparison_bound_pairs_distinct": 36,
+    "non_comparison_bound_pairs_distinct": 108,
+    "example_identical": {
+      "sheet": "Figure 4",
+      "trait": "BMI",
+      "ancestry": "EUR",
+      "column_95": "R2_raw_RICE_vs_CT_Lower_95",
+      "column_99": "R2_raw_RICE_vs_CT_Lower_99",
+      "value_95": 0.0239937734418387,
+      "value_99": 0.0239937734418387
+    },
+    "example_distinct_simulation": {
+      "sheet": "Figure 3",
+      "column_95": "R2_raw_RICE_vs_CT_Lower_95",
+      "column_99": "R2_raw_RICE_vs_CT_Lower_99",
+      "value_95": 0.00382541683170217,
+      "value_99": 0.00047159486185478
+    },
+    "pubpeer_checked_at": "2026-12-31",
+    "pubpeer_comment_count": 0,
+    "pubpeer_positive_control_count": 17,
+    "has_correction": false,
+    "has_expression_of_concern": false,
+    "is_retracted": false,
+    "reader_brief": {
+      "study_type": "Statistical genetics · Polygenic risk score benchmarking",
+      "paper_overview": "This 2026 Nature Communications study introduces RICE, a polygenic risk score that combines common-variant and rare-variant predictors, and benchmarks it against existing methods across four to six ancestral groups in UK Biobank and All of Us. Figures 4, 7 and Supplementary Figures 7, 12 and 19 report R2 (continuous traits) or AUC (binary traits) for each method along with bootstrap confidence bounds for the R2/AUC difference between RICE and the best alternative method.",
+      "what_we_found_title": "All 120 pairwise comparison 99% CI bound columns in the real-data Source Data equal the matching 95% columns",
+      "what_we_found": "In the Source Data workbook (MOESM6), every 99% bootstrap confidence bound reported for a pairwise R2 or AUC comparison (headers containing '_vs_') in Figures 4, 7 and Supplementary Figures 7, 12 and 19 is numerically identical to the corresponding 95% bound: 120 of 120 bound columns across 10 header blocks, 2,976 populated values, zero differences. In the same workbook the comparison 99% columns for the simulation blocks (Figure 3; Supplementary Figure 1) are wider than the 95% columns (36 of 36 bound columns differ), and all 108 non-comparison bound columns (beta, R2, AUC for individual estimates) differ between 95% and 99%.",
+      "scope_tone": "amber",
+      "scope_verdict": "The 99% confidence bound columns for all real-data pairwise R2/AUC comparisons are identical to the 95% bound columns, contrary to the Methods' description of 95% and 99% pairwise bootstrap testing.",
+      "scope_explanation": "This affects the 99%-level pairwise comparison bounds in the Source Data for the UK Biobank/All of Us analyses. The corresponding 95% bounds, the individual beta/R2/AUC estimates and the beta-based significance markers are separate columns and are not part of this finding.",
+      "visual": {
+        "kicker": "Source Data audit · MOESM6 (Figures 4, 7; Supplementary Figures 7, 12, 19)",
+        "title": "Pairwise comparison 99% CI bounds equal the 95% bounds in real-data sheets",
+        "subtitle": "Simulation blocks and individual-estimate bounds in the same file have distinct 99% bounds",
+        "stats": [
+          {
+            "label": "Identical comparison bound columns",
+            "value": "120 / 120",
+            "tone": "crimson",
+            "note": "Figures 4, 7; Supplementary Figures 7, 12, 19"
+          },
+          {
+            "label": "Paired values identical",
+            "value": "2,976 / 2,976",
+            "tone": "crimson",
+            "note": "full precision, zero differences"
+          },
+          {
+            "label": "Simulation comparison bounds distinct",
+            "value": "36 / 36",
+            "tone": "teal",
+            "note": "Figure 3; Supplementary Figure 1"
+          },
+          {
+            "label": "Individual-estimate 99% bounds distinct",
+            "value": "108 / 108",
+            "tone": "teal",
+            "note": "beta, R2, AUC"
+          }
+        ],
+        "table": {
+          "headers": [
+            "Sheet / row",
+            "Comparison bound column",
+            "95% value",
+            "99% value",
+            "Result"
+          ],
+          "align": [
+            "left",
+            "left",
+            "right",
+            "right",
+            "left"
+          ],
+          "rows": [
+            [
+              "Fig. 4 BMI EUR",
+              {
+                "text": "R2_raw_RICE_vs_CT_Lower_95 / _99",
+                "mono": true
+              },
+              {
+                "text": "0.0239937734418387",
+                "mono": true
+              },
+              {
+                "text": "0.0239937734418387",
+                "mono": true
+              },
+              {
+                "text": "identical",
+                "tone": "crimson"
+              }
+            ],
+            [
+              "Fig. 3 simulation",
+              {
+                "text": "R2_raw_RICE_vs_CT_Lower_95 / _99",
+                "mono": true
+              },
+              {
+                "text": "0.00382541683170217",
+                "mono": true
+              },
+              {
+                "text": "0.00047159486185478",
+                "mono": true
+              },
+              {
+                "text": "differs (99% wider)",
+                "tone": "teal"
+              }
+            ]
+          ]
+        },
+        "caption": "Source Data 41467_2026_72185_MOESM6_ESM.xlsx, sheets Figure 4 and Figure 3, header rows 5 and 69. SHA-256 ae40f0ea6fc4a6d33314327cee0dcacd2a4b49a01dadfbf631b2be68ba008076."
+      }
+    }
+  },
+  "pubpeer": {
+    "checked_at": "2026-12-31",
+    "comment_count": 0,
+    "positive_control": "10.1038/s41419-019-1320-z",
+    "positive_control_count": 17
+  },
+  "notice_checks": {
+    "crossref_checked_at": "2026-12-31",
+    "crossref_updates": "none (updated-by absent; relation empty)",
+    "europe_pmc_checked_at": "2026-12-31",
+    "europe_pmc_corrections": "none (only preprint link PPR935966)",
+    "retracted": false
+  },
+  "submitted_by": "Wyatt Sanders (external contributor)",
+  "submission_date": "2026-12-31"
+}

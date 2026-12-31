@@ -1,0 +1,32 @@
+file=41467_2026_72185_MOESM6_ESM.xlsx
+sha256=ae40f0ea6fc4a6d33314327cee0dcacd2a4b49a01dadfbf631b2be68ba008076
+sha256_matches_expected=True
+
+header blocks containing pairwise comparison (_vs_) 95%/99% bound pairs:
+  Figure 3                 header row 69   comparison bound pairs: identical=0   differing=12  (ALL DIFFERENT; populated rows per pair: [12])
+  Figure 4                 header row 5    comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [24])
+  Figure 7                 header row 5    comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [36])
+  Supplementary Figure 1   header row 189  comparison bound pairs: identical=0   differing=12  (ALL DIFFERENT; populated rows per pair: [36])
+  Supplementary Figure 1   header row 581  comparison bound pairs: identical=0   differing=12  (ALL DIFFERENT; populated rows per pair: [48])
+  Supplementary Figure 12  header row 5    comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [20])
+  Supplementary Figure 12  header row 89   comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [20])
+  Supplementary Figure 12  header row 193  comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [24])
+  Supplementary Figure 12  header row 317  comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [24])
+  Supplementary Figure 19  header row 5    comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [36])
+  Supplementary Figure 7   header row 5    comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [20])
+  Supplementary Figure 7   header row 89   comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [20])
+  Supplementary Figure 7   header row 193  comparison bound pairs: identical=12  differing=0   (ALL IDENTICAL; populated rows per pair: [24])
+
+comparison bound pairs overall: 156 (identical 95/99: 120, differing: 36)
+paired comparison values in identical pairs: 2976 identical out of 2976
+non-comparison bound pairs (beta / R2 / AUC shown for each estimate): 108 total, 0 identical, 108 differ as expected for a 99% vs 95% interval
+
+example (identical, Figure 4 header row 5): BMI EUR
+  R2_raw_RICE_vs_CT_Lower_95 = 0.0239937734418387
+  R2_raw_RICE_vs_CT_Lower_99 = 0.0239937734418387
+  identical=True  (24 populated rows)
+
+contrast (differing, Figure 3 header row 69): RICE / R2_raw_RICE_vs_CT_Lower_95
+  R2_raw_RICE_vs_CT_Lower_95 = 0.00382541683170217
+  R2_raw_RICE_vs_CT_Lower_99 = 0.00047159486185478
+  differs=True, 99% bound is wider  (12 populated rows)
