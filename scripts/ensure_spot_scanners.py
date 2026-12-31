@@ -130,20 +130,18 @@ def desired_spot_vms(
 
 
 def select_normal_corpus_filter(status: dict[str, int]) -> str:
-    if status.get("pmc_oa_pending", 0) > 0:
-        return "pmc_oa"
-    if status.get("blast_radius_pmc_pending", 0) > 0:
-        return "blast_radius_pmc"
-    if status.get("europe_pmc_ft_pending", 0) > 0:
-        return "europe_pmc_ft"
-    if status.get("nihms_pending", 0) > 0:
-        return "nih_author_manuscript"
     if status.get("openalex_pdf_pending", 0) > 0:
         return "openalex_pdf"
     if status.get("blast_radius_non_pmc_pending", 0) > 0:
         return "blast_radius_non_pmc"
     if status.get("datacite_repo_pending", 0) > 0:
         return "datacite_repo"
+    if status.get("pmc_oa_pending", 0) > 0:
+        return "pmc_oa"
+    if status.get("blast_radius_pmc_pending", 0) > 0:
+        return "blast_radius_pmc"
+    if status.get("europe_pmc_ft_pending", 0) > 0:
+        return "europe_pmc_ft"
     return "nih_author_manuscript"
 
 
