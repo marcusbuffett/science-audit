@@ -96,6 +96,37 @@ const IMPACT_SCORE: &str = "(
     + CASE WHEN f.has_visual_proof THEN 2.0 ELSE 0.0 END
     + CASE WHEN f.cross_model_verified THEN 3.0 ELSE 0.0 END
 )";
+const HERO_FINDING_IDS_SQL: &str = "11513, 9130, 9432";
+const FEATURED_SCORE: &str = "(
+    CASE f.id
+        WHEN 9290 THEN 10120.0
+        WHEN 13345 THEN 10110.0
+        WHEN 4266 THEN 10100.0
+        WHEN 9113 THEN 10090.0
+        WHEN 4943 THEN 10080.0
+        WHEN 3944 THEN 10070.0
+        WHEN 10192 THEN 10060.0
+        WHEN 8683 THEN 10050.0
+        WHEN 3477 THEN 10040.0
+        WHEN 4722 THEN 10030.0
+        WHEN 13359 THEN 10020.0
+        WHEN 10806 THEN 10010.0
+        WHEN 11513 THEN -1000.0
+        WHEN 9130 THEN -1000.0
+        WHEN 9432 THEN -1000.0
+        ELSE
+            CASE
+                WHEN f.issue_type IN (
+                    'synthetic_or_prng_data',
+                    'vector_or_data_duplication',
+                    'unexplained_image_duplication',
+                    'cross_paper_image_reuse'
+                ) AND NOT p.is_retracted
+                THEN (CASE WHEN f.has_catalog_explainer OR f.has_image_compare THEN 25.0 ELSE 0.0 END)
+                ELSE -200.0
+            END
+    END
+)";
 const IMPACT: &str =
     " ORDER BY (f.effective_severity = 'critical') DESC, GREATEST(COALESCE(p.impact_score, 0), COALESCE(linked.max_linked_impact, 0)) DESC,
     CASE f.effective_severity WHEN 'high' THEN 2
@@ -151,6 +182,7 @@ pub struct Overview {
     counts: Counts,
     confirmed_findings: i64,
     featured_findings: Vec<Item>,
+    recent_findings: Vec<Item>,
 }
 
 pub async fn pipeline(State(state): State<AppState>) -> RawJson {
@@ -176,7 +208,7 @@ pub async fn pipeline(State(state): State<AppState>) -> RawJson {
 }
 
 pub async fn overview_bytes(state: &AppState) -> Result<Bytes, ApiError> {
-    const KEY: &str = "rpc:stats.overview";
+    const KEY: &str = "rpc:stats.overview:v2";
     get_or_load_shared_snapshot(
         &state.pool,
         &state.cache.core,
@@ -202,6 +234,22 @@ pub async fn overview_bytes(state: &AppState) -> Result<Bytes, ApiError> {
                 ORDER BY _rank_score DESC, citations DESC, id DESC LIMIT 6"
                 );
                 let featured_findings = sqlx::query_as::<_, Item>(&featured_sql)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                let recent_sql = format!(
+                    "SELECT * FROM (
+                    SELECT DISTINCT ON (f.paper_id)
+                        {ITEM_COLUMNS}
+                    {JOIN}
+                    WHERE {PUBLIC_FINDING_FILTER}
+                    AND NOT p.is_embargoed
+                    AND NOT p.is_retracted
+                    AND f.id NOT IN ({HERO_FINDING_IDS_SQL})
+                    ORDER BY f.paper_id, f.created_at DESC, f.id DESC
+                ) AS recent
+                ORDER BY created_at DESC, id DESC LIMIT 12"
+                );
+                let recent_findings = sqlx::query_as::<_, Item>(&recent_sql)
                     .fetch_all(conn)
                     .await?;
                 Ok(Bytes::from(
@@ -211,6 +259,7 @@ pub async fn overview_bytes(state: &AppState) -> Result<Bytes, ApiError> {
                         confirmed_findings: counts.confirmed_critical + counts.confirmed_high,
                         counts,
                         featured_findings,
+                        recent_findings,
                     })
                     .unwrap_or_else(|_| b"{}".to_vec()),
                 ))
@@ -231,6 +280,7 @@ pub async fn overview(State(state): State<AppState>) -> RawJson {
 #[serde(rename_all = "snake_case")]
 enum Sort {
     #[default]
+    Featured,
     Impact,
     Relevance,
     RealWorldImpact,
@@ -883,7 +933,7 @@ impl Filters {
             && self.min_citations.is_none()
             && self.year_min.is_none()
             && self.year_max.is_none()
-            && self.sort == Sort::Impact
+            && self.sort == Sort::Featured
     }
 
     pub fn from_raw_query(raw: Option<&str>) -> Result<Self, ApiError> {
@@ -916,6 +966,7 @@ impl Filters {
                 "q" => f.q = Some(v_str),
                 "sort" => {
                     f.sort = match v_str.as_str() {
+                        "featured" => Sort::Featured,
                         "impact" => Sort::Impact,
                         "relevance" => Sort::Relevance,
                         "real_world_impact" => Sort::RealWorldImpact,
@@ -1072,7 +1123,8 @@ impl Filters {
         query.push(format!(
             "deduped AS (SELECT DISTINCT ON (f.paper_id) \
             f.id, f.paper_id, p.citations, f.created_at, \
-            {EFFECTIVE_IMPACT} AS effective_impact, {IMPACT_SCORE} AS _rank_score"
+            {EFFECTIVE_IMPACT} AS effective_impact, {IMPACT_SCORE} AS _rank_score, \
+            ({FEATURED_SCORE} + {IMPACT_SCORE}) AS _featured_score"
         ));
         if use_relevance {
             let literal = q.replace('!', "!!").replace('%', "!%").replace('_', "!_");
@@ -1124,6 +1176,9 @@ impl Filters {
         query.push(IMPACT_JOIN);
         self.append_base_where(&mut query, levels);
         match self.sort {
+            Sort::Featured => {
+                query.push(" ORDER BY f.paper_id, _featured_score DESC, f.id DESC");
+            }
             Sort::Newest => {
                 query.push(" ORDER BY f.paper_id, f.created_at DESC, f.id DESC");
             }
@@ -1135,6 +1190,7 @@ impl Filters {
             }
         }
         let outer_order = match self.sort {
+            Sort::Featured => " ORDER BY _featured_score DESC, citations DESC, id DESC",
             Sort::Impact => " ORDER BY _rank_score DESC, citations DESC, id DESC",
             Sort::Relevance if use_relevance => {
                 " ORDER BY _search_rank DESC, _rank_score DESC, citations DESC, id DESC"
@@ -2016,7 +2072,17 @@ mod tests {
         assert!(sql.contains("linked.max_linked_impact"));
         assert!(sql.contains("changes_or_invalidates_outcome"));
         assert!(sql.contains("synthetic_or_prng_data"));
-        assert!(sql.contains("ORDER BY _rank_score DESC, citations DESC, id DESC"));
+        assert!(sql.contains("ORDER BY _featured_score DESC, citations DESC, id DESC"));
+        let impact_filters = Filters {
+            sort: Sort::Impact,
+            ..Filters::default()
+        };
+        assert!(
+            impact_filters
+                .list_query(&levels, 20, 0)
+                .sql()
+                .contains("ORDER BY _rank_score DESC, citations DESC, id DESC")
+        );
         let limit_pos = sql.find("LIMIT ").unwrap();
         let evidence_pos = sql.find("f.evidence_json").unwrap();
         assert!(evidence_pos > limit_pos);

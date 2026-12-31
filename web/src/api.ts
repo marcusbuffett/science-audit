@@ -62,6 +62,7 @@ export interface Item extends Publication {
   // Stage-4 animated explainer stored with the finding; validated at render time.
   explainer_spec?: import('./components/featured/DynamicExplainer').DynamicExplainerSpec | null
   visual_proofs: Proof[]
+  created_at?: string | null
 }
 interface Finding extends Item {
   cross_model_verified: boolean
@@ -82,6 +83,7 @@ export interface Overview {
   total_papers: number
   grade_s_a_papers: number
   confirmed_findings: number
+  recent_findings?: Item[]
 }
 export interface RelatedItem extends Item {
   match_reason:
@@ -106,7 +108,7 @@ export interface Filters {
   page: number
   page_size?: number
   q: string
-  sort: 'impact' | 'relevance' | 'real_world_impact' | 'citations' | 'newest'
+  sort: 'featured' | 'impact' | 'relevance' | 'real_world_impact' | 'citations' | 'newest'
   impact_grades?: ImpactGrade[]
   exclude_legacy_cell_lines: boolean
   only_with_visuals: boolean
@@ -193,7 +195,7 @@ function isDefaultFilters(f: Filters): boolean {
     f.page === 1 &&
     (!f.page_size || f.page_size === 20) &&
     !f.q &&
-    f.sort === 'impact' &&
+    f.sort === 'featured' &&
     f.exclude_legacy_cell_lines &&
     !f.only_with_visuals &&
     !f.only_outcome_changing &&
@@ -291,7 +293,7 @@ function buildRpcUrl<K extends keyof Methods>(method: K, request: Methods[K][0])
     const q = f.q?.trim()
     if (q) params.set('q', q)
     appendSorted('severities', f.severities)
-    if (f.sort && f.sort !== 'impact') params.set('sort', f.sort)
+    if (f.sort && f.sort !== 'featured') params.set('sort', f.sort)
     appendSorted('venue_tiers', f.venue_tiers)
   }
   const qs = params.toString()
