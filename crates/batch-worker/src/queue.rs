@@ -59,6 +59,10 @@ const FILTERS: &[(&str, &str)] = &[
         "NOT is_private AND corpus_source IN ('blast_radius_springer','blast_radius_non_pmc')",
     ),
     (
+        "openalex_pdf",
+        "NOT is_private AND (corpus_source='openalex_pdf' OR impact_signals ? 'openalex_pdf_gcs_uri')",
+    ),
+    (
         "public_biotech",
         "is_private = TRUE AND private_scope = 'public_biotech'",
     ),
@@ -443,15 +447,53 @@ impl Queue {
 }
 
 #[cfg(test)]
+impl Paper {
+    pub(crate) fn test_fixture(
+        id: &str,
+        doi: Option<&str>,
+        corpus_source: &str,
+        impact_signals: Value,
+        source_urls: Value,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            doi: doi.map(Into::into),
+            title: None,
+            journal: None,
+            year: Some(2024),
+            s3_key: None,
+            ftp_path: None,
+            corpus_source: corpus_source.into(),
+            impact_signals,
+            source_urls,
+            job: "test-job".into(),
+            grade: "S".into(),
+            private: false,
+            scope: None,
+            lease: Lease::Normal(Utc::now()),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn whitelist() {
-        assert_eq!(FILTERS.len(), 17);
+        assert_eq!(FILTERS.len(), 18);
         for (name, sql) in FILTERS {
             assert_eq!(filter_sql(name).unwrap(), *sql);
             assert_eq!(sql.starts_with("NOT is_private"), *name != "public_biotech");
         }
+        assert_eq!(
+            filter_sql("openalex_pdf").unwrap(),
+            "NOT is_private AND (corpus_source='openalex_pdf' OR impact_signals ? 'openalex_pdf_gcs_uri')"
+        );
+        let q_oa = Queue::new("openalex_pdf", "normal", false, 0.0).unwrap();
+        assert!(q_oa.claim_normal_sql().contains("openalex_pdf_gcs_uri"));
+        let q_all_prio = Queue::new("all", "normal", false, 26000.0).unwrap();
+        assert!(q_all_prio.claim_normal_sql().contains("NOT is_private"));
+        assert!(q_all_prio.claim_normal_sql().contains("priority_score >= $3"));
         for bad in ["", "ALL", "all OR true", "S_only; DROP TABLE scanner_hits"] {
             assert!(Queue::new(bad, "normal", false, 0.0).is_err());
         }
