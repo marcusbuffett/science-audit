@@ -1,0 +1,43 @@
+FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app:/app/python \
+    HF_HOME=/tmp/hf_cache \
+    TORCH_HOME=/tmp/torch_cache
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libgl1 libglib2.0-0 libgomp1 ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir \
+      timm \
+      onnx \
+      onnxruntime \
+      onnxscript \
+      opencv-python-headless \
+      pyarrow \
+      zstandard \
+      google-cloud-storage \
+      scikit-learn \
+      pillow \
+      defusedxml \
+      openpyxl
+
+WORKDIR /app
+COPY batch_scanner/__init__.py batch_scanner/
+COPY batch_scanner/safe_etree.py batch_scanner/
+COPY batch_scanner/panel_index.py batch_scanner/
+COPY batch_scanner/image_embeddings.py batch_scanner/
+COPY batch_scanner/detectors/__init__.py batch_scanner/detectors/
+COPY batch_scanner/detectors/visual_forensics_v12.py batch_scanner/detectors/
+COPY python/tools/__init__.py python/tools/
+COPY python/tools/scanners/__init__.py python/tools/scanners/
+COPY python/tools/scanners/matching.py python/tools/scanners/
+COPY python/tools/scanners/pixels.py python/tools/scanners/
+COPY scripts/forensic_embeddings scripts/forensic_embeddings
+
+RUN python3 -c "from batch_scanner.panel_index import extract_panels_with_strips, is_indexable_panel; from batch_scanner.image_embeddings import normalize_luminance_clahe; import scripts.forensic_embeddings.models; print('Container imports OK')" \
+    && chmod +x /app/scripts/forensic_embeddings/cloudrun_entrypoint.sh
+ENTRYPOINT ["/app/scripts/forensic_embeddings/cloudrun_entrypoint.sh"]
