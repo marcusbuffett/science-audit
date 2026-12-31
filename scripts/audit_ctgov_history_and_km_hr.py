@@ -19,8 +19,8 @@ from psycopg.types.json import Jsonb
 from scipy.stats import chi2
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from batch_scanner.detectors import km_step_lattice as lattice
-from batch_scanner.detectors.clinical_omics_registry import (
+from scripts.lib import sweep_helpers as lattice
+from scripts.lib.sweep_helpers import (
     ENDPOINT_DOMAINS,
     extract_own_ncts,
 )

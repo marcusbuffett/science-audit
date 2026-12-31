@@ -122,6 +122,7 @@ export function Footer() {
               <ExternalLink href="https://github.com/marcusbuffett/science-audit">
                 GitHub
               </ExternalLink>
+              <a href="/llms.txt">API &amp; llms.txt</a>
               <a href="mailto:audit@audit.science">Report error</a>
             </div>
           </div>

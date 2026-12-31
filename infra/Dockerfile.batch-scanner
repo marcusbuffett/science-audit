@@ -1,7 +1,0 @@
-ARG BASE_IMAGE=us-central1-docker.pkg.dev/mbuffett-personal/cloud-run-source-deploy/science-audit-batch-scanner-base:latest
-FROM ${BASE_IMAGE}
-COPY python/tools python/tools
-COPY batch_scanner batch_scanner
-USER 65532:65532
-RUN python -m batch_scanner.smoke
-ENTRYPOINT ["python","-m","batch_scanner.worker"]

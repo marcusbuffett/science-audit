@@ -296,7 +296,7 @@ priv fn descriptor(src: [f32], w: u64, p: Peak, mut f: Features) {
     f.points.push(Point { x: (p.index%w).to_f64(), y: (p.index/w).to_f64() })
 }
 
-priv fn features(smooth: [f32], dog: [f32], mask: [bool], w: u64, h: u64) -> Features {
+priv fn features_capped(smooth: [f32], dog: [f32], mask: [bool], w: u64, h: u64, cap: u64) -> Features {
     let f = Features { points: [], normal: [], mirror: [], norms: [] }
     let peaks = Vec.new<Peak>()
     extrema(dog,mask,w,h,1,mut peaks)
@@ -305,7 +305,7 @@ priv fn features(smooth: [f32], dog: [f32], mask: [bool], w: u64, h: u64) -> Fea
     peaks.sort_by { a,b => if a.response > b.response { .Less } else if a.response < b.response { .Greater } else { .Equal } }
     let used = Vec.filled<bool>(w*h,false)
     for p in peaks {
-        if f.points.len() >= 96 { break }
+        if f.points.len() >= cap { break }
         if used[p.index] { continue }
         if p.step == 1 {
             descriptor(smooth,w,p,mut f)
@@ -319,15 +319,19 @@ priv fn features(smooth: [f32], dog: [f32], mask: [bool], w: u64, h: u64) -> Fea
     f
 }
 
+priv fn features(smooth: [f32], dog: [f32], mask: [bool], w: u64, h: u64) -> Features {
+    features_capped(smooth, dog, mask, w, h, 96)
+}
+
 @derive(Copy)
 priv struct Pair {
     priv a: Point
     priv b: Point
 }
 
-priv fn ratio_matches(a: Features, b: Features, desc: [i8]) -> Vec<Pair> {
+priv fn ratio_matches_thresh(a: Features, b: Features, desc: [i8], num: i32, min_pts: u64) -> Vec<Pair> {
     let pairs = Vec.new<Pair>()
-    if a.points.len() < 14 || b.points.len() < 14 { return pairs }
+    if a.points.len() < min_pts || b.points.len() < min_pts { return pairs }
     let used = Vec.filled<bool>(b.points.len(),false)
     for i in 0u64..a.points.len() {
         let first = 1000000i32
@@ -343,12 +347,16 @@ priv fn ratio_matches(a: Features, b: Features, desc: [i8]) -> Vec<Pair> {
                 second = d
             }
         }
-        if first*16 < second*9 && !used[k] {
+        if first*16 < second*num && !used[k] {
             used[k] = true
             pairs.push(Pair { a: a.points[i], b: b.points[k] })
         }
     }
     pairs
+}
+
+priv fn ratio_matches(a: Features, b: Features, desc: [i8]) -> Vec<Pair> {
+    ratio_matches_thresh(a, b, desc, 9, 14)
 }
 
 priv fn hull_area(points: [Point]) -> f64 {
@@ -426,6 +434,68 @@ priv fn warp(m: [f64], p: Point) -> Point {
     let z = m[6]*p.x+m[7]*p.y+1.0
     if z < 0.25 || z > 4.0 { return Point { x: -1000.0, y: -1000.0 } }
     Point { x: (m[0]*p.x+m[1]*p.y+m[2])/z, y: (m[3]*p.x+m[4]*p.y+m[5])/z }
+}
+
+priv fn singular_values(m: [f64]) -> (f64, f64) {
+    let a = m[0]
+    let b = m[1]
+    let c = m[3]
+    let d = m[4]
+    let p = a*a + b*b + c*c + d*d
+    let det = std.f64.abs(a*d - b*c)
+    let sp = std.f64.sqrt(std.num.max(0.0f64, p + 2.0*det))
+    let sm = std.f64.sqrt(std.num.max(0.0f64, p - 2.0*det))
+    (0.5*(sp + sm), 0.5*(sp - sm))
+}
+
+priv fn ransac_stretch(pairs: [Pair], mirror: bool, aw: u64, ah: u64, bw: u64, bh: u64) -> (Vec<f64>, u64) {
+    if pairs.len() < 10 { return ([],0) }
+    let seed = 73321u64
+    let best = Vec.new<Pair>()
+    let sample = Vec.new<Pair>()
+    let inliers = Vec.new<Pair>()
+    for t in 0u64..260 {
+        sample.clear()
+        for j in 0u64..3 {
+            seed = blood_scanner.simd.splitmix64(seed)
+            sample.push(pairs[seed%pairs.len()])
+        }
+        let m = fit(sample,false)
+        if m.is_empty() { continue }
+        let det = m[0]*m[4]-m[1]*m[3]
+        if (det < 0.0) != mirror { continue }
+        let (sv_max, sv_min) = singular_values(m)
+        if sv_min < 0.25 || sv_max > 4.0 || sv_max < 1.30*sv_min || sv_max > 3.0*sv_min { continue }
+        inliers.clear()
+        for j in 0u64..pairs.len() {
+            let p = pairs[j]
+            let q = warp(m,p.a)
+            let dx = q.x-p.b.x
+            let dy = q.y-p.b.y
+            if dx*dx+dy*dy <= 7.29 { inliers.push(p) }
+        }
+        if inliers.len() > best.len() {
+            best = inliers.clone()
+            if best.len() == pairs.len() { break }
+        }
+    }
+    if best.len() < 10 { return ([],0) }
+    let a = Vec.new<Point>()
+    let b = Vec.new<Point>()
+    for k in 0u64..best.len() {
+        a.push(best[k].a)
+        b.push(best[k].b)
+    }
+    let min_a = std.num.max(400.0f64, 0.09*(aw*ah).to_f64())
+    let min_b = std.num.max(400.0f64, 0.09*(bw*bh).to_f64())
+    if hull_area(a) < min_a || hull_area(b) < min_b { return ([],0) }
+    let refined = fit(best,false)
+    if refined.is_empty() { return ([],0) }
+    let det = refined[0]*refined[4]-refined[1]*refined[3]
+    if (det < 0.0) != mirror { return ([],0) }
+    let (sv_max, sv_min) = singular_values(refined)
+    if sv_min < 0.25 || sv_max > 4.0 || sv_max < 1.30*sv_min || sv_max > 3.0*sv_min { return ([],0) }
+    (refined, best.len())
 }
 
 priv fn ransac(pairs: [Pair], mirror: bool) -> (Vec<f64>, u64) {
@@ -535,7 +605,9 @@ priv struct Panel {
     priv rank: Vec<f32>
     priv detail: Vec<f32>
     priv hp_sd: f64
+    priv entropy: f64
     priv coarse: Vec<f32>
+    priv coarse_hp: Vec<f32>
     priv rgb: Vec<Vec<f32>>
     priv active: Vec<bool>
     priv dark: bool
@@ -662,6 +734,7 @@ priv fn prepare(im: image.Image, name: str, r: Rect, caption: str) -> Option<Pan
     }
     let dots = Vec.new<f32>()
     if r.w < 48 || r.h < 32 || deviation(gray) < 8.0 || text_panel(gray,w,h,mut dots) { return .None }
+    let ent = 0.0f64
     if dots.is_empty() {
         let white_px = 0u64
         let hist = Vec.filled<u64>(256, 0)
@@ -671,7 +744,6 @@ priv fn prepare(im: image.Image, name: str, r: Rect, caption: str) -> Option<Pan
             if v < 256 { hist[v] += 1 }
         }
         if white_px * 100 > 78 * gray.len() { return .None }
-        let ent = 0.0f64
         let total = gray.len().to_f64()
         for c in hist {
             if c > 0 {
@@ -690,13 +762,15 @@ priv fn prepare(im: image.Image, name: str, r: Rect, caption: str) -> Option<Pan
     let active = Vec.new<bool>()
     for c in 0u64..3 { active.push(deviation(rgb[c]) >= 8.0) }
     let f = features(smooth,dog,valid,w,h)
-    let bands = if !color { find_bands(gray,w,h) } else { [] }
+    let bands = if !color { find_bands(gray,w,h,r.w,r.h) } else { [] }
     let patches = patches_for(detail,valid,w,h)
     let rank = ranks(gray)
     let coarse = coarse_grid(gray,w,h)
+    let coarse_hp = difference(coarse, blur(coarse, 16, 16, 1))
     let hp_sd = deviation(detail)
     .Some(Panel { name: name.clone(), rect: r, w, h, gray: move gray, rank: move rank, detail: move detail,
-        hp_sd, coarse: move coarse, rgb: move rgb, active: move active, dark, color, split_channels: costain(caption),
+        hp_sd, entropy: ent, coarse: move coarse, coarse_hp: move coarse_hp, rgb: move rgb, active: move active,
+        dark, color, split_channels: costain(caption),
         symmetric: skip_mirror(caption), valid: move valid, f: move f, dots: move dots, bands: move bands, patches: move patches })
 }
 
@@ -730,11 +804,17 @@ priv fn interpolate(src: [f32], w: u64, q: Point) -> f32 {
     top+(bottom-top)*v
 }
 
-priv fn overlap(a: Panel, b: Panel, mirror: bool, mut hits: Vec<blood_scanner.Hit>) {
-    if mirror && (a.symmetric || b.symmetric) { return }
+priv fn overlap(a: Panel, b: Panel, mirror: bool, mut hits: Vec<blood_scanner.Hit>) -> u64 {
+    if mirror && (a.symmetric || b.symmetric) { return 0 }
     let pairs = if mirror { ratio_matches(a.f,b.f,a.f.mirror) } else { ratio_matches(a.f,b.f,a.f.normal) }
+    let match_count = pairs.len()
     let (m,n) = ransac(pairs,mirror)
-    if m.is_empty() { return }
+    if m.is_empty() { return match_count }
+    let (sv_max, sv_min) = singular_values(m)
+    let proj_mag = std.f64.abs(m[6])*a.w.to_f64() + std.f64.abs(m[7])*a.h.to_f64()
+    if proj_mag < 0.15 && sv_min >= 0.25 && sv_max <= 4.0 && sv_max >= 1.30*sv_min && sv_max <= 3.0*sv_min {
+        return match_count
+    }
     let aligned = Vec.filled<f32>(a.w*a.h,0.0)
     let mask = Vec.filled<bool>(a.w*a.h,false)
     let r = Correlation {}
@@ -751,17 +831,222 @@ priv fn overlap(a: Panel, b: Panel, mirror: bool, mut hits: Vec<blood_scanner.Hi
         }
     }
     let score = corr(r)
-    if r.a.n < 900.0 || score < 0.72 || std.num.min(sigma(r.a),sigma(r.b)) < 2.0 { return }
+    if r.a.n < 900.0 || score < 0.72 || std.num.min(sigma(r.a),sigma(r.b)) < 2.0 { return match_count }
     let null = shifted(a.detail,aligned,a.w,a.h,mask)
-    if score-null < 0.38 { return }
+    if score-null < 0.38 { return match_count }
     let rule = if mirror { "mirror_affine_overlap" } else { "sift_overlap" }
     let matrix = std.json.encode(m)
     let pixels = r.a.n.to_u64()
     hits.push(hit(a,b,rule,score,"{\"inliers\":$n,\"matrix\":$matrix,\"pixels\":$pixels,\"zncc\":$score,\"null\":$null}"))
+    match_count
+}
+
+priv fn tilted_features_one(p: Panel, src: [f32], tilt: f64, vx: f64, vy: f64) -> Features {
+    let f_empty = Features { points: [], normal: [], mirror: [], norms: [] }
+    let c = 1.0 - 1.0/tilt
+    let t00 = 1.0 - c*vx*vx
+    let t01 = -c*vx*vy
+    let t11 = 1.0 - c*vy*vy
+    let k = tilt - 1.0
+    let i00 = 1.0 + k*vx*vx
+    let i01 = k*vx*vy
+    let i11 = 1.0 + k*vy*vy
+    let fw = (p.w - 1).to_f64()
+    let fh = (p.h - 1).to_f64()
+    let xs: Vec<f64> = [0.0, t00*fw, t01*fh, t00*fw + t01*fh]
+    let ys: Vec<f64> = [0.0, t01*fw, t11*fh, t01*fw + t11*fh]
+    let min_x = xs[0]
+    let max_x = xs[0]
+    let min_y = ys[0]
+    let max_y = ys[0]
+    for idx in 1u64..4 {
+        min_x = std.num.min(min_x, xs[idx])
+        max_x = std.num.max(max_x, xs[idx])
+        min_y = std.num.min(min_y, ys[idx])
+        max_y = std.num.max(max_y, ys[idx])
+    }
+    let tw = (max_x - min_x).to_u64() + 2
+    let th = (max_y - min_y).to_u64() + 2
+    if tw < 24 || th < 24 || tw > 256 || th > 256 { return f_empty }
+    let tgray = Vec.filled<f32>(tw*th, 0.0)
+    let tvalid = Vec.filled<bool>(tw*th, false)
+    for y in 0u64..th {
+        let fy = y.to_f64() + min_y
+        for x in 0u64..tw {
+            let fx = x.to_f64() + min_x
+            let sx = i00*fx + i01*fy
+            let sy = i01*fx + i11*fy
+            if sx >= 0.0 && sy >= 0.0 && sx < fw && sy < fh {
+                let idx = y*tw + x
+                tgray[idx] = interpolate(src, p.w, Point { x: sx, y: sy })
+                let rx = (sx + 0.5).to_u64()
+                let ry = (sy + 0.5).to_u64()
+                if rx < p.w && ry < p.h { tvalid[idx] = p.valid[ry*p.w + rx] }
+            }
+        }
+    }
+    let tsmooth = blur(tgray, tw, th, 1)
+    let tdog = difference(tsmooth, blur(tsmooth, tw, th, 1))
+    let f = features_capped(tsmooth, tdog, tvalid, tw, th, 96)
+    for idx in 0u64..f.points.len() {
+        let fx = f.points[idx].x + min_x
+        let fy = f.points[idx].y + min_y
+        f.points[idx] = Point { x: i00*fx + i01*fy, y: i01*fx + i11*fy }
+    }
+    f
+}
+
+priv fn build_tilted(p: Panel) -> Vec<Features> {
+    let out = Vec.new<Features>()
+    if p.w < 48 || p.h < 48 || p.hp_sd < 2.5 || !p.dots.is_empty() || p.entropy < 4.2 { return out }
+    let d = 0.7071067811865476f64
+    out.push(tilted_features_one(p, p.gray, 1.75, 1.0, 0.0))
+    out.push(tilted_features_one(p, p.gray, 1.75, 0.0, 1.0))
+    out.push(tilted_features_one(p, p.gray, 1.75, d, d))
+    out.push(tilted_features_one(p, p.gray, 1.75, d, -d))
+    out.push(tilted_features_one(p, p.gray, 2.35, 1.0, 0.0))
+    out.push(tilted_features_one(p, p.gray, 2.35, 0.0, 1.0))
+    out
+}
+
+priv fn verify_stretched(a: Panel, b: Panel, m: Vec<f64>, n: u64, mirror: bool, mut hits: Vec<blood_scanner.Hit>) -> bool {
+    let det = m[0]*m[4] - m[1]*m[3]
+    if std.f64.abs(det) < 1e-8 { return false }
+    let (sv_max, sv_min) = singular_values(m)
+    if sv_min < 0.25 || sv_max > 4.0 || sv_max < 1.30*sv_min || sv_max > 3.0*sv_min { return false }
+    let stretch = sv_max / sv_min
+    let warped = Vec.filled<f32>(a.w*a.h, 0.0)
+    let raw_mask = Vec.filled<bool>(a.w*a.h, false)
+    let valid_a = 0u64
+    for y in 2u64..a.h-2 {
+        for x in 2u64..a.w-2 {
+            let i = y*a.w + x
+            let q = warp(m, Point { x: x.to_f64(), y: y.to_f64() })
+            if q.x < 2.0 || q.y < 2.0 || q.x >= (b.w - 2).to_f64() || q.y >= (b.h - 2).to_f64() { continue }
+            warped[i] = interpolate(b.gray, b.w, q)
+            let bx = (q.x + 0.5).to_u64()
+            let by = (q.y + 0.5).to_u64()
+            if a.valid[i] && bx < b.w && by < b.h && b.valid[by*b.w + bx] {
+                raw_mask[i] = true
+                valid_a += 1
+            }
+        }
+    }
+    if valid_a * 100 < 36 * a.w * a.h { return false }
+    let inv00 = m[4] / det
+    let inv01 = -m[1] / det
+    let inv10 = -m[3] / det
+    let inv11 = m[0] / det
+    let valid_b = 0u64
+    for y in 2u64..b.h-2 {
+        for x in 2u64..b.w-2 {
+            if !b.valid[y*b.w + x] { continue }
+            let dx = x.to_f64() - m[2]
+            let dy = y.to_f64() - m[5]
+            let ax = inv00*dx + inv01*dy
+            let ay = inv10*dx + inv11*dy
+            if ax >= 2.0 && ay >= 2.0 && ax < (a.w - 2).to_f64() && ay < (a.h - 2).to_f64() {
+                let ix = (ax + 0.5).to_u64()
+                let iy = (ay + 0.5).to_u64()
+                if ix < a.w && iy < a.h && a.valid[iy*a.w + ix] { valid_b += 1 }
+            }
+        }
+    }
+    if valid_b * 100 < 36 * b.w * b.h { return false }
+    let mask = Vec.filled<bool>(a.w*a.h, false)
+    let eroded = 0u64
+    for y in 5u64..a.h-5 {
+        for x in 5u64..a.w-5 {
+            let ok = true
+            for dy in 0u64..5 {
+                for dx in 0u64..5 {
+                    if !raw_mask[(y + dy - 2)*a.w + (x + dx - 2)] {
+                        ok = false
+                        break
+                    }
+                }
+                if !ok { break }
+            }
+            if ok {
+                mask[y*a.w + x] = true
+                eroded += 1
+            }
+        }
+    }
+    if eroded < 500 { return false }
+    let wsmooth = blur(warped, a.w, a.h, 1)
+    let b_hp = difference(warped, blur(wsmooth, a.w, a.h, 2))
+    let r = Correlation {}
+    let gr = Correlation {}
+    for y in 5u64..a.h-5 {
+        for x in 5u64..a.w-5 {
+            let i = y*a.w + x
+            if !mask[i] { continue }
+            observe(mut r, a.detail[i], b_hp[i])
+            observe(mut gr, a.detail[i+1] - a.detail[i-1], b_hp[i+1] - b_hp[i-1])
+            observe(mut gr, a.detail[i+a.w] - a.detail[i-a.w], b_hp[i+a.w] - b_hp[i-a.w])
+        }
+    }
+    let score = corr(r)
+    if r.a.n < 500.0 || score < 0.74 || std.num.min(sigma(r.a), sigma(r.b)) < 2.0 { return false }
+    let null = shifted(a.detail, b_hp, a.w, a.h, mask)
+    if score - null < 0.40 { return false }
+    let grad = corr(gr)
+    if grad < 0.72 { return false }
+    let matrix = std.json.encode(m)
+    let pixels = r.a.n.to_u64()
+    hits.push(hit(a, b, "asift_stretched_reuse", score,
+        "{\"inliers\":$n,\"matrix\":$matrix,\"pixels\":$pixels,\"zncc\":$score,\"null\":$null,\"gradient\":$grad,\"stretch\":$stretch,\"mirror\":$mirror}"))
+    true
+}
+
+priv fn dihedral_coarse_score(a: [f32], b: [f32]) -> f64 {
+    let best = 0.0f64
+    for mode in 0u64..8 {
+        let r = Correlation {}
+        for y in 0u64..16 {
+            for x in 0u64..16 {
+                let u = if mode == 0 || mode == 2 { x }
+                    else if mode == 1 || mode == 3 { 15 - x }
+                    else if mode == 4 || mode == 6 { y }
+                    else { 15 - y }
+                let v = if mode == 0 || mode == 1 { y }
+                    else if mode == 2 || mode == 3 { 15 - y }
+                    else if mode == 4 || mode == 5 { 15 - x }
+                    else { x }
+                observe(mut r, a[y*16 + x], b[v*16 + u])
+            }
+        }
+        best = std.num.max(best, std.f64.abs(corr(r)))
+    }
+    best
+}
+
+priv fn compare_stretched(a: Panel, b: Panel, ta: [Features], tb: [Features], mut hits: Vec<blood_scanner.Hit>) -> bool {
+    for mirror in [false, true] {
+        if mirror && (a.symmetric || b.symmetric) { continue }
+        let native_pairs = ratio_matches_thresh(a.f, b.f, if mirror { a.f.mirror } else { a.f.normal }, 10, 10)
+        let (m0, n0) = ransac_stretch(native_pairs, mirror, a.w, a.h, b.w, b.h)
+        if !m0.is_empty() && verify_stretched(a, b, m0, n0, mirror, mut hits) { return true }
+        for k in 0u64..tb.len() {
+            let pairs = ratio_matches_thresh(a.f, tb[k], if mirror { a.f.mirror } else { a.f.normal }, 10, 10)
+            let (m, n) = ransac_stretch(pairs, mirror, a.w, a.h, b.w, b.h)
+            if !m.is_empty() && verify_stretched(a, b, m, n, mirror, mut hits) { return true }
+        }
+        for k in 0u64..ta.len() {
+            let pairs = ratio_matches_thresh(ta[k], b.f, if mirror { ta[k].mirror } else { ta[k].normal }, 10, 10)
+            let (m, n) = ransac_stretch(pairs, mirror, a.w, a.h, b.w, b.h)
+            if !m.is_empty() && verify_stretched(a, b, m, n, mirror, mut hits) { return true }
+        }
+    }
+    false
 }
 
 priv struct Band {
     priv rect: Rect
+    priv orig_w: u64
+    priv orig_h: u64
+    priv raw: Vec<f32>
     priv rank: Vec<f32>
     priv hp: Vec<f32>
     priv inverted: bool
@@ -781,24 +1066,90 @@ priv fn sample(src: [f32], w: u64, r: Rect, mode: u64) -> Vec<f32> {
     out
 }
 
-priv fn find_bands(gray: [f32], w: u64, h: u64) -> Vec<Band> {
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn band_entropy(crop: [f32]) -> f64 {
+    let hist = Vec.filled<u64>(256, 0)
+    for i in 0u64..crop.len() {
+        let bin = std.num.min(255u64, std.num.max(0.0f32, crop[i]).to_u64())
+        hist[bin] += 1
+    }
+    let ent = 0.0f64
+    let total = crop.len().to_f64()
+    for c in hist {
+        if c > 0 {
+            let p = c.to_f64() / total
+            ent -= p * std.f64.log2(p)
+        }
+    }
+    ent
+}
+
+priv fn find_bands(gray: [f32], w: u64, h: u64, orig_w: u64, orig_h: u64) -> Vec<Band> {
     let bands = Vec.new<Band>()
+    if orig_w < 100 || orig_h < 36 || w < 48 || h < 20 { return bands }
     for inv in [false,true] {
         let ink = Vec.new<bool>()
         for i in 0u64..gray.len() { ink.push(if inv { gray[i] > 150.0 } else { gray[i] < 105.0 }) }
+        let rows = Vec.new<Component>()
         for part in components(move ink,w,h) {
             let b = part.box
-            if b.w < 14 || b.h < 5 || b.h > 42 || b.w*5 < 8*b.h || b.w > 6*b.h ||
-                part.count*2 < b.w*b.h || part.count*100 > 98*b.w*b.h { continue }
+            if b.w < 16 || b.w > 130 || b.h < 6 || b.h > 42 || b.w*5 < 8*b.h || b.w > 6*b.h ||
+                part.count*100 <= 54*b.w*b.h || part.count*100 >= 97*b.w*b.h { continue }
+            if b.w*orig_w < 20*w || b.h*orig_h < 6*h { continue }
+            rows.push(part)
+        }
+        if rows.len() > 120 { continue }
+        for idx in 0u64..rows.len() {
+            let b = rows[idx].box
+            let cx = b.x + b.w/2
+            let cy = b.y + b.h/2
+            let has_neighbor = false
+            let vert_stack = 0u64
+            for o in 0u64..rows.len() {
+                let ob = rows[o].box
+                let dx = abs_diff_u64(ob.x + ob.w/2, cx)
+                let dy = abs_diff_u64(ob.y + ob.h/2, cy)
+                if dy*2 < b.h*7 && dx*5 > b.w*4 && dx < 6*b.w { has_neighbor = true }
+                if dx*5 < b.w*2 && dy < 10*b.h { vert_stack += 1 }
+            }
+            if !has_neighbor || vert_stack >= 5 { continue }
             let dx = b.w/5
             let dy = b.h/2
             if b.x < dx || b.y < dy || b.x+b.w+dx > w || b.y+b.h+dy > h { continue }
             let r = Rect { x:b.x-dx, y:b.y-dy, w:b.w+2*dx, h:b.h+2*dy }
-            let crop = sample(gray,w,r,0)
-            if deviation(crop) < 18.0 { continue }
+            let raw_crop = sample(gray,w,r,0)
+            let crop = Vec.with_capacity<f32>(1152)
+            let white = 0u64
+            for i in 0u64..raw_crop.len() {
+                let v = if inv { 255.0f32 - raw_crop[i] } else { raw_crop[i] }
+                if v >= 254.0 { white += 1 }
+                crop.push(v)
+            }
+            if white*100 > 35*crop.len() || deviation(crop) < 18.0 { continue }
+            let min_col = 255.0f64
+            let left_flank = 0.0f64
+            let right_flank = 0.0f64
+            for x in 0u64..48 {
+                let sum = 0.0f64
+                for y in 0u64..24 { sum += crop[y*48 + x].to_f64() }
+                let m = sum / 24.0
+                if m < min_col { min_col = m }
+                if x < 3 { left_flank += m }
+                if x >= 45 { right_flank += m }
+            }
+            if std.num.min(left_flank/3.0, right_flank/3.0) - min_col < 28.0 { continue }
+            let asym = 0.0f64
+            for y in 0u64..24 {
+                for x in 0u64..48 { asym += std.f32.abs(crop[y*48+x] - crop[y*48+(47-x)]).to_f64() }
+            }
+            if asym < 3.0 * 1152.0 || band_entropy(crop) < 4.0 { continue }
             let hp = difference(crop,blur(crop,48,24,2))
-            if deviation(hp) < 2.0 { continue }
-            bands.push(Band { rect:r, rank:ranks(crop), hp:move hp, inverted:inv })
+            if deviation(hp) < 3.0 { continue }
+            let rnk = ranks(crop)
+            bands.push(Band { rect:r, orig_w: b.w*orig_w/w, orig_h: b.h*orig_h/h, raw: move crop, rank: move rnk, hp: move hp, inverted: inv })
             if bands.len() >= 12 { return bands }
         }
     }
@@ -817,11 +1168,23 @@ priv fn shared_strip(a: Panel, b: Panel, x: Rect, y: Rect, mode: u64) -> bool {
         right.x = q.to_u64()
         let u = sample(a.gray,a.w,left,mode)
         let v = sample(b.gray,b.w,right,0)
-        if deviation(u) > 10.0 && deviation(v) > 10.0 && std.f64.abs(blood_scanner.simd.zncc_f32(u,v)) > 0.97 {
+        if deviation(u) > 15.0 && deviation(v) > 15.0 && std.f64.abs(blood_scanner.simd.zncc_f32(u,v)) > 0.97 {
             matches += 1
         }
     }
     matches >= 3
+}
+
+priv fn band_flank_corr(a_hp: [f32], b_hp: [f32]) -> f64 {
+    let top = Correlation {}
+    let bot = Correlation {}
+    for y in 0u64..5 {
+        for x in 0u64..48 {
+            observe(mut top, a_hp[y*48+x], b_hp[y*48+x])
+            observe(mut bot, a_hp[(19+y)*48+x], b_hp[(19+y)*48+x])
+        }
+    }
+    std.num.min(corr(top), corr(bot))
 }
 
 priv fn compare_bands(a: Panel, b: Panel, mut hits: Vec<blood_scanner.Hit>) {
@@ -830,19 +1193,48 @@ priv fn compare_bands(a: Panel, b: Panel, mut hits: Vec<blood_scanner.Hit>) {
     for i in 0u64..a.bands.len() {
         for mode in 0u64..4 {
             let rank = sample(a.bands[i].rank,48,full,mode)
+            let raw = sample(a.bands[i].raw,48,full,mode)
             let hp = sample(a.bands[i].hp,48,full,mode)
             for j in 0u64..b.bands.len() {
-                let sign = if a.bands[i].inverted == b.bands[j].inverted { 1.0f64 } else { -1.0f64 }
-                let score = sign*blood_scanner.simd.zncc_f32(rank,b.bands[j].rank)
-                if score < 0.94 { continue }
-                let detail = sign*blood_scanner.simd.zncc_f32(hp,b.bands[j].hp)
-                if detail < 0.91 || detail-shifted(hp,b.bands[j].hp,48,24,[]) < 0.4 { continue }
+                if a.bands[i].orig_w*100 < b.bands[j].orig_w*65 || a.bands[i].orig_w*100 > b.bands[j].orig_w*155 { continue }
+                if a.bands[i].orig_h*100 < b.bands[j].orig_h*65 || a.bands[i].orig_h*100 > b.bands[j].orig_h*155 { continue }
+                let score = blood_scanner.simd.zncc_f32(rank,b.bands[j].rank)
+                if score < 0.975 { continue }
+                let raw_score = blood_scanner.simd.zncc_f32(raw,b.bands[j].raw)
+                let nonlinear = score - raw_score >= 0.01
+                if (!nonlinear && (score < 0.985 || raw_score < 0.96)) || (nonlinear && raw_score < 0.90) { continue }
+                let detail = blood_scanner.simd.zncc_f32(hp,b.bands[j].hp)
+                if detail < (if nonlinear { 0.88 } else { 0.93 }) { continue }
+                let shift_null = shifted(hp,b.bands[j].hp,48,24,[])
+                if detail - shift_null < 0.45 { continue }
+                if band_flank_corr(hp, b.bands[j].hp) < 0.45 { continue }
+                let combined = 0.45*score + 0.55*detail
+                let null_band = -1.0f64
+                for k in 0u64..b.bands.len() {
+                    if k == j { continue }
+                    for m2 in 0u64..4 {
+                        let r2 = sample(a.bands[i].rank,48,full,m2)
+                        let h2 = sample(a.bands[i].hp,48,full,m2)
+                        let v2 = 0.45*blood_scanner.simd.zncc_f32(r2,b.bands[k].rank) + 0.55*blood_scanner.simd.zncc_f32(h2,b.bands[k].hp)
+                        if v2 > null_band { null_band = v2 }
+                    }
+                }
+                for k in 0u64..a.bands.len() {
+                    if k == i { continue }
+                    for m2 in 0u64..4 {
+                        let r2 = sample(a.bands[k].rank,48,full,m2)
+                        let h2 = sample(a.bands[k].hp,48,full,m2)
+                        let v2 = 0.45*blood_scanner.simd.zncc_f32(r2,b.bands[j].rank) + 0.55*blood_scanner.simd.zncc_f32(h2,b.bands[j].hp)
+                        if v2 > null_band { null_band = v2 }
+                    }
+                }
+                if null_band > -0.5 && combined - null_band < (if nonlinear { 0.09 } else { 0.06 }) { continue }
                 let x = a.bands[i].rect
                 let y = b.bands[j].rect
                 if shared_strip(a,b,x,y,mode) { continue }
                 let boxes = std.json.encode<Vec<Vec<u64>>>([coords(x),coords(y)])
                 hits.push(hit(a,b,"single_band_blot_reuse",(score+detail)*0.5,
-                    "{\"bands\":$boxes,\"orientation\":$mode,\"rank\":$score,\"highpass\":$detail}"))
+                    "{\"bands\":$boxes,\"orientation\":$mode,\"rank\":$score,\"highpass\":$detail,\"null\":$null_band}"))
                 return
             }
         }
@@ -901,33 +1293,140 @@ priv fn patch_pixels(a: Panel, start: u64) -> Vec<f32> {
     out
 }
 
+priv fn patch_gray(a: Panel, start: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(1024)
+    for y in 0u64..32 {
+        for x in 0u64..32 { out.push(a.gray[start+y*a.w+x]) }
+    }
+    out
+}
+
+priv fn periodic_patch(hp: [f32]) -> bool {
+    for shift in [8u64, 10u64, 12u64, 14u64, 16u64] {
+        let rx = Correlation {}
+        let ry = Correlation {}
+        for y in 0u64..32 {
+            for x in 0u64..32-shift {
+                observe(mut rx, hp[y*32+x], hp[y*32+x+shift])
+            }
+        }
+        if corr(rx) > 0.65 { return true }
+        for y in 0u64..32-shift {
+            for x in 0u64..32 {
+                observe(mut ry, hp[y*32+x], hp[(y+shift)*32+x])
+            }
+        }
+        if corr(ry) > 0.65 { return true }
+    }
+    false
+}
+
 priv fn photographic_patch(a: Panel, start: u64) -> bool {
     let white = 0u64
     let flat = 0u64
-    let seen = Vec.filled<bool>(256, false)
+    let valid_cnt = 0u64
+    let active_hp = 0u64
+    let hist = Vec.filled<u64>(256, 0)
     let levels = 0u64
+    let max_bin = 0u64
+    let q0 = 0.0f64
+    let q1 = 0.0f64
+    let q2 = 0.0f64
+    let q3 = 0.0f64
+    let sxx = 0.0f64
+    let syy = 0.0f64
+    let sxy = 0.0f64
     for y in 0u64..32 {
         for x in 0u64..32 {
             let idx = start + y * a.w + x
             let g = a.gray[idx]
+            if a.valid[idx] { valid_cnt += 1 }
             if g > 235.0 { white += 1 }
             let bin = std.num.min(255u64, std.num.max(0.0f32, g).to_u64())
-            if !seen[bin] {
-                seen[bin] = true
-                levels += 1
+            if hist[bin] == 0 { levels += 1 }
+            hist[bin] += 1
+            if hist[bin] > max_bin { max_bin = hist[bin] }
+            let d = std.f32.abs(a.detail[idx]).to_f64()
+            if d > 1.5 { active_hp += 1 }
+            if y < 16 {
+                if x < 16 { q0 += d } else { q1 += d }
+            } else {
+                if x < 16 { q2 += d } else { q3 += d }
             }
-            if x > 0 && y > 0 &&
-                std.f32.abs(g - a.gray[idx - 1]) <= 1.5 &&
-                std.f32.abs(g - a.gray[idx - a.w]) <= 1.5 {
-                flat += 1
+            if x > 0 && y > 0 {
+                if std.f32.abs(g - a.gray[idx - 1]) <= 1.5 &&
+                    std.f32.abs(g - a.gray[idx - a.w]) <= 1.5 {
+                    flat += 1
+                }
+            }
+            if x > 0 && x < 31 && y > 0 && y < 31 {
+                let gx = (a.gray[idx + 1] - a.gray[idx - 1]).to_f64()
+                let gy = (a.gray[idx + a.w] - a.gray[idx - a.w]).to_f64()
+                sxx += gx*gx
+                syy += gy*gy
+                sxy += gx*gy
             }
         }
     }
-    white <= 400 && flat <= 380 && levels >= 24
+    if white > 400 || flat > 350 || levels < 28 || max_bin > 164 || valid_cnt < 962 || active_hp < 532 {
+        return false
+    }
+    if q0 < 512.0 || q1 < 512.0 || q2 < 512.0 || q3 < 512.0 { return false }
+    let tr = sxx + syy
+    let disc = std.f64.sqrt(std.num.max(0.0f64, (sxx - syy)*(sxx - syy) + 4.0*sxy*sxy))
+    let lmax = 0.5*(tr + disc)
+    let lmin = 0.5*(tr - disc)
+    if lmax <= 1.0 || lmin < 0.22*lmax { return false }
+    let ent = 0.0f64
+    for c in hist {
+        if c > 0 {
+            let p = c.to_f64() / 1024.0
+            ent -= p * std.f64.log2(p)
+        }
+    }
+    ent >= 4.4
+}
+
+priv fn context_repeats(a: Panel, b: Panel, x: u64, y: u64, u: u64, v: u64) -> bool {
+    let repeats = 0u64
+    let offsets: Vec<(i64, i64)> = [(-24,-24),(8,-24),(40,-24),(-24,8),(40,8),(-24,40),(8,40),(40,40)]
+    for k in 0u64..offsets.len() {
+        let (ox, oy) = offsets[k]
+        let ax = x.to_i64() + ox
+        let ay = y.to_i64() + oy
+        let bx = u.to_i64() + ox
+        let by = v.to_i64() + oy
+        if ax < 0 || ay < 0 || bx < 0 || by < 0 { continue }
+        let axu = ax.to_u64()
+        let ayu = ay.to_u64()
+        let bxu = bx.to_u64()
+        let byu = by.to_u64()
+        if axu + 16 > a.w || ayu + 16 > a.h || bxu + 16 > b.w || byu + 16 > b.h { continue }
+        let r = Correlation {}
+        for yy in 0u64..16 {
+            for xx in 0u64..16 {
+                observe(mut r, a.detail[(ayu+yy)*a.w + axu + xx], b.detail[(byu+yy)*b.w + bxu + xx])
+            }
+        }
+        if std.num.min(sigma(r.a), sigma(r.b)) > 2.5 && corr(r) > 0.72 {
+            repeats += 1
+            if repeats >= 2 { return true }
+        }
+    }
+    false
+}
+
+priv fn approx_same_size(a: Panel, b: Panel) -> bool {
+    let mw = std.num.max(a.rect.w, b.rect.w)
+    let mh = std.num.max(a.rect.h, b.rect.h)
+    abs_diff_u64(a.rect.w, b.rect.w) <= std.num.max(8u64, mw*8/100) &&
+        abs_diff_u64(a.rect.h, b.rect.h) <= std.num.max(8u64, mh*8/100)
 }
 
 priv fn compare_patches(a: Panel, b: Panel, same: bool, mut hits: Vec<blood_scanner.Hit>) {
     if a.w < 48 || a.h < 48 || b.w < 48 || b.h < 48 { return }
+    if !same && (a.rect.w < 80 || a.rect.h < 80 || b.rect.w < 80 || b.rect.h < 80) { return }
+    let aligned_panels = !same && approx_same_size(a, b)
     let j = 0u64
     let attempts = 0u64
     for i in 0u64..a.patches.len() {
@@ -942,17 +1441,27 @@ priv fn compare_patches(a: Panel, b: Panel, same: bool, mut hits: Vec<blood_scan
             let u = q.start%b.w
             let v = q.start/b.w
             if same && (p.start >= q.start || x == u || y == v || (x+32 > u && u+32 > x && y+32 > v && v+32 > y)) { continue }
+            if aligned_panels && abs_diff_u64(x, u) <= 6 && abs_diff_u64(y, v) <= 6 { continue }
             attempts += 1
             if attempts > 48 { return }
             if !photographic_patch(a, p.start) || !photographic_patch(b, q.start) { continue }
             let left = patch_pixels(a,p.start)
             let right = patch_pixels(b,q.start)
             let score = blood_scanner.simd.zncc_f32(left,right)
-            if score < 0.94 || deviation(left) < 8.0 || deviation(right) < 8.0 { continue }
+            let min_score = if same { 0.94 } else { 0.95 }
+            let min_sd = if same { 8.0 } else { 10.0 }
+            if score < min_score || deviation(left) < min_sd || deviation(right) < min_sd { continue }
+            let g_left = patch_gray(a, p.start)
+            let g_right = patch_gray(b, q.start)
+            let raw_score = std.f64.abs(blood_scanner.simd.zncc_f32(g_left, g_right))
+            if raw_score < (if same { 0.92 } else { 0.95 }) { continue }
+            if !same && (deviation(g_left) < 14.0 || deviation(g_right) < 14.0) { continue }
+            if periodic_patch(left) || periodic_patch(right) { continue }
             let null = shifted(left,right,32,32,[])
-            if score-null < 0.50 || (same && null >= 0.22) { continue }
+            if score-null < (if same { 0.50 } else { 0.55 }) || (same && null >= 0.22) || (!same && null > 0.25) { continue }
+            if !same && context_repeats(a, b, x, y, u, v) { continue }
             let rule = if same { "intra_panel_clone_stamp" } else { "small_patch_cross_panel_clone" }
-            hits.push(hit(a,b,rule,score,"{\"patches\":[[$x,$y,32,32],[$u,$v,32,32]],\"zncc\":$score,\"null\":$null}"))
+            hits.push(hit(a,b,rule,score,"{\"patches\":[[$x,$y,32,32],[$u,$v,32,32]],\"zncc\":$score,\"raw_zncc\":$raw_score,\"null\":$null}"))
             return
         }
     }
@@ -1052,6 +1561,222 @@ priv fn rectangular_mask(a: Panel, mut hits: Vec<blood_scanner.Hit>) {
     }
 }
 
+priv fn channel_corr_resampled(a: Panel, ca: u64, b: Panel, cb: u64) -> f64 {
+    if a.w <= 8 || a.h <= 8 || b.w <= 8 || b.h <= 8 { return 0.0 }
+    let same = a.w == b.w && a.h == b.h
+    let r = Correlation {}
+    for y in 4u64..a.h-4 {
+        let by = if same { y } else { y * b.h / a.h }
+        for x in 4u64..a.w-4 {
+            let bx = if same { x } else { x * b.w / a.w }
+            observe(mut r, a.rgb[ca][y*a.w + x], b.rgb[cb][by*b.w + bx])
+        }
+    }
+    corr(r)
+}
+
+priv fn same_rect(a: Rect, b: Rect) -> bool {
+    a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
+}
+
+priv fn is_split_channel_merge(a: Panel, b: Panel, panels: [Panel]) -> bool {
+    if a.name != b.name || !approx_same_size(a, b) { return false }
+    if (a.split_channels || b.split_channels) && (a.dark || b.dark) && (a.color || b.color) { return true }
+    if a.w <= 8 || a.h <= 8 || b.w <= 8 || b.h <= 8 { return false }
+    if (a.w - 8) * (a.h - 8) < 400 { return false }
+    let same = a.w == b.w && a.h == b.h
+    let ch_a = Vec.filled<Moments>(3, Moments {})
+    let ch_b = Vec.filled<Moments>(3, Moments {})
+    let ex_a = Vec.filled<Moments>(3, Moments {})
+    let ex_b = Vec.filled<Moments>(3, Moments {})
+    let cc = Vec.filled<Correlation>(9, Correlation {})
+    let mc_a = Vec.filled<Correlation>(3, Correlation {})
+    let mc_b = Vec.filled<Correlation>(3, Correlation {})
+    let mono_a = Moments {}
+    let mono_b = Moments {}
+    let diff_sum = 0.0f64
+    let n = 0.0f64
+    for y in 4u64..a.h-4 {
+        let by = if same { y } else { y * b.h / a.h }
+        for x in 4u64..a.w-4 {
+            let bx = if same { x } else { x * b.w / a.w }
+            let ia = y*a.w + x
+            let ib = by*b.w + bx
+            let ar = a.rgb[0][ia]
+            let ag = a.rgb[1][ia]
+            let ab = a.rgb[2][ia]
+            let br = b.rgb[0][ib]
+            let bg = b.rgb[1][ib]
+            let bb = b.rgb[2][ib]
+            diff_sum += (std.f32.abs(ar-br) + std.f32.abs(ag-bg) + std.f32.abs(ab-bb)).to_f64()
+            n += 1.0
+            let ga = (ar + ag + ab) / 3.0f32
+            let gb = (br + bg + bb) / 3.0f32
+            add(mut mono_a, ga.to_f64())
+            add(mut mono_b, gb.to_f64())
+            let amin = std.num.min(ar, std.num.min(ag, ab))
+            let amax = std.num.max(ar, std.num.max(ag, ab))
+            let amid = ar + ag + ab - amin - amax
+            let bmin = std.num.min(br, std.num.min(bg, bb))
+            let bmax = std.num.max(br, std.num.max(bg, bb))
+            let bmid = br + bg + bb - bmin - bmax
+            add(mut ch_a[0], (ar - amin).to_f64())
+            add(mut ch_a[1], (ag - amin).to_f64())
+            add(mut ch_a[2], (ab - amin).to_f64())
+            add(mut ch_b[0], (br - bmin).to_f64())
+            add(mut ch_b[1], (bg - bmin).to_f64())
+            add(mut ch_b[2], (bb - bmin).to_f64())
+            add(mut ex_a[0], std.num.max(0.0f32, ar - amid).to_f64())
+            add(mut ex_a[1], std.num.max(0.0f32, ag - amid).to_f64())
+            add(mut ex_a[2], std.num.max(0.0f32, ab - amid).to_f64())
+            add(mut ex_b[0], std.num.max(0.0f32, br - bmid).to_f64())
+            add(mut ex_b[1], std.num.max(0.0f32, bg - bmid).to_f64())
+            add(mut ex_b[2], std.num.max(0.0f32, bb - bmid).to_f64())
+            observe(mut mc_a[0], ga, br)
+            observe(mut mc_a[1], ga, bg)
+            observe(mut mc_a[2], ga, bb)
+            observe(mut mc_b[0], gb, ar)
+            observe(mut mc_b[1], gb, ag)
+            observe(mut mc_b[2], gb, ab)
+            observe(mut cc[0], ar, br)
+            observe(mut cc[1], ar, bg)
+            observe(mut cc[2], ar, bb)
+            observe(mut cc[3], ag, br)
+            observe(mut cc[4], ag, bg)
+            observe(mut cc[5], ag, bb)
+            observe(mut cc[6], ab, br)
+            observe(mut cc[7], ab, bg)
+            observe(mut cc[8], ab, bb)
+        }
+    }
+    if n < 400.0 || diff_sum < 4.5 * n { return false }
+    let sd_ca = Vec.filled<f64>(3, 0.0)
+    let sd_cb = Vec.filled<f64>(3, 0.0)
+    let max_ca = 0.0f64
+    let max_cb = 0.0f64
+    let dom_a = 0u64
+    let dom_b = 0u64
+    for c in 0u64..3 {
+        sd_ca[c] = sigma(ch_a[c])
+        sd_cb[c] = sigma(ch_b[c])
+        if sd_ca[c] > max_ca {
+            max_ca = sd_ca[c]
+            dom_a = c
+        }
+        if sd_cb[c] > max_cb {
+            max_cb = sd_cb[c]
+            dom_b = c
+        }
+    }
+    let gray_a = max_ca < 8.0
+    let gray_b = max_cb < 8.0
+    if gray_a && gray_b { return false }
+    let mean_a = mono_a.sum / n
+    let mean_b = mono_b.sum / n
+    if (!gray_a && mean_a >= 110.0) || (!gray_b && mean_b >= 110.0) { return false }
+    let act_a = Vec.filled<bool>(3, false)
+    let act_b = Vec.filled<bool>(3, false)
+    let n_act_a = 0u64
+    let n_act_b = 0u64
+    for c in 0u64..3 {
+        if !gray_a && sd_ca[c] >= std.num.max(8.0f64, 0.25*max_ca) {
+            act_a[c] = true
+            n_act_a += 1
+        }
+        if !gray_b && sd_cb[c] >= std.num.max(8.0f64, 0.25*max_cb) {
+            act_b[c] = true
+            n_act_b += 1
+        }
+    }
+    if gray_a {
+        if n_act_b < 2 || sigma(mono_a) < 10.0 { return false }
+        for c in 0u64..3 {
+            if act_b[c] && corr(mc_a[c]) >= 0.88 { return true }
+        }
+        return false
+    }
+    if gray_b {
+        if n_act_a < 2 || sigma(mono_b) < 10.0 { return false }
+        for c in 0u64..3 {
+            if act_a[c] && corr(mc_b[c]) >= 0.88 { return true }
+        }
+        return false
+    }
+    let rel_a = Vec.filled<f64>(3, 0.0)
+    let rel_b = Vec.filled<f64>(3, 0.0)
+    let common_cnt = 0u64
+    let shared_max = -1.0f64
+    let shared_ge_80 = 0u64
+    let any_missing = false
+    let max_power_diff = 0.0f64
+    for c in 0u64..3 {
+        rel_a[c] = sd_ca[c] / max_ca
+        rel_b[c] = sd_cb[c] / max_cb
+        if std.num.min(rel_a[c], rel_b[c]) < 0.15 && std.num.max(rel_a[c], rel_b[c]) >= 0.25 {
+            any_missing = true
+        }
+        let pd = std.f64.abs(rel_a[c]*rel_a[c] - rel_b[c]*rel_b[c])
+        if pd > max_power_diff { max_power_diff = pd }
+        if act_a[c] && act_b[c] {
+            common_cnt += 1
+            let r = corr(cc[c*3 + c])
+            if r > shared_max { shared_max = r }
+            if r >= 0.80 { shared_ge_80 += 1 }
+        }
+    }
+    if common_cnt > 0 {
+        if any_missing && shared_max >= 0.70 { return true }
+        if common_cnt >= 2 && max_power_diff >= 0.20 {
+            let va = Vec.filled<f64>(3, 0.0)
+            let vb = Vec.filled<f64>(3, 0.0)
+            let max_va = 1.0f64
+            let max_vb = 1.0f64
+            for c in 0u64..3 {
+                let sa = sigma(ex_a[c])
+                let sb = sigma(ex_b[c])
+                va[c] = sa*sa
+                vb[c] = sb*sb
+                if va[c] > max_va { max_va = va[c] }
+                if vb[c] > max_vb { max_vb = vb[c] }
+            }
+            let any_distinct = false
+            let distinct_low_power = false
+            for c in 0u64..3 {
+                let ea = va[c] / max_va
+                let eb = vb[c] / max_vb
+                if std.num.min(ea, eb) < 0.15 && std.num.max(ea, eb) > 0.35 {
+                    any_distinct = true
+                    if std.num.min(rel_a[c]*rel_a[c], rel_b[c]*rel_b[c]) < 0.15 {
+                        distinct_low_power = true
+                    }
+                }
+            }
+            if any_distinct {
+                let cross_max = -1.0f64
+                for i in 0u64..3 {
+                    for j in 0u64..3 {
+                        if i == j { continue }
+                        let cr = corr(cc[i*3 + j])
+                        if cr > cross_max { cross_max = cr }
+                    }
+                }
+                if cross_max >= 0.85 || (shared_ge_80 >= 2 && distinct_low_power) { return true }
+            }
+        }
+    }
+    if dom_a != dom_b {
+        for p in panels {
+            if p.name != a.name || same_rect(p.rect, a.rect) || same_rect(p.rect, b.rect) { continue }
+            if !approx_same_size(a, p) { continue }
+            if channel_corr_resampled(a, dom_a, p, dom_a) > 0.65 &&
+                channel_corr_resampled(b, dom_b, p, dom_b) > 0.65 {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn compare_channels(a: Panel, b: Panel, mut hits: Vec<blood_scanner.Hit>) -> bool {
     if !(a.dark && b.dark && (a.color || b.color)) { return false }
     if a.split_channels || b.split_channels { return true }
@@ -1085,17 +1810,40 @@ priv fn compare_channels(a: Panel, b: Panel, mut hits: Vec<blood_scanner.Hit>) -
 
 priv fn recolored(a: Panel, b: Panel) -> bool {
     let changed = 0u64
+    let diff_sq = 0.0f64
+    let norm_a_sq = 0.0f64
+    let norm_b_sq = 0.0f64
     for i in 0u64..a.gray.len() {
-        let lo = 255.0f32
-        let hi = -255.0f32
-        for c in 0u64..3 {
-            let d = a.rgb[c][i]-b.rgb[c][i]
-            lo = std.num.min(lo,d)
-            hi = std.num.max(hi,d)
-        }
-        if hi-lo > 25.0 { changed += 1 }
+        let ar = a.rgb[0][i].to_f64()
+        let ag = a.rgb[1][i].to_f64()
+        let ab = a.rgb[2][i].to_f64()
+        let br = b.rgb[0][i].to_f64()
+        let bg = b.rgb[1][i].to_f64()
+        let bb = b.rgb[2][i].to_f64()
+        let d0 = ar - br
+        let d1 = ag - bg
+        let d2 = ab - bb
+        let lo = std.num.min(d0, std.num.min(d1, d2))
+        let hi = std.num.max(d0, std.num.max(d1, d2))
+        if hi - lo > 25.0 { changed += 1 }
+        let ma = (ar + ag + ab) / 3.0
+        let mb = (br + bg + bb) / 3.0
+        let car = ar - ma
+        let cag = ag - ma
+        let cab = ab - ma
+        let cbr = br - mb
+        let cbg = bg - mb
+        let cbb = bb - mb
+        norm_a_sq += car*car + cag*cag + cab*cab
+        norm_b_sq += cbr*cbr + cbg*cbg + cbb*cbb
+        let er = car - cbr
+        let eg = cag - cbg
+        let eb = cab - cbb
+        diff_sq += er*er + eg*eg + eb*eb
     }
-    changed*100 >= 15*a.gray.len()
+    if changed*100 < 15*a.gray.len() { return false }
+    let max_norm = std.num.max(norm_a_sq, norm_b_sq)
+    max_norm > 1.0 && diff_sq >= 0.3025 * max_norm
 }
 
 priv fn edited(a: Panel, b: Panel, global: f64, mut hits: Vec<blood_scanner.Hit>) {
@@ -1127,7 +1875,14 @@ priv fn edited(a: Panel, b: Panel, global: f64, mut hits: Vec<blood_scanner.Hit>
     }
 }
 
-priv fn compare(a: Panel, b: Panel, mut hits: Vec<blood_scanner.Hit>) {
+@derive(Copy)
+priv struct StretchCandidate {
+    priv i: u64
+    priv j: u64
+    priv score: f64
+}
+
+priv fn compare(a: Panel, b: Panel, panels: [Panel], idx_a: u64, idx_b: u64, mut hits: Vec<blood_scanner.Hit>, mut stretch_cands: Vec<StretchCandidate>) {
     let same_size = a.w == b.w && a.h == b.h
     if !a.dots.is_empty() || !b.dots.is_empty() {
         if same_size && !a.dots.is_empty() && !b.dots.is_empty() {
@@ -1141,10 +1896,15 @@ priv fn compare(a: Panel, b: Panel, mut hits: Vec<blood_scanner.Hit>) {
         }
         return
     }
-    if same_size && compare_channels(a,b,mut hits) { return }
+    let split_merge = is_split_channel_merge(a, b, panels)
+    if same_size && !split_merge && compare_channels(a,b,mut hits) { return }
     if strip_match(a,b,mut hits) { return }
+    let same_aspect = a.rect.w * b.rect.h * 100 <= b.rect.w * a.rect.h * 125 &&
+        b.rect.w * a.rect.h * 100 <= a.rect.w * b.rect.h * 125
+    let same_active = a.active[0] == b.active[0] && a.active[1] == b.active[1] && a.active[2] == b.active[2]
     let coarse = blood_scanner.simd.zncc_f32(a.coarse,b.coarse)
-    if coarse >= 0.93 && std.num.min(a.hp_sd,b.hp_sd) < std.num.max(a.hp_sd,b.hp_sd)*0.66 {
+    if !split_merge && same_aspect && (!a.dark || !b.dark || same_active) &&
+        coarse >= 0.93 && std.num.min(a.hp_sd,b.hp_sd) < std.num.max(a.hp_sd,b.hp_sd)*0.66 {
         let left = a.hp_sd
         let right = b.hp_sd
         if deviation(a.coarse) > 3.0 && deviation(b.coarse) > 3.0 && coarse-shifted(a.coarse,b.coarse,16,16,[]) > 0.35 {
@@ -1153,19 +1913,31 @@ priv fn compare(a: Panel, b: Panel, mut hits: Vec<blood_scanner.Hit>) {
         }
     }
     let global = if same_size { blood_scanner.simd.zncc_f32(a.detail,b.detail) } else { 0.0f64 }
-    if same_size && (a.color || b.color) && coarse > 0.6 {
+    if !split_merge && same_size && (a.color || b.color) && coarse > 0.6 {
         let rank = blood_scanner.simd.zncc_f32(a.rank,b.rank)
         if rank > 0.9 && recolored(a,b) && rank-shifted(a.rank,b.rank,a.w,a.h,[]) >= 0.38 {
-            hits.push(hit(a,b,"stain_lut_invariant_reuse",rank,"{\"rank_zncc\":$rank}"))
+            let ra_hp = difference(a.rank, blur(a.rank, a.w, a.h, 2))
+            let rb_hp = difference(b.rank, blur(b.rank, b.w, b.h, 2))
+            let detail_rank = blood_scanner.simd.zncc_f32(ra_hp, rb_hp)
+            if detail_rank >= 0.72 && detail_rank - shifted(ra_hp, rb_hp, a.w, a.h, []) >= 0.35 {
+                hits.push(hit(a,b,"stain_lut_invariant_reuse",rank,"{\"rank_zncc\":$rank,\"detail_rank\":$detail_rank}"))
+            }
         }
     }
-    if global >= 0.78 && global < 0.99999 { edited(a,b,global,mut hits) }
+    if !split_merge && global >= 0.78 && global < 0.99999 { edited(a,b,global,mut hits) }
     let count = hits.len()
-    overlap(a,b,false,mut hits)
-    if hits.len() == count { overlap(a,b,true,mut hits) }
+    let m0 = if !split_merge { overlap(a,b,false,mut hits) } else { 0u64 }
+    let m1 = if hits.len() == count { overlap(a,b,true,mut hits) } else { 0u64 }
+    if !split_merge && hits.len() == count && a.w >= 48 && a.h >= 48 && b.w >= 48 && b.h >= 48 &&
+        a.hp_sd >= 2.5 && b.hp_sd >= 2.5 && a.entropy >= 4.2 && b.entropy >= 4.2 {
+        let dscore = dihedral_coarse_score(a.coarse_hp, b.coarse_hp)
+        let m = std.num.max(m0, m1)
+        let match_bonus = if m >= 6 { 0.55 } else { m.to_f64() / 24.0 }
+        stretch_cands.push(StretchCandidate { i: idx_a, j: idx_b, score: std.num.max(dscore, match_bonus) })
+    }
     if global < 0.78 && hits.len() == count {
         compare_bands(a,b,mut hits)
-        compare_patches(a,b,false,mut hits)
+        if !split_merge { compare_patches(a,b,false,mut hits) }
     }
 }
 
@@ -1194,10 +1966,35 @@ pub fn scan_paper_visual_deep(paper_id: str, names: [str], blobs: [Vec<u8>], cap
         for r in boxes {
             if panels.len() >= 48 { break }
             let .Some(p) = prepare(im,names[i],r,caption) else { continue }
-            rectangular_mask(p,mut hits)
-            compare_patches(p,p,true,mut hits)
-            for j in 0u64..panels.len() { compare(panels[j],p,mut hits) }
             panels.push(move p)
+        }
+    }
+    let stretch_cands = Vec.new<StretchCandidate>()
+    for i in 0u64..panels.len() {
+        rectangular_mask(panels[i],mut hits)
+        compare_patches(panels[i],panels[i],true,mut hits)
+        for j in 0u64..i {
+            compare(panels[j],panels[i],panels,j,i,mut hits,mut stretch_cands)
+        }
+    }
+    if !stretch_cands.is_empty() {
+        stretch_cands.sort_by { a,b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
+        let limit = if panels.len() <= 10 { stretch_cands.len() } else { std.num.min(12u64, stretch_cands.len()) }
+        let tilted_built = Vec.filled<bool>(panels.len(), false)
+        let tilted_cache = Vec.with_capacity<Vec<Features>>(panels.len())
+        for k in 0u64..panels.len() { tilted_cache.push([]) }
+        for c_idx in 0u64..limit {
+            let cand = stretch_cands[c_idx]
+            if panels.len() > 10 && cand.score < 0.48 { break }
+            if !tilted_built[cand.i] {
+                tilted_cache[cand.i] = build_tilted(panels[cand.i])
+                tilted_built[cand.i] = true
+            }
+            if !tilted_built[cand.j] {
+                tilted_cache[cand.j] = build_tilted(panels[cand.j])
+                tilted_built[cand.j] = true
+            }
+            let _ = compare_stretched(panels[cand.i], panels[cand.j], tilted_cache[cand.i], tilted_cache[cand.j], mut hits)
         }
     }
     hits

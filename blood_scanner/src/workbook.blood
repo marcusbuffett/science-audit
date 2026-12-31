@@ -653,6 +653,9 @@ priv struct Guards {
     normalizing_formula: regex.Matcher
     id_header: regex.Matcher
     transform_header: regex.Matcher
+    control_header: regex.Matcher
+    stat_axis_header: regex.Matcher
+    pval_header: regex.Matcher
 }
 
 priv fn guards() -> Guards fails { regex.Refused } {
@@ -664,6 +667,9 @@ priv fn guards() -> Guards fails { regex.Refused } {
         normalizing_formula: regex.Matcher.compile(r"/\$?[A-Z]{1,3}\$\d+|^=\(?-?\d+(?:\.\d+)?\*|[*/]-?\d+(?:\.\d+)?\)?$|^=\(?1-", regex.CompileOptions {})?,
         id_header: regex.Matcher.compile(r"^(?:(?:sample|tumou?r|patient|subject|gene|specimen|participant|case)\s*(?:id|identifier|name)?|id)$", regex.CompileOptions {})?,
         transform_header: regex.Matcher.compile(r"\b(norm(?:alized|alised)?|rel(?:ative)?|fold|ratio|pct|percent|percentage|scaled|corrected|calibrated|log\d*|ln|exp|conc(?:entration)?|dose|time|sec(?:onds?)?|min(?:utes?)?|hrs?|hours?|days?|years?|age|nm|um|mm|cm|ml|ul|mg|ug|ng|pg|mol|mmolar|umolar|kda|bp|kb|mb|temp(?:erature)?|deg|celsius|kelvin|fahrenheit|wavelength|mass|mz|index|rank|order|bin|position|coord(?:inate)?|x|y|z|axis|standard|calibration|p[\s._-]?(?:val(?:ue)?|adj(?:usted)?|format)|q[\s._-]?val(?:ue)?|fdr|bonferroni|z[\s._-]?score|ppv|npv|sens(?:itivity)?|spec(?:ificity)?|precision|recall|cfi|tli|fpr|fnr|tpr|tnr|miss(?:[\s._-]?rate)?|r[\s._-]?squared?|r2|adj(?:usted)?[\s._-]?r|expected|prob(?:ability|abilities)?|fractions?|frac)\b|%", regex.CompileOptions {})?,
+        control_header: regex.Matcher.compile(r"\b(control|ctrl|wt|wild[\s_-]?type|dmso|vehicle|veh|mock|untreated|unstimulated|uninfected|baseline|blank|pbs|saline|sham|buffer|media|medium|standard|ref(?:erence)?|normal|healthy|empty|vector|ev|scramble[d]?|scr|shctrl|sictrl|sinc|shnc|nc|nt|non[\s_-]?targeting|naive|input|igg|isotype|gapdh|actin|tubulin|dapi|neg(?:ative)?|pos(?:itive)?)\b", regex.CompileOptions {})?,
+        stat_axis_header: regex.Matcher.compile(r"\b(conc(?:entration)?|dose|time|sec(?:onds?)?|min(?:utes?)?|hrs?|hours?|days?|years?|age|nm|um|mm|cm|ml|ul|mg|ug|ng|pg|mol|mmolar|umolar|kda|bp|kb|mb|temp(?:erature)?|deg|celsius|kelvin|fahrenheit|wavelength|mass|mz|index|rank|order|bin|position|coord(?:inate)?|x|y|z|axis|standard|calibration|p[\s._-]?(?:val(?:ue)?|adj(?:usted)?|format)|padj|pval|pvalue|adj[\s._-]?p|q[\s._-]?val(?:ue)?|qval|qvalue|fdr|bonferroni|bh|z[\s._-]?score|r[\s._-]?squared?|r2|adj(?:usted)?[\s._-]?r|expected|prob(?:ability|abilities)?)\b", regex.CompileOptions {})?,
+        pval_header: regex.Matcher.compile(r"\b(p[\s._-]?(?:val(?:ue)?|adj(?:usted)?|format)|padj|pval|pvalue|adj[\s._-]?p|q[\s._-]?val(?:ue)?|qval|qvalue|fdr|bonferroni|bh)\b", regex.CompileOptions {})?,
     }
 }
 
@@ -827,7 +833,7 @@ priv fn volatile_hits(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.Workbo
     }
     if count > 0 {
         let cells = std.text.join(samples, ",")
-        emit(mut hits, wb, "live_volatile_rand_formula", sheet.columns[first],
+        emit(mut hits, wb, "volatile_rand_formula", sheet.columns[first],
             "\"affected_cells\":$count,\"total_cells\":${sheet.total_cells},\"sample_cells\":[$cells]")
     }
 }
@@ -1153,12 +1159,70 @@ priv struct Location {
     col: u64
 }
 
+priv fn is_monotonic(x: [f64]) -> bool {
+    if x.len() < 2 { return true }
+    let inc = true
+    let dec = true
+    for i in 1..x.len() {
+        if x[i] < x[i - 1] { inc = false }
+        if x[i] > x[i - 1] { dec = false }
+        if !inc && !dec { return false }
+    }
+    true
+}
+
+priv fn norm_header(s: str) -> str {
+    let low = std.text.ascii_lower_str(s)
+    let out = ""
+    let space = false
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if std.text.is_ascii_alnum(b) {
+            if space && !out.is_empty() { out.push(" ") }
+            out.push(low[i..i + 1])
+            space = false
+        } else {
+            space = true
+        }
+    }
+    out
+}
+
+priv fn r_join_pair(a: str, b: str) -> bool {
+    if a.len() <= 2 || b.len() <= 2 || a.len() != b.len() { return false }
+    let pa = a[0..a.len() - 2]
+    let pb = b[0..b.len() - 2]
+    if pa != pb { return false }
+    let sa = a[a.len() - 2..a.len()]
+    let sb = b[b.len() - 2..b.len()]
+    (sa == ".x" && sb == ".y") || (sa == ".y" && sb == ".x") || (sa == "_x" && sb == "_y") || (sa == "_y" && sb == "_x")
+}
+
+priv fn benign_dup_pair(a_hdr: str, b_hdr: str, same_sheet: bool, g: Guards) -> bool {
+    let la = norm_header(a_hdr)
+    let lb = norm_header(b_hdr)
+    if same_sheet && (la.is_empty() || lb.is_empty() || la == lb) { return true }
+    if !same_sheet && !la.is_empty() && la == lb && regex.is_match(g.control_header, la) { return true }
+    let ra = std.text.ascii_lower_str(a_hdr).trim()
+    let rb = std.text.ascii_lower_str(b_hdr).trim()
+    if (ra.starts_with("neg|") && rb.starts_with("pos|") && ra[4..ra.len()] == rb[4..rb.len()]) ||
+        (ra.starts_with("pos|") && rb.starts_with("neg|") && ra[4..ra.len()] == rb[4..rb.len()]) { return true }
+    if (ra == "avgp" && rb == "topoavgp") || (ra == "topoavgp" && rb == "avgp") { return true }
+    if r_join_pair(ra, rb) { return true }
+    if !la.is_empty() && !lb.is_empty() && regex.is_match(g.pval_header, la) && regex.is_match(g.pval_header, lb) { return true }
+    false
+}
+
 priv fn duplicates(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookData,
-    mut seen: Map<str, Vec<Location>>, loc: Location) {
+    mut seen: Map<str, Vec<Location>>, loc: Location, g: Guards) {
     let c = wb.sheets[loc.sheet].columns[loc.col]
     let x = c.values.view_of()
     let n = x.len()
-    if n < 8 || !variable(x) || !distinct(x, 6) { return }
+    if n < 8 || !variable(x) || !distinct(x, 6) || is_monotonic(x) { return }
+    let dec = decimals(x)
+    if dec * 2 < n && (n < 20 || !distinct(x, 12)) { return }
+    let hdr_low = std.text.ascii_lower_str(c.header).replace("_", " ").trim()
+    if !hdr_low.is_empty() && regex.is_match(g.stat_axis_header, hdr_low) { return }
     let key = "$n/${x[0]}/${x[n / 2]}/${x[n - 1]}"
     if seen.get_view(key) is .Some(prior) {
         for other in prior {
@@ -1166,6 +1230,7 @@ priv fn duplicates(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookD
             let i = 0u64
             while i < n && a.values[i] == x[i] { i += 1 }
             if i == n {
+                if benign_dup_pair(a.header, c.header, other.sheet == loc.sheet, g) { continue }
                 emit(mut hits, wb, "duplicate_column", c, pair_details(a, c, n))
                 return
             }
@@ -1240,7 +1305,7 @@ pub fn scan_workbook(wb: blood_scanner.WorkbookData) -> Vec<blood_scanner.Hit> {
             seeded(mut hits, wb, c, streams)
             let loc = Location { sheet: s, col: i }
             if !p.excluded {
-                duplicates(mut hits, wb, mut seen, loc)
+                duplicates(mut hits, wb, mut seen, loc, g)
                 if !p.transform && usable(c.values) {
                     if pairs.len() < 40 { pairs.push(i) }
                     if !p.external && c.values.len() >= 20 && decimals(c.values) * 2 >= c.values.len() &&
@@ -1337,14 +1402,14 @@ test "workbook_synthetic_xlsx" {
     assert wb.total_formula_cells == 22
     assert wb.volatile_formula_cells == 1
     assert wb.sheets[0].total_cells == 115
-    assert has(hits, "live_volatile_rand_formula")
+    assert has(hits, "volatile_rand_formula")
     assert has(hits, "exact_midpoint")
     assert has(hits, "partial_column_scale")
     assert has(hits, "workbook_formula_override")
     assert has(hits, "seeded_stream")
     for h in hits {
         assert (try std.json.decode<std.json.Value>(h.detail_json)).is_ok()
-        if h.rule == "live_volatile_rand_formula" {
+        if h.rule == "volatile_rand_formula" {
             assert h.detail_json.contains("G2")
             assert h.detail_json.contains("=RANDBETWEEN(1,100)")
         }

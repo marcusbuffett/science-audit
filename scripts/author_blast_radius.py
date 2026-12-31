@@ -1,4 +1,4 @@
-"""Read-only OpenAlex expansion. Run from repo root with PYTHONPATH=.:python.
+"""Read-only OpenAlex expansion. Run from repo root with PYTHONPATH=.
 
 Dry runs perform discovery only. Downloads reuse existing paper assets.
 Use --scan-v9 alone to scan previously downloaded assets in the output directory.
@@ -19,9 +19,8 @@ from lxml import html
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from batch_scanner import external_repos, fetch
-from batch_scanner.detectors import source_data_forensics_v9 as v9
 from scripts import audit_db
+from scripts.lib import blood_runner, external_repos, fetch
 
 LOG = logging.getLogger(__name__)
 PUBLISHERS = {
@@ -360,10 +359,10 @@ def process(p, args):
                     paper=key,
                     pmcid=p["pmcid"],
                     citations=p["citations"],
-                    high_signal_rule=h["rule"] in v9.V9_RULES,
+                    high_signal_rule=h["rule"] in blood_runner.V9_RULES,
                     **h,
                 )
-                for h in v9.scan_paper(books, xml=xml, only=True)
+                for h in blood_runner.scan_paper(root, mode="workbook")
             ]
     except Exception as exc:  # noqa: BLE001 -- isolate malformed public files per paper
         LOG.warning("%s failed: %s", key, type(exc).__name__)

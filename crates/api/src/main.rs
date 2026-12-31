@@ -1,11 +1,13 @@
 mod align;
 mod analytics;
 mod cache;
+mod doi;
 mod findings;
 mod newsletter;
 mod og;
 mod ratelimit;
 mod scorecard;
+mod seo;
 
 use axum::{
     Json, Router,
@@ -39,12 +41,14 @@ pub struct AppState {
     pub pool: PgPool,
     pub cache: Arc<AppCache>,
     pub index_html: Arc<String>,
+    pub static_dir: PathBuf,
     pub fonts: Arc<usvg::fontdb::Database>,
     pub base_url: Arc<String>,
     pub redirect_hosts: Arc<Vec<String>>,
     pub general_limiter: Arc<RateLimiter>,
     pub expensive_limiter: Arc<RateLimiter>,
     pub subscribe_limiter: Arc<RateLimiter>,
+    pub doi_batch_limiter: Arc<RateLimiter>,
     pub trusted_proxy_hops: usize,
     pub origin_secret: Option<Arc<String>>,
     pub og_render_sem: Arc<Semaphore>,
@@ -260,10 +264,27 @@ fn app(state: AppState, dir: PathBuf) -> Router {
             HeaderValue::from_static("public, max-age=31536000, immutable"),
         ));
 
+    let public_api = Router::new()
+        .route("/api/v1/doi/{*doi}", get(doi::api_get_doi))
+        .route("/api/v1/dois", post(doi::api_batch_dois))
+        .route("/llms.txt", get(seo::llms_txt))
+        .route("/openapi.json", get(seo::openapi_json))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(middleware::from_fn(doi::public_cors_middleware));
+
     Router::new()
         .nest("/rpc", rpc)
         .nest("/assets", assets)
+        .merge(public_api)
         .route("/healthz", get(health))
+        .route("/robots.txt", get(seo::robots_txt))
+        .route("/sitemap.xml", get(seo::sitemap_index))
+        .route("/sitemaps/pages.xml", get(seo::sitemap_pages))
+        .route("/sitemaps/papers/{shard_xml}", get(seo::sitemap_papers_shard))
+        .route(
+            "/sitemaps/findings/{shard_xml}",
+            get(seo::sitemap_findings_shard),
+        )
         .route("/og/default.png", get(og::og_default))
         .route("/og/finding/{id_png}", get(og::og_finding))
         .route("/og/paper/{pmcid_png}", get(og::og_paper))
@@ -278,7 +299,8 @@ fn app(state: AppState, dir: PathBuf) -> Router {
         .route("/methodology", get(og::methodology_page))
         .route("/finding/{id}", get(og::finding_page))
         .route("/paper/{pmcid}", get(og::paper_page))
-        .fallback_service(ServeDir::new(dir))
+        .route("/doi/{*doi}", get(doi::doi_page))
+        .fallback(doi::fallback_doi_or_static)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             canonical_host_redirect,
@@ -391,6 +413,8 @@ fn build_state(pool: PgPool, dir: &PathBuf) -> AppState {
     let general_rps: f64 = env_parse("RATE_LIMIT_GENERAL_RPS", 40.0);
     let expensive_burst: f64 = env_parse("RATE_LIMIT_EXPENSIVE_BURST", 12.0);
     let expensive_rps: f64 = env_parse("RATE_LIMIT_EXPENSIVE_RPS", 2.0);
+    let doi_batch_burst: f64 = env_parse("RATE_LIMIT_DOI_BATCH_BURST", 20.0);
+    let doi_batch_rps: f64 = env_parse("RATE_LIMIT_DOI_BATCH_RPS", 4.0);
     let trusted_proxy_hops: usize = env_parse("TRUSTED_PROXY_HOPS", 1);
     let origin_secret = env::var("ORIGIN_SHARED_SECRET")
         .ok()
@@ -404,6 +428,7 @@ fn build_state(pool: PgPool, dir: &PathBuf) -> AppState {
         pool,
         cache: Arc::new(AppCache::new()),
         index_html: Arc::new(index_html),
+        static_dir: dir.clone(),
         fonts: og::load_fonts(),
         base_url: Arc::new(base_url),
         redirect_hosts: Arc::new(redirect_hosts),
@@ -418,6 +443,11 @@ fn build_state(pool: PgPool, dir: &PathBuf) -> AppState {
             rate_limit_enabled,
         )),
         subscribe_limiter: Arc::new(RateLimiter::new(5.0, 0.05, rate_limit_enabled)),
+        doi_batch_limiter: Arc::new(RateLimiter::new(
+            doi_batch_burst,
+            doi_batch_rps,
+            rate_limit_enabled,
+        )),
         trusted_proxy_hops,
         origin_secret,
         og_render_sem: Arc::new(Semaphore::new(max_og_renders.max(1))),
@@ -699,5 +729,373 @@ mod tests {
             "<script defer src=\"https://stats.example/s.js\" data-website-id=\"site-123\" data-domains=\"audit.science\"></script>"
         ));
         assert!(injected.ends_with("</head><body></body></html>"));
+    }
+
+    #[tokio::test]
+    async fn public_doi_api_llms_openapi_robots_and_sitemaps_work() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/test")
+            .unwrap();
+        pool.close().await;
+        let dir = PathBuf::from(".");
+        let mut state = build_state(pool, &dir);
+        state.index_html = Arc::new(
+            "<html><head><title>Audit Science</title></head><body><div id=\"root\"></div></body></html>"
+                .into(),
+        );
+        // Pre-populate cached DOI responses covering all 3 states.
+        let found_json = json!({
+            "doi": "10.1038/s41586-022-04754-6",
+            "status": "audited_with_findings",
+            "audited": true,
+            "audit_url": "https://audit.science/paper/PMC9123456",
+            "doi_url": "https://audit.science/10.1038/s41586-022-04754-6",
+            "paper": {
+                "pmcid": "PMC9123456",
+                "doi": "10.1038/s41586-022-04754-6",
+                "title": "Example High-Impact Paper",
+                "authors": ["Alice Smith", "Bob Jones"],
+                "journal": "Nature",
+                "year": 2022,
+                "citations": 420,
+                "is_retracted": false,
+                "has_correction": false,
+                "has_expression_of_concern": false
+            },
+            "public_finding_count": 1,
+            "findings": [{
+                "id": 999,
+                "severity": "critical",
+                "outcome_impact": "changes_or_invalidates_outcome",
+                "modality": "synthetic_or_prng_data",
+                "category": "data_integrity",
+                "headline": "Synthetic column in Figure 2",
+                "summary": "Column values match a PRNG stream.",
+                "has_visual_proof": false,
+                "cross_model_verified": true,
+                "url": "https://audit.science/finding/999",
+                "created_at": "2026-01-01T00:00:00Z"
+            }]
+        });
+        let clean_json = json!({
+            "doi": "10.1038/clean-paper-2024",
+            "status": "audited_clean",
+            "audited": true,
+            "audit_url": "https://audit.science/10.1038/clean-paper-2024",
+            "doi_url": "https://audit.science/10.1038/clean-paper-2024",
+            "paper": {
+                "pmcid": "PMC7777777",
+                "doi": "10.1038/clean-paper-2024",
+                "title": "Clean Screened Study",
+                "authors": ["Carol Lee"],
+                "journal": "Nature",
+                "year": 2024,
+                "citations": 12,
+                "is_retracted": false,
+                "has_correction": false,
+                "has_expression_of_concern": false
+            },
+            "public_finding_count": 0,
+            "findings": []
+        });
+        let missing_json = json!({
+            "doi": "10.9999/not-audited-yet",
+            "status": "not_audited",
+            "audited": false,
+            "audit_url": "https://audit.science/10.9999/not-audited-yet",
+            "doi_url": "https://audit.science/10.9999/not-audited-yet",
+            "paper": null,
+            "public_finding_count": 0,
+            "findings": []
+        });
+        state.cache.entities.insert(
+            "api:v1:doi:10.1038/s41586-022-04754-6".into(),
+            Bytes::from(serde_json::to_vec(&found_json).unwrap()),
+            Duration::from_secs(60),
+        );
+        state.cache.entities.insert(
+            "api:v1:doi:10.1038/clean-paper-2024".into(),
+            Bytes::from(serde_json::to_vec(&clean_json).unwrap()),
+            Duration::from_secs(60),
+        );
+        state.cache.entities.insert(
+            "api:v1:doi:10.9999/not-audited-yet".into(),
+            Bytes::from(serde_json::to_vec(&missing_json).unwrap()),
+            Duration::from_secs(60),
+        );
+
+        let router = app(state, dir);
+
+        // 1. Direct DOI route with findings redirects to /paper/{pmcid}
+        for path in [
+            "/10.1038/s41586-022-04754-6",
+            "/doi/10.1038/s41586-022-04754-6",
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FOUND, "{path}");
+            assert_eq!(
+                resp.headers().get(header::LOCATION).unwrap(),
+                "/paper/PMC9123456"
+            );
+        }
+
+        // 2. Direct DOI route for audited clean paper renders 200 status page with JSON-LD + semantic HTML
+        let clean_resp = router
+            .clone()
+            .oneshot(
+                Request::get("/10.1038/clean-paper-2024")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clean_resp.status(), StatusCode::OK);
+        let clean_html = String::from_utf8(
+            axum::body::to_bytes(clean_resp.into_body(), 32768)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(clean_html.contains("Clean Screened Study"));
+        assert!(clean_html.contains("Audited · 0 confirmed public findings"));
+        assert!(clean_html.contains(r#"type="application/ld+json""#));
+        assert!(clean_html.contains("https://doi.org/10.1038/clean-paper-2024"));
+
+        // 3. Direct DOI route for not-audited (or embargoed) paper renders 200 with noindex
+        let miss_resp = router
+            .clone()
+            .oneshot(
+                Request::get("/10.9999/not-audited-yet")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(miss_resp.status(), StatusCode::OK);
+        let miss_html = String::from_utf8(
+            axum::body::to_bytes(miss_resp.into_body(), 32768)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(miss_html.contains("Not yet audited"));
+        assert!(miss_html.contains(r#"<meta name="robots" content="noindex, follow"/>"#));
+
+        // 4. JSON API with CORS + OPTIONS preflight + validation
+        let api_resp = router
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/doi/10.1038/s41586-022-04754-6")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api_resp.status(), StatusCode::OK);
+        assert_eq!(
+            api_resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            "*"
+        );
+        let bad_api = router
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/doi/not-a-doi")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_api.status(), StatusCode::BAD_REQUEST);
+
+        let preflight = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/dois")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            "*"
+        );
+
+        // Batch validation: empty & >100 rejected with 400
+        let empty_batch = router
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/dois")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"dois":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_batch.status(), StatusCode::BAD_REQUEST);
+
+        let huge = serde_json::to_string(&json!({"dois": vec!["10.1038/x"; 101]})).unwrap();
+        let huge_batch = router
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/dois")
+                    .header("content-type", "application/json")
+                    .body(Body::from(huge))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(huge_batch.status(), StatusCode::BAD_REQUEST);
+
+        // 5. /robots.txt, /llms.txt, /openapi.json, /sitemaps/pages.xml
+        for (url, expected_snippet) in [
+            ("/robots.txt", "Sitemap: https://audit.science/sitemap.xml"),
+            ("/llms.txt", "/api/v1/doi/<DOI>"),
+            ("/openapi.json", "\"openapi\": \"3.1.0\""),
+            ("/sitemaps/pages.xml", "https://audit.science/scorecard"),
+        ] {
+            let r = router
+                .clone()
+                .oneshot(Request::get(url).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{url}");
+            let body = String::from_utf8(
+                axum::body::to_bytes(r.into_body(), 65536)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(body.contains(expected_snippet), "{url} missing {expected_snippet}");
+        }
+    }
+
+    #[tokio::test]
+    async fn paper_and_finding_pages_render_seo_title_json_ld_and_ssr_markup() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/test")
+            .unwrap();
+        pool.close().await;
+        let dir = PathBuf::from(".");
+        let mut state = build_state(pool, &dir);
+        state.index_html = Arc::new(
+            "<html><head><title>Audit Science</title></head><body><div id=\"root\"></div></body></html>"
+                .into(),
+        );
+        let paper_payload = json!({
+            "paper": {
+                "pmcid": "PMC1234567",
+                "doi": "10.1038/s41586-024-00001-x",
+                "title": "CRISPR <i>in vivo</i> editing in mice",
+                "authors": ["Jane Doe", {"name": "John Roe"}],
+                "journal_canonical": "Nature",
+                "year": 2024,
+                "citations": 250,
+                "is_retracted": false,
+                "has_correction": false,
+                "has_expression_of_concern": false,
+                "updated_at": "2026-02-01T00:00:00Z"
+            },
+            "headline_findings": [{
+                "id": 42,
+                "effective_severity": "critical",
+                "conclusion_impact": "changes_or_invalidates_outcome",
+                "lay_title": "Duplicated microscopy panel in Figure 3b",
+                "lay_summary": "Two panels reported as distinct treatments share identical tissue regions.",
+                "created_at": "2026-01-15T00:00:00Z"
+            }],
+            "author_diagnostics": [],
+            "inconsequential_findings": []
+        });
+        let finding_payload = json!({
+            "finding": {
+                "id": 42,
+                "effective_severity": "critical",
+                "conclusion_impact": "changes_or_invalidates_outcome",
+                "title": "Panel duplication",
+                "summary": "Technical summary",
+                "lay_title": "Duplicated microscopy panel in Figure 3b",
+                "lay_summary": "Two panels reported as distinct treatments share identical tissue regions.",
+                "lay_what_happened": "Exact pixel overlap confirmed.",
+                "lay_why_it_matters": "Undermines the primary treatment claim.",
+                "evidence_json": {},
+                "created_at": "2026-01-15T00:00:00Z",
+                "updated_at": "2026-02-01T00:00:00Z"
+            },
+            "paper": {
+                "pmcid": "PMC1234567",
+                "doi": "10.1038/s41586-024-00001-x",
+                "title": "CRISPR <i>in vivo</i> editing in mice",
+                "authors": ["Jane Doe", {"name": "John Roe"}],
+                "journal_canonical": "Nature",
+                "year": 2024,
+                "citations": 250
+            },
+            "linked_papers": [],
+            "reviews": [],
+            "sibling_findings": []
+        });
+        state.cache.entities.insert(
+            "rpc:papers.get:PMC1234567".into(),
+            Bytes::from(serde_json::to_vec(&paper_payload).unwrap()),
+            Duration::from_secs(60),
+        );
+        state.cache.entities.insert(
+            "rpc:findings.get:42".into(),
+            Bytes::from(serde_json::to_vec(&finding_payload).unwrap()),
+            Duration::from_secs(60),
+        );
+
+        let router = app(state, dir);
+
+        let paper_resp = router
+            .clone()
+            .oneshot(Request::get("/paper/PMC1234567").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(paper_resp.status(), StatusCode::OK);
+        let paper_html = String::from_utf8(
+            axum::body::to_bytes(paper_resp.into_body(), 65536)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(paper_html.contains("<title>CRISPR in vivo editing in mice (10.1038/s41586-024-00001-x) — Audit Science</title>"));
+        assert!(paper_html.contains("DOI: 10.1038/s41586-024-00001-x"));
+        assert!(paper_html.contains(r#"<script type="application/ld+json">"#));
+        assert!(paper_html.contains("ScholarlyArticle"));
+        assert!(paper_html.contains("https://doi.org/10.1038/s41586-024-00001-x"));
+        assert!(paper_html.contains("Jane Doe, John Roe"));
+        assert!(paper_html.contains("Duplicated microscopy panel in Figure 3b"));
+
+        let finding_resp = router
+            .clone()
+            .oneshot(Request::get("/finding/42").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(finding_resp.status(), StatusCode::OK);
+        let finding_html = String::from_utf8(
+            axum::body::to_bytes(finding_resp.into_body(), 65536)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(finding_html.contains("10.1038/s41586-024-00001-x"));
+        assert!(finding_html.contains("CRISPR in vivo editing in mice"));
+        assert!(finding_html.contains(r#"<script type="application/ld+json">"#));
+        assert!(finding_html.contains("Exact pixel overlap confirmed."));
+        assert!(finding_html.contains("Undermines the primary treatment claim."));
     }
 }

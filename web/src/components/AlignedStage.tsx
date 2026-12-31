@@ -1,8 +1,8 @@
-import { useLayoutEffect, useEffect, useId, useRef, useState } from 'react'
+import { useLayoutEffect, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
-import type { Frame, Gamma, ShadingMatch, ToneTable, Rect, StageLayout, TransformPlan } from './imageTransform'
+import type { EditMask, Frame, Gamma, ImageCompareAlign, ShadingMatch, ToneTable, Rect, StageLayout, TransformPlan } from './imageTransform'
 
-import { inverseProjective, cssMatrix3d, sampleTable } from './imageTransform'
+import { decodeEditMaskBits, ease, editMaskCell, inverseProjective, cssMatrix3d, sampleTable } from './imageTransform'
 
 const f2 = (n: number) => String(Math.round(n * 100) / 100)
 const f5 = (n: number) => Math.round(n * 1e5) / 1e5
@@ -214,6 +214,120 @@ function WarpCanvas({ draw, frame, style, viewport }: {
   return <canvas ref={ref} width={Math.ceil(viewport.w)} height={Math.ceil(viewport.h)} style={style} />
 }
 
+const RETOUCH_PASSES = [
+  { start: 0.00, end: 0.36, yTop: 0, posY: 0, height: 40, dir: 1 as const },
+  { start: 0.32, end: 0.68, yTop: 30, posY: 50, height: 40, dir: -1 as const },
+  { start: 0.64, end: 1.00, yTop: 60, posY: 100, height: 40, dir: 1 as const },
+]
+
+interface EditMaskGeometry {
+  editedPath: string
+  paddedPath: string
+  edgePath: string
+  maskUrl: string
+}
+
+function buildEditMaskGeometry(mask: EditMask, align: ImageCompareAlign, viewport: Rect): EditMaskGeometry | null {
+  const bytes = decodeEditMaskBits(mask)
+  if (!bytes) return null
+  const { grid_w: gw, grid_h: gh } = mask
+  const cell = (x: number, y: number) => editMaskCell(bytes, gw, x, y)
+
+  const editedSegs: string[] = []
+  const padSegs: string[] = []
+  for (let y = 0; y < gh; y++) {
+    let x = 0
+    while (x < gw) {
+      if (!cell(x, y)) { x++; continue }
+      const x0 = x
+      while (x < gw && cell(x, y)) x++
+      const run = x - x0
+      editedSegs.push(`M${x0} ${y}h${run}v1h-${run}z`)
+      // Extend border-touching edited runs slightly so mask edge blur stays opaque at the frame boundary.
+      const px0 = x0 === 0 ? -2 : x0
+      const px1 = x === gw ? gw + 2 : x
+      const py0 = y === 0 ? -2 : y
+      const py1 = y === gh - 1 ? gh + 2 : y + 1
+      padSegs.push(`M${px0} ${py0}h${px1 - px0}v${py1 - py0}h-${px1 - px0}z`)
+    }
+  }
+
+  const edgeSegs: string[] = []
+  for (let y = 1; y < gh; y++) {
+    let x = 0
+    while (x < gw) {
+      if (cell(x, y - 1) === cell(x, y)) { x++; continue }
+      const x0 = x
+      while (x < gw && cell(x, y - 1) !== cell(x, y)) x++
+      edgeSegs.push(`M${x0} ${y}h${x - x0}`)
+    }
+  }
+  for (let x = 1; x < gw; x++) {
+    let y = 0
+    while (y < gh) {
+      if (cell(x - 1, y) === cell(x, y)) { y++; continue }
+      const y0 = y
+      while (y < gh && cell(x - 1, y) !== cell(x, y)) y++
+      edgeSegs.push(`M${x} ${y0}v${y - y0}`)
+    }
+  }
+
+  const editedPath = editedSegs.join('')
+  const paddedPath = padSegs.join('')
+  const edgePath = edgeSegs.join('')
+  const vx = (viewport.x / align.a_w) * gw
+  const vy = (viewport.y / align.a_h) * gh
+  const vw = (viewport.w / align.a_w) * gw
+  const vh = (viewport.h / align.a_h) * gh
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${f2(vx)} ${f2(vy)} ${f2(vw)} ${f2(vh)}" preserveAspectRatio="none"><defs><filter id="b" x="-10%" y="-10%" width="120%" height="120%"><feGaussianBlur stdDeviation="0.55"/></filter></defs><path d="${paddedPath}" fill="#fff" filter="url(#b)"/></svg>`
+  return {
+    editedPath,
+    paddedPath,
+    edgePath,
+    maskUrl: `url("data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}")`,
+  }
+}
+
+function buildDiagonalBrushCss(retouchT: number): CSSProperties | null {
+  const images: string[] = []
+  const positions: string[] = []
+  const sizes: string[] = []
+  const repeats: string[] = []
+  const feather = 14
+  for (const pass of RETOUCH_PASSES) {
+    const pk = ease(retouchT, pass.start, pass.end)
+    if (pk <= 0.001) continue
+    let grad: string
+    if (pk >= 0.999) {
+      grad = 'linear-gradient(#fff, #fff)'
+    } else {
+      const endPct = pk * (100 + feather)
+      const startPct = endPct - feather
+      const dir = pass.dir === 1 ? 'to right' : 'to left'
+      grad = `linear-gradient(${dir}, #fff ${f2(startPct)}%, transparent ${f2(endPct)}%)`
+    }
+    images.push(grad)
+    positions.push(`0% ${pass.posY}%`)
+    sizes.push(`100% ${pass.height}%`)
+    repeats.push('no-repeat')
+  }
+  if (!images.length) return null
+  const maskImage = images.join(', ')
+  const maskPosition = positions.join(', ')
+  const maskSize = sizes.join(', ')
+  const maskRepeat = repeats.join(', ')
+  return {
+    maskImage,
+    WebkitMaskImage: maskImage,
+    maskPosition,
+    WebkitMaskPosition: maskPosition,
+    maskSize,
+    WebkitMaskSize: maskSize,
+    maskRepeat,
+    WebkitMaskRepeat: maskRepeat,
+  }
+}
+
 function editPatches({ align, viewport }: TransformPlan, frame: Frame) {
   const [s, , , , tx, ty] = frame.alignedB
   const lift = 1 - frame.pasteT
@@ -330,7 +444,7 @@ function useBakedFilteredUrls(
  * inside another finding's SVG. Pure SVG (`nested`) is kept for frame-by-frame video export.
  */
 export function AlignedStage({
-  panelAUrl, panelBUrl, plan, frame, layout, labels, ariaLabel, onError, className, fontSize = 13.5, nested, overlay,
+  panelAUrl, panelBUrl, plan, frame, layout, labels, ariaLabel, onError, className, fontSize = 13.5, nested, overlay, highlightEdits,
 }: {
   panelAUrl: string
   panelBUrl: string
@@ -346,10 +460,24 @@ export function AlignedStage({
   nested?: boolean
   /** Optional SVG elements drawn above the images in the interactive HTML+SVG layout (e.g. feed caption). */
   overlay?: ReactNode
+  /** When true and `plan.editMask` is present, highlight altered regions vs pixel-identical base islands. */
+  highlightEdits?: boolean
 }) {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '')
   const { align } = plan
-  const { a, b, merge, pasteT, showPasteOverlay } = frame
+  const { a, b, merge, pasteT, showPasteOverlay, retouchT, showRetouchOverlay } = frame
+  const editMaskGeom = useMemo(
+    () => (plan.editMask ? buildEditMaskGeometry(plan.editMask, align, plan.viewport) : null),
+    [plan.editMask, align, plan.viewport],
+  )
+  const retouchActive = Boolean(plan.editMask && editMaskGeom && showRetouchOverlay && retouchT < 1)
+  const showHighlight = Boolean(highlightEdits && plan.editMask && editMaskGeom)
+  const retouchBrushCss = retouchActive ? buildDiagonalBrushCss(retouchT) : null
+  const maskToStageMatrix = useMemo(() => {
+    if (!plan.editMask) return null
+    const [sa, , , , txa, tya] = a.matrix
+    return [sa * align.a_w / plan.editMask.grid_w, 0, 0, sa * align.a_h / plan.editMask.grid_h, txa, tya] as const
+  }, [plan.editMask, a.matrix, align.a_w, align.a_h])
   const patches = merge > 0 ? editPatches(plan, frame) : []
   const pasting = pasteT < 1
   const patchOpacity = Math.min(1, pasteT * 1.4)
@@ -439,8 +567,79 @@ export function AlignedStage({
     return () => observer.disconnect()
   }, [align.homography, plan.blurMatch, nested])
 
+  const diagSide = (frame.curtain.w + frame.curtain.h) / Math.SQRT2
+  const curtainCx = frame.curtain.x + frame.curtain.w / 2
+  const curtainCy = frame.curtain.y + frame.curtain.h / 2
+  const highlightClip = merge > 0.5 ? frame.curtain : a.clip
+
   const vectorOverlay = (
     <>
+      {retouchActive && editMaskGeom && (
+        <g pointerEvents="none" clipPath={`url(#${uid}-retouch-curtain)`}>
+          <g transform={`translate(${f2(curtainCx)} ${f2(curtainCy)}) rotate(-45)`}>
+            {RETOUCH_PASSES.map((pass, idx) => {
+              const pk = ease(retouchT, pass.start, pass.end)
+              if (pk <= 0.01 || pk >= 0.99) return null
+              const frontX = pass.dir === 1 ? -diagSide / 2 + pk * diagSide : diagSide / 2 - pk * diagSide
+              const bandY = -diagSide / 2 + (pass.yTop / 100) * diagSide
+              const bandH = (pass.height / 100) * diagSide
+              const glowW = diagSide * 0.11
+              const alpha = Math.min(1, pk * 6, (1 - pk) * 6)
+              return (
+                <g key={idx} opacity={alpha}>
+                  <rect
+                    x={frontX - glowW / 2}
+                    y={bandY}
+                    width={glowW}
+                    height={bandH}
+                    fill={`url(#${uid}-brush-glow)`}
+                  />
+                  <line
+                    x1={frontX}
+                    y1={bandY}
+                    x2={frontX}
+                    y2={bandY + bandH}
+                    stroke="#fffbeb"
+                    strokeOpacity="0.72"
+                    strokeWidth="1.5"
+                  />
+                </g>
+              )
+            })}
+          </g>
+        </g>
+      )}
+      {showHighlight && editMaskGeom && maskToStageMatrix && (
+        <g data-edit-highlight="true" pointerEvents="none" clipPath={`url(#${uid}-hl-clip)`}>
+          <path
+            d={editMaskGeom.editedPath}
+            transform={matrixAttr(maskToStageMatrix)}
+            fill="rgba(190, 18, 60, 0.25)"
+            filter={`url(#${uid}-hl-soft)`}
+          />
+          <path
+            d={editMaskGeom.edgePath}
+            transform={matrixAttr(maskToStageMatrix)}
+            fill="none"
+            stroke="#fffcf4"
+            strokeOpacity="0.88"
+            strokeWidth="3.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            vectorEffect="non-scaling-stroke"
+          />
+          <path
+            d={editMaskGeom.edgePath}
+            transform={matrixAttr(maskToStageMatrix)}
+            fill="none"
+            stroke="#0d9488"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            vectorEffect="non-scaling-stroke"
+          />
+        </g>
+      )}
       {warpCanvas && frame.warpT > 0.04 && frame.warpT < 0.96 && plan.localWarp && (
         <g pointerEvents="none" fill="none" stroke="#076e66" strokeWidth="1.8" strokeLinecap="round"
           opacity={Math.min(0.85, (frame.warpT-0.04)*5, (0.96-frame.warpT)*5)}>
@@ -493,7 +692,7 @@ export function AlignedStage({
     </>
   )
 
-  const renderPanel = (side: 'a' | 'b', patchIndex?: number) => {
+  const renderPanel = (side: 'a' | 'b', patchIndex?: number, fillContainer = false) => {
     const isB = side === 'b'
     const panel = isB ? b : a
     const patch = patchIndex === undefined ? undefined : patches[patchIndex]
@@ -508,7 +707,7 @@ export function AlignedStage({
     const moving = isB && patch
     if (nested) {
       const id = patch ? `${uid}-${side}-${patchIndex}` : `${uid}-${side}`
-      return (
+      const content = (
         <g key={id} opacity={opacity} transform={moving ? patch.transform : undefined}>
           <clipPath id={id}><rect x={clip.x} y={clip.y} width={clip.w} height={clip.h} /></clipPath>
           {moving && <rect x={clip.x} y={clip.y + 5} width={clip.w} height={clip.h} fill={shadow} />}
@@ -518,6 +717,14 @@ export function AlignedStage({
           </g>
         </g>
       )
+      if (isB && !patch && retouchActive) {
+        return (
+          <g key={`${id}-retouch`} mask={`url(#${uid}-retouch-mask)`}>
+            <g mask={`url(#${uid}-brush-mask)`}>{content}</g>
+          </g>
+        )
+      }
+      return content
     }
     const baked = isB ? bakedB : bakedA
     const channelT = plan.sharedChannels ? frame.channelT : 0
@@ -576,10 +783,10 @@ export function AlignedStage({
           transform: moving ? patch.cssTransform : undefined,
           boxShadow: moving ? `0 5px 8px ${shadow}` : undefined,
           pointerEvents: 'none',
-          left: `${(clip.x / layout.width) * 100}%`,
-          top: `${(clip.y / layout.height) * 100}%`,
-          width: `${(clip.w / layout.width) * 100}%`,
-          height: `${(clip.h / layout.height) * 100}%`,
+          left: fillContainer ? '0%' : `${(clip.x / layout.width) * 100}%`,
+          top: fillContainer ? '0%' : `${(clip.y / layout.height) * 100}%`,
+          width: fillContainer ? '100%' : `${(clip.w / layout.width) * 100}%`,
+          height: fillContainer ? '100%' : `${(clip.h / layout.height) * 100}%`,
           opacity,
         }}
       >
@@ -607,10 +814,139 @@ export function AlignedStage({
     )
   }
 
+  const renderRetouchedB = () => {
+    if (!editMaskGeom || !retouchBrushCss || frame.curtain.w <= 0.01 || frame.curtain.h <= 0.01) return null
+    const sxPct = (diagSide / frame.curtain.w) * 100
+    const syPct = (diagSide / frame.curtain.h) * 100
+    const invXPct = (frame.curtain.w / diagSide) * 100
+    const invYPct = (frame.curtain.h / diagSide) * 100
+    return (
+      <div
+        key="b-retouch-mask"
+        data-retouch-reveal="true"
+        style={{
+          position: 'absolute',
+          overflow: 'hidden',
+          pointerEvents: 'none',
+          left: `${(frame.curtain.x / layout.width) * 100}%`,
+          top: `${(frame.curtain.y / layout.height) * 100}%`,
+          width: `${(frame.curtain.w / layout.width) * 100}%`,
+          height: `${(frame.curtain.h / layout.height) * 100}%`,
+          maskImage: editMaskGeom.maskUrl,
+          WebkitMaskImage: editMaskGeom.maskUrl,
+          maskSize: '100% 100%',
+          WebkitMaskSize: '100% 100%',
+          maskRepeat: 'no-repeat',
+          WebkitMaskRepeat: 'no-repeat',
+        }}
+      >
+        <div
+          style={{
+            position: 'absolute',
+            left: `${50 - sxPct / 2}%`,
+            top: `${50 - syPct / 2}%`,
+            width: `${sxPct}%`,
+            height: `${syPct}%`,
+            transform: 'rotate(-45deg)',
+            transformOrigin: '50% 50%',
+            ...retouchBrushCss,
+          }}
+        >
+          <div
+            style={{
+              position: 'absolute',
+              left: `${50 - invXPct / 2}%`,
+              top: `${50 - invYPct / 2}%`,
+              width: `${invXPct}%`,
+              height: `${invYPct}%`,
+              transform: 'rotate(45deg)',
+              transformOrigin: '50% 50%',
+            }}
+          >
+            {renderPanel('b', undefined, true)}
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  const overlayDefs = (
+    <>
+      {retouchActive && (
+        <>
+          <clipPath id={`${uid}-retouch-curtain`}>
+            <rect x={frame.curtain.x} y={frame.curtain.y} width={frame.curtain.w} height={frame.curtain.h} />
+          </clipPath>
+          <linearGradient id={`${uid}-brush-glow`} x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stopColor="#fbbf24" stopOpacity="0" />
+            <stop offset="35%" stopColor="#fbbf24" stopOpacity="0.32" />
+            <stop offset="55%" stopColor="#e11d48" stopOpacity="0.40" />
+            <stop offset="80%" stopColor="#fbbf24" stopOpacity="0.16" />
+            <stop offset="100%" stopColor="#fbbf24" stopOpacity="0" />
+          </linearGradient>
+        </>
+      )}
+      {showHighlight && (
+        <>
+          <clipPath id={`${uid}-hl-clip`}>
+            <rect x={highlightClip.x} y={highlightClip.y} width={highlightClip.w} height={highlightClip.h} />
+          </clipPath>
+          <filter id={`${uid}-hl-soft`} x="-10%" y="-10%" width="120%" height="120%">
+            <feGaussianBlur stdDeviation="0.45" />
+          </filter>
+        </>
+      )}
+    </>
+  )
+
+  const nestedRetouchDefs = nested && retouchActive && editMaskGeom && maskToStageMatrix && (
+    <>
+      <filter id={`${uid}-retouch-soft`} x="-10%" y="-10%" width="120%" height="120%">
+        <feGaussianBlur stdDeviation="0.55" />
+      </filter>
+      <mask id={`${uid}-retouch-mask`}>
+        <path d={editMaskGeom.paddedPath} transform={matrixAttr(maskToStageMatrix)} fill="#fff" filter={`url(#${uid}-retouch-soft)`} />
+      </mask>
+      {RETOUCH_PASSES.map((pass, idx) => {
+        const pk = ease(retouchT, pass.start, pass.end)
+        if (pk <= 0.001 || pk >= 0.999) return null
+        const feather = 0.14
+        const end = pk * (1 + feather)
+        const start = end - feather
+        return (
+          <linearGradient key={idx} id={`${uid}-bp-${idx}`} x1={pass.dir === 1 ? '0' : '1'} y1="0" x2={pass.dir === 1 ? '1' : '0'} y2="0">
+            <stop offset={`${f2(Math.max(0, start) * 100)}%`} stopColor="#fff" stopOpacity={start < 0 ? Math.max(0, Math.min(1, end / feather)) : 1} />
+            <stop offset={`${f2(Math.min(1, end) * 100)}%`} stopColor="#fff" stopOpacity={end > 1 ? Math.max(0, Math.min(1, (end - 1) / feather)) : 0} />
+          </linearGradient>
+        )
+      })}
+      <mask id={`${uid}-brush-mask`}>
+        <g transform={`translate(${f2(curtainCx)} ${f2(curtainCy)}) rotate(-45)`}>
+          {RETOUCH_PASSES.map((pass, idx) => {
+            const pk = ease(retouchT, pass.start, pass.end)
+            if (pk <= 0.001) return null
+            const bandY = -diagSide / 2 + (pass.yTop / 100) * diagSide
+            const bandH = (pass.height / 100) * diagSide
+            return (
+              <rect
+                key={idx}
+                x={-diagSide / 2}
+                y={bandY}
+                width={diagSide}
+                height={bandH}
+                fill={pk >= 0.999 ? '#fff' : `url(#${uid}-bp-${idx})`}
+              />
+            )
+          })}
+        </g>
+      </mask>
+    </>
+  )
+
   const panels = (
     <>
       {renderPanel('a')}
-      {renderPanel('b')}
+      {!nested && retouchActive ? renderRetouchedB() : renderPanel('b')}
       {(merge < 1 || pasting) && patches.map((_, i) => renderPanel('a', i))}
       {pasting && patches.map((_, i) => renderPanel('b', i))}
     </>
@@ -623,6 +959,8 @@ export function AlignedStage({
           <clipPath id={`${uid}-ao`}><rect x={layout.a.x} y={layout.a.y} width={layout.a.w} height={layout.a.h} /></clipPath>
           <clipPath id={`${uid}-bo`}><rect x={layout.b.x} y={layout.b.y} width={layout.b.w} height={layout.b.h} /></clipPath>
           {filters}
+          {overlayDefs}
+          {nestedRetouchDefs}
         </defs>
         {labelNodes}
         {frameBg}
@@ -684,10 +1022,15 @@ export function AlignedStage({
         fontSize={fontSize}
         fontWeight={600}
       >
-        {outlineVisible && (
+        {(outlineVisible || retouchActive || showHighlight) && (
           <defs>
-            <clipPath id={`${uid}-ao`}><rect x={layout.a.x} y={layout.a.y} width={layout.a.w} height={layout.a.h} /></clipPath>
-            <clipPath id={`${uid}-bo`}><rect x={layout.b.x} y={layout.b.y} width={layout.b.w} height={layout.b.h} /></clipPath>
+            {outlineVisible && (
+              <>
+                <clipPath id={`${uid}-ao`}><rect x={layout.a.x} y={layout.a.y} width={layout.a.w} height={layout.a.h} /></clipPath>
+                <clipPath id={`${uid}-bo`}><rect x={layout.b.x} y={layout.b.y} width={layout.b.w} height={layout.b.h} /></clipPath>
+              </>
+            )}
+            {overlayDefs}
           </defs>
         )}
         {vectorOverlay}

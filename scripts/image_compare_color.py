@@ -14,6 +14,7 @@ removes most of that difference. The result is a 4×5 SVG ``feColorMatrix`` (row
 
 from __future__ import annotations
 
+import base64
 from typing import Any
 
 import cv2
@@ -615,6 +616,98 @@ def estimate_diff_boxes(
     return boxes or None
 
 
+def estimate_edit_mask(
+    img_a: np.ndarray, warped: np.ndarray, mask: np.ndarray, steps: dict[str, Any],
+    *, matrix: np.ndarray | None = None, b_shape: tuple[int, int] | None = None, local_warp: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Detect major organic/clone-stamp modifications over a pixel-identical shared base."""
+    overlap_px = int(mask.sum())
+    if overlap_px < MIN_PIXELS * 4:
+        return None
+    err_vals = _overlap_errors(steps, img_a, warped, mask, matrix=matrix, b_shape=b_shape, local_warp=local_warp)
+    overlay = _bright_overlay_mask(img_a, warped, _interior(mask))
+    eval_mask = mask & ~overlay
+    if eval_mask.sum() < MIN_PIXELS * 4:
+        eval_mask = mask
+    eval_px = int(eval_mask.sum())
+    if eval_px < MIN_PIXELS * 4:
+        return None
+
+    h, w = img_a.shape[:2]
+    err_map = np.zeros((h, w), dtype=np.float32)
+    err_map[mask] = np.sqrt(np.maximum(err_vals, 0.0)).astype(np.float32)
+    sigma = max(2.0, min(h, w) / 180.0)
+    eval_f = eval_mask.astype(np.float32)
+    norm_w = cv2.GaussianBlur(eval_f, (0, 0), sigma)
+    smooth = np.where(
+        norm_w > 1e-4,
+        cv2.GaussianBlur(err_map * eval_f, (0, 0), sigma) / np.maximum(norm_w, 1e-4),
+        0.0,
+    )
+
+    thr = 0.055
+    k = max(5, int(min(h, w) // 65) | 1)
+    kernel = np.ones((k, k), np.uint8)
+    raw_ed = ((smooth > thr) & eval_mask).astype(np.uint8)
+    clean_ed = cv2.morphologyEx(raw_ed, cv2.MORPH_CLOSE, kernel)
+    clean_ed = cv2.morphologyEx(clean_ed, cv2.MORPH_OPEN, kernel)
+    ed_b = (clean_ed > 0) & eval_mask
+    un_b = (~ed_b) & eval_mask
+
+    edited_frac = float(ed_b.sum()) / float(eval_px)
+    unchanged_frac = float(un_b.sum()) / float(eval_px)
+    if not (0.12 <= unchanged_frac <= 0.75 and 0.25 <= edited_frac <= 0.88):
+        return None
+
+    num_u, _, stats_u, _ = cv2.connectedComponentsWithStats(un_b.astype(np.uint8), connectivity=8)
+    max_un_cc = max((int(stats_u[i, cv2.CC_STAT_AREA]) for i in range(1, num_u)), default=0)
+    if max_un_cc < 0.04 * eval_px:
+        return None
+
+    un_rms = float(np.sqrt(float((err_map[un_b] ** 2).mean())))
+    ed_rms = float(np.sqrt(float((err_map[ed_b] ** 2).mean())))
+    if un_rms > 0.045 or ed_rms < 0.14 or ed_rms < 3.5 * max(un_rms, 1e-4):
+        return None
+
+    a_soft, b_soft = _soften(img_a, warped, steps.get("blur_match"))
+    shading_gain = None
+    if (shading := steps.get("shading_match")) and matrix is not None and b_shape is not None:
+        gain_map = _shading_map(shading, b_shape[0], b_shape[1], matrix, h, w, local_warp=local_warp)
+        shading_gain = gain_map[un_b]
+    a_c, b_c = _apply_color_pipeline(steps, a_soft[un_b][:, ::-1] / 255.0, b_soft[un_b][:, ::-1] / 255.0, shading_gain=shading_gain)
+    active = _active_channels(steps)
+    a_lum = a_c[:, active].mean(axis=1)
+    b_lum = b_c[:, active].mean(axis=1)
+    if float(a_lum.std()) < 0.01 or float(b_lum.std()) < 0.01:
+        return None
+    un_corr = float(np.corrcoef(a_lum, b_lum)[0, 1])
+    if not np.isfinite(un_corr) or un_corr < 0.80:
+        return None
+
+    full_ed = ((smooth > thr) & (norm_w > 0.05)).astype(np.uint8)
+    full_ed = cv2.morphologyEx(full_ed, cv2.MORPH_CLOSE, kernel)
+    full_ed = cv2.morphologyEx(full_ed, cv2.MORPH_OPEN, kernel)
+    if w >= h:
+        grid_w = 64
+        grid_h = max(16, min(64, int(round(64 * h / float(w)))))
+    else:
+        grid_h = 64
+        grid_w = max(16, min(64, int(round(64 * w / float(h)))))
+    small = cv2.resize(full_ed * 255, (grid_w, grid_h), interpolation=cv2.INTER_AREA) >= 128
+    packed = np.packbits(small.astype(np.uint8).ravel(), bitorder="big").tobytes()
+    bits = base64.b64encode(packed).decode("ascii")
+    frac = round(edited_frac, 4)
+    pct_ed = int(round(frac * 100))
+    pct_un = max(0, 100 - pct_ed)
+    return {
+        "grid_w": grid_w,
+        "grid_h": grid_h,
+        "bits": bits,
+        "edited_frac": frac,
+        "note": f"{pct_ed}% of the image was painted over; {pct_un}% stays pixel-identical",
+    }
+
+
 def _shading_map(shading, bh, bw, matrix, ah, aw, local_warp=None):
     grid = np.asarray(shading["gain"], dtype=np.float32).reshape(shading["grid_h"], shading["grid_w"])
     gx, gy = np.meshgrid(
@@ -732,6 +825,8 @@ def estimate_photometric_steps(img_a: np.ndarray, img_b: np.ndarray, matrix: np.
     out = result | color
     if boxes := estimate_diff_boxes(img_a, warped, mask, out, matrix=matrix, b_shape=img_b.shape[:2], local_warp=result.get("local_warp")):
         out["diff_boxes"] = boxes
+    elif edit_mask := estimate_edit_mask(img_a, warped, mask, out, matrix=matrix, b_shape=img_b.shape[:2], local_warp=result.get("local_warp")):
+        out["edit_mask"] = edit_mask
     return out
 
 

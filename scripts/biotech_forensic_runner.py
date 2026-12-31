@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""Run the existing Science Audit forensic detector suite privately on public-biotech papers.
+"""Run the Blood forensic scanner privately on public-biotech papers.
 
-Reuses `batch_scanner.worker` (Package fetch + full Python/Rust forensic detectors across
-source data workbooks v3-v15, XML stats/reagent v4/v5/v7/v14, visual SIFT/v12/v13, vector
-plots & figure-vs-sourcedata v11, and Carlisle-Stouffer RCT checks) strictly scoped to
+Reuses `scripts.lib.blood_runner` strictly scoped to
 `is_private = TRUE, private_scope = 'public_biotech'`.
 
 All produced `scanner_hits` inherit `is_private = TRUE, private_scope = 'public_biotech'`
@@ -15,7 +13,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import sys
 import time
 from pathlib import Path
@@ -27,6 +24,7 @@ if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from scripts.audit_db import get_env
+from scripts.lib import blood_runner
 
 
 def ensure_env() -> None:
@@ -34,11 +32,6 @@ def ensure_env() -> None:
         db_url = get_env("DATABASE_URL")
         if db_url:
             os.environ["DATABASE_URL"] = db_url
-    # Ensure Rust scanner binary on PATH if built locally
-    for candidate in (REPO_ROOT / "target" / "release", REPO_ROOT / "target" / "debug"):
-        if (candidate / "science-audit-scanners").exists():
-            os.environ["PATH"] = f"{candidate}:{os.environ.get('PATH', '')}"
-            break
 
 
 def main() -> int:
@@ -59,13 +52,6 @@ def main() -> int:
     os.environ["BATCH_WORK_DIR"] = args.work_dir
     Path(args.work_dir).mkdir(parents=True, exist_ok=True)
 
-    from batch_scanner import worker
-
-    # If science-audit-scanners or GENCODE isn't present locally, gracefully bypass the Rust subprocess
-    # while running all Python forensic engines (source data v3-v15, XML v4/v5/v7/v14, visual SIFT/v12/v13, PDF v11/v14).
-    if not shutil.which("science-audit-scanners") or not os.environ.get("GENCODE"):
-        worker.rust = lambda root, *, fast=False: []  # type: ignore[assignment]
-
     job_id = f"biotech-private-{int(time.time())}"
     ticker_filter = [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
 
@@ -77,7 +63,7 @@ def main() -> int:
 
     while scanned < args.max_papers:
         want = min(args.claim_size, args.max_papers - scanned)
-        with worker.connect() as db:
+        with blood_runner.connect() as db:
             if (ticker_filter or args.pmc_only) and args.mode == "normal":
                 extra = []
                 qparams: list = [job_id]
@@ -112,7 +98,7 @@ def main() -> int:
                         qparams,
                     ).fetchall()
             else:
-                batch = worker.claim(db, job_id, want, "public_biotech")
+                batch = blood_runner.claim(db, job_id, want, "public_biotech")
 
         if not batch:
             break
@@ -122,12 +108,12 @@ def main() -> int:
             error = provider = assets = None
             hits = []
             try:
-                hits, provider, assets = worker.process(paper)
+                hits, provider, assets = blood_runner.process(paper)
             except Exception as exc:
                 failed += 1
                 error = f"{type(exc).__name__}: {str(exc)[:180]}"
-            with worker.connect() as db:
-                state, ids = worker.finish(db, paper, hits, error, assets=assets)
+            with blood_runner.connect() as db:
+                state, ids = blood_runner.finish(db, paper, hits, error, assets=assets)
             scanned += 1
             if ids:
                 flagged += 1
@@ -138,7 +124,7 @@ def main() -> int:
                 "year": paper.get("year"),
                 "state": state,
                 "new_hit_ids": ids,
-                "rules": [worker.scanner_name(h) for h in hits[:10]],
+                "rules": [blood_runner.scanner_name(h) for h in hits[:10]],
                 "assets": assets,
                 "error": error,
                 "seconds": round(time.monotonic() - t0, 2),

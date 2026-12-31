@@ -22,16 +22,17 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "python")]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from batch_scanner.detectors import visual_sift_forensics as visual
-from batch_scanner.fetch import FetchError, Package
-from batch_scanner.image_embeddings import sift_features
-from batch_scanner.panel_index import (
+from scripts.lib.fetch import FetchError, Package
+from scripts.lib.sweep_helpers import (
     BLOT_DCT_DIM,
     EMBED_DIM,
+    extract_supp_pdf_images,
     normalize_channel_clahe,
     normalize_title,
+    verify_panel_pair,
 )
 
 PAPER = ["doi", "journal", "year", "title_norm", "authors_json"]
@@ -359,9 +360,8 @@ def _asset_name(name):
 
 
 def _fetch_figures(root, pid, doi, figures):
-    from batch_scanner import safe_etree
-    from batch_scanner.detectors.supp_pdf_image_extract import extract_supp_pdf_images
-    from batch_scanner.fetch import FIGURES, XML
+    from scripts.lib import safe_etree
+    from scripts.lib.fetch import FIGURES, XML
 
     directory = Path(tempfile.mkdtemp(dir=root))
     package = Package(directory)
@@ -416,30 +416,7 @@ def _load_crop(files, cand, side):
 
 
 def _verify_pair(cand, a, b, min_inliers, min_zncc):
-    def features(img, side):
-        xy, desc = sift_features(visual.sift.plane(img), limit=512, mask=visual.overlay_mask(img))
-        return visual.sift.Features(cand[f"figure_{side}"], tuple(cand[f"box_{side}"]), xy, desc.astype("f"))
-
-    result = visual.compare(features(a, "a"), features(b, "b"), a, b)
-    method = "sift"
-    if not result or result["inliers"] < min_inliers:
-        if cand["via"] not in ("sscd_cos", "blot_dct_cos") or cand["score"] < 0.95:
-            return None
-        from batch_scanner.detectors import visual_transforms_v21 as transforms
-
-        result = transforms.detect(transforms.Panel(a, "a"), transforms.Panel(b, "b"), time.monotonic() + 3)
-        if not result or result["inliers"] < min_inliers:
-            return None
-        method = result["rule"]
-    score = result["zncc"] if method == "sift" else result["score"]
-    if score >= min_zncc:
-        return {
-            **cand,
-            "verify_method": method,
-            "sift_inliers": result["inliers"],
-            "sift_zncc": round(float(score), 4),
-        }
-    return None
+    return verify_panel_pair(cand, a, b, min_inliers=min_inliers, min_zncc=min_zncc)
 
 
 def verify_candidates_sift(candidates: list[dict], *, min_inliers=20, min_zncc=0.80):

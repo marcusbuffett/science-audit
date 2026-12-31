@@ -411,6 +411,7 @@ priv fn scan_paper_input(
     input: PaperInput,
     cfg: ScanConfig,
     gencode_fasta: [u8],
+    gencode_mouse_fasta: [u8],
 ) -> PaperScanSummary {
     let t0 = std.perf.now_ns()
     let hits = Vec.new<Hit>()
@@ -518,12 +519,14 @@ priv fn scan_paper_input(
             hits.append_move(move xhits)
             let dhits = blood_scanner.domain_forensics.scan_xml_domain(xname, xbytes)
             hits.append_move(move dhits)
-            let rhits = if gencode_fasta.len() > 0u64 {
-                blood_scanner.reagent_bio.scan_xml_reagents_with_fasta(xname, xbytes, gencode_fasta)
+            let rhits = if gencode_fasta.len() > 0u64 || gencode_mouse_fasta.len() > 0u64 {
+                blood_scanner.reagent_bio.scan_xml_reagents_with_refs(xname, xbytes, gencode_fasta, gencode_mouse_fasta)
             } else {
                 blood_scanner.reagent_bio.scan_xml_reagents(xname, xbytes)
             }
             hits.append_move(move rhits)
+            let clhits = blood_scanner.reagent_bio.scan_xml_misidentified_cell_lines(xname, xbytes)
+            hits.append_move(move clhits)
         }
     }
 
@@ -827,10 +830,23 @@ priv fn load_gencode_if_set(args: [str]) -> Vec<u8> needs { std.sys.Env, std.sys
     (try std.sys.Fs.read(resolved)).ok() ?? Vec.new<u8>()
 }
 
+priv fn load_gencode_mouse_if_set(args: [str]) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+    let path = opt_str(args, "--gencode-mouse", "")
+    let resolved = if !path.is_empty() {
+        path
+    } else {
+        std.sys.Env.var("GENCODE_MOUSE") ?? ""
+    }
+    if resolved.is_empty() {
+        return Vec.new<u8>()
+    }
+    (try std.sys.Fs.read(resolved)).ok() ?? Vec.new<u8>()
+}
+
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("Usage: blood_scanner <command> [args]\n")?
-    std.sys.Stdio.write_out("  scan-paper <dir> [--mode all|fast|visual|visual-deep|workbook|xml|pdf] [--gencode FILE]\n")?
-    std.sys.Stdio.write_out("  scan-corpus <dir> [--mode all|fast|visual|visual-deep|workbook|xml|pdf] [--gencode FILE]\n")?
+    std.sys.Stdio.write_out("  scan-paper <dir> [--mode all|fast|visual|visual-deep|workbook|xml|pdf] [--gencode FILE] [--gencode-mouse FILE]\n")?
+    std.sys.Stdio.write_out("  scan-corpus <dir> [--mode all|fast|visual|visual-deep|workbook|xml|pdf] [--gencode FILE] [--gencode-mouse FILE]\n")?
     std.sys.Stdio.write_out("  scan-workbooks <file1> [file2 ...]\n")?
     std.sys.Stdio.write_out("  index-panels <corpus_dir> [--min-cosine 0.85]\n")?
     std.sys.Stdio.write_out("  index-numeric <corpus_dir> [--min-shared 2] [--min-cosine 0.92]\n")?
@@ -872,10 +888,11 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdi
     if cmd == "scan-paper" {
         let cfg = parse_mode(opt_str(args, "--mode", "all"), skip_high_fp, include_zero_tp)
         let gencode = load_gencode_if_set(args)
+        let gencode_mouse = load_gencode_mouse_if_set(args)
         let export_panels_path = opt_str(args, "--export-panels", "")
         let export_numeric_path = opt_str(args, "--export-numeric", "")
         let inp = load_paper_dir(target, cfg)
-        let summary = scan_paper_input(inp, cfg, gencode)
+        let summary = scan_paper_input(inp, cfg, gencode, gencode_mouse)
         if !export_numeric_path.is_empty() && inp.workbooks.len() > 0u64 {
             let num = extract_paper_numeric_only(inp)
             let pv = num.postings.view_of()
@@ -925,8 +942,9 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdi
     if cmd == "scan-corpus" {
         let cfg = parse_mode(opt_str(args, "--mode", "all"), skip_high_fp, include_zero_tp)
         let gencode = load_gencode_if_set(args)
+        let gencode_mouse = load_gencode_mouse_if_set(args)
         let papers = load_corpus_papers(target, cfg)
-        let summaries = std.tasks.par_map(papers, { p => scan_paper_input(p, cfg, gencode) })
+        let summaries = std.tasks.par_map(papers, { p => scan_paper_input(p, cfg, gencode, gencode_mouse) })
         for i in 0u64..summaries.len() {
             std.sys.Stdio.write_out(std.json.encode<PaperScanSummary>(summaries[i]))?
             std.sys.Stdio.write_out("\n")?

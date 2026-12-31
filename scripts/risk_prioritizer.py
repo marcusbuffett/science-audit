@@ -167,7 +167,27 @@ JOURNAL_ALIASES: dict[str, str] = {
     "elife": "eLife",
     "nature": "Nature",
     "science": "Science",
+    "science translational medicine": "Science Translational Medicine",
+    "sci transl med": "Science Translational Medicine",
+    "science immunology": "Science Immunology",
+    "sci immunol": "Science Immunology",
     "cell": "Cell",
+    "cancer cell": "Cancer Cell",
+    "immunity": "Immunity",
+    "neuron": "Neuron",
+    "new england journal of medicine": "New England Journal of Medicine",
+    "the new england journal of medicine": "New England Journal of Medicine",
+    "n engl j med": "New England Journal of Medicine",
+    "nejm": "New England Journal of Medicine",
+    "the lancet": "The Lancet",
+    "lancet": "The Lancet",
+    "the lancet oncology": "The Lancet Oncology",
+    "lancet oncol": "The Lancet Oncology",
+    "the lancet neurology": "The Lancet Neurology",
+    "lancet neurol": "The Lancet Neurology",
+    "the lancet infectious diseases": "The Lancet Infectious Diseases",
+    "lancet infect dis": "The Lancet Infectious Diseases",
+    "jama": "JAMA",
     "oncogene": "Oncogene",
     "mol cancer": "Molecular Cancer",
     "molecular cancer": "Molecular Cancer",
@@ -201,9 +221,20 @@ PRESTIGIOUS_NORM: set[str] = {
     "Cell Metabolism",
     "Cell Stem Cell",
     "Cell Death & Disease",
+    "Cancer Cell",
+    "Immunity",
+    "Neuron",
     "Molecular Cell",
     "Science",
+    "Science Translational Medicine",
+    "Science Immunology",
     "Science Advances",
+    "New England Journal of Medicine",
+    "The Lancet",
+    "The Lancet Oncology",
+    "The Lancet Neurology",
+    "The Lancet Infectious Diseases",
+    "JAMA",
     "eLife",
     "PLOS Biology",
     "PLOS Genetics",
@@ -1201,6 +1232,11 @@ def cmd_score_queue(args: argparse.Namespace) -> int:
                    sh.paper_id,
                    sh.scanner_name,
                    sh.score,
+                   (
+                       COALESCE((sh.source_metadata->>'breaking_flagship')::boolean, FALSE)
+                       OR COALESCE((sh.evidence_json->>'breaking_flagship')::boolean, FALSE)
+                   ) AS is_breaking_flagship,
+                   COALESCE((sh.source_metadata->>'breaking_tier')::int, 2) AS breaking_tier,
                    COALESCE(NULLIF(g.title, ''), p.title, '') AS title,
                    COALESCE(NULLIF(g.journal, ''), p.journal_canonical, '') AS journal,
                    COALESCE(g.year, p.year) AS db_year,
@@ -1304,6 +1340,8 @@ def cmd_score_queue(args: argparse.Namespace) -> int:
                 r["n_graphics"],
                 r["n_supps"],
                 r["llm_high"],
+                bool(r["is_breaking_flagship"]),
+                int(r["breaking_tier"] or 2),
             )
         )
 
@@ -1314,10 +1352,13 @@ def cmd_score_queue(args: argparse.Namespace) -> int:
 
     updates: list[tuple[float, int]] = []
     scores_arr: list[float] = []
-    for i, (hid, impact, cvel, mod, sname, cc, rep_corr, rep_any, hscore, ecls, tband, ngr, nsup, lhi) in enumerate(meta_rows):
+    for i, (hid, impact, cvel, mod, sname, cc, rep_corr, rep_any, hscore, ecls, tband, ngr, nsup, lhi, is_brk, brk_tier) in enumerate(meta_rows):
         p_eff = 0.65 * float(p_out[i]) + 0.35 * float(p_conf[i])
         mult = modality_multiplier(mod, sname, cc, cvel, rep_corr, rep_any, hscore, ecls, tband, ngr, nsup, lhi)
         ei = round(impact * p_eff * mult, 6)
+        if is_brk:
+            floor = 100.0 if brk_tier == 1 else 75.0
+            ei = round(max(ei, floor + min(9.9, ei)), 6)
         updates.append((ei, hid))
         scores_arr.append(ei)
 

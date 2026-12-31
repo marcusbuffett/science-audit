@@ -18,8 +18,8 @@ from pathlib import Path
 import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from batch_scanner.external_repos import RepositoryClient, extract_repo_links
-from batch_scanner.fetch import Package
+from scripts.lib.external_repos import RepositoryClient, extract_repo_links
+from scripts.lib.fetch import Package
 from scripts import audit_db
 
 JOURNALS = {

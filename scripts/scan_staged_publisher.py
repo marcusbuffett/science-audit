@@ -11,12 +11,11 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-for entry in (str(ROOT / "python"), str(ROOT)):
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
-from batch_scanner import worker
-from batch_scanner.fetch import FetchError
-from batch_scanner.staged import load_bundle
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from scripts.lib import blood_runner
+from scripts.lib.fetch import FetchError
+from scripts.lib.staged import load_bundle
 from scripts.audit_db import connect, get_env
 
 
@@ -24,7 +23,7 @@ def check(paper):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         load_bundle(paper, root)
-        return worker.scan(root)
+        return blood_runner.scan_paper(root)
 
 
 def _prune_local_bundle(paper, prune_root: Path | None):
@@ -48,7 +47,7 @@ def _prune_local_bundle(paper, prune_root: Path | None):
 def run(db, pool, workers, watch, prune_local_root=None):
     job = str(uuid.uuid4())
     while True:
-        batch = worker.claim(db, job, workers, "staged_offline")
+        batch = blood_runner.claim(db, job, workers, "staged_offline")
         if not batch:
             if not watch:
                 return
@@ -61,7 +60,7 @@ def run(db, pool, workers, watch, prune_local_root=None):
             except Exception as exc:
                 detail = f" {exc}" if isinstance(exc, FetchError) else ""
                 hits, error = [], f"staged check: {type(exc).__name__}{detail}"
-            state, ids = worker.finish(db, paper, hits, error)
+            state, ids = blood_runner.finish(db, paper, hits, error)
             if error is None:
                 _prune_local_bundle(paper, prune_local_root)
             print(paper["pmcid"], state, ids, error or "", flush=True)
@@ -79,7 +78,7 @@ def main():
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be >= 1")
-    if worker.fast_mode():
+    if blood_runner.fast_mode():
         parser.error("staged checking requires normal scan mode")
     if get_env("GCP_PROJECT"):
         os.environ["GCP_PROJECT"] = get_env("GCP_PROJECT")

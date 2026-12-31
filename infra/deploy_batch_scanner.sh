@@ -2,10 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# Load non-secret deploy settings from .env.local if present and not already set.
 if [[ -f .env.local ]]; then
   while IFS='=' read -r k v; do
-    [[ "$k" =~ ^(GCP_PROJECT|GCP_REGION|GCS_CORPUS_BUCKET|BATCH_SCANNER_JOB)$ ]] || continue
+    [[ "$k" =~ ^(GCP_PROJECT|GCP_REGION|GCS_CORPUS_BUCKET|BATCH_SCANNER_JOB|BLOOD_BATCH_SCANNER_JOB|BLOOD_CPU)$ ]] || continue
     v="${v%$'\r'}"
     v="${v#\"}"
     v="${v%\"}"
@@ -19,94 +18,76 @@ GCP_PROJECT="${GCP_PROJECT:-mbuffett-personal}"
 GCS_CORPUS_BUCKET="${GCS_CORPUS_BUCKET:-mbuffett-science-audit-corpus}"
 region="${GCP_REGION:-us-central1}"
 job="${BATCH_SCANNER_JOB:-science-audit-batch-scanner}"
+blood_job="${BLOOD_BATCH_SCANNER_JOB:-science-audit-batch-scanner-blood}"
+blood_cpu="${BLOOD_CPU:-x86-64-v3}"
 registry="$region-docker.pkg.dev/$GCP_PROJECT/cloud-run-source-deploy"
-image="$registry/$job:sscd-v14-$(date -u +%Y%m%d%H%M%S)"
-base="$registry/science-audit-batch-scanner-base"
+image="$registry/$job:blood-v1-$(date -u +%Y%m%d%H%M%S)"
 
 dry_run=false
-rebuild=false
 for arg in "$@"; do
   case "$arg" in
     --dry-run) dry_run=true ;;
-    --rebuild-base) rebuild=true ;;
-    *) echo "Usage: $0 [--dry-run] [--rebuild-base]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--dry-run]" >&2; exit 2 ;;
   esac
 done
 
-BASE_HASH=$(
-  find Cargo.toml Cargo.lock crates/scanners infra/Dockerfile.batch-scanner-base \
-    infra/stage_batch_scanner.sh infra/batch_scanner.patch batch_scanner/requirements.txt \
-    -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1
-)
-base_image="$base:$BASE_HASH"
-echo "Base image: $base_image"
-
-show_command() {
-  printf '%q ' "$@"
-  printf '\n'
-}
-
 deploy() {
   if "$dry_run"; then
-    show_command "$@"
+    printf '%q ' "$@"
+    printf '\n'
   else
     "$@"
   fi
 }
 
-if ! "$rebuild"; then
-  describe=(gcloud artifacts docker images describe "$base_image" --project "$GCP_PROJECT")
-  if "$dry_run"; then show_command "${describe[@]}"; fi
-  if result=$("${describe[@]}" 2>&1); then
-    echo "Reusing existing base"
-  elif [[ "$result" == *NOT_FOUND* || "$result" == *"Image not found."* ]]; then
-    rebuild=true
-  else
-    echo "$result" >&2
-    exit 1
-  fi
-fi
-
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 location=(--project "$GCP_PROJECT" --region "$region")
 
-submit() {
-  if "$dry_run"; then cat "$1/build.yaml"; fi
-  deploy gcloud builds submit "$1" "${location[@]}" --config="$1/build.yaml" --substitutions="$2"
-}
+cp infra/Dockerfile.batch-scanner-blood "$stage/Dockerfile"
+cp Cargo.toml Cargo.lock "$stage/"
+cp -r crates "$stage/crates"
+mkdir -p "$stage/blood_scanner"
+cp blood_scanner/package.blood "$stage/blood_scanner/"
+cp -r blood_scanner/src "$stage/blood_scanner/src"
+[[ -f blood_scanner/package.lock ]] && cp blood_scanner/package.lock "$stage/blood_scanner/"
 
-if "$rebuild"; then
-  echo "Building patched Rust scanner, Python dependencies, GENCODE references and SSCD model"
-  bash infra/stage_batch_scanner.sh "$stage/base"
-  cp infra/Dockerfile.batch-scanner-base "$stage/base/Dockerfile"
-  cp --parents batch_scanner/requirements.txt "$stage/base/"
-  cat >"$stage/base/build.yaml" <<'YAML'
+cat >"$stage/build.yaml" <<'YAML'
 steps:
 - name: gcr.io/cloud-builders/gsutil
   args: [cp, 'gs://${_CORPUS_BUCKET}/reference/gencode.v47.transcripts.fa.gz', 'gs://${_CORPUS_BUCKET}/reference/gencode.vM36.transcripts.fa.gz', 'gs://${_CORPUS_BUCKET}/models/sscd_disc_mixup_fp32.onnx', .]
 - name: gcr.io/cloud-builders/docker
-  args: [build, -t, '${_BASE_IMAGE}', -t, '${_LATEST}', .]
-images: ['${_BASE_IMAGE}', '${_LATEST}']
-options:
-  machineType: E2_HIGHCPU_8
-YAML
-  submit "$stage/base" "_BASE_IMAGE=$base_image,_LATEST=$base:latest,_CORPUS_BUCKET=${GCS_CORPUS_BUCKET#gs://}"
-fi
-
-echo "Building and smoke-testing Python worker"
-mkdir "$stage/worker"
-cp infra/Dockerfile.batch-scanner "$stage/worker/Dockerfile"
-cp --parents python/tools/{__init__,db,ingest}.py \
-  python/tools/scanners/*.py batch_scanner/{*.py,detectors/*.py} "$stage/worker/"
-cat >"$stage/worker/build.yaml" <<'YAML'
-steps:
-- name: gcr.io/cloud-builders/docker
-  args: [build, --build-arg, 'BASE_IMAGE=${_BASE_IMAGE}', -t, '${_IMAGE}', .]
+  args: [build, '--build-arg', 'BLOOD_CPU=${_BLOOD_CPU}', -t, '${_IMAGE}', .]
 images: ['${_IMAGE}']
 options:
   machineType: E2_HIGHCPU_8
 YAML
-submit "$stage/worker" "_IMAGE=$image,_BASE_IMAGE=$base_image"
-deploy gcloud run jobs update "$job" "${location[@]}" --image "$image"
+
+if "$dry_run"; then
+  cat "$stage/build.yaml"
+fi
+
+deploy gcloud builds submit "$stage" "${location[@]}" \
+  --config="$stage/build.yaml" \
+  --substitutions="_IMAGE=$image,_CORPUS_BUCKET=${GCS_CORPUS_BUCKET#gs://},_BLOOD_CPU=$blood_cpu"
+
+if gcloud run jobs describe "$job" "${location[@]}" >/dev/null 2>&1; then
+  deploy gcloud run jobs update "$job" "${location[@]}" --image "$image"
+else
+  deploy gcloud run jobs create "$job" "${location[@]}" \
+    --image "$image" \
+    --cpu 1 \
+    --memory 2Gi \
+    --task-timeout 3600 \
+    --max-retries 0 \
+    --execution-environment gen2 \
+    --service-account "382778935041-compute@developer.gserviceaccount.com" \
+    --set-cloudsql-instances "mbuffett-personal:us-central1:science-audit-pg" \
+    --set-secrets "DATABASE_URL=science-audit-cloudrun-database-url:latest"
+fi
+
+if [[ "$blood_job" != "$job" ]] && gcloud run jobs describe "$blood_job" "${location[@]}" >/dev/null 2>&1; then
+  deploy gcloud run jobs update "$blood_job" "${location[@]}" --image "$image"
+fi
+
 echo "$image"

@@ -197,3 +197,60 @@ test('derived targets replace the legacy target, with shared scores and selectab
   assert.equal(parseImageCompare({ ...data, derived: [{ ...match, align: {} }] }), null)
   assert.equal(parseImageCompare({ ...data, context_markers: { ...data.context_markers, image_w: 59 } }), null)
 })
+
+test('edit_mask adds Painted edits step, diagonal reveal animation, and Highlight edits toggle ONLY when present', async () => {
+  const { module: { AlignedStage } } = await runnerImport('./src/components/AlignedStage.tsx')
+  const { module: T } = await runnerImport('./src/components/imageTransform.ts')
+
+  // Without edit_mask: toggle and Painted edits step must NOT appear.
+  const withoutMask = html({ ...base, align: align10111 })
+  assert.doesNotMatch(withoutMask, /Highlight edits/)
+  assert.doesNotMatch(withoutMask, /Painted edits/)
+
+  const bytes = new Uint8Array(32).fill(0xf0)
+  const edit_mask = {
+    grid_w: 16,
+    grid_h: 16,
+    bits: Buffer.from(bytes).toString('base64'),
+    edited_frac: 0.5,
+    note: '50% of the image was painted over; 50% stays pixel-identical',
+  }
+  const maskedAlign = { a_w: 629, a_h: 477, b_w: 629, b_h: 477, matrix: [1, 0, 0, 1, 0, 0], edit_mask }
+  const withMask = html({ ...base, align: maskedAlign })
+  assert.match(withMask, /Painted edits/)
+  assert.match(withMask, /Highlight edits/)
+  assert.doesNotMatch(withMask, /Shared base/, 'legend stays hidden while toggle is OFF')
+  assert.doesNotMatch(withMask, /NaN|Infinity|undefined/)
+
+  const plan = buildTransformPlan(maskedAlign)
+  const layout = T.stageLayout(720, 420)
+  const midFrame = T.computeFrame(plan, 0.55, layout)
+
+  // Interactive HTML stage renders CORS-safe CSS mask diagonal reveal without SVG <image>.
+  const htmlReveal = renderToStaticMarkup(createElement(AlignedStage, {
+    plan, layout, frame: midFrame, panelAUrl: '/a.png', panelBUrl: '/b.png', ariaLabel: 'Reveal',
+  }))
+  assert.match(htmlReveal, /data-retouch-reveal="true"/)
+  assert.match(htmlReveal, /rotate\(-45deg\)/)
+  assert.match(htmlReveal, /data:image\/svg\+xml/)
+  assert.doesNotMatch(htmlReveal, /<image\b/)
+  assert.doesNotMatch(htmlReveal, /data-edit-highlight="true"/)
+  assert.doesNotMatch(htmlReveal, /NaN|Infinity|undefined/)
+
+  // Highlight overlay renders when highlightEdits is true.
+  const highlighted = renderToStaticMarkup(createElement(AlignedStage, {
+    plan, layout, frame: T.computeFrame(plan, 2, layout), panelAUrl: '/a.png', panelBUrl: '/b.png',
+    ariaLabel: 'Highlighted', highlightEdits: true,
+  }))
+  assert.match(highlighted, /data-edit-highlight="true"/)
+  assert.match(highlighted, /stroke="#0d9488"/)
+  assert.doesNotMatch(highlighted, /data-retouch-reveal="true"/, 'brush reveal completes before compare step')
+
+  // Nested SVG video mode renders SVG <mask> reveal cleanly.
+  const nestedReveal = renderToStaticMarkup(createElement(AlignedStage, {
+    plan, layout, nested: true, frame: midFrame, panelAUrl: '/a.png', panelBUrl: '/b.png', ariaLabel: 'Video',
+  }))
+  assert.match(nestedReveal, /retouch-mask/)
+  assert.match(nestedReveal, /brush-mask/)
+  assert.doesNotMatch(nestedReveal, /NaN|Infinity|undefined/)
+})

@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/home/marcus/projects/science-audit
 Environment=PYTHONUNBUFFERED=1
-Environment=PYTHONPATH=/home/marcus/projects/science-audit:/home/marcus/projects/science-audit/python
+Environment=PYTHONPATH=/home/marcus/projects/science-audit
 Environment=PATH=/home/marcus/.local/share/science-audit-scanner/venv/bin:/home/marcus/.bun/bin:/home/marcus/.local/share/mise/shims:/home/marcus/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/home/marcus/.local/share/science-audit-scanner/venv/bin/python /home/marcus/projects/science-audit/scripts/audit_worker_pool.py run --max-tasks 0
 Restart=always

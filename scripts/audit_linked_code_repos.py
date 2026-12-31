@@ -26,10 +26,8 @@ from psycopg.types.json import Jsonb
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from batch_scanner.detectors.repo_code_audit import (
+from scripts.lib.sweep_helpers import (
     CODE_EXTENSIONS as BASE_CODE_EXTENSIONS,
-)
-from batch_scanner.detectors.repo_code_audit import (
     CV_EVAL_FUNCTIONS,
     CV_SPLITTER_CLASSES,
     FUNCTIONAL_SCALERS,

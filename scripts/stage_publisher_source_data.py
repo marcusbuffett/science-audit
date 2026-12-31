@@ -14,16 +14,15 @@ from pathlib import Path
 from psycopg.types.json import Jsonb
 
 ROOT = Path(__file__).resolve().parents[1]
-for entry in (str(ROOT / "python"), str(ROOT)):
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
-from batch_scanner import worker
-from batch_scanner.fetch import FetchError, Package
-from batch_scanner.pacing import HostPacer, RateLimited
-from batch_scanner.staged import doi_prefix_sql, matches_doi_prefixes, parse_doi_prefixes, publish
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from scripts.lib import blood_runner
+from scripts.lib.fetch import FetchError, Package
+from scripts.lib.pacing import HostPacer, RateLimited
+from scripts.lib.staged import doi_prefix_sql, matches_doi_prefixes, parse_doi_prefixes, publish
 from scripts.audit_db import connect, get_env
 
-CORPORA = {key: worker.FILTERS[key] for key in (
+CORPORA = {key: blood_runner.FILTERS[key] for key in (
     "springer_nature", "blast_radius_springer", "blast_radius_non_pmc", "non_pmc", "datacite_repo")}
 CORPORA["springer_all"] = "corpus_source IN ('blast_radius_springer','springer_nature')"
 
@@ -52,7 +51,7 @@ def next_failure(previous, error, now):
 
 def stage(paper, pacer, local_dir, bucket_name):
     pmcid = paper["pmcid"]
-    if not worker.valid_identifier(pmcid):
+    if not blood_runner.valid_identifier(pmcid):
         raise FetchError("invalid identifier")
     with tempfile.TemporaryDirectory(dir=local_dir) as directory:
         root = Path(directory)
@@ -101,7 +100,7 @@ def _fetch_candidates(db, corpus, doi_clause, doi_params, excluded, count):
         where += f" AND {doi_clause}"
         params.extend(doi_params)
     order = (
-        f"ORDER BY {worker.FILTERS['blast_radius_springer']} DESC, "
+        f"ORDER BY {blood_runner.FILTERS['blast_radius_springer']} DESC, "
         "(predicted_grade='S') DESC NULLS LAST, "
         "(COALESCE(year, 0) >= 2018) DESC, "
         "priority_score DESC,citations DESC,pmcid"

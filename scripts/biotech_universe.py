@@ -34,6 +34,7 @@ if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from scripts.audit_db import connect
+from scripts.lib.blood_runner import valid_identifier
 
 CACHE_DIR = REPO_ROOT / "data_tmp" / "biotech_cache"
 SEC_UA = "AuditScienceResearch/1.0 (research@audit.science)"
@@ -827,9 +828,7 @@ def harvest_issuer(
                         existing_public_matches += 1
                     continue
 
-                # Insert brand-new paper into grade_s_candidates as STRICTLY PRIVATE
-                # Only insert identifiers valid for batch_scanner.worker.valid_identifier()
-                if not re.fullmatch(r"(?:PMC\d+|PMID\d+|DOI_[A-Za-z0-9._-]+)", canonical_paper_id):
+                if not valid_identifier(canonical_paper_id):
                     continue
                 grade, prio = compute_biotech_priority(
                     rec,

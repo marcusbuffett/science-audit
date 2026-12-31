@@ -386,6 +386,89 @@ async function fetchRpc<K extends keyof Methods>(
   })
 }
 
+export interface DoiPaperMetadata {
+  pmcid: string
+  pmid?: string | null
+  doi: string
+  title: string
+  authors: string[]
+  journal: string
+  venue_tier?: string | null
+  field?: string | null
+  year?: number | null
+  citations: number
+  impact_grade?: ImpactGrade | null
+  impact_score?: number | null
+  is_retracted: boolean
+  has_correction: boolean
+  has_expression_of_concern: boolean
+  is_on_pubpeer?: boolean | null
+  pubpeer_url?: string | null
+  scanned_at?: string | null
+}
+
+export interface DoiPublicFinding {
+  id: number
+  severity: string
+  outcome_impact: string
+  modality: string
+  category: string
+  headline: string
+  summary: string
+  what_happened?: string | null
+  why_it_matters?: string | null
+  has_visual_proof: boolean
+  cross_model_verified: boolean
+  url: string
+  zenodo_doi?: string | null
+  created_at: string
+}
+
+export interface DoiLookupResponse {
+  doi: string
+  status: 'audited_with_findings' | 'audited_clean' | 'not_audited' | 'invalid_doi'
+  audited: boolean
+  audit_url: string
+  doi_url: string
+  paper: DoiPaperMetadata | null
+  public_finding_count: number
+  findings: DoiPublicFinding[]
+}
+
+export function getHydratedDoiLookup(normalizedDoi: string): DoiLookupResponse | undefined {
+  return readCache<DoiLookupResponse>(`doi.lookup:${normalizedDoi.toLowerCase()}`)
+}
+
+export async function fetchDoiLookup(
+  normalizedDoi: string,
+  signal?: AbortSignal,
+): Promise<DoiLookupResponse> {
+  const key = `doi.lookup:${normalizedDoi.toLowerCase()}`
+  const cached = readCache<DoiLookupResponse>(key)
+  if (cached !== undefined) return cached
+  const encodedPath = normalizedDoi
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/')
+  const response = await fetch(`/api/v1/doi/${encodedPath}`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal,
+  })
+  if (!response.ok) {
+    throw new Error(
+      response.status === 400
+        ? 'That does not look like a valid DOI.'
+        : response.status === 429
+          ? 'Too many requests. Please wait a moment and try again.'
+          : 'Couldn’t check this DOI right now. Please try again.',
+    )
+  }
+  const data = (await response.json()) as DoiLookupResponse
+  writeCache(key, data)
+  return data
+}
+
 export { fetchRpc }
 
 export function prefetchRpc<K extends keyof Methods>(method: K, request: Methods[K][0]) {
