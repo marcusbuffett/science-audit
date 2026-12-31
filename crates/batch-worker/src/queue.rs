@@ -77,6 +77,7 @@ pub struct Queue {
     filter: &'static str,
     kind: &'static str,
     pub mode: Mode,
+    min_priority: Option<f64>,
 }
 
 pub struct Paper {
@@ -168,7 +169,11 @@ pub fn pool(url: &str) -> Result<PgPool> {
 }
 
 impl Queue {
-    pub fn new(corpus: &str, scan_mode: &str, fast: bool) -> Result<Self> {
+    pub fn new(corpus: &str, scan_mode: &str, fast: bool, min_priority: f64) -> Result<Self> {
+        ensure!(
+            min_priority.is_finite() && min_priority >= 0.0,
+            "invalid BATCH_MIN_PRIORITY"
+        );
         let filter = filter_sql(corpus)?;
         let (kind, mode) = match scan_mode {
             "normal" => ("scan", if fast { Mode::Xml } else { Mode::All }),
@@ -190,7 +195,28 @@ impl Queue {
             "v16_numeric_index" => ("v16_numeric", Mode::Workbook),
             _ => bail!("unknown BATCH_SCAN_MODE"),
         };
-        Ok(Self { filter, kind, mode })
+        Ok(Self {
+            filter,
+            kind,
+            mode,
+            min_priority: (min_priority > 0.0).then_some(min_priority),
+        })
+    }
+
+    fn claim_normal_sql(&self) -> String {
+        let min_clause = if self.min_priority.is_some() {
+            " AND priority_score >= $3"
+        } else {
+            ""
+        };
+        format!(
+            "UPDATE grade_s_candidates SET scan_status='claimed',batch_job_id=$2,claimed_at=now(),updated_at=now()
+                WHERE pmcid IN (SELECT pmcid FROM grade_s_candidates WHERE scan_status='pending'
+                AND {}{} AND COALESCE((impact_signals->>'scan_deferred_until')::timestamptz <= now(),true)
+                ORDER BY priority_score DESC,citations DESC,pmcid FOR UPDATE SKIP LOCKED LIMIT $1)
+                RETURNING *",
+            self.filter, min_clause
+        )
     }
 
     pub async fn requeue(&self, pool: &PgPool, task: u32) -> Result<()> {
@@ -214,9 +240,14 @@ impl Queue {
             "v5" if self.filter != filter_sql("S_only").unwrap() => "NOT is_private AND predicted_grade IN ('S','A') AND scan_status IN ('scanned_clean','flagged')".into(),
             _ => format!("{} AND scan_status IN ('scanned_clean','flagged')",self.filter),
         };
+        let min_clause = if self.min_priority.is_some() {
+            " AND priority_score >= $2"
+        } else {
+            ""
+        };
         let mut candidates = format!(
             "SELECT pmcid,priority_score,citations FROM grade_s_candidates
-            WHERE {scope} AND NOT (impact_signals ? '{kind}_done')
+            WHERE {scope}{min_clause} AND NOT (impact_signals ? '{kind}_done')
             AND COALESCE((impact_signals->>'{kind}_deferred_until')::timestamptz <= now(),true)
             AND (NOT (impact_signals ? '{kind}_claimed') OR
                 (impact_signals->>'{kind}_claimed')::timestamptz < now()-interval '65 minutes')
@@ -238,16 +269,19 @@ impl Queue {
     pub async fn claim(&self, pool: &PgPool, job: &str, count: u32) -> Result<Vec<Paper>> {
         let mut tx = pool.begin().await?;
         let rows = if self.kind == "scan" {
-            sqlx::query(&format!("UPDATE grade_s_candidates SET scan_status='claimed',batch_job_id=$2,claimed_at=now(),updated_at=now()
-                WHERE pmcid IN (SELECT pmcid FROM grade_s_candidates WHERE scan_status='pending'
-                AND {} AND COALESCE((impact_signals->>'scan_deferred_until')::timestamptz <= now(),true)
-                ORDER BY priority_score DESC,citations DESC,pmcid FOR UPDATE SKIP LOCKED LIMIT $1)
-                RETURNING *",self.filter)).bind(i64::from(count)).bind(job).fetch_all(&mut *tx).await?
+            let sql = self.claim_normal_sql();
+            let mut q = sqlx::query(&sql).bind(i64::from(count)).bind(job);
+            if let Some(min_p) = self.min_priority {
+                q = q.bind(min_p);
+            }
+            q.fetch_all(&mut *tx).await?
         } else {
-            sqlx::query(&self.claim_rescan())
-                .bind(i64::from(count))
-                .fetch_all(&mut *tx)
-                .await?
+            let sql = self.claim_rescan();
+            let mut q = sqlx::query(&sql).bind(i64::from(count));
+            if let Some(min_p) = self.min_priority {
+                q = q.bind(min_p);
+            }
+            q.fetch_all(&mut *tx).await?
         };
         let mut papers = Vec::with_capacity(rows.len());
         for row in rows {
@@ -418,8 +452,26 @@ mod tests {
             assert_eq!(sql.starts_with("NOT is_private"), *name != "public_biotech");
         }
         for bad in ["", "ALL", "all OR true", "S_only; DROP TABLE scanner_hits"] {
-            assert!(Queue::new(bad, "normal", false).is_err());
+            assert!(Queue::new(bad, "normal", false, 0.0).is_err());
         }
-        assert!(Queue::new("all", "v6_rescan';--", false).is_err());
+        assert!(Queue::new("all", "v6_rescan';--", false, 0.0).is_err());
+    }
+
+    #[test]
+    fn min_priority_filter_sql() {
+        let q0 = Queue::new("pmc_oa", "normal", false, 0.0).unwrap();
+        assert_eq!(q0.min_priority, None);
+        assert!(!q0.claim_normal_sql().contains("priority_score >="));
+
+        let q_hi = Queue::new("pmc_oa", "normal", false, 10000.0).unwrap();
+        assert_eq!(q_hi.min_priority, Some(10000.0));
+        assert!(q_hi.claim_normal_sql().contains("AND priority_score >= $3"));
+
+        let q_rescan = Queue::new("pmc_oa", "v16_rescan", false, 10000.0).unwrap();
+        assert!(q_rescan.claim_rescan().contains("AND priority_score >= $2"));
+
+        assert!(Queue::new("pmc_oa", "normal", false, -1.0).is_err());
+        assert!(Queue::new("pmc_oa", "normal", false, f64::NAN).is_err());
+        assert!(Queue::new("pmc_oa", "normal", false, f64::INFINITY).is_err());
     }
 }

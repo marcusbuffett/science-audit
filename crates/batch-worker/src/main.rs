@@ -54,6 +54,8 @@ enum Action {
         corpus: String,
         #[arg(long, env = "BATCH_SCAN_MODE", default_value = "normal")]
         scan_mode: String,
+        #[arg(long, env = "BATCH_MIN_PRIORITY", default_value_t = 0.0)]
+        min_priority: f64,
     },
     ScanLocal {
         #[arg(long, alias = "local-dir")]
@@ -153,6 +155,7 @@ async fn run(runner: &Runner, action: Action) -> Result<()> {
         soft_deadline_sec,
         corpus,
         scan_mode,
+        min_priority,
         ..
     } = action
     else {
@@ -162,6 +165,7 @@ async fn run(runner: &Runner, action: Action) -> Result<()> {
         &corpus,
         &scan_mode,
         env::var("BATCH_FAST_CLINICAL_ONLY").as_deref() == Ok("1"),
+        min_priority,
     )?;
     let panel_target = env::var("BATCH_EMIT_PANEL_INDEX_GCS")
         .ok()

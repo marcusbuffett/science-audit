@@ -604,7 +604,19 @@ def xml_only_mode():
     )
 
 
-def claim_rescan(db, job, count):
+def min_priority_threshold(value: float | None = None) -> float:
+    raw = os.getenv("BATCH_MIN_PRIORITY", "").strip() if value is None else str(value).strip()
+    if not raw:
+        return 0.0
+    parsed = float(raw)
+    if parsed != parsed or parsed in (float("inf"), float("-inf")) or parsed < 0.0:
+        raise ValueError(f"invalid BATCH_MIN_PRIORITY: {raw!r}")
+    return parsed
+
+
+def claim_rescan(db, job, count, *, min_priority: float | None = None):
+    threshold = min_priority_threshold(min_priority)
+    min_clause = " AND priority_score >= %(min_priority)s" if threshold > 0 else ""
     if (
         v6_rescan_mode()
         or v7_rescan_mode()
@@ -657,7 +669,7 @@ def claim_rescan(db, job, count):
             scope = f"{filt} AND scan_status IN ('scanned_clean','flagged')"
         candidates = f"""
             SELECT pmcid,priority_score,citations FROM grade_s_candidates
-            WHERE {scope}
+            WHERE {scope}{min_clause}
             AND NOT (impact_signals ? '{kind}_done')
             AND {_not_deferred(kind)}
             AND (NOT (impact_signals ? '{kind}_claimed')
@@ -669,6 +681,9 @@ def claim_rescan(db, job, count):
                 SELECT candidates.pmcid FROM (VALUES ('pending'),('scanned_clean'),('flagged')) AS states(status)
                 CROSS JOIN LATERAL ({candidates}) candidates
                 ORDER BY priority_score DESC,citations DESC,pmcid LIMIT %(count)s"""
+        params: dict[str, Any] = {"count": count, "job": job}
+        if threshold > 0:
+            params["min_priority"] = threshold
         with db.transaction():
             return db.execute(
                 f"""UPDATE grade_s_candidates SET impact_signals = impact_signals ||
@@ -676,7 +691,7 @@ def claim_rescan(db, job, count):
                 WHERE pmcid IN (SELECT pmcid FROM ({candidates}) queue)
                 RETURNING *, %(job)s::text AS rescan_job, impact_signals->>'{kind}_claimed' AS lease,
                     '{kind}'::text AS rescan_kind""",
-                {"count": count, "job": job},
+                params,
             ).fetchall()
     if v5_rescan_mode():
         grade_clause = (
@@ -684,52 +699,63 @@ def claim_rescan(db, job, count):
             if os.getenv("BATCH_CORPUS_FILTER") == "S_only"
             else "predicted_grade IN ('S','A')"
         )
+        params = {"count": count, "job": job}
+        if threshold > 0:
+            params["min_priority"] = threshold
         with db.transaction():
             return db.execute(
                 f"""UPDATE grade_s_candidates SET impact_signals = impact_signals ||
                     jsonb_build_object('v5_claimed', now()), updated_at=now()
                 WHERE pmcid IN (
                     SELECT pmcid FROM grade_s_candidates
-                    WHERE {grade_clause} AND NOT is_private AND scan_status IN ('scanned_clean','flagged')
+                    WHERE {grade_clause} AND NOT is_private AND scan_status IN ('scanned_clean','flagged'){min_clause}
                     AND NOT (impact_signals ? 'v5_done')
                     AND {_not_deferred("v5")}
                     AND (NOT (impact_signals ? 'v5_claimed')
                          OR (impact_signals->>'v5_claimed')::timestamptz < now()-interval '65 minutes')
                     ORDER BY priority_score DESC,citations DESC,pmcid
-                    FOR UPDATE SKIP LOCKED LIMIT %s)
-                RETURNING *, %s::text AS rescan_job, impact_signals->>'v5_claimed' AS lease, 'v5'::text AS rescan_kind""",
-                (count, job),
+                    FOR UPDATE SKIP LOCKED LIMIT %(count)s)
+                RETURNING *, %(job)s::text AS rescan_job, impact_signals->>'v5_claimed' AS lease, 'v5'::text AS rescan_kind""",
+                params,
             ).fetchall()
+    params = {"count": count, "job": job}
+    if threshold > 0:
+        params["min_priority"] = threshold
     with db.transaction():
         return db.execute(
             f"""UPDATE grade_s_candidates SET impact_signals = impact_signals ||
                 jsonb_build_object('v4_xml_claimed', now()), updated_at=now()
             WHERE pmcid IN (
                 SELECT pmcid FROM grade_s_candidates
-                WHERE predicted_grade='S' AND NOT is_private AND scan_status IN ('scanned_clean','flagged')
+                WHERE predicted_grade='S' AND NOT is_private AND scan_status IN ('scanned_clean','flagged'){min_clause}
                 AND NOT (impact_signals ? 'v4_xml_done')
                 AND {_not_deferred("v4_xml")}
                 AND (NOT (impact_signals ? 'v4_xml_claimed')
                      OR (impact_signals->>'v4_xml_claimed')::timestamptz < now()-interval '65 minutes')
                 ORDER BY priority_score DESC,citations DESC,pmcid
-                FOR UPDATE SKIP LOCKED LIMIT %s)
-            RETURNING *, %s::text AS rescan_job, impact_signals->>'v4_xml_claimed' AS lease""",
-            (count, job),
+                FOR UPDATE SKIP LOCKED LIMIT %(count)s)
+            RETURNING *, %(job)s::text AS rescan_job, impact_signals->>'v4_xml_claimed' AS lease""",
+            params,
         ).fetchall()
 
 
-def claim(db, job, count, corpus):
+def claim(db, job, count, corpus, *, min_priority: float | None = None):
     if rescan_mode():
-        return claim_rescan(db, job, count)
+        return claim_rescan(db, job, count, min_priority=min_priority)
+    threshold = min_priority_threshold(min_priority)
+    min_clause = " AND priority_score >= %(min_priority)s" if threshold > 0 else ""
+    params: dict[str, Any] = {"job": job, "count": count}
+    if threshold > 0:
+        params["min_priority"] = threshold
     with db.transaction():
         return db.execute(
             f"""
-        UPDATE grade_s_candidates SET scan_status='claimed',batch_job_id=%s,claimed_at=now(),updated_at=now()
+        UPDATE grade_s_candidates SET scan_status='claimed',batch_job_id=%(job)s,claimed_at=now(),updated_at=now()
         WHERE pmcid IN (SELECT pmcid FROM grade_s_candidates WHERE scan_status='pending'
-        AND {FILTERS[corpus]} AND {_not_deferred("scan")} ORDER BY priority_score DESC,citations DESC,pmcid
-        FOR UPDATE SKIP LOCKED LIMIT %s)
+        AND {FILTERS[corpus]}{min_clause} AND {_not_deferred("scan")} ORDER BY priority_score DESC,citations DESC,pmcid
+        FOR UPDATE SKIP LOCKED LIMIT %(count)s)
         RETURNING *""",
-            (job, count),
+            params,
         ).fetchall()
 
 

@@ -19,6 +19,8 @@ MAX_PAPERS="${BATCH_MAX_PAPERS:-50000}"
 CLAIM_SIZE="${BATCH_CLAIM_SIZE:-20}"
 MAX_HOURS="${SPOT_MAX_HOURS:-8}"
 PUBLISHER_MIN_INTERVAL="${PUBLISHER_MIN_INTERVAL_SEC:-0}"
+MIN_PRIORITY="${BATCH_MIN_PRIORITY:-}"
+VM_TAG="${SPOT_VM_TAG:-science-audit-spot}"
 NUMERIC_INDEX_GCS="${BATCH_EMIT_NUMERIC_INDEX_GCS:-}"
 PANEL_INDEX_GCS="${BATCH_EMIT_PANEL_INDEX_GCS:-}"
 IMAGE="${BATCH_SCANNER_IMAGE:-}"
@@ -84,6 +86,9 @@ ENV_FILE=/run/scanner.env
   printf 'PUBLISHER_MIN_INTERVAL_SEC=%s\n' "${PUBLISHER_MIN_INTERVAL}"
   printf 'BATCH_SOFT_DEADLINE_SEC=%s\n' "\$(( ${MAX_HOURS} * 3600 - 300 ))"
   printf 'CLOUD_RUN_TASK_COUNT=%s\n' "${WORKERS}"
+  if [[ -n "${MIN_PRIORITY}" ]]; then
+    printf 'BATCH_MIN_PRIORITY=%s\n' "${MIN_PRIORITY}"
+  fi
   if [[ -n "${NUMERIC_INDEX_GCS}" ]]; then
     printf 'BATCH_EMIT_NUMERIC_INDEX_GCS=%s\n' "${NUMERIC_INDEX_GCS}"
   fi
@@ -93,7 +98,7 @@ ENV_FILE=/run/scanner.env
   printf 'BATCH_JOB_ID=spot-%s-%s\n' "${VM_NAME}" "\$(date -u +%Y%m%d%H%M)"
 } > "\$ENV_FILE"
 
-echo "Launching ${WORKERS} parallel workers (mode=${SCAN_MODE}, filter=${CORPUS_FILTER}, max_hours=${MAX_HOURS})..."
+echo "Launching ${WORKERS} parallel workers (mode=${SCAN_MODE}, filter=${CORPUS_FILTER}, min_priority=${MIN_PRIORITY:-0}, max_hours=${MAX_HOURS})..."
 PIDS=()
 for i in \$(seq 0 \$(( ${WORKERS} - 1 ))); do
   docker run --rm \
@@ -122,7 +127,7 @@ echo "=== Spot Scanner Finished \$(date -u +%FT%TZ) (worker_nonzero=\${FAILURES}
 gcloud compute instances delete "${VM_NAME}" --project "${PROJECT}" --zone "${ZONE}" --quiet || poweroff
 EOF
 
-echo "Launching Spot VM ${VM_NAME} (${MACHINE_TYPE}, ${WORKERS} workers, mode=${SCAN_MODE}, filter=${CORPUS_FILTER}, max_hours=${MAX_HOURS})..."
+echo "Launching Spot VM ${VM_NAME} (${MACHINE_TYPE}, ${WORKERS} workers, mode=${SCAN_MODE}, filter=${CORPUS_FILTER}, min_priority=${MIN_PRIORITY:-0}, max_hours=${MAX_HOURS})..."
 echo "Image: ${IMAGE}"
 
 gcloud compute instances create "${VM_NAME}" \
@@ -140,7 +145,7 @@ gcloud compute instances create "${VM_NAME}" \
   --service-account="${SERVICE_ACCOUNT}" \
   --scopes=cloud-platform \
   --metadata-from-file="startup-script=${STARTUP_FILE}" \
-  --tags=science-audit-spot
+  --tags="${VM_TAG}"
 
 echo "Spot VM launched! Monitor with:"
 echo "  gcloud compute ssh ${VM_NAME} --project ${PROJECT} --zone ${ZONE} --command 'tail -n 40 /var/log/spot-scanner.log; docker ps | wc -l'"

@@ -1,0 +1,14 @@
+[Unit]
+Description=Audit Science Priority-Gated GCE Spot Scanner Auto-Keeper (priority_score >= 10000)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/science-audit
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=%h/projects/science-audit
+Environment=PATH=%h/.local/share/science-audit-scanner/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=GCP_PROJECT=mbuffett-personal
+ExecStart=%h/.local/share/science-audit-scanner/venv/bin/python %h/projects/science-audit/scripts/ensure_spot_scanners.py --project mbuffett-personal --min-priority 10000 --vm-prefix science-audit-spot-prio --target-vms 6 --papers-per-vm 12000 --machine-type n2-highcpu-32 --workers 28 --max-hours 4 --max-papers 15000 --cloud-run-tasks 0
+Nice=10

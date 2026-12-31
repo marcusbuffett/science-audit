@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Audit Science Priority-Gated GCE Spot Scanner Auto-Keeper every 10 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=10min
+Persistent=true
+Unit=science-audit-priority-keeper.service
+
+[Install]
+WantedBy=timers.target

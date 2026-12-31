@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -49,12 +50,18 @@ ZONES = tuple(
     if z.strip()
 )
 VM_PREFIX = "science-audit-spot-oa-"
+HIGH_PRIORITY_OA_SOURCES = (
+    ("pmc_oa", "pmc_oa_pending"),
+    ("europe_pmc_ft", "europe_pmc_ft_pending"),
+    ("nih_author_manuscript", "nihms_pending"),
+    ("blast_radius_pmc", "blast_radius_pmc_pending"),
+)
 RESCAN_QUEUES = {
     "v16_rescan": ("v16_rescan", "v16"),
     "panel_index_backfill": ("panel_idx", "panel_idx"),
     "images_only": ("images_only", "v21_img"),
 }
-PAPERS_PER_VM = 5000
+PAPERS_PER_VM = 12000
 MAX_VMS_PER_REGION = 8  # 8 * 16 = 128 vCPUs <= 200 N2_CPUS and <= 8 IN_USE_ADDRESSES
 STATE_DIR = Path.home() / ".cache/science-audit-scanner"
 STATE_FILE = STATE_DIR / "fleet_keeper_state.json"
@@ -78,20 +85,58 @@ WORKER_PROBE = (
 USD_PER_CR_TASK_HOUR = 0.1044
 
 
-def load_state() -> dict:
-    if STATE_FILE.is_file():
+def normalize_vm_prefix(prefix: str | None) -> str:
+    cleaned = (prefix or "").strip()
+    if not cleaned:
+        return VM_PREFIX
+    return cleaned if cleaned.endswith("-") else f"{cleaned}-"
+
+
+def state_file_for_prefix(vm_prefix: str) -> Path:
+    normalized = normalize_vm_prefix(vm_prefix)
+    if normalized == VM_PREFIX:
+        return STATE_FILE
+    slug = normalized.rstrip("-").replace("/", "_")
+    return STATE_DIR / f"fleet_keeper_state_{slug}.json"
+
+
+def format_min_priority(value: float) -> str:
+    val = float(value)
+    return str(int(val)) if val.is_integer() else str(val)
+
+
+def desired_spot_vms(pending: int, *, cap_vms: int, papers_per_vm: int = PAPERS_PER_VM) -> int:
+    if pending <= 0 or cap_vms <= 0:
+        return 0
+    per_vm = max(1, int(papers_per_vm))
+    needed = (pending + per_vm - 1) // per_vm
+    return min(cap_vms, max(1, needed))
+
+
+def select_normal_corpus_filter(status: dict[str, int]) -> str:
+    if status.get("pmc_oa_pending", 0) > 0:
+        return "pmc_oa"
+    if status.get("blast_radius_pmc_pending", 0) > 0:
+        return "blast_radius_pmc"
+    if status.get("europe_pmc_ft_pending", 0) > 0:
+        return "europe_pmc_ft"
+    return "nih_author_manuscript"
+
+
+def load_state(state_file: Path = STATE_FILE) -> dict:
+    if state_file.is_file():
         try:
-            return json.loads(STATE_FILE.read_text())
+            return json.loads(state_file.read_text())
         except (OSError, ValueError):
             pass
     return {"cloud_run_spent_usd": 0.0, "cloud_run_executions": [], "ingested_presets": []}
 
 
-def save_state(state: dict) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".tmp")
+def save_state(state: dict, state_file: Path = STATE_FILE) -> None:
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_file.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, indent=2))
-    tmp.replace(STATE_FILE)
+    tmp.replace(state_file)
 
 
 def vcpus_for_machine(machine_type: str) -> int:
@@ -139,43 +184,83 @@ def resolve_scanner_image(project: str) -> str:
     ).strip()
 
 
-def queue_status(mode: str = "normal", *, pending_limit: int = 150000) -> dict[str, int]:
+def queue_status(
+    mode: str = "normal",
+    *,
+    pending_limit: int = 150000,
+    min_priority: float = 0.0,
+) -> dict[str, int]:
     status = dict.fromkeys((
-        "pmc_oa_pending", "europe_pmc_ft_pending", "nihms_pending", "oa_claimed",
-        "plos_one_pending", "plos_one_done", "v16_rescan_pending", "v16_rescan_done",
+        "pmc_oa_pending", "europe_pmc_ft_pending", "nihms_pending", "blast_radius_pmc_pending",
+        "oa_claimed", "plos_one_pending", "plos_one_done", "v16_rescan_pending", "v16_rescan_done",
         "panel_idx_pending", "panel_idx_done", "images_only_pending",
     ), 0)
     with connect() as conn:
         conn.execute("SET LOCAL statement_timeout = '10000'")
         if mode == "normal":
             remaining = pending_limit
-            for source, key in (
-                ("pmc_oa", "pmc_oa_pending"),
-                ("europe_pmc_ft", "europe_pmc_ft_pending"),
-                ("nih_author_manuscript", "nihms_pending"),
-            ):
-                row = conn.execute(
+            if min_priority > 0:
+                for source, key in HIGH_PRIORITY_OA_SOURCES:
+                    if remaining <= 0:
+                        break
+                    row = conn.execute(
+                        """
+                        SELECT count(*) AS pending FROM (
+                            SELECT 1 FROM grade_s_candidates
+                            WHERE scan_status = 'pending'
+                              AND NOT is_private
+                              AND corpus_source = %(source)s
+                              AND priority_score >= %(min_priority)s
+                              AND COALESCE((impact_signals->>'scan_deferred_until')::timestamptz <= now(), true)
+                            LIMIT %(limit)s
+                        ) pending
+                        """,
+                        {
+                            "source": source,
+                            "min_priority": min_priority,
+                            "limit": remaining,
+                        },
+                    ).fetchone()
+                    status[key] = row["pending"]
+                    remaining -= row["pending"]
+                status["oa_claimed"] = conn.execute(
                     """
-                    SELECT count(*) AS pending FROM (
-                        SELECT 1 FROM grade_s_candidates
-                        WHERE scan_status = 'pending' AND corpus_source = %(source)s
-                        LIMIT %(limit)s OFFSET (
-                            SELECT count(*) FROM grade_s_candidates
-                            WHERE scan_status = 'pending' AND corpus_source = %(source)s AND is_private
-                        )
-                    ) pending
+                    SELECT count(*) AS claimed FROM grade_s_candidates
+                    WHERE scan_status = 'claimed'
+                      AND NOT is_private
+                      AND corpus_source IN ('pmc_oa', 'europe_pmc_ft', 'nih_author_manuscript', 'blast_radius_pmc')
+                      AND priority_score >= %(min_priority)s
                     """,
-                    {"source": source, "limit": max(1, remaining)},
-                ).fetchone()
-                status[key] = row["pending"]
-                remaining -= row["pending"]
-            status["oa_claimed"] = conn.execute(
-                """
-                SELECT count(*) AS claimed FROM grade_s_candidates
-                WHERE scan_status = 'claimed'
-                  AND corpus_source IN ('pmc_oa', 'europe_pmc_ft', 'nih_author_manuscript')
-                """
-            ).fetchone()["claimed"]
+                    {"min_priority": min_priority},
+                ).fetchone()["claimed"]
+            else:
+                for source, key in (
+                    ("pmc_oa", "pmc_oa_pending"),
+                    ("europe_pmc_ft", "europe_pmc_ft_pending"),
+                    ("nih_author_manuscript", "nihms_pending"),
+                ):
+                    row = conn.execute(
+                        """
+                        SELECT count(*) AS pending FROM (
+                            SELECT 1 FROM grade_s_candidates
+                            WHERE scan_status = 'pending' AND corpus_source = %(source)s
+                            LIMIT %(limit)s OFFSET (
+                                SELECT count(*) FROM grade_s_candidates
+                                WHERE scan_status = 'pending' AND corpus_source = %(source)s AND is_private
+                            )
+                        ) pending
+                        """,
+                        {"source": source, "limit": max(1, remaining)},
+                    ).fetchone()
+                    status[key] = row["pending"]
+                    remaining -= row["pending"]
+                status["oa_claimed"] = conn.execute(
+                    """
+                    SELECT count(*) AS claimed FROM grade_s_candidates
+                    WHERE scan_status = 'claimed'
+                      AND corpus_source IN ('pmc_oa', 'europe_pmc_ft', 'nih_author_manuscript')
+                    """
+                ).fetchone()["claimed"]
         else:
             prefix, key = RESCAN_QUEUES[mode]
             scope = "scan_status IN ('scanned_clean', 'flagged')"
@@ -184,9 +269,10 @@ def queue_status(mode: str = "normal", *, pending_limit: int = 150000) -> dict[s
                     AND corpus_source='pmc_oa' AND priority_score >= 70
                     AND (NOT (impact_signals ? 'v21_img_claimed')
                          OR (impact_signals->>'v21_img_claimed')::timestamptz < now()-interval '65 minutes')"""
+            min_clause = " AND priority_score >= %(min_priority)s" if min_priority > 0 else ""
             candidates = f"""
                 SELECT 1 FROM grade_s_candidates
-                WHERE {scope} AND NOT (impact_signals ? %(done)s)
+                WHERE {scope}{min_clause} AND NOT (impact_signals ? %(done)s)
                   AND COALESCE((impact_signals->>%(deferred)s)::timestamptz <= now(), true)"""
             if mode == "images_only":
                 candidates = f"""
@@ -194,31 +280,53 @@ def queue_status(mode: str = "normal", *, pending_limit: int = 150000) -> dict[s
                     CROSS JOIN LATERAL (
                         {candidates} LIMIT %(limit)s
                     ) candidates"""
+            params = {
+                "done": f"{key}_done",
+                "deferred": f"{key}_deferred_until",
+                "limit": pending_limit,
+            }
+            if min_priority > 0:
+                params["min_priority"] = min_priority
             row = conn.execute(
                 f"SELECT count(*) AS pending FROM ({candidates} LIMIT %(limit)s) pending",
-                {"done": f"{key}_done", "deferred": f"{key}_deferred_until", "limit": pending_limit},
+                params,
             ).fetchone()
             status[f"{prefix}_pending"] = row["pending"]
     return status
 
 
-def requeue_stale_oa_claims(stale_minutes: int = 75) -> int:
+def requeue_stale_oa_claims(stale_minutes: int = 75, *, min_priority: float = 0.0) -> int:
     with connect() as conn:
         with conn.transaction():
-            res = conn.execute(
-                """
-                UPDATE grade_s_candidates
-                SET scan_status='pending', claimed_at=NULL, batch_job_id=NULL, updated_at=now()
-                WHERE corpus_source IN ('pmc_oa', 'europe_pmc_ft', 'nih_author_manuscript', 'blast_radius_pmc')
-                  AND scan_status='claimed'
-                  AND claimed_at < now() - make_interval(mins => %s)
-                """,
-                (stale_minutes,),
-            )
+            if min_priority > 0:
+                res = conn.execute(
+                    """
+                    UPDATE grade_s_candidates
+                    SET scan_status='pending', claimed_at=NULL, batch_job_id=NULL, updated_at=now()
+                    WHERE corpus_source IN ('pmc_oa', 'europe_pmc_ft', 'nih_author_manuscript', 'blast_radius_pmc')
+                      AND scan_status='claimed'
+                      AND NOT is_private
+                      AND priority_score >= %(min_priority)s
+                      AND claimed_at < now() - make_interval(mins => %(stale_minutes)s)
+                    """,
+                    {"stale_minutes": stale_minutes, "min_priority": min_priority},
+                )
+            else:
+                res = conn.execute(
+                    """
+                    UPDATE grade_s_candidates
+                    SET scan_status='pending', claimed_at=NULL, batch_job_id=NULL, updated_at=now()
+                    WHERE corpus_source IN ('pmc_oa', 'europe_pmc_ft', 'nih_author_manuscript', 'blast_radius_pmc')
+                      AND scan_status='claimed'
+                      AND claimed_at < now() - make_interval(mins => %s)
+                    """,
+                    (stale_minutes,),
+                )
             return res.rowcount
 
 
-def list_active_spot_vms(project: str) -> list[dict]:
+def list_active_spot_vms(project: str, vm_prefix: str = VM_PREFIX) -> list[dict]:
+    prefix = normalize_vm_prefix(vm_prefix)
     out = subprocess.check_output(
         [
             "gcloud",
@@ -227,7 +335,7 @@ def list_active_spot_vms(project: str) -> list[dict]:
             "list",
             "--project",
             project,
-            f"--filter=name~'^{VM_PREFIX}' AND status:(PROVISIONING,STAGING,RUNNING)",
+            f"--filter=name~'^{prefix}' AND status:(PROVISIONING,STAGING,RUNNING)",
             "--format=json(name,zone,status,machineType,creationTimestamp)",
         ],
         text=True,
@@ -266,7 +374,13 @@ def probe_workers(project: str, vm: dict) -> tuple[int, int] | None:
 
 
 def replace_degraded_vms(
-    project: str, active: list[dict], workers: int, state: dict, *, dry_run: bool
+    project: str,
+    active: list[dict],
+    workers: int,
+    state: dict,
+    *,
+    dry_run: bool,
+    state_file: Path = STATE_FILE,
 ) -> list[dict]:
     now = datetime.now(timezone.utc)
     booted = [
@@ -323,7 +437,7 @@ def replace_degraded_vms(
             print(f"FAILED delete {name}: {proc.stderr.strip()[:300]}", flush=True)
     if not dry_run:
         state["degraded_vms"] = strikes
-        save_state(state)
+        save_state(state, state_file)
     return [vm for vm in active if vm["name"] not in deleted]
 
 
@@ -353,7 +467,20 @@ def list_running_cloud_run_executions(project: str) -> list[str]:
     return [n for n in running if n]
 
 
-def launch_cloud_run_burst(project: str, tasks: int, corpus_filter: str) -> str | None:
+def launch_cloud_run_burst(
+    project: str, tasks: int, corpus_filter: str, *, min_priority: float = 0.0
+) -> str | None:
+    env_vars = (
+        f"BATCH_CORPUS_FILTER={corpus_filter},"
+        "BATCH_MAX_PAPERS=2000,"
+        "BATCH_CLAIM_SIZE=25,"
+        "BATCH_RUST_THREADS=1,"
+        "BATCH_SKIP_HIGH_FP=0,"
+        "BATCH_SOFT_DEADLINE_SEC=3400,"
+        "PUBLISHER_MIN_INTERVAL_SEC=0"
+    )
+    if min_priority > 0:
+        env_vars += f",BATCH_MIN_PRIORITY={format_min_priority(min_priority)}"
     proc = subprocess.run(
         [
             "gcloud",
@@ -367,15 +494,7 @@ def launch_cloud_run_burst(project: str, tasks: int, corpus_filter: str) -> str 
             "--tasks",
             str(tasks),
             "--update-env-vars",
-            (
-                f"BATCH_CORPUS_FILTER={corpus_filter},"
-                "BATCH_MAX_PAPERS=2000,"
-                "BATCH_CLAIM_SIZE=25,"
-                "BATCH_RUST_THREADS=1,"
-                "BATCH_SKIP_HIGH_FP=0,"
-                "BATCH_SOFT_DEADLINE_SEC=3400,"
-                "PUBLISHER_MIN_INTERVAL_SEC=0"
-            ),
+            env_vars,
             "--async",
             "--quiet",
         ],
@@ -390,7 +509,9 @@ def launch_cloud_run_burst(project: str, tasks: int, corpus_filter: str) -> str 
     return None
 
 
-def maybe_refill_queue(state: dict, pmc_oa_pending: int, threshold: int) -> bool:
+def maybe_refill_queue(
+    state: dict, pmc_oa_pending: int, threshold: int, *, state_file: Path = STATE_FILE
+) -> bool:
     if pmc_oa_pending >= threshold:
         return False
     done = set(state.get("ingested_presets", []))
@@ -413,7 +534,7 @@ def maybe_refill_queue(state: dict, pmc_oa_pending: int, threshold: int) -> bool
         print(proc.stdout[-800:] if proc.stdout else "", flush=True)
         if proc.returncode == 0:
             state.setdefault("ingested_presets", []).append(preset)
-            save_state(state)
+            save_state(state, state_file)
             # Enrich newly ingested pending papers with NIH iCite citation counts
             # so Spot scanners work highest-citation / highest-impact first.
             backfill_script = ROOT / "scripts/backfill_pending_citations.py"
@@ -444,10 +565,20 @@ def launch_vm(
     corpus_filter: str,
     max_hours: int,
     max_papers: int,
+    min_priority: float = 0.0,
+    vm_tag: str | None = None,
 ) -> bool:
     env = os.environ.copy()
     if scan_mode == "images_only":
         env.pop("BATCH_EMIT_NUMERIC_INDEX_GCS", None)
+    if min_priority > 0:
+        env["BATCH_MIN_PRIORITY"] = format_min_priority(min_priority)
+    else:
+        env.pop("BATCH_MIN_PRIORITY", None)
+    if vm_tag:
+        env["SPOT_VM_TAG"] = vm_tag
+    else:
+        env.pop("SPOT_VM_TAG", None)
     env.update(
         {
             "GCP_PROJECT": project,
@@ -488,16 +619,26 @@ def launch_vm(
         text=True,
     )
     if proc.returncode == 0:
-        print(f"LAUNCHED {vm_name} in {zone} ({machine_type}, {workers}w, mode={scan_mode}, filter={corpus_filter})", flush=True)
+        print(
+            f"LAUNCHED {vm_name} in {zone} ({machine_type}, {workers}w, mode={scan_mode}, "
+            f"filter={corpus_filter}, min_priority={format_min_priority(min_priority)})",
+            flush=True,
+        )
         return True
     print(f"FAILED {vm_name} in {zone}: {proc.stderr.strip()[:400]}", flush=True)
     return False
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", default="mbuffett-personal")
     parser.add_argument("--scan-mode", default="normal", choices=("normal", *RESCAN_QUEUES))
+    parser.add_argument("--min-priority", type=float, default=0.0,
+                        help="Only count/claim pending rows with priority_score >= this value (0 = unfiltered)")
+    parser.add_argument("--vm-prefix", default=VM_PREFIX,
+                        help="Spot VM name prefix (isolates priority-keeper VMs from bulk OA VMs)")
+    parser.add_argument("--papers-per-vm", type=int, default=PAPERS_PER_VM,
+                        help="Pending papers per desired Spot VM for proportional scaling")
     parser.add_argument("--target-vms", type=int, default=12)
     parser.add_argument("--auto-scale-to-quota", action="store_true")
     parser.add_argument("--machine-type", default="n2-highcpu-32")
@@ -511,32 +652,53 @@ def main() -> None:
                         help="Automatically ingest next PMC OA S3 tier when pending drops below --refill-threshold")
     parser.add_argument("--refill-threshold", type=int, default=150000)
     parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    state = load_state()
-    requeued = requeue_stale_oa_claims(75) if not args.dry_run and args.scan_mode != "images_only" else 0
+    if not math.isfinite(args.min_priority) or args.min_priority < 0:
+        parser.error("--min-priority must be a finite number >= 0")
+    if args.papers_per_vm <= 0:
+        parser.error("--papers-per-vm must be >= 1")
+
+    vm_prefix = normalize_vm_prefix(args.vm_prefix)
+    state_file = state_file_for_prefix(vm_prefix)
+    state = load_state(state_file)
+    requeued = (
+        requeue_stale_oa_claims(75, min_priority=args.min_priority)
+        if not args.dry_run and args.scan_mode != "images_only"
+        else 0
+    )
     refill = args.scan_mode == "normal" and args.auto_refill and not args.dry_run
-    pending_limit = max(1, args.target_vms * PAPERS_PER_VM, args.refill_threshold if refill else 0)
-    status = queue_status(mode=args.scan_mode, pending_limit=pending_limit)
-    if refill and maybe_refill_queue(state, status["pmc_oa_pending"], args.refill_threshold):
-        status = queue_status(mode=args.scan_mode, pending_limit=pending_limit)
+    pending_limit = max(1, args.target_vms * args.papers_per_vm, args.refill_threshold if refill else 0)
+    status = queue_status(
+        mode=args.scan_mode,
+        pending_limit=pending_limit,
+        min_priority=args.min_priority,
+    )
+    if refill and maybe_refill_queue(
+        state, status["pmc_oa_pending"], args.refill_threshold, state_file=state_file
+    ):
+        status = queue_status(
+            mode=args.scan_mode,
+            pending_limit=pending_limit,
+            min_priority=args.min_priority,
+        )
 
-    active = list_active_spot_vms(args.project)
+    active = list_active_spot_vms(args.project, vm_prefix=vm_prefix)
     if args.scan_mode in RESCAN_QUEUES:
         prefix, _ = RESCAN_QUEUES[args.scan_mode]
         pending_total = status[f"{prefix}_pending"]
         corpus_filter = "all" if args.scan_mode == "v16_rescan" else "pmc_oa"
     else:
-        pending_total = status["pmc_oa_pending"] + status["europe_pmc_ft_pending"] + status["nihms_pending"]
-        if status["pmc_oa_pending"] > 0:
-            corpus_filter = "pmc_oa"
-        elif status["europe_pmc_ft_pending"] > 0:
-            corpus_filter = "europe_pmc_ft"
-        else:
-            corpus_filter = "nih_author_manuscript"
+        pending_total = (
+            status["pmc_oa_pending"]
+            + status["europe_pmc_ft_pending"]
+            + status["nihms_pending"]
+            + status["blast_radius_pmc_pending"]
+        )
+        corpus_filter = select_normal_corpus_filter(status)
     if pending_total > 0:
         active = replace_degraded_vms(
-            args.project, active, args.workers, state, dry_run=args.dry_run
+            args.project, active, args.workers, state, dry_run=args.dry_run, state_file=state_file
         )
     vcpus_per_vm = vcpus_for_machine(args.machine_type)
     cpu_limit, cpu_usage = global_cpu_quota(args.project)
@@ -550,37 +712,24 @@ def main() -> None:
 
     free_vcpus = max(0, cpu_limit - cpu_usage)
     quota_max_vms = len(active) + (free_vcpus // vcpus_per_vm)
-    cap_vms = min(args.target_vms, quota_max_vms) if args.auto_scale_to_quota or args.scan_mode == "images_only" else args.target_vms
-
-    print(
-        json.dumps(
-            {
-                "ts": datetime.now(timezone.utc).isoformat(),
-                "scan_mode": args.scan_mode,
-                "requeued_stale": requeued,
-                "cpu_quota_limit": cpu_limit,
-                "cpu_quota_usage": cpu_usage,
-                "cap_vms": cap_vms,
-                "active_vms": [vm["name"] for vm in active],
-                "cloud_run_spent_usd": round(state.get("cloud_run_spent_usd", 0.0), 2),
-                "pending_limit": pending_limit,
-                **status,
-            }
-        ),
-        flush=True,
+    cap_vms = (
+        min(args.target_vms, quota_max_vms)
+        if args.auto_scale_to_quota or args.scan_mode == "images_only" or args.min_priority > 0
+        else args.target_vms
     )
+    desired = desired_spot_vms(pending_total, cap_vms=cap_vms, papers_per_vm=args.papers_per_vm)
+    need = max(0, desired - len(active))
+    launched_names: list[str] = []
+    planned_names: list[str] = []
 
-    if pending_total <= 0:
-        print(f"Queue empty for mode={args.scan_mode}; no Spot VMs needed.", flush=True)
-        return
+    vm_tag = None
+    if vm_prefix != VM_PREFIX:
+        tag_slug = vm_prefix.rstrip("-")
+        vm_tag = f"science-audit-spot,{tag_slug}" if tag_slug != "science-audit-spot" else "science-audit-spot"
 
-    # 1. Keep GCE Spot VMs at target capacity (auto-scales the instant CPUS_ALL_REGIONS increases)
-    desired = min(cap_vms, max(1, (pending_total + PAPERS_PER_VM - 1) // PAPERS_PER_VM))
-    need = desired - len(active)
-    if need > 0:
-        image = resolve_scanner_image(args.project)
+    if pending_total > 0 and need > 0:
+        image = "" if args.dry_run else resolve_scanner_image(args.project)
         stamp = datetime.now(timezone.utc).strftime("%m%d%H%M")
-        launched = 0
         for idx in range(need):
             eligible_zones = [
                 z for z in ZONES if region_counts[z.rsplit("-", 1)[0]] < MAX_VMS_PER_REGION
@@ -588,13 +737,17 @@ def main() -> None:
             if not eligible_zones:
                 break
             eligible_zones.sort(key=lambda z: (region_counts[z.rsplit("-", 1)[0]], zone_counts[z]))
-            vm_name = f"{VM_PREFIX}{stamp}-{idx + 1}"
+            vm_name = f"{vm_prefix}{stamp}-{idx + 1}"
             if args.dry_run:
                 zone = eligible_zones[0]
                 zone_counts[zone] += 1
                 region_counts[zone.rsplit("-", 1)[0]] += 1
-                print(f"[dry-run] would launch {vm_name} in {zone}", flush=True)
-                launched += 1
+                planned_names.append(vm_name)
+                print(
+                    f"[dry-run] would launch {vm_name} in {zone} "
+                    f"(filter={corpus_filter}, min_priority={format_min_priority(args.min_priority)})",
+                    flush=True,
+                )
                 continue
             ok = False
             for zone in eligible_zones:
@@ -609,16 +762,55 @@ def main() -> None:
                     corpus_filter=corpus_filter,
                     max_hours=args.max_hours,
                     max_papers=args.max_papers,
+                    min_priority=args.min_priority,
+                    vm_tag=vm_tag,
                 ):
                     zone_counts[zone] += 1
                     region_counts[zone.rsplit("-", 1)[0]] += 1
-                    launched += 1
+                    launched_names.append(vm_name)
                     ok = True
                     time.sleep(2)
                     break
             if not ok:
                 break
-        print(f"Spot cycle: launched {launched}/{need} VMs.", flush=True)
+        if args.dry_run:
+            print(f"Spot cycle [dry-run]: would launch {len(planned_names)}/{need} VMs.", flush=True)
+        else:
+            print(f"Spot cycle: launched {len(launched_names)}/{need} VMs.", flush=True)
+
+    payload = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "scan_mode": args.scan_mode,
+        "vm_prefix": vm_prefix,
+        "min_priority": args.min_priority,
+        "papers_per_vm": args.papers_per_vm,
+        "dry_run": args.dry_run,
+        "requeued_stale": requeued,
+        "cpu_quota_limit": cpu_limit,
+        "cpu_quota_usage": cpu_usage,
+        "cap_vms": cap_vms,
+        "desired_vms": desired,
+        "launched_vms": len(launched_names),
+        "launched_vm_names": launched_names,
+        "active_vms": [vm["name"] for vm in active],
+        "high_priority_pending": pending_total if args.min_priority > 0 else None,
+        "pending_total": pending_total,
+        "corpus_filter": corpus_filter,
+        "cloud_run_spent_usd": round(state.get("cloud_run_spent_usd", 0.0), 2),
+        "pending_limit": pending_limit,
+        **status,
+    }
+    if args.dry_run:
+        payload["planned_vms"] = planned_names
+    print(json.dumps(payload), flush=True)
+
+    if pending_total <= 0:
+        print(
+            f"Queue empty for mode={args.scan_mode} min_priority={format_min_priority(args.min_priority)}; "
+            "no Spot VMs needed.",
+            flush=True,
+        )
+        return
 
     # 2. Budget-capped Cloud Run burst ONLY while GCE quota is still capped at <= 32 vCPUs
     if args.cloud_run_tasks > 0 and cpu_limit <= 32 and args.scan_mode != "images_only":
@@ -631,13 +823,15 @@ def main() -> None:
             if args.dry_run:
                 print(f"[dry-run] would launch Cloud Run burst ({args.cloud_run_tasks} tasks, ~${exec_cost})", flush=True)
             else:
-                ts = launch_cloud_run_burst(args.project, args.cloud_run_tasks, corpus_filter)
+                ts = launch_cloud_run_burst(
+                    args.project, args.cloud_run_tasks, corpus_filter, min_priority=args.min_priority
+                )
                 if ts:
                     state["cloud_run_spent_usd"] = round(spent + exec_cost, 2)
                     state.setdefault("cloud_run_executions", []).append(
                         {"ts": ts, "tasks": args.cloud_run_tasks, "est_usd": exec_cost, "filter": corpus_filter}
                     )
-                    save_state(state)
+                    save_state(state, state_file)
         else:
             print(
                 f"Cloud Run budget cap reached (${spent:.2f}/${args.cloud_run_max_usd:.0f}); Spot VM continues alone.",
