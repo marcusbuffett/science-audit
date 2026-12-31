@@ -352,7 +352,7 @@ def attach_color_match(res: dict[str, Any], img_a: np.ndarray, img_b: np.ndarray
     else:
         M, _ = refine_subpixel_translation(img_a, img_b, M, max_shift=6.0)
         align["matrix"] = M.T.ravel().tolist()
-    for key in ("local_warp", "blur_match", "shared_channels", "color_match", "shading_match", "diff_boxes"):
+    for key in ("local_warp", "blur_match", "shared_channels", "color_match", "shading_match", "diff_boxes", "edit_mask"):
         align.pop(key, None)
     align.update(estimate_photometric_steps(img_a, img_b, M))
     if errors := validate_image_compare_align(align):
@@ -446,7 +446,7 @@ def process_row(row: dict[str, Any], save_preview_dir: Path | None = None, photo
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ids", type=int, nargs="+", help="Optional specific finding IDs")
+    parser.add_argument("--ids", "--finding-ids", dest="ids", type=int, nargs="+", help="Optional specific finding IDs")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="Write results to Postgres")
     mode.add_argument("--dry-run", action="store_true", help="Report only (default when --apply is absent)")
@@ -546,6 +546,7 @@ def main() -> None:
             f" | Blur match: {sum('blur_match' in a for a in valid.values())}"
             f" | Color match: {sum('color_match' in a for a in valid.values())}"
             f" | Gamma: {sum('gamma' in a.get('color_match', {}) for a in valid.values())}"
+            f" | Edit mask: {sum('edit_mask' in a for a in valid.values())}"
             f" | Subpixel polish: {sum(valid[i]['matrix'] != originals[i]['align']['matrix'] for i in changed)}"
         )
         if not args.apply:

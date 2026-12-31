@@ -5,6 +5,7 @@
 //! `matrix` is an SVG affine `[a, b, c, d, e, f]` mapping panel B pixels onto panel A pixels
 //! (`x' = a·x + c·y + e`, `y' = b·x + d·y + f`).
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 
 pub type Mat = [f64; 6];
@@ -54,6 +55,15 @@ pub struct DiffBox {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct EditMask {
+    pub grid_w: usize,
+    pub grid_h: usize,
+    pub bits: String,
+    pub edited_frac: f64,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct ColorMatch {
     pub table: Option<ToneTable>,
     pub gamma: Option<GammaCurve>,
@@ -92,6 +102,7 @@ pub struct AlignSpec {
     pub matrix: Mat,
     pub homography: Option<[f64; 9]>,
     pub diff_boxes: Option<Vec<DiffBox>>,
+    pub edit_mask: Option<EditMask>,
     pub blur_match: Option<BlurMatch>,
     pub local_warp: Option<LocalWarp>,
     pub shared_channels: Option<SharedChannels>,
@@ -119,6 +130,9 @@ impl AlignSpec {
                 return None;
             }
         }
+        if raw.get("diff_boxes").is_some() && raw.get("edit_mask").is_some() {
+            return None;
+        }
         if let Some(raw_boxes) = raw.get("diff_boxes") {
             let boxes = spec.diff_boxes.as_ref()?;
             if !(1..=8).contains(&boxes.len()) { return None; }
@@ -128,6 +142,26 @@ impl AlignSpec {
                     || (raw_boxes[index].get("label").is_some() && b.label.as_ref()?.chars().count() > 40) {
                     return None;
                 }
+            }
+        }
+        if let Some(raw_em) = raw.get("edit_mask") {
+            if !raw_em.is_object() {
+                return None;
+            }
+            let em = spec.edit_mask.as_ref()?;
+            if !(16..=128).contains(&em.grid_w)
+                || !(16..=128).contains(&em.grid_h)
+                || !em.edited_frac.is_finite()
+                || !(0.20..=0.90).contains(&em.edited_frac)
+                || (raw_em.get("note").is_some() && em.note.as_ref()?.chars().count() > 160)
+                || em.bits.is_empty()
+                || em.bits.len() % 4 != 0
+            {
+                return None;
+            }
+            let decoded = STANDARD.decode(&em.bits).ok()?;
+            if decoded.len() != (em.grid_w * em.grid_h).div_ceil(8) {
+                return None;
             }
         }
         for key in ["blur_match", "local_warp", "shading_match"] {
@@ -520,6 +554,7 @@ mod tests {
             matrix: m,
             homography: None,
             diff_boxes: None,
+            edit_mask: None,
             blur_match: None,
             local_warp: None,
             shared_channels: None,
@@ -818,5 +853,46 @@ mod tests {
         }
         row["diff_boxes"] = serde_json::json!([]);
         assert!(AlignSpec::parse(&row).is_none());
+    }
+
+    #[test]
+    fn validates_edit_mask_and_mutual_exclusion() {
+        let bits_16x16 = STANDARD.encode(vec![0xffu8; 32]);
+        let raw = json!({
+            "a_w": 629, "a_h": 477, "b_w": 629, "b_h": 477, "matrix": [1, 0, 0, 1, 0, 0],
+            "edit_mask": {
+                "grid_w": 16,
+                "grid_h": 16,
+                "bits": bits_16x16,
+                "edited_frac": 0.76,
+                "note": "76% of the image was painted over; 24% stays pixel-identical"
+            }
+        });
+        let parsed = AlignSpec::parse(&raw).unwrap();
+        let em = parsed.edit_mask.as_ref().unwrap();
+        assert_eq!(em.grid_w, 16);
+        assert_eq!(em.grid_h, 16);
+        assert!((em.edited_frac - 0.76).abs() < 1e-9);
+
+        let mut both = raw.clone();
+        both["diff_boxes"] = json!([{"x": 0, "y": 0, "w": 20, "h": 20}]);
+        assert!(AlignSpec::parse(&both).is_none(), "diff_boxes and edit_mask are mutually exclusive");
+
+        for (path, bad) in [
+            ("/edit_mask/grid_w", json!(15)),
+            ("/edit_mask/grid_h", json!(129)),
+            ("/edit_mask/edited_frac", json!(0.19)),
+            ("/edit_mask/edited_frac", json!(0.91)),
+            ("/edit_mask/bits", json!("")),
+            ("/edit_mask/bits", json!("not-valid-base64!")),
+            ("/edit_mask/bits", json!(STANDARD.encode(vec![0u8; 31]))),
+            ("/edit_mask/bits", json!(STANDARD.encode(vec![0u8; 33]))),
+            ("/edit_mask/note", json!("x".repeat(161))),
+            ("/edit_mask/note", json!(null)),
+        ] {
+            let mut invalid = raw.clone();
+            *invalid.pointer_mut(path).unwrap() = bad;
+            assert!(AlignSpec::parse(&invalid).is_none(), "{path}");
+        }
     }
 }

@@ -2105,6 +2105,7 @@ dialog p {
 .ic-step:focus-visible,
 .ic-transport button:focus-visible,
 .ic-modes button:focus-visible,
+.ic-edit-toggle:focus-visible,
 .ic-wipe-handle:focus-visible {
   outline: 2px solid var(--teal);
   outline-offset: 2px;
@@ -2290,6 +2291,57 @@ dialog p {
   font: 600 12px/1 var(--font-sans);
   padding: 7px 10px;
   cursor: pointer;
+}
+.ic-edit-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.ic-edit-toggle {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #fffefa;
+  color: var(--ink);
+  font: 600 12px/1 var(--font-sans);
+  padding: 6px 12px;
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s, color 0.15s;
+}
+.ic-edit-toggle:hover {
+  border-color: #be123c;
+  color: #be123c;
+}
+.ic-edit-toggle.active {
+  border-color: #be123c;
+  background: #be123c;
+  color: #fffefa;
+}
+.ic-edit-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: #f3eee1;
+  border: 1px solid var(--line);
+  font: 500 11px/1 var(--font-mono);
+  color: var(--ink);
+}
+.ic-edit-swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.ic-edit-swatch-base {
+  background: #0d9488;
+}
+.ic-edit-swatch-edited {
+  background: #be123c;
+}
+.ic-edit-sep {
+  color: var(--muted);
 }
 .ic-step-caption {
   display: flex;

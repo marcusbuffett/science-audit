@@ -40,6 +40,14 @@ export interface ColorMatch {
 export type BlurMatch = { target: 'a' | 'b'; sigma: number; note?: string }
 export type LocalWarp = { grid_w: number; grid_h: number; dx: number[]; dy: number[]; peak_px: number; note?: string }
 export type ShadingMatch = { grid_w: number; grid_h: number; gain: number[]; note?: string }
+export interface EditMask {
+  grid_w: number
+  grid_h: number
+  /** Standard base64 of row-major MSB-first packed bitmask (length = ceil(grid_w * grid_h / 8)); 1 = edited, 0 = unchanged base. */
+  bits: string
+  edited_frac: number
+  note?: string
+}
 
 export interface ImageCompareAlign {
   a_w: number
@@ -49,6 +57,7 @@ export interface ImageCompareAlign {
   matrix: Mat6
   homography?: number[]
   diff_boxes?: (Rect & { label?: string })[]
+  edit_mask?: EditMask
   /** Human-readable alignment disclosure, e.g. "Aligned for overlay · scale 0.91× · shift (−38, +4 px)" */
   note?: string
   local_warp?: LocalWarp
@@ -72,6 +81,51 @@ function validCurve(curve: unknown) {
   return amp >= 0.05 && amp <= 6 && exp >= 0.25 && exp <= 4 && Math.abs(off) <= 0.5
 }
 
+const B64_ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+const B64_LOOKUP = new Int8Array(128).fill(-1)
+for (let i = 0; i < B64_ALPHA.length; i++) B64_LOOKUP[B64_ALPHA.charCodeAt(i)] = i
+
+/** Strictly decode row-major MSB-first edit_mask bits into packed bytes, or null if malformed. */
+export function decodeEditMaskBits(mask: Pick<EditMask, 'grid_w' | 'grid_h' | 'bits'>): Uint8Array | null {
+  const { grid_w, grid_h, bits } = mask
+  if (!Number.isInteger(grid_w) || !Number.isInteger(grid_h) || grid_w < 16 || grid_w > 128 || grid_h < 16 || grid_h > 128) {
+    return null
+  }
+  if (typeof bits !== 'string' || bits.length === 0 || bits.length % 4 !== 0) return null
+  const expected = Math.ceil((grid_w * grid_h) / 8)
+  let pad = 0
+  if (bits.endsWith('==')) pad = 2
+  else if (bits.endsWith('=')) pad = 1
+  const outLen = (bits.length / 4) * 3 - pad
+  if (outLen !== expected) return null
+  const out = new Uint8Array(outLen)
+  let o = 0
+  for (let i = 0; i < bits.length; i += 4) {
+    const c0 = bits.charCodeAt(i)
+    const c1 = bits.charCodeAt(i + 1)
+    const c2 = bits.charCodeAt(i + 2)
+    const c3 = bits.charCodeAt(i + 3)
+    const v0 = c0 < 128 ? B64_LOOKUP[c0] : -1
+    const v1 = c1 < 128 ? B64_LOOKUP[c1] : -1
+    const isLast = i + 4 === bits.length
+    const v2 = c2 === 61 && isLast && pad === 2 ? 0 : (c2 < 128 ? B64_LOOKUP[c2] : -1)
+    const v3 = c3 === 61 && isLast && pad >= 1 ? 0 : (c3 < 128 ? B64_LOOKUP[c3] : -1)
+    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return null
+    if (isLast && pad === 1 && (v2 & 0x03) !== 0) return null
+    if (isLast && pad === 2 && (v1 & 0x0f) !== 0) return null
+    const n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3
+    out[o++] = (n >> 16) & 0xff
+    if (o < outLen) out[o++] = (n >> 8) & 0xff
+    if (o < outLen) out[o++] = n & 0xff
+  }
+  return out
+}
+
+export function editMaskCell(bytes: Uint8Array, gridW: number, x: number, y: number): boolean {
+  const idx = y * gridW + x
+  return ((bytes[idx >> 3] >> (7 - (idx & 7))) & 1) === 1
+}
+
 /** Strict validator. Existing rows carry only {a_w,a_h,b_w,b_h,matrix,note}; `color_match` is optional. */
 export function parseImageCompareAlign(raw: unknown): ImageCompareAlign | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
@@ -88,6 +142,7 @@ export function parseImageCompareAlign(raw: unknown): ImageCompareAlign | null {
     if (!finite(det) || Math.abs(det) < 1e-6 || Math.abs(i-1) >= 1e-6 ||
         1 + Math.min(0, g * Number(o.b_w)) + Math.min(0, h * Number(o.b_h)) <= 0.1) return null
   }
+  if (o.diff_boxes !== undefined && o.edit_mask !== undefined) return null
   if (o.diff_boxes !== undefined) {
     const boxes = o.diff_boxes
     if (!Array.isArray(boxes) || boxes.length < 1 || boxes.length > 8) return null
@@ -99,6 +154,12 @@ export function parseImageCompareAlign(raw: unknown): ImageCompareAlign | null {
   }
   if (o.note !== undefined && typeof o.note !== 'string') return null
   const validNote = (v: unknown) => v === undefined || (typeof v === 'string' && [...v].length <= 160)
+  if (o.edit_mask !== undefined) {
+    const em = o.edit_mask as Record<string, unknown> | null
+    if (!em || typeof em !== 'object' || Array.isArray(em)) return null
+    if (!finite(em.edited_frac) || em.edited_frac < 0.2 || em.edited_frac > 0.9 || !validNote(em.note)) return null
+    if (!decodeEditMaskBits(em as unknown as EditMask)) return null
+  }
   if (o.blur_match !== undefined) {
     const blur = o.blur_match as BlurMatch
     if (!blur || !['a', 'b'].includes(blur.target) || !finite(blur.sigma) ||
@@ -315,7 +376,7 @@ export function decompose(m: Mat6): Decomposition {
 
 // ── steps & plan ─────────────────────────────────────────────────────────────
 
-export type TransformStepKind = 'original' | 'flip' | 'rotate' | 'scale' | 'perspective' | 'crop' | 'warp' | 'blur' | 'channels' | 'color' | 'shading' | 'paste' | 'compare'
+export type TransformStepKind = 'original' | 'flip' | 'rotate' | 'scale' | 'perspective' | 'crop' | 'warp' | 'blur' | 'channels' | 'color' | 'shading' | 'paste' | 'retouch' | 'compare'
 export interface TransformStep { kind: TransformStepKind; label: string; detail: string }
 
 export interface Overlap {
@@ -345,6 +406,7 @@ export interface TransformPlan {
   sharedChannels: SharedChannels | null
   colorMatch: ColorMatch | null
   shadingMatch: ShadingMatch | null
+  editMask: EditMask | null
   steps: TransformStep[]
 }
 
@@ -449,12 +511,13 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
   const sharedChannels = align.shared_channels ?? null
   const colorMatch = align.color_match ?? null
   const shadingMatch = align.shading_match ?? null
+  const editMask = align.edit_mask ?? null
   const steps: TransformStep[] = [{
     kind: 'original', label: 'Original',
     detail: 'Both panels as published, with the region they share outlined',
   }]
   if (!overlap) {
-    return { align, decomposition, used, overlap, viewport: { x: 0, y: 0, w: align.a_w, h: align.a_h }, localWarp, blurMatch, sharedChannels, colorMatch, shadingMatch, steps }
+    return { align, decomposition, used, overlap, viewport: { x: 0, y: 0, w: align.a_w, h: align.a_h }, localWarp, blurMatch, sharedChannels, colorMatch, shadingMatch, editMask, steps }
   }
   if (used.flip !== 'none') {
     steps.push({
@@ -505,11 +568,15 @@ export function buildTransformPlan(align: ImageCompareAlign): TransformPlan {
     kind: 'paste', label: 'Edited regions',
     detail: edits === 1 ? '1 localized region differs on panel B' : `${edits} localized regions differ on panel B`,
   })
+  if (editMask) steps.push({
+    kind: 'retouch', label: 'Painted edits',
+    detail: editMask.note || `${Math.round(editMask.edited_frac * 100)}% of panel B was altered over a shared base`,
+  })
   steps.push({
     kind: 'compare', label: 'Slide to compare',
     detail: 'Drag the divider to check which structures line up and which differ',
   })
-  return { align, decomposition, used, overlap, viewport: overlap.viewport, localWarp, blurMatch, sharedChannels, colorMatch, shadingMatch, steps }
+  return { align, decomposition, used, overlap, viewport: overlap.viewport, localWarp, blurMatch, sharedChannels, colorMatch, shadingMatch, editMask, steps }
 }
 
 export function buildTransformSteps(align: ImageCompareAlign): TransformStep[] {
@@ -536,6 +603,7 @@ export function summarizeAlignment(plan: TransformPlan): string {
     else if (s.kind === 'color') parts.push('tone matched')
     else if (s.kind === 'shading') parts.push('lighting matched')
     else if (s.kind === 'paste') parts.push('edited regions outlined in amber')
+    else if (s.kind === 'retouch') parts.push('painted edits highlighted')
   }
   return parts.length ? parts.join(', ') : 'same framing'
 }
@@ -596,6 +664,8 @@ export interface Frame {
   shadingT: number
   pasteT: number
   showPasteOverlay: boolean
+  retouchT: number
+  showRetouchOverlay: boolean
   /** Stage x of the wipe divider (only meaningful when merge > 0). */
   splitX: number
   /** The merged frame (stage coordinates) the wipe divider travels across. */
@@ -683,10 +753,22 @@ export function computeFrame(
 
   // Merge into a single wipe frame.
   const paste = stepIndex(plan, 'paste')
+  const retouch = stepIndex(plan, 'retouch')
+  const preMerge = paste >= 0 ? paste : retouch
   const compareT = stepT(plan, 'compare', pos)
-  const m = paste < 0 ? compareT : ease(pos, paste - 1, paste - 0.5)
+  const m = preMerge < 0
+    ? compareT
+    : paste >= 0
+      ? ease(pos, paste - 1, paste - 0.5)
+      : ease(pos, retouch - 1, retouch - 0.82)
   const showPasteOverlay = paste >= 0 && m === 1
   const pasteT = showPasteOverlay ? ease(pos, paste - 0.5, paste) : 1
+  const showRetouchOverlay = retouch >= 0 && m === 1
+  const retouchT = retouch < 0
+    ? 1
+    : !showRetouchOverlay
+      ? 0
+      : Math.max(0, Math.min(1, (pos - (retouch - 0.82)) / 0.82))
   const full = fitRect(viewport.w, viewport.h, layout.full)
   const A6 = toFrame(full)
   const B6 = compose(A6, M)
@@ -696,9 +778,11 @@ export function computeFrame(
   bClip = lerpRect(bClip, full, m)
   const w = Math.max(0, Math.min(1, wipe))
   const splitFinal = full.x + w * full.w
-  const splitX = lerp(paste < 0 ? frameB.x : full.x, splitFinal, compareT)
+  const splitX = lerp(preMerge < 0 ? frameB.x : full.x, splitFinal, compareT)
   let opacityB = 1
-  if (compareT > 0 && mode === 'wipe') {
+  if (retouch >= 0 && !showRetouchOverlay && pos > retouch - 1) {
+    opacityB = 1 - m
+  } else if (compareT > 0 && mode === 'wipe') {
     const right = bClip.x + bClip.w
     bClip = { x: Math.max(bClip.x, splitX), y: bClip.y, w: Math.max(0, right - Math.max(bClip.x, splitX)), h: bClip.h }
   } else if (compareT > 0 && mode === 'fade') opacityB = lerp(1, w, compareT)
@@ -754,6 +838,8 @@ export function computeFrame(
     shadingT: stepT(plan, 'shading', pos),
     pasteT,
     showPasteOverlay,
+    retouchT,
+    showRetouchOverlay,
     splitX,
     curtain: full,
   }
@@ -761,7 +847,8 @@ export function computeFrame(
 
 // ── shared timeline (interactive auto-play and video frames) ─────────────────
 
-const moveDuration = (step: TransformStep) => step.kind === 'paste' ? 2.4 : 1
+const moveDuration = (step: TransformStep) =>
+  step.kind === 'retouch' ? 5.6 : step.kind === 'paste' ? 2.4 : 1
 const HOLD = 0.55
 const CROP_HOLD = 1.5
 const INTRO_HOLD = 0.9

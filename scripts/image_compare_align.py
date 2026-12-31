@@ -18,6 +18,8 @@ Rows written before ``color_match`` existed carry only the first six keys and st
 
 from __future__ import annotations
 
+import base64
+import binascii
 import math
 import re
 from typing import Any
@@ -51,6 +53,8 @@ def validate_image_compare_align(align: Any) -> list[str]:
     if not errors:
         if "homography" in align and not valid_homography(align["homography"], align["b_w"], align["b_h"]):
             errors.append("align.homography: invalid projective map")
+        if "diff_boxes" in align and "edit_mask" in align:
+            errors.append("align: diff_boxes and edit_mask are mutually exclusive")
         if "diff_boxes" in align:
             boxes = align["diff_boxes"]
             if not isinstance(boxes, list) or not 1 <= len(boxes) <= 8:
@@ -63,6 +67,27 @@ def validate_image_compare_align(align: Any) -> list[str]:
                             and 0 <= box["y"] <= align["a_h"] - box["h"]
                             and isinstance(box.get("label", ""), str) and len(box.get("label", "")) <= 40):
                         errors.append("align.diff_boxes: invalid panel A box")
+        if "edit_mask" in align:
+            em = align["edit_mask"]
+            if not isinstance(em, dict):
+                errors.append("align.edit_mask: expected object")
+            else:
+                gw, gh = em.get("grid_w"), em.get("grid_h")
+                bits = em.get("bits")
+                frac = em.get("edited_frac")
+                note = em.get("note", "")
+                dims_ok = all(isinstance(n, int) and not isinstance(n, bool) and 16 <= n <= 128 for n in (gw, gh))
+                frac_ok = _num(frac) and 0.20 <= frac <= 0.90
+                note_ok = isinstance(note, str) and len(note) <= MAX_COLOR_NOTE
+                bits_ok = False
+                if dims_ok and isinstance(bits, str) and len(bits) > 0 and len(bits) % 4 == 0:
+                    try:
+                        decoded = base64.b64decode(bits.encode("ascii"), validate=True)
+                        bits_ok = len(decoded) == (gw * gh + 7) // 8
+                    except (binascii.Error, UnicodeEncodeError, ValueError):
+                        bits_ok = False
+                if not (dims_ok and frac_ok and note_ok and bits_ok):
+                    errors.append("align.edit_mask: invalid grid, bitmask, edited_frac, or note")
     for key in ("blur_match", "local_warp", "shading_match"):
         if key not in align:
             continue
