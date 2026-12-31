@@ -7,6 +7,7 @@ import { Home } from './Home'
 import { Pipeline } from './Pipeline'
 import { Scorecard } from './Scorecard'
 import { FindingDetail, PaperDetail, Methodology } from './Details'
+import { DoiPage, extractDoiFromPathname } from './DoiPage'
 import { Footer } from './components/Footer'
 import { ForesightLink, ForesightNavLink, initForesight } from './components/ForesightLink'
 import { Mark } from './components/Mark'
@@ -15,6 +16,18 @@ import { scrollToFindings } from './motion'
 import './style.css'
 
 initForesight()
+
+function FallbackRoute() {
+  const { pathname } = useLocation()
+  if (extractDoiFromPathname(pathname)) {
+    return <DoiPage />
+  }
+  return (
+    <div className="status">
+      Page not found. <ForesightLink to="/">View findings</ForesightLink>
+    </div>
+  )
+}
 
 function Brand() {
   return (
@@ -93,14 +106,8 @@ function App() {
           <Route path="/methodology" element={<Methodology />} />
           <Route path="/finding/:id" element={<FindingDetail />} />
           <Route path="/paper/:pmcid" element={<PaperDetail />} />
-          <Route
-            path="*"
-            element={
-              <div className="status">
-                Page not found. <ForesightLink to="/">View findings</ForesightLink>
-              </div>
-            }
-          />
+          <Route path="/doi/*" element={<DoiPage />} />
+          <Route path="*" element={<FallbackRoute />} />
         </Routes>
       </main>
       <Footer />
