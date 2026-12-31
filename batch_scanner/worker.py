@@ -162,6 +162,7 @@ FILTERS = {
     "blast_radius_pmc": "NOT is_private AND (corpus_source='blast_radius_pmc' OR (impact_signals ? 'blast_radius' AND left(pmcid, 3)='PMC'))",
     "blast_radius_springer": "NOT is_private AND (corpus_source='blast_radius_springer' OR (impact_signals ? 'blast_radius' AND corpus_source='springer_nature'))",
     "blast_radius_non_pmc": "NOT is_private AND corpus_source IN ('blast_radius_springer','blast_radius_non_pmc')",
+    "breaking_flagship": "NOT is_private AND (corpus_source='breaking_flagship' OR COALESCE((impact_signals->>'breaking_flagship')::boolean, FALSE))",
     "public_biotech": "is_private = TRUE AND private_scope = 'public_biotech'",
 }
 

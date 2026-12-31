@@ -11,7 +11,10 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .fetch import BOOKS, FetchError, PUBLISHER_BOOK_MAX_FILES
+from .fetch import BOOKS, FIGURES, FetchError, PUBLISHER_BOOK_MAX_FILES
+
+STAGED_ASSETS = BOOKS | FIGURES | {".pdf"}
+STAGED_MAX_FILES = 80
 
 _BUCKET_LOCK = threading.Lock()
 _TOKEN_LOCK = threading.Lock()
@@ -111,8 +114,10 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def publish(root, pmcid, urls, local_dir, bucket_name):
-    files = sorted(p for p in root.iterdir() if p.suffix.lower() in BOOKS)
+def publish(root, pmcid, urls, local_dir, bucket_name, *, extensions=BOOKS):
+    files = sorted(
+        p for p in root.iterdir() if p.is_file() and p.suffix.lower() in extensions
+    )
     if any(not path.stat().st_size for path in files):
         raise FetchError("empty table")
     signals = dict(staged_at=datetime.now(timezone.utc).isoformat(),
@@ -175,10 +180,10 @@ def load_bundle(paper, root, *, local=True):
     if (not isinstance(files, dict)
             or manifest.get("pmcid") != paper["pmcid"]
             or len(files) != signals.get("staged_files")
-            or not 0 < len(files) <= PUBLISHER_BOOK_MAX_FILES):
+            or not 0 < len(files) <= STAGED_MAX_FILES):
         raise FetchError("invalid staged manifest")
     for name, checksum in files.items():
-        if not isinstance(name, str) or Path(name).name != name or Path(name).suffix.lower() not in BOOKS:
+        if not isinstance(name, str) or Path(name).name != name or Path(name).suffix.lower() not in STAGED_ASSETS:
             raise FetchError("invalid staged filename")
         copy(name)
         if digest(root / name) != checksum:

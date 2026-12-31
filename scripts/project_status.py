@@ -126,6 +126,27 @@ def gather():
             """
         ).fetchall()
 
+        breaking_flagship = conn.execute(
+            """
+            SELECT
+              (SELECT COUNT(*) FROM grade_s_candidates
+               WHERE corpus_source = 'breaking_flagship'
+                  OR COALESCE((impact_signals->>'breaking_flagship')::boolean, FALSE)) AS candidates,
+              (SELECT COUNT(*) FROM scanner_hits
+               WHERE status = 'new' AND NOT is_private
+                 AND (COALESCE((source_metadata->>'breaking_flagship')::boolean, FALSE)
+                   OR COALESCE((evidence_json->>'breaking_flagship')::boolean, FALSE))) AS new_hits,
+              (SELECT COUNT(*) FROM findings
+               WHERE effective_verdict = 'under_review'
+                 AND COALESCE((source_metadata->>'breaking_flagship')::boolean, FALSE)) AS under_review_findings,
+              (SELECT COUNT(*) FROM findings
+               WHERE effective_verdict = 'confirmed' AND cross_model_verified = TRUE
+                 AND effective_severity IN ('critical', 'high')
+                 AND COALESCE((source_metadata->>'breaking_flagship')::boolean, FALSE)
+                 AND created_at >= NOW() - INTERVAL '7 days') AS confirmed_7d_high_crit
+            """
+        ).fetchone()
+
     return {
         "completeness": dict(completeness),
         "papers": dict(papers_summary),
@@ -134,6 +155,7 @@ def gather():
         "new_scanner_hits": [dict(r) for r in new_hits],
         "top_v6_hits": [dict(r) for r in top_v6_hits],
         "latest_findings": [dict(r) for r in latest_findings],
+        "breaking_flagship": dict(breaking_flagship),
     }
 
 
@@ -155,6 +177,15 @@ def render(data):
         f"PubPeer novel: {p['pubpeer_novel']:,} ({novel_pct:.1f}%) | "
         f"Missing grade: {p['missing_impact_grade']} | Missing PubPeer: {p['missing_pubpeer_check']}"
     )
+
+    bf = data.get("breaking_flagship") or {}
+    if any(bf.values()):
+        print(
+            f"Breaking flagships: {bf.get('candidates', 0):,} watched | "
+            f"{bf.get('new_hits', 0):,} queued hits | "
+            f"{bf.get('under_review_findings', 0):,} in S2 review | "
+            f"{bf.get('confirmed_7d_high_crit', 0):,} confirmed high/crit (7d)"
+        )
 
     print("\n--- Findings by Verdict / Severity ---")
     for r in data["findings_by_verdict_severity"]:
