@@ -12,8 +12,10 @@ import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from itertools import combinations
 from pathlib import Path
+from typing import Any, Callable
 
 import cv2 as cv
 import numpy as np
@@ -41,6 +43,48 @@ HASHES = ["sha256", "phash64", "dhash64"]
 LOCATION_DTYPE = [(key, "i4") for key in LOCATION]
 MODES = {"hashes", "blots", "sscd"}
 BATCH = 4096
+IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+DINO_INPUT_SIZE = 224
+DEFAULT_MODELS_DIR = ROOT / "data_tmp" / "models"
+
+
+def default_rerank_onnx_uri(bucket: str | None = None) -> str:
+    b = bucket or os.getenv("GCS_CORPUS_BUCKET", "mbuffett-science-audit-corpus")
+    return f"gs://{b}/models/forensic_embed_v1/forensic_dinov2_small_fp32.onnx"
+
+
+def shard_key(path: Path, shards_dir: Path) -> str:
+    try:
+        return path.relative_to(shards_dir).as_posix()
+    except ValueError:
+        return path.name
+
+
+def load_shard_watermark(state_file: Path | None) -> set[str]:
+    if not state_file or not state_file.is_file():
+        return set()
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    raw = data.get("processed_shards") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return set()
+    return {str(item) for item in raw if isinstance(item, str) and item}
+
+
+def save_shard_watermark(state_file: Path, processed_shards: set[str]) -> None:
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(processed_shards)
+    payload = {
+        "processed_shards": ordered,
+        "total_shards": len(ordered),
+        "updated_at": datetime.now(UTC).isoformat(),
+    }
+    tmp = state_file.with_suffix(state_file.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(state_file)
 
 
 @dataclass(slots=True)
@@ -77,12 +121,13 @@ def _log(message):
 
 
 class Sweep:
-    def __init__(self, paths, version, max_pairs):
+    def __init__(self, paths, version, max_pairs, new_shards: set[Path] | None = None):
         self.paper_meta: dict[str, Paper] = {}
         self.papers: list[Paper] = []
         self.best = {}
         self.max_pairs = max_pairs
         self.shards = {}
+        self.new_shards = set(new_shards) if new_shards is not None else None
         self.path_count = len(paths)
         self.capacity = 0
         self.errors = set()
@@ -177,7 +222,8 @@ class Sweep:
                 continue
             if number % 100 == 0:
                 _log(f"{mode} shard={number}/{len(self.shards)} distinct_papers={len(self.papers)}")
-            yield loc, data
+            shard_is_new = True if self.new_shards is None else (path in self.new_shards)
+            yield loc, data, shard_is_new
 
     def record(self, left, right, score, via):
         a, b = (self.papers[row["paper_id"]] for row in (left, right))
@@ -215,15 +261,23 @@ class Sweep:
         phash = np.empty(self.capacity, dtype=np.uint64)
         dhash = np.empty(self.capacity, dtype=np.uint64)
         eligible = np.empty(self.capacity, dtype=bool)
+        is_new = np.empty(self.capacity, dtype=bool)
         n = 0
-        for loc, data in self.batches("hashes"):
+        for loc, data, shard_is_new in self.batches("hashes"):
             rows = slice(n, n + len(loc))
             locations[rows] = loc
             sha[rows], phash[rows], dhash[rows], eligible[rows] = data
+            is_new[rows] = shard_is_new
             n += len(loc)
         if not n:
             return
-        locations, sha, phash, dhash, eligible = (a[:n] for a in (locations, sha, phash, dhash, eligible))
+        locations, sha, phash, dhash, eligible, is_new = (
+            a[:n] for a in (locations, sha, phash, dhash, eligible, is_new)
+        )
+        incremental = self.new_shards is not None
+        if incremental and not is_new.any():
+            _log(f"hashes indexed={len(locations)} new_rows=0")
+            return
         papers = locations["paper_id"]
         valid = np.ones(n, dtype=bool)
         for values in (phash, sha):
@@ -237,7 +291,7 @@ class Sweep:
                     valid[group] = False
                 elif values is sha and len(unique) > 1:
                     for i, j in combinations(group[first], 2):
-                        if valid[i] and valid[j]:
+                        if valid[i] and valid[j] and (not incremental or is_new[i] or is_new[j]):
                             self.record(locations[i], locations[j], 1.0, "exact_sha256")
             del order, sorted_values, starts
         del values, sha
@@ -259,6 +313,8 @@ class Sweep:
                     i, j = order[base + x], order[base + y]
                     dist = np.bitwise_count(phash[i] ^ phash[j])
                     good = (dist <= max_dist) & (papers[i] != papers[j])
+                    if incremental:
+                        good &= is_new[i] | is_new[j]
                     good &= np.bitwise_count(dhash[i] ^ dhash[j]) <= max_dist + 4
                     for a, b, d in zip(i[good], j[good], dist[good], strict=True):
                         self.record(locations[a], locations[b], 0.99 - 0.01 * int(d), f"phash_d{d}")
@@ -274,40 +330,67 @@ class Sweep:
         )
         index = Index(ndim=dim, metric="cos", dtype="i8")
         chunks = []
-        for loc, data in self.batches(mode, vector, dim):
+        new_chunks = []
+        for loc, data, shard_is_new in self.batches(mode, vector, dim):
             index.add(np.arange(len(index), len(index) + len(data), dtype=np.uint64), data, threads=0)
             chunks.append(loc)
+            new_chunks.append(np.full(len(loc), shard_is_new, dtype=bool))
         n = len(index)
         _log(f"{mode} indexed={n}")
         if n < 2:
             return
         locations = np.concatenate(chunks)
-        del chunks
+        is_new = np.concatenate(new_chunks)
+        del chunks, new_chunks
+        incremental = self.new_shards is not None
+        query_ids = np.flatnonzero(is_new).astype(np.uint64) if incremental else np.arange(n, dtype=np.uint64)
+        if len(query_ids) == 0:
+            _log(f"{mode} incremental new_rows=0; skipped query")
+            return
         papers = locations["paper_id"]
         veto = np.zeros(n, dtype=bool)
         edge = np.dtype([("i", "i4"), ("j", "i4"), ("score", "f4")])
         count = min(n, max(16, top_k + 1))
+
+        def _query_batch(batch_keys: np.ndarray):
+            raw = index.get(batch_keys)
+            query = np.stack(raw) if isinstance(raw, list) else np.asarray(raw)
+            if query.ndim == 1:
+                query = query.reshape(1, dim)
+            matches = index.search(query, count, threads=0)
+            neighbors = np.asarray(matches.keys).reshape(len(batch_keys), count)
+            scores = 1 - np.asarray(matches.distances).reshape(len(batch_keys), count)
+            other = papers[neighbors]
+            good = (scores >= threshold) & (other != papers[batch_keys, None])
+            if mode == "sscd":
+                distinct = np.sort(np.where(good, other, -1), axis=1)
+                degree = (distinct[:, 0] >= 0) + np.count_nonzero(np.diff(distinct), axis=1)
+            else:
+                degree = np.count_nonzero(good, axis=1)
+            return neighbors, scores, good, degree >= 8
+
+        matched_neighbors: list[np.ndarray] = []
         with tempfile.TemporaryFile() as edges:
-            for start in range(0, n, BATCH):
-                keys = np.arange(start, min(n, start + BATCH), dtype=np.uint64)
-                query = np.stack(index.get(keys))
-                matches = index.search(query, count, threads=0)
-                neighbors = matches.keys.reshape(len(keys), count)
-                scores = 1 - matches.distances.reshape(len(keys), count)
-                other = papers[neighbors]
-                good = (scores >= threshold) & (other != papers[keys, None])
-                if mode == "sscd":
-                    distinct = np.sort(np.where(good, other, -1), axis=1)
-                    degree = (distinct[:, 0] >= 0) + np.count_nonzero(np.diff(distinct), axis=1)
-                else:
-                    degree = np.count_nonzero(good, axis=1)
-                veto[keys] = degree >= 8
+            for pos in range(0, len(query_ids), BATCH):
+                keys = query_ids[pos : pos + BATCH]
+                neighbors, scores, good, is_hub = _query_batch(keys)
+                veto[keys] = is_hub
                 rows, cols = np.nonzero(good & ~veto[keys, None] & (good.cumsum(axis=1) <= top_k))
-                batch = np.empty(len(rows), dtype=edge)
-                batch["i"], batch["j"], batch["score"] = keys[rows], neighbors[rows, cols], scores[rows, cols]
-                batch.tofile(edges)
-                if start % (100 * BATCH) == 0:
-                    _log(f"{mode} queried={start + len(keys)}/{n}")
+                if len(rows):
+                    batch = np.empty(len(rows), dtype=edge)
+                    batch["i"], batch["j"], batch["score"] = keys[rows], neighbors[rows, cols], scores[rows, cols]
+                    batch.tofile(edges)
+                    if incremental:
+                        matched_neighbors.append(neighbors[rows, cols].astype(np.uint64))
+                if pos % (100 * BATCH) == 0:
+                    _log(f"{mode} queried={pos + len(keys)}/{len(query_ids)}")
+            if incremental and matched_neighbors:
+                hist_ids = np.unique(np.concatenate(matched_neighbors))
+                hist_ids = hist_ids[~is_new[hist_ids]]
+                for pos in range(0, len(hist_ids), BATCH):
+                    hkeys = hist_ids[pos : pos + BATCH]
+                    _, _, _, hhub = _query_batch(hkeys)
+                    veto[hkeys] = hhub
             del index
             edges.seek(0)
             while len(batch := np.fromfile(edges, dtype=edge, count=65536)):
@@ -327,12 +410,34 @@ def find_candidates(
     max_phash_dist=3,
     top_k=8,
     max_pairs=300,
+    state_file: Path | None = None,
+    only_new_shards: bool = False,
+    update_state: bool = True,
+    processed_out: set[str] | None = None,
 ):
     started = time.monotonic()
     selected = MODES if modes == "auto" else set(modes.split(","))
     if not selected <= MODES:
         raise ValueError("expected auto or a subset of hashes,blots,sscd")
-    sweep = Sweep(sorted(shards_dir.rglob("*.parquet"))[:max_shards], embedder_version, max_pairs)
+    all_paths = sorted(shards_dir.rglob("*.parquet"))[:max_shards]
+    prior_processed = load_shard_watermark(state_file) if state_file else set()
+    new_shards: set[Path] | None = None
+    if only_new_shards:
+        new_shards = {p for p in all_paths if shard_key(p, shards_dir) not in prior_processed}
+        if not new_shards:
+            _log(f"only_new_shards=True shards_total={len(all_paths)} new_shards=0; skipped")
+            if processed_out is not None:
+                processed_out.update(prior_processed)
+            return []
+    sweep = Sweep(all_paths, embedder_version, max_pairs, new_shards=new_shards)
+    if only_new_shards and new_shards is not None:
+        active_new = {p for p in sweep.shards if p in new_shards}
+        if not active_new:
+            _log(f"only_new_shards=True matching_new_shards=0; skipped")
+            if processed_out is not None:
+                processed_out.update(prior_processed)
+            return []
+        sweep.new_shards = active_new
     if "hashes" in selected:
         sweep.hashes(max_phash_dist)
     if "blots" in selected:
@@ -344,6 +449,13 @@ def find_candidates(
             _log("sscd skipped (no sscd_* shards, dct_fallback_v1 excluded)")
     hits = sweep.ranked()
     read = len(sweep.loaded - sweep.errors)
+    completed = prior_processed | {
+        shard_key(p, shards_dir) for p in sweep.shards if p not in sweep.errors
+    }
+    if processed_out is not None:
+        processed_out.update(completed)
+    if state_file is not None and update_state:
+        save_shard_watermark(state_file, completed)
     _log(
         f"shards_read={read} shards_skipped={sweep.path_count - read} unreadable={len(sweep.errors)} "
         f"total_panels={sweep.total} distinct_papers={len(sweep.papers)} "
@@ -415,6 +527,256 @@ def _load_crop(files, cand, side):
     return crop
 
 
+def resolve_rerank_onnx_path(
+    model_path_or_uri: str | Path,
+    *,
+    cache_dir: Path = DEFAULT_MODELS_DIR,
+) -> Path:
+    raw = str(model_path_or_uri).strip()
+    if raw.startswith("gs://"):
+        name = Path(raw.rstrip("/")).name
+        if not name:
+            raise ValueError(f"invalid GCS model URI: {raw}")
+        local_path = cache_dir / name
+        if local_path.is_file() and local_path.stat().st_size > 0:
+            return local_path
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_dir / f".{name}.{os.getpid()}.tmp"
+        try:
+            subprocess.run(["gcloud", "storage", "cp", raw, str(tmp_path)], check=True)
+            tmp_path.replace(local_path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        return local_path
+    path = Path(raw)
+    if not path.is_file():
+        raise FileNotFoundError(f"ONNX reranker model not found: {path}")
+    return path
+
+
+def decode_panel_image(image: np.ndarray | bytes | bytearray | memoryview | str | Path | None) -> np.ndarray | None:
+    if image is None:
+        return None
+    if isinstance(image, np.ndarray):
+        return image if image.size > 0 else None
+    if isinstance(image, (bytes, bytearray, memoryview)):
+        buf = np.frombuffer(image, dtype=np.uint8)
+        if buf.size == 0:
+            return None
+        return cv.imdecode(buf, cv.IMREAD_COLOR)
+    if isinstance(image, (str, Path)):
+        return cv.imread(str(image), cv.IMREAD_COLOR)
+    raise TypeError(f"unsupported panel image type: {type(image).__name__}")
+
+
+def preprocess_panel_for_dino(
+    image: np.ndarray | bytes | bytearray | memoryview | str | Path,
+    *,
+    input_size: int = DINO_INPUT_SIZE,
+) -> np.ndarray:
+    arr = decode_panel_image(image)
+    if arr is None or arr.size == 0:
+        raise ValueError("empty or unreadable panel image")
+    if arr.ndim == 2:
+        rgb = cv.cvtColor(arr, cv.COLOR_GRAY2RGB)
+    elif arr.ndim == 3 and arr.shape[2] == 4:
+        rgb = cv.cvtColor(arr, cv.COLOR_BGRA2RGB)
+    elif arr.ndim == 3 and arr.shape[2] == 3:
+        rgb = cv.cvtColor(arr, cv.COLOR_BGR2RGB)
+    else:
+        raise ValueError(f"unsupported panel image shape: {arr.shape}")
+    resized = cv.resize(rgb, (input_size, input_size), interpolation=cv.INTER_CUBIC)
+    norm = (resized.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
+    chw = np.transpose(norm, (2, 0, 1))
+    return np.ascontiguousarray(chw[None, ...], dtype=np.float32)
+
+
+def _inline_crop_for_side(cand: dict[str, Any], side: str):
+    for prefix in ("crop", "image", "image_bytes", "crop_path", "image_path"):
+        val = cand.get(f"{prefix}_{side}")
+        if val is not None:
+            return val
+    return None
+
+
+class ForensicDinoReranker:
+    """Stage-2 Forensic-DINOv2-small ONNX reranker for cross-paper candidate pairs."""
+
+    def __init__(
+        self,
+        model_path_or_uri: str | Path | None = None,
+        *,
+        session: Any = None,
+        cache_dir: Path = DEFAULT_MODELS_DIR,
+        input_size: int = DINO_INPUT_SIZE,
+        intra_op_threads: int = 2,
+    ) -> None:
+        self.input_size = int(input_size)
+        self.model_path: Path | None = None
+        if session is not None:
+            self.session = session
+        else:
+            if not model_path_or_uri:
+                model_path_or_uri = default_rerank_onnx_uri()
+            self.model_path = resolve_rerank_onnx_path(model_path_or_uri, cache_dir=cache_dir)
+            import onnxruntime as ort
+
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = max(1, int(intra_op_threads))
+            opts.inter_op_num_threads = 1
+            self.session = ort.InferenceSession(
+                str(self.model_path),
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
+            )
+        inputs = self.session.get_inputs()
+        outputs = self.session.get_outputs()
+        self.input_name = inputs[0].name if inputs else "input"
+        self.output_name = outputs[0].name if outputs else "output"
+
+    def preprocess(self, image: np.ndarray | bytes | bytearray | memoryview | str | Path) -> np.ndarray:
+        return preprocess_panel_for_dino(image, input_size=self.input_size)
+
+    def embed(self, image: np.ndarray | bytes | bytearray | memoryview | str | Path) -> np.ndarray:
+        tensor = self.preprocess(image)
+        out = self.session.run([self.output_name], {self.input_name: tensor})[0]
+        vec = np.asarray(out, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(vec))
+        if norm > 1e-12:
+            vec = vec / norm
+        return vec
+
+    def score_pair(
+        self,
+        image_a: np.ndarray | bytes | bytearray | memoryview | str | Path,
+        image_b: np.ndarray | bytes | bytearray | memoryview | str | Path,
+    ) -> float:
+        emb_a = self.embed(image_a)
+        emb_b = self.embed(image_b)
+        return float(np.clip(float(np.dot(emb_a, emb_b)), -1.0, 1.0))
+
+    def rerank_candidates(
+        self,
+        candidates: list[dict[str, Any]],
+        *,
+        crop_resolver: Callable[[dict[str, Any], str], Any] | None = None,
+        min_cos: float = 0.65,
+        top_k: int = 500,
+    ) -> list[dict[str, Any]]:
+        if not candidates:
+            return []
+        pool = sorted(candidates, key=lambda c: -float(c.get("score", 0.0)))[: max(1, int(top_k))]
+        emb_cache: dict[tuple[Any, ...], np.ndarray | None] = {}
+        counts = Counter()
+
+        def _panel_key(cand: dict[str, Any], side: str) -> tuple[Any, ...] | None:
+            pid = cand.get(f"paper_{side}")
+            fig = cand.get(f"figure_{side}")
+            box = cand.get(f"box_{side}")
+            ch = cand.get(f"channel_{side}")
+            if pid is None or fig is None or box is None:
+                return None
+            return (pid, fig, tuple(box), ch)
+
+        def _run(resolver: Callable[[dict[str, Any], str], Any]) -> list[dict[str, Any]]:
+            kept: list[dict[str, Any]] = []
+            for cand in pool:
+                sscd_cos = float(cand.get("sscd_cos", cand.get("score", 0.0)))
+                embs: list[np.ndarray | None] = []
+                for side in ("a", "b"):
+                    pkey = _panel_key(cand, side)
+                    if pkey is not None and pkey in emb_cache:
+                        embs.append(emb_cache[pkey])
+                        continue
+                    raw = resolver(cand, side)
+                    if raw is None:
+                        emb = None
+                    else:
+                        try:
+                            emb = self.embed(raw)
+                        except (OSError, ValueError, TypeError, cv.error) as exc:
+                            counts["embed_errors"] += 1
+                            _log(f"WARN dino embed failed {cand.get(f'paper_{side}')}: {exc}")
+                            emb = None
+                    if pkey is not None:
+                        emb_cache[pkey] = emb
+                    embs.append(emb)
+                emb_a, emb_b = embs
+                if emb_a is None or emb_b is None:
+                    counts["missing_crop"] += 1
+                    item = dict(cand)
+                    item["sscd_cos"] = round(sscd_cos, 5)
+                    item["dino_cos"] = None
+                    item["fused_cos"] = None
+                    kept.append(item)
+                    continue
+                dino_cos = float(np.clip(float(np.dot(emb_a, emb_b)), -1.0, 1.0))
+                if dino_cos < min_cos:
+                    counts["filtered"] += 1
+                    continue
+                counts["reranked"] += 1
+                fused_cos = 0.5 * sscd_cos + 0.5 * dino_cos
+                item = dict(cand)
+                item["sscd_cos"] = round(sscd_cos, 5)
+                item["dino_cos"] = round(dino_cos, 5)
+                item["fused_cos"] = round(fused_cos, 5)
+                if isinstance(item.get("evidence_json"), dict):
+                    item["evidence_json"] = {
+                        **item["evidence_json"],
+                        "sscd_cos": item["sscd_cos"],
+                        "dino_cos": item["dino_cos"],
+                        "fused_cos": item["fused_cos"],
+                    }
+                kept.append(item)
+            kept.sort(
+                key=lambda c: (
+                    c.get("fused_cos") is not None,
+                    float(c["fused_cos"]) if c.get("fused_cos") is not None else float(c.get("score", 0.0)),
+                    float(c["dino_cos"]) if c.get("dino_cos") is not None else -2.0,
+                ),
+                reverse=True,
+            )
+            _log(f"dino_rerank input={len(pool)} kept={len(kept)} stats={dict(counts)}")
+            return kept
+
+        if crop_resolver is not None:
+            return _run(crop_resolver)
+
+        wanted: dict[str, set[str]] = {}
+        for cand in pool:
+            for side in ("a", "b"):
+                if _inline_crop_for_side(cand, side) is None:
+                    pid = cand.get(f"paper_{side}")
+                    fig = cand.get(f"figure_{side}")
+                    if pid and fig:
+                        wanted.setdefault(pid, set()).add(fig)
+
+        if not wanted:
+            return _run(_inline_crop_for_side)
+
+        fetch_cache: dict[str, dict[str, Path]] = {}
+        with tempfile.TemporaryDirectory() as root:
+
+            def _default_resolver(cand: dict[str, Any], side: str):
+                inline = _inline_crop_for_side(cand, side)
+                if inline is not None:
+                    return inline
+                pid = cand.get(f"paper_{side}")
+                if not pid:
+                    return None
+                if pid not in fetch_cache:
+                    try:
+                        files, _, _ = _fetch_figures(root, pid, cand.get(f"doi_{side}"), wanted.get(pid, set()))
+                        fetch_cache[pid] = files
+                    except (FetchError, OSError, ValueError, RuntimeError, cv.error) as exc:
+                        _log(f"WARN {pid} dino crop fetch failed {type(exc).__name__}")
+                        fetch_cache[pid] = {}
+                return _load_crop(fetch_cache[pid], cand, side)
+
+            return _run(_default_resolver)
+
+
 def _verify_pair(cand, a, b, min_inliers, min_zncc):
     return verify_panel_pair(cand, a, b, min_inliers=min_inliers, min_zncc=min_zncc)
 
@@ -484,8 +846,14 @@ def enqueue_hits(verified: list[dict], sweep_tag: str) -> int:
             pid = h["paper_a"]
             if pid in in_f or pid in in_h:
                 continue
+            dino_tag = (
+                f", dino={h['dino_cos']}, fused={h['fused_cos']}"
+                if h.get("dino_cos") is not None
+                else ""
+            )
             summary = (
-                f"Cross-paper image reuse ({h['via']}, {h['verify_method']} {h['sift_inliers']} inliers, ZNCC={h['sift_zncc']}): "
+                f"Cross-paper image reuse ({h['via']}, {h['verify_method']} {h['sift_inliers']} inliers, "
+                f"ZNCC={h['sift_zncc']}{dino_tag}): "
                 f"{h['paper_a']}:{h['figure_a']} <-> {h['paper_b']}:{h['figure_b']}"
             )
             ev = {**h, "rule": "cross_paper_image_reuse", "sweep": sweep_tag}
@@ -519,6 +887,22 @@ def main():
     ap.add_argument("--max-phash-dist", type=int, default=3)
     ap.add_argument("--top-k", type=int, default=8)
     ap.add_argument("--max-pairs", type=int, default=300)
+    ap.add_argument(
+        "--rerank-onnx",
+        nargs="?",
+        const=default_rerank_onnx_uri(bucket),
+        default=None,
+        help="Path or gs:// URI to Forensic-DINOv2 ONNX model for Stage-2 reranking "
+        "(pass bare --rerank-onnx to use default GCS model cached in data_tmp/models/)",
+    )
+    ap.add_argument("--rerank-min-cos", type=float, default=0.65)
+    ap.add_argument("--rerank-top-k", type=int, default=500)
+    ap.add_argument("--state-file", type=Path, help="JSON watermark file tracking processed shards")
+    ap.add_argument(
+        "--only-new-shards",
+        action="store_true",
+        help="Query only shards not yet recorded in --state-file against the full historical index",
+    )
     ap.add_argument("--verify-sift", action="store_true")
     ap.add_argument("--enqueue", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
@@ -526,8 +910,12 @@ def main():
     args = ap.parse_args()
     if args.modes != "auto" and not set(args.modes.split(",")) <= MODES:
         ap.error("expected auto or a subset of hashes,blots,sscd")
-    if min(args.max_pairs, args.top_k) < 1 or (args.max_shards is not None and args.max_shards < 1):
+    if min(args.max_pairs, args.top_k, args.rerank_top_k) < 1 or (
+        args.max_shards is not None and args.max_shards < 1
+    ):
         ap.error("limits must be positive")
+    if not (-1.0 <= args.rerank_min_cos <= 1.0):
+        ap.error("--rerank-min-cos must be between -1 and 1")
     if args.enqueue and not args.dry_run and not args.verify_sift:
         ap.error("--enqueue requires --verify-sift")
 
@@ -555,6 +943,11 @@ def main():
             subprocess.run(["gcloud", "storage", "rsync", "-r", uri, str(shards_dir)], check=True)
     if not shards_dir.is_dir():
         ap.error(f"no such directory {shards_dir}")
+    state_file = args.state_file
+    if args.only_new_shards and state_file is None:
+        state_file = args.work_dir / "panel_sweep_state.json"
+
+    processed_keys: set[str] = set()
     cands = find_candidates(
         shards_dir,
         modes=args.modes,
@@ -565,7 +958,18 @@ def main():
         max_phash_dist=args.max_phash_dist,
         top_k=args.top_k,
         max_pairs=args.max_pairs,
+        state_file=state_file,
+        only_new_shards=args.only_new_shards,
+        update_state=False,
+        processed_out=processed_keys,
     )
+    if args.rerank_onnx and cands:
+        reranker = ForensicDinoReranker(args.rerank_onnx)
+        cands = reranker.rerank_candidates(
+            cands,
+            min_cos=args.rerank_min_cos,
+            top_k=args.rerank_top_k,
+        )
     results = verify_candidates_sift(cands) if args.verify_sift else cands
     out_path = args.out or (args.work_dir / "cross_paper_image_hits.jsonl")
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -576,6 +980,8 @@ def main():
     if args.enqueue and not args.dry_run:
         added = enqueue_hits(results, "v17_panel_index_gcs")
         _log(f"enqueued={added}")
+    if state_file is not None and not args.dry_run and processed_keys:
+        save_shard_watermark(state_file, processed_keys)
     _log(f"output={out_path} rows={len(results)} elapsed_sec={time.monotonic() - started:.2f}")
 
 

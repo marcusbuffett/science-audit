@@ -50,12 +50,21 @@ ZONES = tuple(
     if z.strip()
 )
 VM_PREFIX = "science-audit-spot-oa-"
+DEFAULT_CORPUS_BUCKET = os.getenv("GCS_CORPUS_BUCKET", "mbuffett-science-audit-corpus")
+DEFAULT_PANEL_INDEX_GCS = f"gs://{DEFAULT_CORPUS_BUCKET}/panel_index/shards_sscd"
+DEFAULT_NUMERIC_INDEX_GCS = f"gs://{DEFAULT_CORPUS_BUCKET}/numeric_index/shards"
 HIGH_PRIORITY_OA_SOURCES = (
     ("pmc_oa", "pmc_oa_pending"),
     ("europe_pmc_ft", "europe_pmc_ft_pending"),
     ("nih_author_manuscript", "nihms_pending"),
     ("blast_radius_pmc", "blast_radius_pmc_pending"),
+    ("openalex_pdf", "openalex_pdf_pending"),
+    ("blast_radius_non_pmc", "blast_radius_non_pmc_pending"),
+    ("datacite_repo", "datacite_repo_pending"),
 )
+HIGH_PRIORITY_EXTRA_WHERE = {
+    "blast_radius_non_pmc": "AND (impact_signals ? 'openalex_pdf_gcs_uri')",
+}
 RESCAN_QUEUES = {
     "v16_rescan": ("v16_rescan", "v16"),
     "panel_index_backfill": ("panel_idx", "panel_idx"),
@@ -127,6 +136,14 @@ def select_normal_corpus_filter(status: dict[str, int]) -> str:
         return "blast_radius_pmc"
     if status.get("europe_pmc_ft_pending", 0) > 0:
         return "europe_pmc_ft"
+    if status.get("nihms_pending", 0) > 0:
+        return "nih_author_manuscript"
+    if status.get("openalex_pdf_pending", 0) > 0:
+        return "openalex_pdf"
+    if status.get("blast_radius_non_pmc_pending", 0) > 0:
+        return "blast_radius_non_pmc"
+    if status.get("datacite_repo_pending", 0) > 0:
+        return "datacite_repo"
     return "nih_author_manuscript"
 
 
@@ -199,6 +216,7 @@ def queue_status(
 ) -> dict[str, int]:
     status = dict.fromkeys((
         "pmc_oa_pending", "europe_pmc_ft_pending", "nihms_pending", "blast_radius_pmc_pending",
+        "openalex_pdf_pending", "blast_radius_non_pmc_pending", "datacite_repo_pending",
         "oa_claimed", "plos_one_pending", "plos_one_done", "v16_rescan_pending", "v16_rescan_done",
         "panel_idx_pending", "panel_idx_done", "images_only_pending",
     ), 0)
@@ -210,8 +228,9 @@ def queue_status(
                 for source, key in HIGH_PRIORITY_OA_SOURCES:
                     if remaining <= 0:
                         break
+                    extra_where = HIGH_PRIORITY_EXTRA_WHERE.get(source, "")
                     row = conn.execute(
-                        """
+                        f"""
                         SELECT count(*) AS pending FROM (
                             SELECT 1 FROM grade_s_candidates
                             WHERE scan_status = 'pending'
@@ -219,6 +238,7 @@ def queue_status(
                               AND corpus_source = %(source)s
                               AND priority_score >= %(min_priority)s
                               AND COALESCE((impact_signals->>'scan_deferred_until')::timestamptz <= now(), true)
+                              {extra_where}
                             LIMIT %(limit)s
                         ) pending
                         """,
@@ -235,7 +255,13 @@ def queue_status(
                     SELECT count(*) AS claimed FROM grade_s_candidates
                     WHERE scan_status = 'claimed'
                       AND NOT is_private
-                      AND corpus_source IN ('pmc_oa', 'europe_pmc_ft', 'nih_author_manuscript', 'blast_radius_pmc')
+                      AND (
+                          corpus_source IN (
+                              'pmc_oa', 'europe_pmc_ft', 'nih_author_manuscript',
+                              'blast_radius_pmc', 'openalex_pdf', 'datacite_repo'
+                          )
+                          OR (corpus_source = 'blast_radius_non_pmc' AND (impact_signals ? 'openalex_pdf_gcs_uri'))
+                      )
                       AND priority_score >= %(min_priority)s
                     """,
                     {"min_priority": min_priority},
@@ -310,7 +336,13 @@ def requeue_stale_oa_claims(stale_minutes: int = 75, *, min_priority: float = 0.
                     """
                     UPDATE grade_s_candidates
                     SET scan_status='pending', claimed_at=NULL, batch_job_id=NULL, updated_at=now()
-                    WHERE corpus_source IN ('pmc_oa', 'europe_pmc_ft', 'nih_author_manuscript', 'blast_radius_pmc')
+                    WHERE (
+                          corpus_source IN (
+                              'pmc_oa', 'europe_pmc_ft', 'nih_author_manuscript',
+                              'blast_radius_pmc', 'openalex_pdf', 'datacite_repo'
+                          )
+                          OR (corpus_source = 'blast_radius_non_pmc' AND (impact_signals ? 'openalex_pdf_gcs_uri'))
+                      )
                       AND scan_status='claimed'
                       AND NOT is_private
                       AND priority_score >= %(min_priority)s
@@ -475,7 +507,14 @@ def list_running_cloud_run_executions(project: str) -> list[str]:
 
 
 def launch_cloud_run_burst(
-    project: str, tasks: int, corpus_filter: str, *, min_priority: float = 0.0
+    project: str,
+    tasks: int,
+    corpus_filter: str,
+    *,
+    min_priority: float = 0.0,
+    panel_index_gcs: str | None = DEFAULT_PANEL_INDEX_GCS,
+    numeric_index_gcs: str | None = DEFAULT_NUMERIC_INDEX_GCS,
+    emit_indexes: bool = True,
 ) -> str | None:
     env_vars = (
         f"BATCH_CORPUS_FILTER={corpus_filter},"
@@ -488,6 +527,11 @@ def launch_cloud_run_burst(
     )
     if min_priority > 0:
         env_vars += f",BATCH_MIN_PRIORITY={format_min_priority(min_priority)}"
+    if emit_indexes:
+        if panel_index_gcs:
+            env_vars += f",BATCH_EMIT_PANEL_INDEX_GCS={panel_index_gcs}"
+        if numeric_index_gcs:
+            env_vars += f",BATCH_EMIT_NUMERIC_INDEX_GCS={numeric_index_gcs}"
     proc = subprocess.run(
         [
             "gcloud",
@@ -574,10 +618,11 @@ def launch_vm(
     max_papers: int,
     min_priority: float = 0.0,
     vm_tag: str | None = None,
+    panel_index_gcs: str | None = DEFAULT_PANEL_INDEX_GCS,
+    numeric_index_gcs: str | None = DEFAULT_NUMERIC_INDEX_GCS,
+    emit_indexes: bool = True,
 ) -> bool:
     env = os.environ.copy()
-    if scan_mode == "images_only":
-        env.pop("BATCH_EMIT_NUMERIC_INDEX_GCS", None)
     if min_priority > 0:
         env["BATCH_MIN_PRIORITY"] = format_min_priority(min_priority)
     else:
@@ -586,6 +631,22 @@ def launch_vm(
         env["SPOT_VM_TAG"] = vm_tag
     else:
         env.pop("SPOT_VM_TAG", None)
+    env.pop("BATCH_EMIT_NUMERIC_INDEX_GCS", None)
+    env.pop("BATCH_EMIT_PANEL_INDEX_GCS", None)
+    if not emit_indexes:
+        env["BATCH_NO_EMIT_INDEXES"] = "1"
+    else:
+        env.pop("BATCH_NO_EMIT_INDEXES", None)
+        if scan_mode not in ("panel_index_backfill", "images_only"):
+            if numeric_index_gcs:
+                env["BATCH_EMIT_NUMERIC_INDEX_GCS"] = numeric_index_gcs
+            elif numeric_index_gcs == "":
+                env["BATCH_EMIT_NUMERIC_INDEX_GCS"] = ""
+        if scan_mode in ("normal", "panel_index_backfill", "images_only"):
+            if panel_index_gcs:
+                env["BATCH_EMIT_PANEL_INDEX_GCS"] = panel_index_gcs
+            elif panel_index_gcs == "":
+                env["BATCH_EMIT_PANEL_INDEX_GCS"] = ""
     env.update(
         {
             "GCP_PROJECT": project,
@@ -600,22 +661,6 @@ def launch_vm(
             "BATCH_CLAIM_SIZE": "25",
             "SPOT_MAX_HOURS": str(max_hours),
             "PUBLISHER_MIN_INTERVAL_SEC": "0",
-            **(
-                {"BATCH_EMIT_NUMERIC_INDEX_GCS": "gs://mbuffett-science-audit-corpus/numeric_index/shards"}
-                if scan_mode not in ("panel_index_backfill", "images_only")
-                else {}
-            ),
-            **(
-                {
-                    "BATCH_EMIT_PANEL_INDEX_GCS": (
-                        "gs://mbuffett-science-audit-corpus/panel_index/shards_sscd"
-                        if ":sscd-" in image or ":blood-" in image or scan_mode == "images_only"
-                        else "gs://mbuffett-science-audit-corpus/panel_index/shards"
-                    )
-                }
-                if scan_mode in ("normal", "panel_index_backfill", "images_only")
-                else {}
-            ),
         }
     )
     proc = subprocess.run(
@@ -660,6 +705,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--auto-refill", action="store_true",
                         help="Automatically ingest next PMC OA S3 tier when pending drops below --refill-threshold")
     parser.add_argument("--refill-threshold", type=int, default=150000)
+    parser.add_argument("--panel-index-gcs", default=DEFAULT_PANEL_INDEX_GCS,
+                        help="GCS URI prefix for continuous SSCD panel index shards")
+    parser.add_argument("--numeric-index-gcs", default=DEFAULT_NUMERIC_INDEX_GCS,
+                        help="GCS URI prefix for continuous numeric index shards")
+    parser.add_argument("--no-emit-indexes", action="store_true",
+                        help="Disable emitting cross-paper panel and numeric index shards on launched VMs")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -706,10 +757,13 @@ def main(argv: list[str] | None = None) -> None:
         corpus_filter = "all" if args.scan_mode == "v16_rescan" else "pmc_oa"
     else:
         pending_total = (
-            status["pmc_oa_pending"]
-            + status["europe_pmc_ft_pending"]
-            + status["nihms_pending"]
-            + status["blast_radius_pmc_pending"]
+            status.get("pmc_oa_pending", 0)
+            + status.get("europe_pmc_ft_pending", 0)
+            + status.get("nihms_pending", 0)
+            + status.get("blast_radius_pmc_pending", 0)
+            + status.get("openalex_pdf_pending", 0)
+            + status.get("blast_radius_non_pmc_pending", 0)
+            + status.get("datacite_repo_pending", 0)
         )
         corpus_filter = select_normal_corpus_filter(status)
     if pending_total > 0:
@@ -785,6 +839,9 @@ def main(argv: list[str] | None = None) -> None:
                     max_papers=args.max_papers,
                     min_priority=args.min_priority,
                     vm_tag=vm_tag,
+                    panel_index_gcs=args.panel_index_gcs,
+                    numeric_index_gcs=args.numeric_index_gcs,
+                    emit_indexes=not args.no_emit_indexes,
                 ):
                     zone_counts[zone] += 1
                     region_counts[zone.rsplit("-", 1)[0]] += 1
@@ -818,6 +875,9 @@ def main(argv: list[str] | None = None) -> None:
         "high_priority_pending": pending_total if args.min_priority > 0 else None,
         "pending_total": pending_total,
         "corpus_filter": corpus_filter,
+        "emit_indexes": not args.no_emit_indexes,
+        "panel_index_gcs": None if args.no_emit_indexes else args.panel_index_gcs,
+        "numeric_index_gcs": None if args.no_emit_indexes else args.numeric_index_gcs,
         "cloud_run_spent_usd": round(state.get("cloud_run_spent_usd", 0.0), 2),
         "pending_limit": pending_limit,
         **status,
@@ -846,7 +906,13 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"[dry-run] would launch Cloud Run burst ({args.cloud_run_tasks} tasks, ~${exec_cost})", flush=True)
             else:
                 ts = launch_cloud_run_burst(
-                    args.project, args.cloud_run_tasks, corpus_filter, min_priority=args.min_priority
+                    args.project,
+                    args.cloud_run_tasks,
+                    corpus_filter,
+                    min_priority=args.min_priority,
+                    panel_index_gcs=args.panel_index_gcs,
+                    numeric_index_gcs=args.numeric_index_gcs,
+                    emit_indexes=not args.no_emit_indexes,
                 )
                 if ts:
                     state["cloud_run_spent_usd"] = round(spent + exec_cost, 2)

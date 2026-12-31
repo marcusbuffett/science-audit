@@ -21,8 +21,25 @@ MAX_HOURS="${SPOT_MAX_HOURS:-8}"
 PUBLISHER_MIN_INTERVAL="${PUBLISHER_MIN_INTERVAL_SEC:-0}"
 MIN_PRIORITY="${BATCH_MIN_PRIORITY:-}"
 VM_TAG="${SPOT_VM_TAG:-science-audit-spot}"
-NUMERIC_INDEX_GCS="${BATCH_EMIT_NUMERIC_INDEX_GCS:-}"
-PANEL_INDEX_GCS="${BATCH_EMIT_PANEL_INDEX_GCS:-}"
+CORPUS_BUCKET="${GCS_CORPUS_BUCKET:-mbuffett-science-audit-corpus}"
+NO_EMIT_INDEXES="${BATCH_NO_EMIT_INDEXES:-0}"
+DEFAULT_NUMERIC_INDEX_GCS="gs://${CORPUS_BUCKET}/numeric_index/shards"
+DEFAULT_PANEL_INDEX_GCS="gs://${CORPUS_BUCKET}/panel_index/shards_sscd"
+case "${SCAN_MODE}" in
+  panel_index_backfill|images_only)
+    DEFAULT_NUMERIC_INDEX_GCS=""
+    ;;
+  v16_rescan|v16_numeric_index)
+    DEFAULT_PANEL_INDEX_GCS=""
+    ;;
+esac
+if [[ "${NO_EMIT_INDEXES}" == "1" || "${NO_EMIT_INDEXES}" == "true" ]]; then
+  NUMERIC_INDEX_GCS=""
+  PANEL_INDEX_GCS=""
+else
+  NUMERIC_INDEX_GCS="${BATCH_EMIT_NUMERIC_INDEX_GCS-${DEFAULT_NUMERIC_INDEX_GCS}}"
+  PANEL_INDEX_GCS="${BATCH_EMIT_PANEL_INDEX_GCS-${DEFAULT_PANEL_INDEX_GCS}}"
+fi
 IMAGE="${BATCH_SCANNER_IMAGE:-}"
 SQL_INSTANCE="${CLOUD_SQL_INSTANCE:-mbuffett-personal:us-central1:science-audit-pg}"
 DB_SECRET="${DB_URL_SECRET:-science-audit-cloudrun-database-url}"
