@@ -942,7 +942,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdi
             let raw: [u8] = encoded
             std.sys.Fs.write_atomic(export_numeric_path, raw)?
         }
-        if !export_panels_path.is_empty() && summary.panels > 0u64 && inp.figures.len() > 0u64 {
+        if !export_panels_path.is_empty() && summary.panels > 0u64 && (inp.figures.len() > 0u64 || inp.pdfs.len() > 0u64) {
             let sscd = load_sscd_if_set(args)
             let embedder_version = if sscd.is_some() {
                 blood_scanner.sscd.SSCD_EMBEDDER_VERSION
