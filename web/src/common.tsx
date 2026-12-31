@@ -145,7 +145,6 @@ export function Card({ item: f }: { item: Item }) {
             {title(f)} <ArrowUpRight size={20} />
           </ForesightLink>
         </h3>
-        <p>{summary(f)}</p>
         <ImpactPreview paper={f} />
         <div className="meta">
           <ForesightLink to={'/paper/' + f.paper_id}>{f.journal_canonical || f.paper_id}</ForesightLink>

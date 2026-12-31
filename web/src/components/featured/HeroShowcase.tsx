@@ -26,18 +26,19 @@ export interface HeroSlideSpec {
   Scene: HeroDataScene | 'aligned_pair'
 }
 
-export const HERO_FINDING_IDS = [11513, 9130, 9432] as const
+export const HERO_FINDING_IDS = [9432, 9130, 11513] as const
 
 export const heroSlides: HeroSlideSpec[] = [
   {
-    id: 11513,
-    pmcid: 'PMC12745692',
-    issue: 'synthetic_or_prng_data',
-    durationMs: 11200,
-    fallbackTitle: 'Warming substantially amplifies Antarctic coastal polynyas as key carbon sinks',
-    fallbackJournal: 'PNAS',
-    fallbackYear: 2025,
-    Scene: memo(HeroPrng),
+    id: 9432,
+    pmcid: 'PMC6101000',
+    issue: 'unexplained_image_duplication',
+    durationMs: 13800,
+    fallbackTitle: 'Mechanical regulation of stem-cell differentiation by the stretch-activated Piezo channel',
+    fallbackJournal: 'Nature',
+    fallbackYear: 2018,
+    labels: ['Control', 'Piezo+'],
+    Scene: 'aligned_pair',
   },
   {
     id: 9130,
@@ -50,15 +51,14 @@ export const heroSlides: HeroSlideSpec[] = [
     Scene: memo(HeroSolarHours),
   },
   {
-    id: 9432,
-    pmcid: 'PMC6101000',
-    issue: 'unexplained_image_duplication',
-    durationMs: 13800,
-    fallbackTitle: 'Mechanical regulation of stem-cell differentiation by the stretch-activated Piezo channel',
-    fallbackJournal: 'Nature',
-    fallbackYear: 2018,
-    labels: ['Control', 'Piezo+'],
-    Scene: 'aligned_pair',
+    id: 11513,
+    pmcid: 'PMC12745692',
+    issue: 'synthetic_or_prng_data',
+    durationMs: 11200,
+    fallbackTitle: 'Warming substantially amplifies Antarctic coastal polynyas as key carbon sinks',
+    fallbackJournal: 'PNAS',
+    fallbackYear: 2025,
+    Scene: memo(HeroPrng),
   },
 ]
 
@@ -268,13 +268,20 @@ export function HeroShowcase() {
     useRpc('findings.get', { id: heroSlides[2].id }),
   ]
 
+  const waitingForPrimary =
+    heroSlides[0].Scene === 'aligned_pair' &&
+    !failedImages.includes(heroSlides[0].id) &&
+    !results[0].data &&
+    !results[0].error
+
   const slides = useMemo(() => {
+    if (waitingForPrimary) return []
     return heroSlides.flatMap((spec, i) => {
       if (failedImages.includes(spec.id)) return []
       const resolved = resolveHeroSlide(spec, results[i].data)
       return resolved ? [resolved] : []
     })
-  }, [failedImages, results[0].data, results[1].data, results[2].data])
+  }, [waitingForPrimary, failedImages, results[0].data, results[1].data, results[2].data])
 
   const safeIndex = slides.length ? activeIndex % slides.length : 0
   const active = slides[safeIndex]

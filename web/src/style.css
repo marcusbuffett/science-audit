@@ -150,9 +150,10 @@ p {
   border-bottom: 1.5px solid var(--ink);
 }
 .hero h1 {
-  font: 450 clamp(38px, 4.15vw, 56px)/1.04 var(--font-serif);
-  letter-spacing: -0.044em;
-  margin: 0 0 16px;
+  font: 450 clamp(30px, 3.15vw, 42px)/1.06 var(--font-serif);
+  letter-spacing: -0.042em;
+  text-wrap: balance;
+  margin: 0 0 14px;
 }
 .hero p {
   font-size: clamp(16px, 1.35vw, 18.5px);
@@ -483,7 +484,7 @@ p {
 .feed-toolbar {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   margin-bottom: 14px;
 }
 .feed-toolbar .search {
@@ -492,22 +493,19 @@ p {
 .feed-sort {
   border: 1px solid #c8cbc8;
   border-radius: 5px;
-  background: #fffdf5;
-  height: 46px;
-  padding-left: 12px;
+  background: white;
+  height: 44px;
   font-size: 14px;
   flex: none;
 }
-.feed-sort-label {
-  color: var(--muted);
-  font-size: 13px;
-  font-weight: 500;
-  white-space: nowrap;
-}
 .feed-sort select {
   width: auto;
-  padding: 0 32px 0 4px;
-  font-weight: 600;
+  height: 100%;
+  padding: 0 32px 0 13px;
+  font-weight: 500;
+}
+.feed-sort svg {
+  right: 10px;
 }
 .active-filters {
   display: flex;
@@ -715,13 +713,13 @@ footer {
   border: 1px solid #c8cbc8;
   border-radius: 5px;
   background: white;
-  height: 46px;
+  height: 44px;
   font-size: 14px;
   min-width: 0;
 }
 .search {
   gap: 10px;
-  padding: 0 5px 0 14px;
+  padding: 5px 5px 5px 14px;
 }
 .search svg {
   color: var(--muted);
@@ -746,7 +744,10 @@ footer {
   border-color: var(--ink);
 }
 .search button[type='submit'] {
-  padding: 7px 16px;
+  align-self: stretch;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 16px;
   border-radius: 4px;
   font-weight: 500;
 }
@@ -823,7 +824,7 @@ select {
   grid-template-columns: minmax(0, 1fr) clamp(310px, 32vw, 425px);
   column-gap: clamp(32px, 5vw, 78px);
   align-items: center;
-  padding: 32px 0;
+  padding: 26px 0;
   border-bottom: 1px solid var(--line);
 }
 .record-copy {
@@ -990,9 +991,9 @@ select {
   accent-color: var(--accent);
 }
 .record h3 {
-  font-size: clamp(25px, 2.32vw, 32px);
-  line-height: 1.13;
-  margin: 13px 0 9px;
+  font-size: clamp(23px, 2.2vw, 30px);
+  line-height: 1.15;
+  margin: 10px 0 0;
   text-wrap: balance;
 }
 .record h3 a {
@@ -1328,7 +1329,8 @@ dialog p {
     padding: 24px 0 28px;
   }
   .hero h1 {
-    font-size: min(10.5vw, 42px);
+    font-size: clamp(22px, 6.2vw, 32px);
+    line-height: 1.08;
   }
   .hero p {
     max-width: 34em;
@@ -1344,11 +1346,17 @@ dialog p {
     padding: 10px 14px;
   }
   .feed-toolbar {
-    flex-direction: column;
-    align-items: stretch;
+    gap: 8px;
   }
   .feed-sort {
-    justify-content: space-between;
+    height: 40px;
+    font-size: 12px;
+  }
+  .feed-sort select {
+    padding: 0 24px 0 10px;
+  }
+  .feed-sort svg {
+    right: 7px;
   }
   .featured .heading h2 {
     font-size: min(7.4vw, 30px);
@@ -1395,10 +1403,13 @@ dialog p {
     gap: 6px;
   }
   .search {
+    height: 40px;
     gap: 6px;
-    padding-left: 9px;
+    padding: 4px 4px 4px 10px;
   }
-  .search button,
+  .search button[type='submit'] {
+    padding: 0 11px;
+  }
   .pills button {
     padding: 7px 10px;
   }
@@ -1409,7 +1420,7 @@ dialog p {
     padding: 0 20px 0 8px;
   }
   .record {
-    padding: 24px 0;
+    padding: 20px 0;
   }
   .record p {
     font-size: 15px;

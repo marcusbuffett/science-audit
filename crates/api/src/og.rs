@@ -648,10 +648,11 @@ fn home_meta(base_url: &str, counts: Option<&AuditCounts>) -> Meta<'static> {
 }
 
 pub async fn build_home_html(state: &AppState) -> Result<Bytes, ApiError> {
-    let (ov, list, opts) = tokio::join!(
+    let (ov, list, opts, hero_img) = tokio::join!(
         findings::overview_bytes(state),
         findings::default_list_bytes(state),
         analytics::options_bytes(state),
+        findings::detail_bytes(state, 9432),
     );
     let mut initial: Vec<(&str, &Bytes)> = Vec::new();
     let counts = ov.as_ref().ok().and_then(|b| AuditCounts::parse(b));
@@ -667,6 +668,9 @@ pub async fn build_home_html(state: &AppState) -> Result<Bytes, ApiError> {
     if let Ok(ref b) = opts {
         ok_count += 1;
         initial.push(("filters.options", b));
+    }
+    if let Ok(ref b) = hero_img {
+        initial.push(("findings.get:9432", b));
     }
     let meta = home_meta(&state.base_url, counts.as_ref());
     let html = inject_html(&state.index_html, &meta, &initial);

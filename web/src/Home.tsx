@@ -208,7 +208,6 @@ function Feed({ overview }: { overview?: Overview }) {
           </form>
 
           <label className="select feed-sort">
-            <span className="feed-sort-label">Sort</span>
             <select
               aria-label="Sort findings"
               value={request.sort}
