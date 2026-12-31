@@ -1002,11 +1002,18 @@ def lookup_existing_by_dois_and_pmcids(
     for batch in chunks(norm_dois, 500):
         rows = conn.execute(
             """
-            SELECT pmcid, pmid, doi, title, journal, year, citations, corpus_source,
-                   scan_status, priority_score, has_source_data, is_private,
-                   (impact_signals ? 'openalex_pdf_gcs_uri') AS has_openalex_pdf
-            FROM grade_s_candidates
-            WHERE lower(doi) = ANY(%s)
+            SELECT g.pmcid, g.pmid, g.doi, g.title, g.journal, g.year, g.citations,
+                   g.corpus_source, g.scan_status, g.priority_score, g.has_source_data,
+                   g.is_private,
+                   (g.impact_signals ? 'openalex_pdf_gcs_uri') AS has_openalex_pdf
+            FROM unnest(%s::text[]) AS q(d)
+            CROSS JOIN LATERAL (
+                SELECT pmcid, pmid, doi, title, journal, year, citations, corpus_source,
+                       scan_status, priority_score, has_source_data, is_private, impact_signals
+                FROM grade_s_candidates
+                WHERE doi IS NOT NULL AND doi <> '' AND lower(doi) = q.d
+                LIMIT 10
+            ) g
             """,
             (batch,),
         ).fetchall()

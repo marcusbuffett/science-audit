@@ -129,19 +129,23 @@ def desired_spot_vms(
     return min(cap_vms, max(1, needed))
 
 
-def select_normal_corpus_filter(status: dict[str, int]) -> str:
-    if status.get("openalex_pdf_pending", 0) > 0:
-        return "openalex_pdf"
-    if status.get("blast_radius_non_pmc_pending", 0) > 0:
-        return "blast_radius_non_pmc"
-    if status.get("datacite_repo_pending", 0) > 0:
-        return "datacite_repo"
-    if status.get("pmc_oa_pending", 0) > 0:
-        return "pmc_oa"
-    if status.get("blast_radius_pmc_pending", 0) > 0:
-        return "blast_radius_pmc"
-    if status.get("europe_pmc_ft_pending", 0) > 0:
-        return "europe_pmc_ft"
+def select_normal_corpus_filter(status: dict[str, int], *, min_pending: int = 1) -> str:
+    ordered = (
+        ("openalex_pdf_pending", "openalex_pdf"),
+        ("blast_radius_non_pmc_pending", "blast_radius_non_pmc"),
+        ("datacite_repo_pending", "datacite_repo"),
+        ("pmc_oa_pending", "pmc_oa"),
+        ("blast_radius_pmc_pending", "blast_radius_pmc"),
+        ("europe_pmc_ft_pending", "europe_pmc_ft"),
+        ("nihms_pending", "nih_author_manuscript"),
+    )
+    floor = max(1, int(min_pending))
+    for key, corpus in ordered:
+        if status.get(key, 0) >= floor:
+            return corpus
+    best_key, best_corpus = max(ordered, key=lambda pair: status.get(pair[0], 0))
+    if status.get(best_key, 0) > 0:
+        return best_corpus
     return "nih_author_manuscript"
 
 
@@ -763,7 +767,7 @@ def main(argv: list[str] | None = None) -> None:
             + status.get("blast_radius_non_pmc_pending", 0)
             + status.get("datacite_repo_pending", 0)
         )
-        corpus_filter = select_normal_corpus_filter(status)
+        corpus_filter = select_normal_corpus_filter(status, min_pending=args.min_pending)
     if pending_total > 0:
         active = replace_degraded_vms(
             args.project, active, args.workers, state, dry_run=args.dry_run, state_file=state_file
