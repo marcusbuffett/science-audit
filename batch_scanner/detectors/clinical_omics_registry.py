@@ -510,13 +510,8 @@ def _extract_nct_ids(text: str) -> set[str]:
     return {"NCT" + m for m in NCT_RX.findall(text or "")}
 
 
-def extract_own_ncts(article: dict) -> tuple[set[str], bool]:
-    """Return (own_ncts, has_explicit_reg_phrase) from primary-trial sections only.
-
-    Excludes Discussion, Introduction, References, and secondary/protocol papers.
-    Returns an empty set if the paper is not an eligible primary trial report or
-    if multiple distinct NCTs are present (pooled/multi-trial papers).
-    """
+def _is_eligible_primary_trial_article(article: dict) -> bool:
+    """Return True if the JATS article is an eligible primary clinical-trial report."""
     kind = article.get("kind", "")
     if kind and kind not in (
         "research-article",
@@ -525,19 +520,27 @@ def extract_own_ncts(article: dict) -> tuple[set[str], bool]:
         "clinical-trial",
         "original-article",
     ):
-        return set(), False
+        return False
 
     title = article.get("title", "")
     abstract = article.get("abstract", "")
     methods = article.get("methods", "")
 
     if CTGOV_EXCLUDE_TITLE_RX.search(title):
-        return set(), False
+        return False
     if CTGOV_EXCLUDE_ABSTRACT_RX.search(abstract):
-        return set(), False
+        return False
     if CTGOV_EXCLUDE_ABSTRACT_RX.search(methods[:1500]):
+        return False
+    return True
+
+
+def _collect_own_ncts(article: dict) -> tuple[set[str], bool]:
+    """Collect candidate own NCT IDs and explicit-registration flag from primary sections."""
+    if not _is_eligible_primary_trial_article(article):
         return set(), False
 
+    abstract = article.get("abstract", "")
     own: set[str] = set()
     explicit_reg = False
 
@@ -575,6 +578,17 @@ def extract_own_ncts(article: dict) -> tuple[set[str], bool]:
                 own.update(found)
                 explicit_reg = True
 
+    return own, explicit_reg
+
+
+def extract_own_ncts(article: dict) -> tuple[set[str], bool]:
+    """Return (own_ncts, has_explicit_reg_phrase) from primary-trial sections only.
+
+    Excludes Discussion, Introduction, References, and secondary/protocol papers.
+    Returns an empty set if the paper is not an eligible primary trial report or
+    if multiple distinct NCTs are present (pooled/multi-trial papers).
+    """
+    own, explicit_reg = _collect_own_ncts(article)
     # Require a single unambiguous own NCT (avoid multi-trial pooled publications)
     if len(own) != 1:
         return set(), False
@@ -1220,22 +1234,569 @@ def _check_ctgov_outcome_switch(article: dict, study: dict) -> dict | None:
     return None
 
 
+_AE_EXTENSION_OR_SPLIT_RX = re.compile(
+    r"\b(?:open[- ]?label|extension|ole\b|rollover|part\s*[2b]|period\s*2|"
+    r"stage\s*2|cohort\s*[a-z0-9]|run[- ]?in|lead[- ]?in|through\s+week\s+\d+)\b",
+    re.IGNORECASE,
+)
+
+_AE_ATTRIBUTION_GUARD_RX = re.compile(
+    r"\b(?:treatment|drug|study[- ]?drug|study|therapy|intervention|vaccine|device|"
+    r"procedure|medication|infusion|injection|protocol|toxicity|adverse[- ]?event|"
+    r"ae|sae)[- ]?(?:related|associated|attributed|emergent|induced|specific)\b|"
+    r"\b(?:teaes?|tesaes?|susars?)\b|"
+    r"\b(?:related\s+to|attributed\s+to|attributable\s+to|"
+    r"considered\s+(?:to\s+be\s+)?related|deemed\s+related|judged\s+related|"
+    r"due\s+to|caused\s+by|resulting\s+from|secondary\s+to|associated\s+with)\b",
+    re.IGNORECASE,
+)
+
+_DEATH_CAUSE_GUARD_RX = re.compile(
+    r"\b(?:cardiovascular|cardiac|vascular|cancer|tumor|tumour|malignancy|disease|"
+    r"bleeding|hemorrhag\w*|haemorrhag\w*|infection|infectious|sepsis|covid|"
+    r"respiratory|pulmonary|hepatic|renal|stroke|cerebrovascular|maternal|"
+    r"neonatal|fetal|perinatal|sudden|unexpected|unexplained|accidental|"
+    r"preventable|in[- ]?hospital|hospital|perioperative|intraoperative|"
+    r"postoperative|surgical|30[- ]?day|28[- ]?day|14[- ]?day|7[- ]?day|"
+    r"early|late|on[- ]?treatment)\b",
+    re.IGNORECASE,
+)
+
+_SAE_SUBSET_GUARD_RX = re.compile(
+    r"\b(?:unexpected|unanticipated|suspected|fatal|grade\s*[345]|severe|ocular|"
+    r"cardiac|cardiovascular|neurologic\w*|hepatic|renal|hematologic\w*|immune|"
+    r"autoimmune|infectious|bleeding|hemorrhag\w*|immune[- ]?mediated|"
+    r"leading\s+to\s+discontinuation|led\s+to\s+discontinuation|"
+    r"requiring\s+discontinuation|of\s+special\s+interest)\b",
+    re.IGNORECASE,
+)
+
+_AE_ZERO_SCOPE_GUARD_RX = re.compile(
+    r"\b(?:subgroup|subset|sub[- ]?cohort|interim|preliminary|cut[- ]?off|cutoff|"
+    r"per[- ]?protocol|open[- ]?label|extension|run[- ]?in|lead[- ]?in|"
+    r"double[- ]?blind\s+(?:phase|period|part)|"
+    r"during\s+(?:treatment|therapy|dosing|infusion|injection|hospitali[sz]ation|"
+    r"surgery|admission|the\s+first|week\s+\d|month\s+\d|cycle\s+\d|period\s+\d)|"
+    r"within\s+\d+\s+(?:hours?|days?|weeks?|months?)|"
+    r"while\s+(?:receiving|on\s+(?:treatment|therapy|study\s+drug))|"
+    r"in\s+the\s+(?!study\b|trial\b|overall\b|entire\b|safety\b)(?:[a-z0-9-]+\s+){1,4}(?:group|arm|cohort))\b",
+    re.IGNORECASE,
+)
+
+_AE_COUNT_SCOPE_GUARD_RX = re.compile(
+    r"\b(?:subgroup|subset|sub[- ]?cohort|interim|preliminary|cut[- ]?off|cutoff|"
+    r"per[- ]?protocol|intention[- ]?to[- ]?treat|\bitt\b|modified\s+itt|\bmitt\b|"
+    r"open[- ]?label|extension|run[- ]?in|lead[- ]?in|"
+    r"double[- ]?blind\s+(?:phase|period|part)|"
+    r"during\s+(?:infusion|injection|hospitali[sz]ation|surgery|cycle\s+\d|period\s+\d)|"
+    r"within\s+\d+\s+(?:hours?|days?|weeks?))\b",
+    re.IGNORECASE,
+)
+
+_ZERO_DEATHS_PATTERNS = (
+    re.compile(
+        r"\b(?:no|zero|0)\s+(?:all[- ]?cause\s+)?deaths?\s+(?:were\s+)?"
+        r"(?:reported|observed|occurred|recorded|noted|documented)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bthere\s+were\s+(?:no|zero|0)\s+(?:all[- ]?cause\s+)?deaths?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:no|zero|0)\s+(?:patients?|participants?|subjects?|individuals?)\s+died\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:all[- ]?cause\s+)?mortality\s+(?:was|rate\s+was)\s+(?:0|zero)"
+        r"(?:\s*%|\s*\(\s*0(?:\.0+)?\s*%\s*\))?\b",
+        re.IGNORECASE,
+    ),
+)
+
+_ZERO_SAE_PATTERNS = (
+    re.compile(
+        r"\b(?:no|zero|0)\s+(?:serious\s+adverse\s+events?|SAEs?)\s+(?:were\s+)?"
+        r"(?:reported|observed|occurred|recorded|noted|documented|experienced)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bthere\s+were\s+(?:no|zero|0)\s+(?:serious\s+adverse\s+events?|SAEs?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:no|zero|0)\s+(?:patients?|participants?|subjects?)\s+"
+        r"(?:experienced|had|developed|reported|suffered)\s+"
+        r"(?:a\s+|any\s+)?(?:serious\s+adverse\s+events?|SAEs?)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_DEATH_TOPIC_RX = re.compile(r"\b(?:all[- ]?cause\s+)?(?:deaths?|died|mortality)\b", re.IGNORECASE)
+_SAE_TOPIC_RX = re.compile(r"\b(?:serious\s+adverse\s+events?|SAEs?)\b", re.IGNORECASE)
+_SAE_EVENT_COUNT_ONLY_RX = re.compile(
+    rf"\b{COUNT_RX}\s+(?:serious\s+adverse\s+events?|SAEs?)\s+"
+    r"(?:occurred|were\s+reported|were\s+observed|in\s+\d+)\b",
+    re.IGNORECASE,
+)
+_PARTICIPANT_WORD_RX = re.compile(r"\b(?:patients?|participants?|subjects?|individuals?)\b", re.IGNORECASE)
+_HINT_TRIAL_SIGNAL_RX = re.compile(
+    r"\b(?:randomi[sz]\w*|clinical\s+trial|phase\s*[1-4]|double[- ]?blind|"
+    r"placebo|open[- ]?label|multicenter|multi[- ]?center)\b",
+    re.IGNORECASE,
+)
+
+
+def _ae_int(val) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    s = str(val).strip()
+    return int(s) if s.isdigit() else None
+
+
+def _parse_ctgov_adverse_events(study: dict) -> dict | None:
+    """Parse ClinicalTrials.gov v2 adverseEventsModule.eventGroups safely."""
+    proto = study.get("protocolSection") or {}
+    design = proto.get("designModule") or {}
+    results = study.get("resultsSection") or {}
+    ae = results.get("adverseEventsModule") or {}
+    raw_groups = ae.get("eventGroups") or []
+    if not raw_groups:
+        return None
+
+    flow = results.get("participantFlowModule") or {}
+    periods = flow.get("periods") or []
+    has_multi_period = len(periods) > 1
+
+    group_titles = " ".join(str(g.get("title", "")) for g in raw_groups if isinstance(g, dict))
+    ae_tf = str(ae.get("timeFrame", ""))
+    has_extension_or_split = bool(_AE_EXTENSION_OR_SPLIT_RX.search(f"{group_titles} {ae_tf}"))
+
+    enroll_info = design.get("enrollmentInfo") or {}
+    actual_enroll = (
+        _ae_int(enroll_info.get("count"))
+        if enroll_info.get("type") == "ACTUAL"
+        else None
+    )
+
+    groups: list[dict] = []
+    for g in raw_groups:
+        if not isinstance(g, dict):
+            continue
+        groups.append(
+            {
+                "id": str(g.get("id") or ""),
+                "title": str(g.get("title") or ""),
+                "deaths_affected": _ae_int(g.get("deathsNumAffected")),
+                "deaths_at_risk": _ae_int(g.get("deathsNumAtRisk")),
+                "serious_affected": _ae_int(g.get("seriousNumAffected")),
+                "serious_at_risk": _ae_int(g.get("seriousNumAtRisk")),
+            }
+        )
+    if not groups:
+        return None
+
+    all_have_deaths = all(
+        g["deaths_affected"] is not None and g["deaths_at_risk"] is not None
+        for g in groups
+    )
+    all_have_serious = all(
+        g["serious_affected"] is not None and g["serious_at_risk"] is not None
+        for g in groups
+    )
+
+    total_deaths = sum(g["deaths_affected"] for g in groups) if all_have_deaths else None
+    total_deaths_risk = sum(g["deaths_at_risk"] for g in groups) if all_have_deaths else None
+    total_serious = sum(g["serious_affected"] for g in groups) if all_have_serious else None
+    total_serious_risk = sum(g["serious_at_risk"] for g in groups) if all_have_serious else None
+
+    max_risk = max((x for x in (total_deaths_risk, total_serious_risk) if x is not None), default=0)
+    overlapping_groups = bool(actual_enroll and actual_enroll >= 10 and max_risk > 1.15 * actual_enroll)
+    clean_single_period = not (has_multi_period or has_extension_or_split or overlapping_groups)
+
+    def _unique_denom_map(aff_key: str, risk_key: str, total_aff: int | None, total_risk: int | None) -> dict[int, dict]:
+        risk_counts: dict[int, int] = defaultdict(int)
+        for g in groups:
+            r = g[risk_key]
+            if r is not None and r >= 10:
+                risk_counts[r] += 1
+        if clean_single_period and total_risk is not None and total_risk >= 10 and len(groups) >= 2:
+            risk_counts[total_risk] += 1
+
+        mapping: dict[int, dict] = {}
+        for g in groups:
+            r = g[risk_key]
+            a = g[aff_key]
+            if r is not None and a is not None and r >= 10 and risk_counts[r] == 1:
+                mapping[r] = {
+                    "scope": "arm",
+                    "group_id": g["id"],
+                    "group_title": g["title"],
+                    "affected": a,
+                    "at_risk": r,
+                }
+        if (
+            clean_single_period
+            and total_risk is not None
+            and total_aff is not None
+            and total_risk >= 10
+            and len(groups) >= 2
+            and risk_counts[total_risk] == 1
+        ):
+            mapping[total_risk] = {
+                "scope": "total",
+                "group_id": "ALL",
+                "group_title": "All Event Groups",
+                "affected": total_aff,
+                "at_risk": total_risk,
+            }
+        return mapping
+
+    return {
+        "groups": groups,
+        "clean_single_period": clean_single_period,
+        "total_deaths": total_deaths,
+        "total_deaths_risk": total_deaths_risk,
+        "total_serious": total_serious,
+        "total_serious_risk": total_serious_risk,
+        "deaths_by_denom": _unique_denom_map("deaths_affected", "deaths_at_risk", total_deaths, total_deaths_risk),
+        "serious_by_denom": _unique_denom_map("serious_affected", "serious_at_risk", total_serious, total_serious_risk),
+        "all_death_counts": {
+            *(g["deaths_affected"] for g in groups if g["deaths_affected"] is not None),
+            *([total_deaths] if total_deaths is not None else []),
+        },
+        "all_serious_counts": {
+            *(g["serious_affected"] for g in groups if g["serious_affected"] is not None),
+            *([total_serious] if total_serious is not None else []),
+        },
+    }
+
+
+def _text_mentions_count_near(sentences: list[str], topic_rx: re.Pattern, target: int) -> bool:
+    """Return True if another sentence in the report already states a count near CT.gov's total."""
+    if target <= 0:
+        return False
+    for sent in sentences:
+        if not topic_rx.search(sent):
+            continue
+        for m in re.finditer(COUNT_RX, sent):
+            val = parse_int_count(m.group(1))
+            if abs(val - target) <= max(2, int(0.20 * target)):
+                return True
+    return False
+
+
+def _check_ctgov_adverse_events(article: dict, study: dict) -> dict | None:
+    """High-precision cross-check of CT.gov posted all-cause deaths & SAEs vs paper text."""
+    proto = study.get("protocolSection") or {}
+    status = proto.get("statusModule") or {}
+    design = proto.get("designModule") or {}
+    if status.get("overallStatus") not in ("COMPLETED", "TERMINATED"):
+        return None
+
+    phases = design.get("phases") or []
+    if "PHASE1" in phases and len(phases) >= 2:
+        return None
+
+    ae_info = _parse_ctgov_adverse_events(study)
+    if ae_info is None:
+        return None
+
+    report = article.get("abstract", "") + "\n" + article.get("results", "")
+    full_ctx = f"{article.get('title', '')}\n{report}\n{article.get('methods', '')[:2000]}"
+    if re.search(
+        r"\b(?:cluster[- ]?random|cross[- ]?over|umbrella trial|platform trial|"
+        r"basket trial|adaptive platform|dose[- ]?escalation|phase\s*(?:1/2|i/ii|1b/2))\b",
+        full_ctx,
+        re.IGNORECASE,
+    ):
+        return None
+
+    sentences = _sentences(report)
+    if not sentences:
+        return None
+
+    # 1. Explicit zero-deaths contradiction against CT.gov all-cause mortality (>= 3 deaths)
+    total_deaths = ae_info["total_deaths"]
+    total_deaths_risk = ae_info["total_deaths_risk"]
+    if (
+        ae_info["clean_single_period"]
+        and total_deaths is not None
+        and total_deaths >= 3
+        and total_deaths_risk is not None
+        and total_deaths_risk >= 10
+        and not _text_mentions_count_near(sentences, _DEATH_TOPIC_RX, total_deaths)
+    ):
+        for sent in sentences:
+            if not any(pat.search(sent) for pat in _ZERO_DEATHS_PATTERNS):
+                continue
+            if (
+                _AE_ATTRIBUTION_GUARD_RX.search(sent)
+                or _DEATH_CAUSE_GUARD_RX.search(sent)
+                or _AE_ZERO_SCOPE_GUARD_RX.search(sent)
+            ):
+                continue
+            return {
+                "subcheck": "adverse_events_zero_deaths_contradiction",
+                "paper_claim": "zero_deaths",
+                "ctgov_total_deaths": total_deaths,
+                "ctgov_deaths_at_risk": total_deaths_risk,
+                "ctgov_event_groups": [
+                    {
+                        "id": g["id"],
+                        "title": g["title"],
+                        "deaths_affected": g["deaths_affected"],
+                        "deaths_at_risk": g["deaths_at_risk"],
+                    }
+                    for g in ae_info["groups"]
+                ],
+                "quote": sent[:500],
+            }
+
+    # 2. Explicit zero-SAEs contradiction against CT.gov serious adverse events (>= 5 affected)
+    total_serious = ae_info["total_serious"]
+    total_serious_risk = ae_info["total_serious_risk"]
+    if (
+        ae_info["clean_single_period"]
+        and total_serious is not None
+        and total_serious >= 5
+        and total_serious_risk is not None
+        and total_serious_risk >= 10
+        and not _text_mentions_count_near(sentences, _SAE_TOPIC_RX, total_serious)
+    ):
+        for sent in sentences:
+            if not any(pat.search(sent) for pat in _ZERO_SAE_PATTERNS):
+                continue
+            if (
+                _AE_ATTRIBUTION_GUARD_RX.search(sent)
+                or _SAE_SUBSET_GUARD_RX.search(sent)
+                or _AE_ZERO_SCOPE_GUARD_RX.search(sent)
+            ):
+                continue
+            return {
+                "subcheck": "adverse_events_zero_sae_contradiction",
+                "paper_claim": "zero_saes",
+                "ctgov_total_serious": total_serious,
+                "ctgov_serious_at_risk": total_serious_risk,
+                "ctgov_event_groups": [
+                    {
+                        "id": g["id"],
+                        "title": g["title"],
+                        "serious_affected": g["serious_affected"],
+                        "serious_at_risk": g["serious_at_risk"],
+                    }
+                    for g in ae_info["groups"]
+                ],
+                "quote": sent[:500],
+            }
+
+    # 3. Unambiguous numeric mismatch on identical arm/total safety denominators
+    #    (>= 5 absolute difference AND >= 25% relative gap).
+    event_rx = re.compile(rf"\b{COUNT_RX}\s*(?:of|/)\s*{COUNT_RX}\b")
+    deaths_by_denom = ae_info["deaths_by_denom"]
+    serious_by_denom = ae_info["serious_by_denom"]
+
+    if deaths_by_denom:
+        for sent in sentences:
+            if not _DEATH_TOPIC_RX.search(sent):
+                continue
+            if (
+                _AE_ATTRIBUTION_GUARD_RX.search(sent)
+                or _DEATH_CAUSE_GUARD_RX.search(sent)
+                or _AE_COUNT_SCOPE_GUARD_RX.search(sent)
+            ):
+                continue
+            if _SAE_TOPIC_RX.search(sent):
+                # Mixed death + SAE sentence risks attributing SAE k/n to deaths.
+                continue
+            for em in event_rx.finditer(sent):
+                k = parse_int_count(em.group(1))
+                n = parse_int_count(em.group(2))
+                if n not in deaths_by_denom or k > n:
+                    continue
+                target = deaths_by_denom[n]
+                posted_k = target["affected"]
+                abs_diff = abs(k - posted_k)
+                rel_diff = abs_diff / max(k, posted_k, 1)
+                if abs_diff >= 5 and rel_diff >= 0.25 and k not in ae_info["all_death_counts"]:
+                    return {
+                        "subcheck": "adverse_events_deaths_count_contradiction",
+                        "scope": target["scope"],
+                        "group_id": target["group_id"],
+                        "group_title": target["group_title"],
+                        "denominator": n,
+                        "paper_deaths": k,
+                        "ctgov_deaths": posted_k,
+                        "abs_diff": abs_diff,
+                        "relative_diff": round(rel_diff, 4),
+                        "quote": sent[:500],
+                    }
+
+    if serious_by_denom:
+        for sent in sentences:
+            if not _SAE_TOPIC_RX.search(sent):
+                continue
+            if (
+                _AE_ATTRIBUTION_GUARD_RX.search(sent)
+                or _SAE_SUBSET_GUARD_RX.search(sent)
+                or _AE_COUNT_SCOPE_GUARD_RX.search(sent)
+            ):
+                continue
+            if _DEATH_TOPIC_RX.search(sent):
+                # Avoid cross-binding death counts in a combined safety summary sentence.
+                continue
+            if _SAE_EVENT_COUNT_ONLY_RX.search(sent) or not _PARTICIPANT_WORD_RX.search(sent):
+                # CT.gov seriousNumAffected counts participants affected, not total event count.
+                continue
+            for em in event_rx.finditer(sent):
+                k = parse_int_count(em.group(1))
+                n = parse_int_count(em.group(2))
+                if n not in serious_by_denom or k > n:
+                    continue
+                target = serious_by_denom[n]
+                posted_k = target["affected"]
+                abs_diff = abs(k - posted_k)
+                rel_diff = abs_diff / max(k, posted_k, 1)
+                if abs_diff >= 5 and rel_diff >= 0.25 and k not in ae_info["all_serious_counts"]:
+                    return {
+                        "subcheck": "adverse_events_sae_count_contradiction",
+                        "scope": target["scope"],
+                        "group_id": target["group_id"],
+                        "group_title": target["group_title"],
+                        "denominator": n,
+                        "paper_serious_affected": k,
+                        "ctgov_serious_affected": posted_k,
+                        "abs_diff": abs_diff,
+                        "relative_diff": round(rel_diff, 4),
+                        "quote": sent[:500],
+                    }
+
+    return None
+
+
+def _normalize_hint_ncts(hint_ncts: Iterable[str] | None) -> list[str]:
+    if not hint_ncts:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in hint_ncts:
+        if not raw:
+            continue
+        for digits in NCT_RX.findall(str(raw)):
+            nct = "NCT" + digits
+            if nct not in seen:
+                seen.add(nct)
+                out.append(nct)
+    return out
+
+
+def _hint_study_matches_paper(article: dict, study: dict, nct: str) -> bool:
+    """Strict primary-trial relevance check for candidate-seeded hint NCTs."""
+    proto = study.get("protocolSection") or {}
+    refs = (proto.get("referencesModule") or {}).get("references") or []
+    pmid = str(article.get("pmid") or "").strip()
+
+    if pmid:
+        ref_types = {
+            str(r.get("type") or "").upper().strip()
+            for r in refs
+            if isinstance(r, dict) and str(r.get("pmid") or "").strip() == pmid
+        }
+        if ref_types & {"RESULT", "DERIVED"}:
+            return True
+        if ref_types == {"BACKGROUND"}:
+            return False
+
+    # Check if the paper mentions this NCT in a non-background paragraph (e.g. footnote/table)
+    non_ref_fields = (
+        "metadata",
+        "registration_section",
+        "abstract",
+        "methods",
+        "results",
+        "other",
+        "tables",
+    )
+    mentioned_non_bg = False
+    for field in non_ref_fields:
+        for para in str(article.get(field, "")).splitlines():
+            if nct in _extract_nct_ids(para) and not CTGOV_BACKGROUND_NCT_RX.search(para):
+                mentioned_non_bg = True
+                break
+        if mentioned_non_bg:
+            break
+    if mentioned_non_bg and _study_matches_paper(article, study, explicit_reg=False):
+        return True
+
+    # Otherwise require strong title/acronym/condition overlap + clinical-trial signal
+    ident = proto.get("identificationModule") or {}
+    conds = (proto.get("conditionsModule") or {}).get("conditions") or []
+    ct_text = " ".join(
+        [
+            ident.get("briefTitle", ""),
+            ident.get("officialTitle", ""),
+            ident.get("acronym", ""),
+            *conds,
+        ]
+    )
+    paper_header = f"{article.get('title', '')} {article.get('abstract', '')}"
+    paper_ctx = f"{paper_header} {article.get('methods', '')[:1500]}"
+    if not _HINT_TRIAL_SIGNAL_RX.search(paper_ctx):
+        return False
+
+    overlap = len(_endpoint_terms(ct_text) & _endpoint_terms(paper_header))
+    if overlap >= 3:
+        return True
+    acronym = str(ident.get("acronym") or "").strip()
+    if len(acronym) >= 4 and re.search(rf"\b{re.escape(acronym)}\b", paper_header, re.IGNORECASE) and overlap >= 2:
+        return True
+    return False
+
+
 def scan_ctgov(
     article: dict,
     client: RegistryClient,
     *,
     asset: str = "article.xml",
+    hint_ncts: Iterable[str] | None = None,
 ) -> list[dict]:
     """Run ClinicalTrials.gov v2 registry cross-checks on a parsed JATS article."""
-    own_ncts, explicit_reg = extract_own_ncts(article)
-    if not own_ncts:
+    if not _is_eligible_primary_trial_article(article):
         return []
-    nct = next(iter(own_ncts))
-    study = client.fetch_ctgov(nct)
-    if not study or "protocolSection" not in study:
+
+    raw_own, explicit_reg = _collect_own_ncts(article)
+    if len(raw_own) > 1:
+        # Multi-trial / pooled publication — never guess one NCT even if hints exist.
         return []
-    if not _study_matches_paper(article, study, explicit_reg):
-        return []
+
+    nct: str | None = None
+    study: dict | None = None
+    nct_source = "xml"
+
+    if len(raw_own) == 1:
+        nct = next(iter(raw_own))
+        study = client.fetch_ctgov(nct)
+        if not study or "protocolSection" not in study:
+            return []
+        if not _study_matches_paper(article, study, explicit_reg):
+            return []
+    else:
+        clean_hints = _normalize_hint_ncts(hint_ncts)
+        if not clean_hints:
+            return []
+        matched_candidates: list[tuple[str, dict]] = []
+        for h_nct in clean_hints[:5]:
+            cand_study = client.fetch_ctgov(h_nct)
+            if not cand_study or "protocolSection" not in cand_study:
+                continue
+            if _hint_study_matches_paper(article, cand_study, h_nct):
+                matched_candidates.append((h_nct, cand_study))
+        if len(matched_candidates) != 1:
+            return []
+        nct, study = matched_candidates[0]
+        nct_source = "candidate_hint"
 
     proto = study["protocolSection"]
     design = proto.get("designModule") or {}
@@ -1247,6 +1808,7 @@ def scan_ctgov(
         _check_ctgov_enrollment,
         _check_ctgov_posted_outcomes,
         _check_ctgov_outcome_switch,
+        _check_ctgov_adverse_events,
     ):
         res = check_fn(article, study)
         if res:
@@ -1282,6 +1844,30 @@ def scan_ctgov(
             f"({primary_sub['ctgov_posted']}) contradicts paper ({primary_sub['paper_events']}/{primary_sub['denominator']})"
         )
         score = 0.96
+    elif primary_sub["subcheck"] == "adverse_events_zero_deaths_contradiction":
+        summary = (
+            f"ClinicalTrials.gov ({nct}) posted {primary_sub['ctgov_total_deaths']} all-cause deaths "
+            f"({primary_sub['ctgov_deaths_at_risk']} at risk), contradicting paper's claim of zero deaths"
+        )
+        score = 0.97
+    elif primary_sub["subcheck"] == "adverse_events_zero_sae_contradiction":
+        summary = (
+            f"ClinicalTrials.gov ({nct}) posted {primary_sub['ctgov_total_serious']} participants with "
+            f"serious adverse events ({primary_sub['ctgov_serious_at_risk']} at risk), contradicting paper's claim of zero SAEs"
+        )
+        score = 0.96
+    elif primary_sub["subcheck"] == "adverse_events_deaths_count_contradiction":
+        summary = (
+            f"ClinicalTrials.gov ({nct}) posted {primary_sub['ctgov_deaths']}/{primary_sub['denominator']} "
+            f"all-cause deaths, contradicting paper ({primary_sub['paper_deaths']}/{primary_sub['denominator']})"
+        )
+        score = 0.95
+    elif primary_sub["subcheck"] == "adverse_events_sae_count_contradiction":
+        summary = (
+            f"ClinicalTrials.gov ({nct}) posted {primary_sub['ctgov_serious_affected']}/{primary_sub['denominator']} "
+            f"participants with SAEs, contradicting paper ({primary_sub['paper_serious_affected']}/{primary_sub['denominator']})"
+        )
+        score = 0.94
     else:
         summary = (
             f"ClinicalTrials.gov ({nct}) registered primary outcome differs from paper's "
@@ -1291,6 +1877,7 @@ def scan_ctgov(
 
     evidence = {
         "nct_id": nct,
+        "nct_source": nct_source,
         "ctgov_url": f"https://clinicaltrials.gov/study/{nct}",
         "ctgov_title": (proto.get("identificationModule") or {}).get("briefTitle", ""),
         "ctgov_status": (proto.get("statusModule") or {}).get("overallStatus", ""),
@@ -3425,6 +4012,7 @@ def scan_xml_bytes(
     enable_carlisle: bool = True,
     enable_bolland: bool | None = None,
     enable_geo: bool = True,
+    hint_ncts: Iterable[str] | None = None,
 ) -> list[dict]:
     """Run all enabled Pillar 4 detectors against JATS XML bytes."""
     root = _parse_jats(xml_bytes)
@@ -3437,7 +4025,7 @@ def scan_xml_bytes(
     hits: list[dict] = []
     if enable_ctgov:
         try:
-            hits.extend(scan_ctgov(article, reg_client, asset=asset))
+            hits.extend(scan_ctgov(article, reg_client, asset=asset, hint_ncts=hint_ncts))
         except Exception as exc:  # noqa: BLE001
             LOG.warning("CT.gov scan failed on %s: %s", asset, exc)
     if enable_carlisle:
@@ -3470,6 +4058,7 @@ def scan_xml(
     enable_carlisle: bool = True,
     enable_bolland: bool | None = None,
     enable_geo: bool = True,
+    hint_ncts: Iterable[str] | None = None,
 ) -> list[dict]:
     """Run all enabled Pillar 4 detectors on a JATS XML file path."""
     path = Path(xml_path)
@@ -3481,6 +4070,7 @@ def scan_xml(
         enable_carlisle=enable_carlisle,
         enable_bolland=enable_bolland,
         enable_geo=enable_geo,
+        hint_ncts=hint_ncts,
     )
 
 
@@ -3492,6 +4082,7 @@ def scan_paper(
     enable_carlisle: bool = True,
     enable_bolland: bool = True,
     enable_geo: bool = False,
+    hint_ncts: Iterable[str] | None = None,
 ) -> list[dict]:
     """Scan a paper's XML file(s), emitting both Carlisle and Bolland/variance rules cleanly."""
     if isinstance(files, (str, Path)):
@@ -3510,6 +4101,7 @@ def scan_paper(
                 enable_carlisle=enable_carlisle,
                 enable_bolland=enable_bolland,
                 enable_geo=enable_geo,
+                hint_ncts=hint_ncts,
             )
         )
     return hits
