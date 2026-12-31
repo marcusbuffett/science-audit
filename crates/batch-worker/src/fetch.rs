@@ -666,7 +666,15 @@ async fn dataset(
             "https://datadryad.org/api/v2/datasets/doi%3A{}",
             id.as_str().trim_end_matches('.').replace('/', "%2F")
         );
-        let page = metadata(http, &format!("{url}/files"), budget).await?;
+        let ds = metadata(http, &url, budget).await?;
+        let files_url = ds["_links"]["stash:version"]["href"]
+            .as_str()
+            .filter(|s| s.starts_with("/api/v2/versions/"))
+            .map_or_else(
+                || format!("{url}/files"),
+                |v| format!("https://datadryad.org{v}/files"),
+            );
+        let page = metadata(http, &files_url, budget).await?;
         for f in page["_embedded"]["stash:files"]
             .as_array()
             .into_iter()
