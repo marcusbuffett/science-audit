@@ -120,6 +120,28 @@ def _log(message):
     print(f"[panel-sweep] {message} peak_rss_mb={peak:.1f}", flush=True)
 
 
+PDF_PAGE1_RE = re.compile(r"(?:^|-)p1-\d+\.(?:jpe?g|png)$", re.IGNORECASE)
+
+
+def is_pdf_page1_boilerplate(
+    fig_a: str,
+    box_a: list[int] | tuple[int, int, int, int],
+    fig_b: str,
+    box_b: list[int] | tuple[int, int, int, int],
+    score: float,
+) -> bool:
+    """Reject publisher logos/header badges extracted from page 1 of standalone PDFs."""
+    if not (PDF_PAGE1_RE.search(fig_a or "") and PDF_PAGE1_RE.search(fig_b or "")):
+        return False
+    max_a = max(int(box_a[2]), int(box_a[3])) if len(box_a) >= 4 else 0
+    max_b = max(int(box_b[2]), int(box_b[3])) if len(box_b) >= 4 else 0
+    if max_a <= 360 and max_b <= 360:
+        return True
+    if list(box_a[:4]) == list(box_b[:4]) and score >= 0.995:
+        return True
+    return False
+
+
 class Sweep:
     def __init__(self, paths, version, max_pairs, new_shards: set[Path] | None = None):
         self.paper_meta: dict[str, Paper] = {}
@@ -234,20 +256,31 @@ class Sweep:
             or not a.author_surnames.isdisjoint(b.author_surnames)
         ):
             return
+        fig_l = self.labels["figure"][left["figure"]]
+        fig_r = self.labels["figure"][right["figure"]]
+        box_l = [int(left[k]) for k in ("x", "y", "w", "h")]
+        box_r = [int(right[k]) for k in ("x", "y", "w", "h")]
+        score = round(float(score), 5)
+        if is_pdf_page1_boilerplate(fig_l, box_l, fig_r, box_r, score):
+            return
         if a.paper_id > b.paper_id:
             a, b, left, right = b, a, right, left
+            fig_l, fig_r = fig_r, fig_l
+            box_l, box_r = box_r, box_l
         key = a.paper_id, b.paper_id
-        score = round(float(score), 5)
         if key in self.best and self.best[key]["score"] >= score:
             return
         hit = {"via": via, "score": score, "modality": self.labels["modality"][left["modality"]]}
-        for side, paper, row in (("a", a, left), ("b", b, right)):
+        for side, paper, row, fig, box in (
+            ("a", a, left, fig_l, box_l),
+            ("b", b, right, fig_r, box_r),
+        ):
             hit[f"paper_{side}"] = paper.paper_id
             for field in ("doi", "year", "journal"):
                 hit[f"{field}_{side}"] = getattr(paper, field)
-            for field in ("figure", "channel"):
-                hit[f"{field}_{side}"] = self.labels[field][row[field]]
-            hit[f"box_{side}"] = [int(row[k]) for k in ("x", "y", "w", "h")]
+            hit[f"figure_{side}"] = fig
+            hit[f"channel_{side}"] = self.labels["channel"][row["channel"]]
+            hit[f"box_{side}"] = box
         self.best[key] = hit
         if len(self.best) >= 2 * self.max_pairs:
             self.best = {(r["paper_a"], r["paper_b"]): r for r in self.ranked()}
@@ -365,9 +398,11 @@ class Sweep:
             if mode == "sscd":
                 distinct = np.sort(np.where(good, other, -1), axis=1)
                 degree = (distinct[:, 0] >= 0) + np.count_nonzero(np.diff(distinct), axis=1)
+                hub_limit = 5
             else:
                 degree = np.count_nonzero(good, axis=1)
-            return neighbors, scores, good, degree >= 8
+                hub_limit = 8
+            return neighbors, scores, good, degree >= hub_limit
 
         matched_neighbors: list[np.ndarray] = []
         with tempfile.TemporaryFile() as edges:

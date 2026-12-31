@@ -63,6 +63,10 @@ const FILTERS: &[(&str, &str)] = &[
         "NOT is_private AND (corpus_source='openalex_pdf' OR impact_signals ? 'openalex_pdf_gcs_uri')",
     ),
     (
+        "high_impact_oa",
+        "NOT is_private AND corpus_source IN ('pmc_oa','nih_author_manuscript','blast_radius_pmc','europe_pmc_ft') AND (predicted_grade='S' OR COALESCE(citations,0) >= 50)",
+    ),
+    (
         "public_biotech",
         "is_private = TRUE AND private_scope = 'public_biotech'",
     ),
@@ -480,7 +484,7 @@ mod tests {
     use super::*;
     #[test]
     fn whitelist() {
-        assert_eq!(FILTERS.len(), 18);
+        assert_eq!(FILTERS.len(), 19);
         for (name, sql) in FILTERS {
             assert_eq!(filter_sql(name).unwrap(), *sql);
             assert_eq!(sql.starts_with("NOT is_private"), *name != "public_biotech");
