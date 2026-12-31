@@ -45,6 +45,63 @@ class GeM2d(nn.Module):
         return F.adaptive_avg_pool2d(x_clamped.pow(p), (1, 1)).pow(1.0 / p).flatten(1)
 
 
+class FixedGeM2d(nn.Module):
+    """Fixed GeM(p=3.0, eps=1e-6) with zero parameters/buffers for Blood-native ONNX export.
+
+    Matches `blood_scanner/src/sscd_resnet50.blood` (`project()`):
+    clamps activations at 1e-6, cubes them, averages over HxW (7x7=49), takes cube root.
+    Uses pure Python float constants so ONNX export emits zero extra graph initializers.
+    """
+
+    def __init__(self, p: float = 3.0, eps: float = 1e-6):
+        super().__init__()
+        self.p = float(p)
+        self.eps = float(eps)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_clamped = x.clamp(min=self.eps)
+        return x_clamped.pow(self.p).mean(dim=(2, 3)).pow(1.0 / self.p)
+
+
+class BloodBottleneck(nn.Module):
+    """ResNet50 Bottleneck wrapper emitting `downsample` BEFORE `conv1/conv2/conv3`.
+
+    Preserves exact torchvision Bottleneck state_dict keys (`conv1`, `bn1`, `conv2`, `bn2`,
+    `conv3`, `bn3`, `downsample`) while matching Meta ClassyVision / `sscd_resnet50.blood`
+    ONNX Conv node order: projection (downsample 1x1) first on `j == 0`, then reduce/spatial/expand.
+    """
+
+    def __init__(self, blk: nn.Module):
+        super().__init__()
+        self.conv1 = blk.conv1
+        self.bn1 = blk.bn1
+        self.conv2 = blk.conv2
+        self.bn2 = blk.bn2
+        self.conv3 = blk.conv3
+        self.bn3 = blk.bn3
+        self.relu = blk.relu
+        self.downsample = blk.downsample
+        self.stride = blk.stride
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        identity = self.downsample(x) if self.downsample is not None else x
+
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+
+        out = self.conv2(out)
+        out = self.bn2(out)
+        out = self.relu(out)
+
+        out = self.conv3(out)
+        out = self.bn3(out)
+
+        out = out + identity
+        out = self.relu(out)
+        return out
+
+
 class GeM1dTokens(nn.Module):
     """Generalized Mean Pooling over ViT spatial patch tokens [B, N, D] -> [B, D]."""
 
@@ -120,24 +177,32 @@ class ForensicSSCDResNet50(nn.Module):
 
     Exact architectural match to Meta's `sscd_disc_mixup.torchscript.pt` so fine-tuning starts
     from Meta's exact pre-trained weights and exports cleanly to dynamic-batch ONNX.
+
+    When `blood_native=True`:
+      - Wraps ResNet50 Bottlenecks with `BloodBottleneck` so `downsample` (`projection`) is
+        emitted BEFORE `conv1/conv2/conv3` during ONNX export.
+      - Uses `FixedGeM2d(p=3.0, eps=1e-6)` with zero parameters/buffers so ONNX has exact
+        54 Conv/Gemm nodes and exact 108 FP32 initializers, dropping straight into
+        `blood_scanner/src/sscd_resnet50.blood`.
     """
 
-    def __init__(self, embed_dim: int = 512, gem_p: float = 3.0):
+    def __init__(self, embed_dim: int = 512, gem_p: float = 3.0, blood_native: bool = False):
         super().__init__()
         import torchvision.models as tvm
 
+        self.blood_native = bool(blood_native)
         rn = tvm.resnet50(weights=None)
+        layers = [rn.layer1, rn.layer2, rn.layer3, rn.layer4]
+        if self.blood_native:
+            layers = [nn.Sequential(*[BloodBottleneck(blk) for blk in stage]) for stage in layers]
         self.backbone = nn.Sequential(
             rn.conv1,
             rn.bn1,
             rn.relu,
             rn.maxpool,
-            rn.layer1,
-            rn.layer2,
-            rn.layer3,
-            rn.layer4,
+            *layers,
         )
-        self.gem = GeM2d(p=gem_p, eps=1e-6, learnable=True)
+        self.gem = FixedGeM2d(p=gem_p, eps=1e-6) if self.blood_native else GeM2d(p=gem_p, eps=1e-6, learnable=True)
         self.head = nn.Linear(2048, embed_dim, bias=True)
         self.l2 = L2Norm()
 
@@ -153,6 +218,7 @@ class ForensicSSCDResNet50(nn.Module):
         weights_path: str | Path,
         *,
         verify_agreement: bool = True,
+        blood_native: bool = False,
     ) -> "ForensicSSCDResNet50":
         weights_path = Path(weights_path)
         if not weights_path.is_file():
@@ -164,7 +230,7 @@ class ForensicSSCDResNet50(nn.Module):
         ts_model = torch.jit.load(str(weights_path), map_location="cpu")
         ts_sd = ts_model.state_dict()
 
-        model = cls(embed_dim=512, gem_p=3.0)
+        model = cls(embed_dim=512, gem_p=3.0, blood_native=blood_native)
         new_sd = {}
 
         # Map Meta SSCD ClassyVision ResNet50 TorchScript keys -> torchvision ResNet50 keys
@@ -201,7 +267,7 @@ class ForensicSSCDResNet50(nn.Module):
                 mapped_head = True
             elif k.endswith(".bias") and v.ndim == 1 and v.shape == (512,):
                 new_sd["head.bias"] = v
-            elif "gem" in k.lower() and v.numel() == 1:
+            elif not blood_native and "gem" in k.lower() and v.numel() == 1:
                 new_sd["gem.p"] = v.reshape(1).float()
 
         missing, unexpected = model.load_state_dict(new_sd, strict=False)
@@ -257,6 +323,11 @@ def build_model(
     if arch == "forensic_sscd_rn50":
         if pretrained:
             wpath = Path(sscd_weights_path or "/tmp/sscd_disc_mixup.torchscript.pt")
-            return ForensicSSCDResNet50.from_meta_sscd(wpath, verify_agreement=True)
-        return ForensicSSCDResNet50(embed_dim=512, gem_p=3.0)
+            return ForensicSSCDResNet50.from_meta_sscd(wpath, verify_agreement=True, blood_native=False)
+        return ForensicSSCDResNet50(embed_dim=512, gem_p=3.0, blood_native=False)
+    if arch == "forensic_sscd_rn50_v2":
+        if pretrained:
+            wpath = Path(sscd_weights_path or "/tmp/sscd_disc_mixup.torchscript.pt")
+            return ForensicSSCDResNet50.from_meta_sscd(wpath, verify_agreement=True, blood_native=True)
+        return ForensicSSCDResNet50(embed_dim=512, gem_p=3.0, blood_native=True)
     raise ValueError(f"Unknown architecture: {arch}")

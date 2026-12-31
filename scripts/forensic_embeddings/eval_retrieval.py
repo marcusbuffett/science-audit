@@ -35,9 +35,27 @@ for p in (str(ROOT), str(ROOT / "python"), str(ROOT / "scripts" / "forensic_embe
         sys.path.insert(0, p)
 
 from augmentations import IMAGENET_MEAN, IMAGENET_STD, preprocess_bgr_for_eval
-from batch_scanner.image_embeddings import normalize_luminance_clahe
-from batch_scanner.panel_index import d4_views
 from models import build_model
+
+
+def _d4_views_self_contained(bgr: np.ndarray) -> list[np.ndarray]:
+    """8 dihedral D4 symmetry views (4 rotations x original/horizontal-flip)."""
+    views: list[np.ndarray] = []
+    for base in (bgr, np.ascontiguousarray(bgr[:, ::-1])):
+        for k in range(4):
+            views.append(base if k == 0 else np.ascontiguousarray(np.rot90(base, k)))
+    return views
+
+
+def _normalize_luminance_clahe_self_contained(bgr: np.ndarray) -> np.ndarray:
+    """HSV-V CLAHE grayscale matching the legacy production DINOv2 preprocessor."""
+    if bgr.ndim == 2:
+        gray = bgr
+    else:
+        hsv = cv.cvtColor(bgr, cv.COLOR_BGR2HSV)
+        gray = hsv[:, :, 2]
+    clahe = cv.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    return clahe.apply(gray)
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -58,12 +76,12 @@ def load_bgr(data_dir: Path, rel_path: str) -> np.ndarray:
 
 
 def make_d4_views_bgr(bgr: np.ndarray) -> list[np.ndarray]:
-    return [v for _, v in d4_views(bgr, include_inverted=False)]
+    return _d4_views_self_contained(bgr)
 
 
 def make_d4_clahe_views_bgr(bgr: np.ndarray) -> list[np.ndarray]:
-    """Exact `batch_scanner/image_embeddings.py` HSV-V CLAHE grayscale + 8 D4 views."""
-    gray = normalize_luminance_clahe(bgr)
+    """Exact HSV-V CLAHE grayscale + 8 D4 views."""
+    gray = _normalize_luminance_clahe_self_contained(bgr)
     views = []
     for base in (gray, np.ascontiguousarray(gray[:, ::-1])):
         for k in range(4):

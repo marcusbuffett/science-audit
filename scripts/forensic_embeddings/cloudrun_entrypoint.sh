@@ -190,5 +190,114 @@ if [[ "$STAGE" == "train_model" ]]; then
   exit 0
 fi
 
+if [[ "$STAGE" == "train_v2" ]]; then
+  GCS_MODELS_V2="gs://mbuffett-science-audit-corpus/models/forensic_embed_v2"
+  RUN_NAME="${V2_RUN_NAME:-v2_default}"
+  BATCH_SIZE="${V2_BATCH_SIZE:-1024}"
+  MICRO_BATCH="${V2_MICRO_BATCH:-128}"
+  PANELS_PER_PAPER="${V2_PANELS_PER_PAPER:-8}"
+  STEPS_S1="${V2_STEPS_S1:-400}"
+  STEPS_S2="${V2_STEPS_S2:-60}"
+  LR_BB="${V2_LR_BACKBONE:-2e-5}"
+  LR_HEAD="${V2_LR_HEAD:-6e-5}"
+  LR_S2_MULT="${V2_LR_S2_MULT:-0.30}"
+  WD="${V2_WEIGHT_DECAY:-1e-4}"
+  BN_MOM="${V2_BN_MOMENTUM:-0.01}"
+  KOLEO_W="${V2_KOLEO_WEIGHT:-0.25}"
+  STRONG_PROB="${V2_STRONG_PROB:-0.72}"
+  REAL_FRAC="${V2_REAL_FRAC:-0.10}"
+  WISE_ALPHAS="${V2_WISE_ALPHAS:-0.5,0.7,0.85,1.0}"
+  SEED="${V2_SEED:-42}"
+  ARCH="forensic_sscd_rn50_v2"
+
+  download_and_unpack "${GCS_EVAL}/db_pairs_v1.tar"
+  download_and_unpack "${GCS_EVAL}/eval_gallery_v1.tar"
+  download_and_unpack "${GCS_EVAL}/train_panels_v1.tar"
+  gcs_cp_down "gs://mbuffett-science-audit-corpus/models/sscd_disc_mixup_fp32.onnx" "${MODELS}/sscd_disc_mixup_fp32.onnx"
+
+  df -h /tmp
+
+  python3 scripts/forensic_embeddings/train_forensic_sscd_v2.py \
+    --data-dir "$DATA" \
+    --out-dir "${OUT}/ckpts" \
+    --batch-size "$BATCH_SIZE" \
+    --micro-batch "$MICRO_BATCH" \
+    --panels-per-paper "$PANELS_PER_PAPER" \
+    --steps-stage1 "$STEPS_S1" \
+    --steps-stage2 "$STEPS_S2" \
+    --lr-backbone "$LR_BB" \
+    --lr-head "$LR_HEAD" \
+    --lr-stage2-mult "$LR_S2_MULT" \
+    --weight-decay "$WD" \
+    --bn-momentum "$BN_MOM" \
+    --tau 0.05 \
+    --koleo-weight "$KOLEO_W" \
+    --strong-prob "$STRONG_PROB" \
+    --real-frac "$REAL_FRAC" \
+    --wise-alphas "$WISE_ALPHAS" \
+    --seed "$SEED" \
+    --num-workers 4
+
+  # Free training panels from tmpfs before ONNX export & locked eval
+  rm -rf "${DATA}/train_panels" "${DATA}/train_panels.jsonl"
+
+  # Export best-by-val checkpoint to Blood-compatible FP32 ONNX & verify strictly against Meta SSCD layout
+  python3 scripts/forensic_embeddings/export_onnx.py \
+    --ckpt "${OUT}/ckpts/${ARCH}_best_val.pt" \
+    --out "${OUT}/onnx/${RUN_NAME}_best_val_fp32.onnx" \
+    --compare-onnx "${MODELS}/sscd_disc_mixup_fp32.onnx" \
+    --blood-check \
+    --report-json "${OUT}/eval/onnx_${RUN_NAME}_best_val.json"
+
+  # Evaluate Stage 1 on locked eval
+  python3 scripts/forensic_embeddings/eval_retrieval.py \
+    --data-dir "$DATA" \
+    --out-json "${OUT}/eval/${RUN_NAME}_s1.json" \
+    --label "${RUN_NAME} S1 (1-view)" \
+    --kind trained_ckpt_1view \
+    --ckpt-path "${OUT}/ckpts/${ARCH}_stage1.pt"
+
+  # Evaluate every WiSE-FT alpha (0.5, 0.7, 0.85, 1.0=S2) honestly on locked eval
+  for ck in "${OUT}"/ckpts/${ARCH}_s2_wise_a*.pt; do
+    base=$(basename "$ck" .pt)
+    tag="${base#${ARCH}_}"
+    python3 scripts/forensic_embeddings/eval_retrieval.py \
+      --data-dir "$DATA" \
+      --out-json "${OUT}/eval/${RUN_NAME}_${tag}.json" \
+      --label "${RUN_NAME} ${tag} (1-view)" \
+      --kind trained_ckpt_1view \
+      --ckpt-path "$ck"
+  done
+
+  # Also evaluate best-by-val with D4 8-view + CPU ONNX latency
+  python3 scripts/forensic_embeddings/eval_retrieval.py \
+    --data-dir "$DATA" \
+    --out-json "${OUT}/eval/${RUN_NAME}_best_val_1view.json" \
+    --label "${RUN_NAME} best_val (1-view)" \
+    --kind trained_ckpt_1view \
+    --ckpt-path "${OUT}/ckpts/${ARCH}_best_val.pt" \
+    --onnx-path "${OUT}/onnx/${RUN_NAME}_best_val_fp32.onnx" \
+    --bench-cpu-onnx
+
+  python3 scripts/forensic_embeddings/eval_retrieval.py \
+    --data-dir "$DATA" \
+    --out-json "${OUT}/eval/${RUN_NAME}_best_val_d4.json" \
+    --label "${RUN_NAME} best_val (D4 8-view)" \
+    --kind trained_ckpt_d4 \
+    --ckpt-path "${OUT}/ckpts/${ARCH}_best_val.pt"
+
+  # Upload reports, ONNX, and checkpoints to GCS under runs/${RUN_NAME}/
+  gcs_cp_up "${OUT}/ckpts/val_sweep.json" "${GCS_MODELS_V2}/runs/${RUN_NAME}/val_sweep.json"
+  gcs_cp_up "${OUT}/onnx/${RUN_NAME}_best_val_fp32.onnx" "${GCS_MODELS_V2}/runs/${RUN_NAME}/${RUN_NAME}_best_val_fp32.onnx"
+  for ck in "${OUT}"/ckpts/*.pt; do
+    gcs_cp_up "$ck" "${GCS_MODELS_V2}/runs/${RUN_NAME}/ckpts/$(basename "$ck")"
+  done
+  for jf in "${OUT}"/eval/*.json; do
+    gcs_cp_up "$jf" "${GCS_MODELS_V2}/runs/${RUN_NAME}/eval_reports/$(basename "$jf")"
+  done
+  echo "[entrypoint] train_v2 ${RUN_NAME} COMPLETE UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  exit 0
+fi
+
 echo "Unknown FORENSIC_STAGE=${STAGE}" >&2
 exit 1

@@ -17,12 +17,7 @@ build_image() {
   local ctx
   ctx=$(mktemp -d /tmp/forensic_gpu_ctx.XXXXXX)
   trap 'rm -rf "$ctx"' RETURN
-  mkdir -p "$ctx/batch_scanner/detectors" "$ctx/python/tools/scanners" "$ctx/scripts"
-  cp batch_scanner/__init__.py batch_scanner/safe_etree.py batch_scanner/panel_index.py batch_scanner/image_embeddings.py "$ctx/batch_scanner/"
-  cp batch_scanner/detectors/__init__.py batch_scanner/detectors/visual_forensics_v12.py "$ctx/batch_scanner/detectors/"
-  cp python/tools/__init__.py "$ctx/python/tools/"
-  touch "$ctx/python/tools/scanners/__init__.py"
-  cp python/tools/scanners/matching.py python/tools/scanners/pixels.py "$ctx/python/tools/scanners/"
+  mkdir -p "$ctx/scripts"
   cp -r scripts/forensic_embeddings "$ctx/scripts/"
   cp scripts/forensic_embeddings/Dockerfile.gpu "$ctx/Dockerfile"
   gcloud builds submit "$ctx" \
@@ -74,6 +69,18 @@ if [[ "$MODE" == "train" || "$MODE" == "all" ]]; then
     --async
   gcloud beta run jobs execute "$JOB_NAME" --project="$PROJECT" --region="$REGION" \
     --update-env-vars="FORENSIC_STAGE=train_model,TRAIN_ARCH=forensic_dinov2_base,TRAIN_BATCH_SIZE=128,TRAIN_MAX_STEPS_S1=1800,TRAIN_STEPS_S2=400,TRAIN_LR_BACKBONE=2e-5,TRAIN_LR_HEAD=4e-4,TRAIN_GRAD_CKPT=1,TRAIN_TAG_PREFIX=08" \
+    --wait
+fi
+
+if [[ "$MODE" == "train_v2" ]]; then
+  gcloud beta run jobs execute "$JOB_NAME" --project="$PROJECT" --region="$REGION" \
+    --update-env-vars="FORENSIC_STAGE=train_v2,V2_RUN_NAME=v2_a_kl015_lr2e5,V2_BATCH_SIZE=1024,V2_MICRO_BATCH=128,V2_PANELS_PER_PAPER=8,V2_STEPS_S1=400,V2_STEPS_S2=60,V2_LR_BACKBONE=2e-5,V2_LR_HEAD=6e-5,V2_KOLEO_WEIGHT=0.15,V2_REAL_FRAC=0.10" \
+    --async
+  gcloud beta run jobs execute "$JOB_NAME" --project="$PROJECT" --region="$REGION" \
+    --update-env-vars="FORENSIC_STAGE=train_v2,V2_RUN_NAME=v2_b_kl030_lr2e5,V2_BATCH_SIZE=1024,V2_MICRO_BATCH=128,V2_PANELS_PER_PAPER=8,V2_STEPS_S1=400,V2_STEPS_S2=60,V2_LR_BACKBONE=2e-5,V2_LR_HEAD=6e-5,V2_KOLEO_WEIGHT=0.30,V2_REAL_FRAC=0.10" \
+    --async
+  gcloud beta run jobs execute "$JOB_NAME" --project="$PROJECT" --region="$REGION" \
+    --update-env-vars="FORENSIC_STAGE=train_v2,V2_RUN_NAME=v2_c_kl025_lr4e5,V2_BATCH_SIZE=1024,V2_MICRO_BATCH=128,V2_PANELS_PER_PAPER=8,V2_STEPS_S1=450,V2_STEPS_S2=60,V2_LR_BACKBONE=4e-5,V2_LR_HEAD=1.2e-4,V2_KOLEO_WEIGHT=0.25,V2_REAL_FRAC=0.10" \
     --wait
 fi
 
