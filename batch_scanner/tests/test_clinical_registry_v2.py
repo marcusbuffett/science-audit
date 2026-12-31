@@ -286,3 +286,448 @@ def test_abstract_background_citation():
 def test_row_percentages(tmp_path):
     rows = [["Women, n (%)", "90 (45)", "110 (55)", "200 (100)"]]
     assert not table(tmp_path, "Baseline", rows)
+
+
+# ---------------------------------------------------------------------------
+# ClinicalTrials.gov v2 SAE / All-Cause Mortality Cross-Checks & hint_ncts
+# ---------------------------------------------------------------------------
+
+
+def _ctgov_jats(
+    *,
+    title: str = "A Phase 3 Randomized Trial of Drug X versus Placebo in Heart Failure",
+    abstract: str = "",
+    methods: str = "Patients were randomized 1:1 to Drug X or placebo.",
+    results: str = "",
+    pmid: str = "39000123",
+    pmcid: str = "PMC9100123",
+    article_type: str = "research-article",
+) -> bytes:
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<article article-type="{article_type}">
+  <front>
+    <article-meta>
+      <article-id pub-id-type="pmcid">{pmcid}</article-id>
+      <article-id pub-id-type="pmid">{pmid}</article-id>
+      <title-group><article-title>{title}</article-title></title-group>
+      <abstract><p>{abstract}</p></abstract>
+    </article-meta>
+  </front>
+  <body>
+    <sec><title>Methods</title><p>{methods}</p></sec>
+    <sec><title>Results</title><p>{results}</p></sec>
+  </body>
+</article>"""
+    return xml.encode("utf-8")
+
+
+def _ctgov_ae_study(
+    *,
+    nct_id: str = "NCT05551234",
+    status: str = "COMPLETED",
+    enrollment: int = 303,
+    event_groups: list[dict] | None = None,
+    periods: int = 1,
+    refs: list[dict] | None = None,
+    ae_time_frame: str = "Up to 52 weeks",
+    brief_title: str = "Phase 3 Randomized Trial of Drug X vs Placebo in Heart Failure",
+) -> dict:
+    groups = (
+        event_groups
+        if event_groups is not None
+        else [
+            {
+                "id": "EG000",
+                "title": "Drug X",
+                "deathsNumAffected": 4,
+                "deathsNumAtRisk": 151,
+                "seriousNumAffected": 22,
+                "seriousNumAtRisk": 151,
+            },
+            {
+                "id": "EG001",
+                "title": "Placebo",
+                "deathsNumAffected": 3,
+                "deathsNumAtRisk": 152,
+                "seriousNumAffected": 14,
+                "seriousNumAtRisk": 152,
+            },
+        ]
+    )
+    flow_periods = [
+        {
+            "title": f"Period {idx + 1}",
+            "milestones": [
+                {
+                    "type": "STARTED",
+                    "achievements": [
+                        {"groupId": "FG000", "numSubjects": "151"},
+                        {"groupId": "FG001", "numSubjects": "152"},
+                    ],
+                }
+            ],
+        }
+        for idx in range(periods)
+    ]
+    return {
+        "protocolSection": {
+            "identificationModule": {"nctId": nct_id, "briefTitle": brief_title},
+            "statusModule": {"overallStatus": status},
+            "designModule": {
+                "studyType": "INTERVENTIONAL",
+                "phases": ["PHASE3"],
+                "enrollmentInfo": {"count": enrollment, "type": "ACTUAL"},
+            },
+            "referencesModule": {
+                "references": refs
+                if refs is not None
+                else [{"pmid": "39000123", "type": "RESULT"}]
+            },
+        },
+        "resultsSection": {
+            "participantFlowModule": {
+                "groups": [
+                    {"id": "FG000", "title": "Drug X"},
+                    {"id": "FG001", "title": "Placebo"},
+                ],
+                "periods": flow_periods,
+            },
+            "adverseEventsModule": {
+                "timeFrame": ae_time_frame,
+                "eventGroups": groups,
+            },
+        },
+    }
+
+
+def test_ctgov_zero_deaths_contradiction_true_positive():
+    from batch_scanner.detectors import clinical_omics_registry as reg
+
+    xml = _ctgov_jats(
+        abstract="In this randomized trial (ClinicalTrials.gov, NCT05551234), 303 patients were randomized.",
+        results="Safety was favorable and no deaths occurred during the study.",
+    )
+    study = _ctgov_ae_study()
+    client = reg.RegistryClient(ctgov_fetcher=lambda _: study)
+    hits = reg.scan_xml_bytes(xml, client=client, enable_carlisle=False, enable_geo=False)
+    assert len(hits) == 1
+    assert "adverse_events_zero_deaths_contradiction" in hits[0]["evidence"]["subchecks"]
+    detail = hits[0]["evidence"]["details"][0]
+    assert detail["ctgov_total_deaths"] == 7
+    assert detail["ctgov_deaths_at_risk"] == 303
+
+
+def test_ctgov_zero_sae_contradiction_true_positive():
+    from batch_scanner.detectors import clinical_omics_registry as reg
+
+    xml = _ctgov_jats(
+        abstract="In this randomized trial (ClinicalTrials.gov, NCT05551234), 303 patients were randomized.",
+        results="Overall tolerability was high and there were no serious adverse events.",
+    )
+    study = _ctgov_ae_study(
+        event_groups=[
+            {
+                "id": "EG000",
+                "title": "Drug X",
+                "deathsNumAffected": 0,
+                "deathsNumAtRisk": 151,
+                "seriousNumAffected": 9,
+                "seriousNumAtRisk": 151,
+            },
+            {
+                "id": "EG001",
+                "title": "Placebo",
+                "deathsNumAffected": 0,
+                "deathsNumAtRisk": 152,
+                "seriousNumAffected": 6,
+                "seriousNumAtRisk": 152,
+            },
+        ]
+    )
+    client = reg.RegistryClient(ctgov_fetcher=lambda _: study)
+    hits = reg.scan_xml_bytes(xml, client=client, enable_carlisle=False, enable_geo=False)
+    assert len(hits) == 1
+    assert "adverse_events_zero_sae_contradiction" in hits[0]["evidence"]["subchecks"]
+    assert hits[0]["evidence"]["details"][0]["ctgov_total_serious"] == 15
+
+
+def test_ctgov_arm_denominator_deaths_and_sae_numeric_mismatch():
+    from batch_scanner.detectors import clinical_omics_registry as reg
+
+    study = _ctgov_ae_study(
+        event_groups=[
+            {
+                "id": "EG000",
+                "title": "Drug X",
+                "deathsNumAffected": 18,
+                "deathsNumAtRisk": 151,
+                "seriousNumAffected": 28,
+                "seriousNumAtRisk": 151,
+            },
+            {
+                "id": "EG001",
+                "title": "Placebo",
+                "deathsNumAffected": 12,
+                "deathsNumAtRisk": 152,
+                "seriousNumAffected": 20,
+                "seriousNumAtRisk": 152,
+            },
+        ]
+    )
+    client = reg.RegistryClient(ctgov_fetcher=lambda _: study)
+
+    xml_deaths = _ctgov_jats(
+        abstract="In this randomized trial (ClinicalTrials.gov, NCT05551234), 303 patients were randomized.",
+        results="All-cause deaths occurred in 5 of 151 patients in the Drug X arm and 12 of 152 patients in the placebo arm.",
+    )
+    hits_d = reg.scan_xml_bytes(xml_deaths, client=client, enable_carlisle=False, enable_geo=False)
+    assert len(hits_d) == 1
+    assert "adverse_events_deaths_count_contradiction" in hits_d[0]["evidence"]["subchecks"]
+    assert hits_d[0]["evidence"]["details"][0]["paper_deaths"] == 5
+    assert hits_d[0]["evidence"]["details"][0]["ctgov_deaths"] == 18
+
+    xml_sae = _ctgov_jats(
+        abstract="In this randomized trial (ClinicalTrials.gov, NCT05551234), 303 patients were randomized.",
+        results="Serious adverse events were experienced by 8 of 151 patients in the Drug X arm and 20 of 152 patients in the placebo arm.",
+    )
+    hits_s = reg.scan_xml_bytes(xml_sae, client=client, enable_carlisle=False, enable_geo=False)
+    assert len(hits_s) == 1
+    assert "adverse_events_sae_count_contradiction" in hits_s[0]["evidence"]["subchecks"]
+    assert hits_s[0]["evidence"]["details"][0]["paper_serious_affected"] == 8
+    assert hits_s[0]["evidence"]["details"][0]["ctgov_serious_affected"] == 28
+
+
+@pytest.mark.parametrize(
+    "results_sentence",
+    [
+        "No treatment-related deaths occurred during the study.",
+        "No drug-related deaths were reported.",
+        "No deaths were attributed to study medication.",
+        "No deaths were considered related to Drug X.",
+        "No cardiovascular deaths occurred during follow-up.",
+        "No deaths occurred in the placebo group.",
+        "No deaths occurred during the double-blind phase.",
+        "At the primary data cutoff, no deaths were observed.",
+        "No treatment-related serious adverse events were reported.",
+        "No drug-related serious adverse events occurred.",
+        "No serious adverse events led to discontinuation.",
+        "No treatment-emergent serious adverse events were observed.",
+        "No serious adverse events occurred in the elderly subgroup.",
+        # Event count (not affected participants) must not trigger participant-count mismatch
+        "A total of 45 serious adverse events occurred in 151 patients in the Drug X arm.",
+        # Small discrepancy below threshold (<5 absolute gap or <25% relative gap)
+        "Serious adverse events were experienced by 19 of 151 patients in the Drug X arm.",
+        # ITT denominator ambiguity
+        "In the intention-to-treat population, deaths occurred in 5 of 151 patients.",
+    ],
+)
+def test_ctgov_ae_false_positive_guards(results_sentence):
+    from batch_scanner.detectors import clinical_omics_registry as reg
+
+    xml = _ctgov_jats(
+        abstract="In this randomized trial (ClinicalTrials.gov, NCT05551234), 303 patients were randomized.",
+        results=results_sentence,
+    )
+    study = _ctgov_ae_study()
+    client = reg.RegistryClient(ctgov_fetcher=lambda _: study)
+    hits = reg.scan_xml_bytes(xml, client=client, enable_carlisle=False, enable_geo=False)
+    assert hits == []
+
+
+def test_ctgov_ae_skips_multi_period_extension_and_below_threshold_counts():
+    from batch_scanner.detectors import clinical_omics_registry as reg
+
+    xml = _ctgov_jats(
+        abstract="In this randomized trial (ClinicalTrials.gov, NCT05551234), 303 patients were randomized.",
+        results="No deaths occurred and there were no serious adverse events.",
+    )
+    # Multi-period / open-label extension study -> must not false-fire on study-level zero claim
+    study_ext = _ctgov_ae_study(
+        periods=2,
+        event_groups=[
+            {
+                "id": "EG000",
+                "title": "Double-Blind Part: Drug X",
+                "deathsNumAffected": 0,
+                "deathsNumAtRisk": 151,
+                "seriousNumAffected": 2,
+                "seriousNumAtRisk": 151,
+            },
+            {
+                "id": "EG001",
+                "title": "Open-Label Extension: Drug X",
+                "deathsNumAffected": 5,
+                "deathsNumAtRisk": 120,
+                "seriousNumAffected": 12,
+                "seriousNumAtRisk": 120,
+            },
+        ],
+    )
+    client_ext = reg.RegistryClient(ctgov_fetcher=lambda _: study_ext)
+    assert reg.scan_xml_bytes(xml, client=client_ext, enable_carlisle=False, enable_geo=False) == []
+
+    # Below thresholds: 2 deaths (<3) and 4 SAEs (<5) -> must not fire
+    study_small = _ctgov_ae_study(
+        event_groups=[
+            {
+                "id": "EG000",
+                "title": "Drug X",
+                "deathsNumAffected": 1,
+                "deathsNumAtRisk": 151,
+                "seriousNumAffected": 2,
+                "seriousNumAtRisk": 151,
+            },
+            {
+                "id": "EG001",
+                "title": "Placebo",
+                "deathsNumAffected": 1,
+                "deathsNumAtRisk": 152,
+                "seriousNumAffected": 2,
+                "seriousNumAtRisk": 152,
+            },
+        ]
+    )
+    client_small = reg.RegistryClient(ctgov_fetcher=lambda _: study_small)
+    assert reg.scan_xml_bytes(xml, client=client_small, enable_carlisle=False, enable_geo=False) == []
+
+
+def test_ctgov_hint_ncts_fallback_and_strict_relevance_guards():
+    from batch_scanner.detectors import clinical_omics_registry as reg
+
+    # Paper does NOT contain the NCT string in XML, only resolved via candidate hint_ncts
+    xml_no_nct = _ctgov_jats(
+        abstract="In this double-blind randomized controlled trial, 303 patients were randomized to Drug X or placebo.",
+        results="Safety was favorable and no deaths occurred during the study.",
+        pmid="39000123",
+    )
+    study = _ctgov_ae_study(nct_id="NCT05551234", refs=[{"pmid": "39000123", "type": "RESULT"}])
+    client = reg.RegistryClient(ctgov_fetcher=lambda nct: study if nct == "NCT05551234" else None)
+
+    # Without hint_ncts: no hit
+    assert reg.scan_xml_bytes(xml_no_nct, client=client, enable_carlisle=False, enable_geo=False) == []
+
+    # With verified candidate hint_ncts: resolves via RESULT PMID and catches zero-deaths mismatch
+    hits = reg.scan_xml_bytes(
+        xml_no_nct,
+        client=client,
+        enable_carlisle=False,
+        enable_geo=False,
+        hint_ncts=["NCT05551234"],
+    )
+    assert len(hits) == 1
+    assert hits[0]["evidence"]["nct_id"] == "NCT05551234"
+    assert hits[0]["evidence"]["nct_source"] == "candidate_hint"
+    assert "adverse_events_zero_deaths_contradiction" in hits[0]["evidence"]["subchecks"]
+
+    # Guard 1: If PMID is only a BACKGROUND reference on CT.gov -> MUST NOT fire!
+    study_bg = _ctgov_ae_study(
+        nct_id="NCT05551234",
+        refs=[{"pmid": "39000123", "type": "BACKGROUND"}],
+        brief_title="Unrelated Dermatology Study",
+    )
+    client_bg = reg.RegistryClient(ctgov_fetcher=lambda _: study_bg)
+    assert (
+        reg.scan_xml_bytes(
+            xml_no_nct,
+            client=client_bg,
+            enable_carlisle=False,
+            enable_geo=False,
+            hint_ncts=["NCT05551234"],
+        )
+        == []
+    )
+
+    # Guard 2: Subgroup / secondary analysis paper -> MUST NOT fire even with hint_ncts!
+    xml_subgroup = _ctgov_jats(
+        title="Subgroup analysis of Drug X in elderly heart failure patients",
+        abstract="In this subgroup analysis of the randomized trial, 120 patients were evaluated.",
+        results="No deaths occurred during the study.",
+        pmid="39000123",
+    )
+    assert (
+        reg.scan_xml_bytes(
+            xml_subgroup,
+            client=client,
+            enable_carlisle=False,
+            enable_geo=False,
+            hint_ncts=["NCT05551234"],
+        )
+        == []
+    )
+
+    # Guard 3: Multi-trial pooled paper mentioning 2 NCTs in XML -> MUST NOT fall back to hint_ncts!
+    xml_pooled = _ctgov_jats(
+        abstract="Pooled trial registrations NCT01111111 and NCT02222222 enrolled patients.",
+        results="No deaths occurred during the study.",
+        pmid="39000123",
+    )
+    assert (
+        reg.scan_xml_bytes(
+            xml_pooled,
+            client=client,
+            enable_carlisle=False,
+            enable_geo=False,
+            hint_ncts=["NCT05551234"],
+        )
+        == []
+    )
+
+
+def test_worker_extract_candidate_ncts_and_forwards_hints(tmp_path, monkeypatch):
+    from batch_scanner import worker
+    from batch_scanner.detectors import clinical_omics_registry as reg
+
+    # Helper deduplicates NCTs from citing_ncts (list or JSON string) and impact_signals.ctgov.nct_ids
+    assert worker._extract_candidate_ncts(
+        {
+            "citing_ncts": ["NCT01111111", "nct02222222"],
+            "impact_signals": {"ctgov": {"nct_ids": ["NCT02222222", "NCT03333333"]}},
+        }
+    ) == ["NCT01111111", "NCT02222222", "NCT03333333"]
+    assert worker._extract_candidate_ncts(
+        {
+            "citing_ncts": '["NCT04444444"]',
+            "impact_signals": '{"ctgov": {"nct_ids": ["NCT05555555"]}}',
+        }
+    ) == ["NCT04444444", "NCT05555555"]
+    assert worker._extract_candidate_ncts(None) == []
+
+    # Verify worker.scan forwards hint_ncts and enables CT.gov in normal mode when hints exist
+    (tmp_path / "article.xml").write_bytes(
+        _ctgov_jats(abstract="A randomized trial.", results="No deaths occurred.")
+    )
+    monkeypatch.delenv("BATCH_SCAN_MODE", raising=False)
+    monkeypatch.setattr(worker, "rust", lambda *a, **kw: [])
+    monkeypatch.setattr(worker.xml_forensics_v4, "scan_xml", lambda *a, **kw: [])
+    monkeypatch.setattr(worker.xml_forensics_v5, "scan_xml", lambda *a, **kw: [])
+    monkeypatch.setattr(worker.xml_forensics_v7, "scan_xml", lambda *a, **kw: [])
+    monkeypatch.setattr(worker.clinical_diag_forensics, "scan", lambda *a, **kw: [])
+    monkeypatch.setattr(worker.preprint_registry_text_forensics, "scan_paper", lambda *a, **kw: [])
+    monkeypatch.setattr(worker.reagent_bio_forensics, "scan_paper", lambda *a, **kw: [])
+    monkeypatch.setattr(worker.microdata_psychometrics_forensics, "scan_paper", lambda *a, **kw: [])
+    monkeypatch.setattr(worker.omics_deg_forensics, "scan_paper", lambda *a, **kw: [])
+    monkeypatch.setattr(worker.qpcr_pharma_forensics, "scan_paper", lambda *a, **kw: [])
+    monkeypatch.setattr(worker.genetics_pk_forensics, "scan_paper", lambda *a, **kw: [])
+    monkeypatch.setattr(worker.materials_physics_forensics, "scan_paper", lambda *a, **kw: [])
+    monkeypatch.setattr(worker.discovery_flywheel_v18, "scan_paper", lambda *a, **kw: [])
+    monkeypatch.setattr(worker.closures_v20, "scan_paper", lambda *a, **kw: [])
+
+    seen = []
+
+    def spy_scan_xml(xf, **kw):
+        seen.append(kw)
+        return []
+
+    monkeypatch.setattr(reg, "scan_xml", spy_scan_xml)
+    worker.scan(tmp_path, hint_ncts=["NCT05551234"])
+    assert len(seen) == 1
+    assert seen[0]["enable_ctgov"] is True
+    assert seen[0]["hint_ncts"] == ["NCT05551234"]
+
+    # Without hint_ncts: enable_ctgov stays False
+    seen.clear()
+    worker.scan(tmp_path)
+    assert len(seen) == 1
+    assert seen[0]["enable_ctgov"] is False
+    assert seen[0]["hint_ncts"] is None
+

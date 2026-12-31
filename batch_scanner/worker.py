@@ -83,6 +83,7 @@ V10_NEW_RULES = source_data_forensics_v10.V10_NEW_RULES
 V11_RULES = (
     vector_plot_forensics.V11_RULES
     | {
+        "registry_ctgov_outcome_or_enrollment_mismatch",
         "rct_carlisle_stouffer_randomization",
         "rct_bolland_categorical_and_variance_balance",
         "cross_modal_km_closure",
@@ -866,8 +867,43 @@ def reserved_leads(hits, labels):
     return grouped[:256]
 
 
+def _extract_candidate_ncts(record):
+    """Extract deduplicated NCT IDs from grade_s_candidates citing_ncts / impact_signals."""
+    if not isinstance(record, dict):
+        return []
+    raw_items = []
+    citing = record.get("citing_ncts")
+    if isinstance(citing, str):
+        with suppress(json.JSONDecodeError):
+            citing = json.loads(citing)
+    if isinstance(citing, (list, tuple, set)):
+        raw_items.extend(citing)
+    signals = record.get("impact_signals")
+    if isinstance(signals, str):
+        with suppress(json.JSONDecodeError):
+            signals = json.loads(signals)
+    if isinstance(signals, dict):
+        ctgov = signals.get("ctgov")
+        if isinstance(ctgov, dict) and isinstance(ctgov.get("nct_ids"), (list, tuple, set)):
+            raw_items.extend(ctgov["nct_ids"])
+    out = []
+    seen = set()
+    for val in raw_items:
+        for digits in clinical_omics_registry.NCT_RX.findall(str(val or "")):
+            nct = "NCT" + digits
+            if nct not in seen:
+                seen.add(nct)
+                out.append(nct)
+    return out
+
+
 @source_data_forensics.shared_workbooks()
-def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
+def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None, hint_ncts=None):
+    candidate_ncts = (
+        _extract_candidate_ncts(paper_meta)
+        if hint_ncts is None
+        else [n for n in hint_ncts if n]
+    )
     rescan = rescan_mode()
     v5_only = v5_rescan_mode()
     v6_only = v6_rescan_mode()
@@ -1096,14 +1132,16 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
                 )
             except Exception:
                 pass
+            run_ctgov = bool(candidate_ncts) and not v14_only
             for xf in xml_files:
                 try:
                     hits.extend(
                         clinical_omics_registry.scan_xml(
                             xf,
-                            enable_ctgov=False,
+                            enable_ctgov=run_ctgov,
                             enable_carlisle=True,
                             enable_geo=False,
+                            hint_ncts=candidate_ncts or None,
                         )
                     )
                 except Exception:
@@ -1334,9 +1372,10 @@ def scan(root, *, panel_emitter=None, numeric_emitter=None, paper_meta=None):
                     hits.extend(
                         clinical_omics_registry.scan_xml(
                             xf,
-                            enable_ctgov=False,
+                            enable_ctgov=bool(candidate_ncts),
                             enable_carlisle=True,
                             enable_geo=False,
+                            hint_ncts=candidate_ncts or None,
                         )
                     )
                 except Exception:
@@ -1414,12 +1453,14 @@ def process(paper, *, panel_emitter=None, numeric_emitter=None):
             if (panel_emitter is not None or numeric_emitter is not None)
             else None
         )
+        candidate_ncts = _extract_candidate_ncts(paper)
         return (
             scan(
                 root,
                 panel_emitter=panel_emitter,
                 numeric_emitter=numeric_emitter,
                 paper_meta=paper_meta,
+                hint_ncts=candidate_ncts or None,
             ),
             provider,
             assets,
