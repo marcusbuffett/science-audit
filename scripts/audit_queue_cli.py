@@ -809,7 +809,7 @@ def ensure_image_compare_align(
         if align_errs:
             errs.extend(align_errs)
             return False, errs
-        photo_keys = ("shared_channels", "color_match", "blur_match", "shading_match", "local_warp", "diff_boxes")
+        photo_keys = ("shared_channels", "color_match", "blur_match", "shading_match", "local_warp", "diff_boxes", "edit_mask")
         if not errs and not any(k in existing_align for k in photo_keys):
             try:
                 import cv2

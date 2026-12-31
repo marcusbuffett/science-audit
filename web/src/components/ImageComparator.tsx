@@ -107,6 +107,7 @@ function AlignedComparator({ data, plan }: { data: ImageCompareData; plan: Trans
   const [playing, setPlaying] = useState(false)
   const [played, setPlayed] = useState(false)
   const [zoomOpen, setZoomOpen] = useState(false)
+  const [highlightEdits, setHighlightEdits] = useState(false)
   const root = useRef<HTMLDivElement>(null)
   const dialog = useRef<HTMLDialogElement>(null)
   const raf = useRef(0)
@@ -126,19 +127,27 @@ function AlignedComparator({ data, plan }: { data: ImageCompareData; plan: Trans
   const tweenTo = useCallback((target: number) => {
     cancelAnimationFrame(raf.current)
     setPlaying(false)
-    const from = posRef.current
+    let from = posRef.current
+    const isRetouch = steps[target]?.kind === 'retouch'
+    if (isRetouch && !reduced && Math.abs(target - from) < 1e-3) {
+      from = Math.max(0, target - 0.82)
+      setPosition(from)
+    }
     const dist = Math.abs(target - from)
     if (reduced || dist < 1e-3) {
       setPosition(target)
       return
     }
-    const duration = steps[target]?.kind === 'paste' && target > from
-      ? 1100
-      : Math.min(1100, Math.max(380, dist * 460))
+    const duration = isRetouch && target > from
+      ? 2800
+      : steps[target]?.kind === 'paste' && target > from
+        ? 1100
+        : Math.min(1100, Math.max(380, dist * 460))
     const start = performance.now()
     const tick = (now: number) => {
       const t = Math.min(1, (now - start) / duration)
-      setPosition(from + (target - from) * (t * t * (3 - 2 * t)))
+      const eased = isRetouch && target > from ? t : (t * t * (3 - 2 * t))
+      setPosition(from + (target - from) * eased)
       if (t < 1) raf.current = requestAnimationFrame(tick)
     }
     raf.current = requestAnimationFrame(tick)
@@ -209,6 +218,7 @@ function AlignedComparator({ data, plan }: { data: ImageCompareData; plan: Trans
   const stage = (
     <AlignedStage
       panelAUrl={data.panel_a_url} panelBUrl={data.panel_b_url} plan={plan} frame={frame} layout={layout}
+      highlightEdits={highlightEdits}
       ariaLabel={`${data.panel_a_label} compared with ${data.panel_b_label}. ${active.detail}.`}
     />
   )
@@ -327,31 +337,56 @@ function AlignedComparator({ data, plan }: { data: ImageCompareData; plan: Trans
       </div>
       <ChannelStrip scores={data.channel_scores} />
 
-      {atEnd && (
+      {(atEnd || plan.editMask) && (
         <div className="ic-compare-bar">
-          <div className="ic-modes" role="group" aria-label="Comparison mode">
-            {(['wipe', 'fade', 'blink'] as const).map(m => (
-              <button key={m} type="button" aria-pressed={mode === m}
-                className={mode === m ? 'active' : ''} onClick={() => { stop(); setMode(m) }}>
-                {m === 'wipe' ? 'Wipe' : m === 'fade' ? 'Fade' : 'Blink'}
+          {atEnd && (
+            <>
+              <div className="ic-modes" role="group" aria-label="Comparison mode">
+                {(['wipe', 'fade', 'blink'] as const).map(m => (
+                  <button key={m} type="button" aria-pressed={mode === m}
+                    className={mode === m ? 'active' : ''} onClick={() => { stop(); setMode(m) }}>
+                    {m === 'wipe' ? 'Wipe' : m === 'fade' ? 'Fade' : 'Blink'}
+                  </button>
+                ))}
+              </div>
+              {mode === 'fade' && (
+                <label className="ic-fade-row">
+                  <span>A</span>
+                  <input type="range" min={0} max={100} value={Math.round(wipe * 100)}
+                    aria-label="Fade between panel A and panel B"
+                    onChange={e => { stop(); setWipe(Number(e.target.value) / 100) }} />
+                  <span>B</span>
+                </label>
+              )}
+              {mode === 'blink' && (
+                <button type="button" className="ic-blink-toggle" onClick={() => setBlinkB(v => !v)}>
+                  Showing panel {blinkB ? 'B' : 'A'}{reduced ? ' · click to switch' : ''}
+                </button>
+              )}
+              {mode === 'wipe' && <span className="ic-hint">Drag the divider or use ← →</span>}
+            </>
+          )}
+          {plan.editMask && (
+            <div className="ic-edit-controls">
+              <button
+                type="button"
+                className={'ic-edit-toggle' + (highlightEdits ? ' active' : '')}
+                aria-pressed={highlightEdits}
+                onClick={() => setHighlightEdits(v => !v)}
+              >
+                {highlightEdits ? 'Hide edit mask' : 'Highlight edits'}
               </button>
-            ))}
-          </div>
-          {mode === 'fade' && (
-            <label className="ic-fade-row">
-              <span>A</span>
-              <input type="range" min={0} max={100} value={Math.round(wipe * 100)}
-                aria-label="Fade between panel A and panel B"
-                onChange={e => { stop(); setWipe(Number(e.target.value) / 100) }} />
-              <span>B</span>
-            </label>
+              {highlightEdits && (
+                <span className="ic-edit-legend" aria-label="Edit mask legend">
+                  <span className="ic-edit-swatch ic-edit-swatch-base" aria-hidden="true" />
+                  Shared base
+                  <span className="ic-edit-sep" aria-hidden="true">·</span>
+                  <span className="ic-edit-swatch ic-edit-swatch-edited" aria-hidden="true" />
+                  Edited
+                </span>
+              )}
+            </div>
           )}
-          {mode === 'blink' && (
-            <button type="button" className="ic-blink-toggle" onClick={() => setBlinkB(v => !v)}>
-              Showing panel {blinkB ? 'B' : 'A'}{reduced ? ' · click to switch' : ''}
-            </button>
-          )}
-          {mode === 'wipe' && <span className="ic-hint">Drag the divider or use ← →</span>}
         </div>
       )}
 

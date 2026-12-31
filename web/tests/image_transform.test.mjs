@@ -416,3 +416,76 @@ test('local reversal precedes blur and rejects invalid measurements', () => {
   for (const field of [{ sigma: 0.29 }, { sigma: NaN }, { target: 'both' }, { note: 'x'.repeat(161) }])
     assert.equal(parseImageCompareAlign({ ...row, blur_match: { ...blur, ...field } }), null)
 })
+
+test('edit_mask validation, MSB-first bit decoding, retouch step generation, and finite reveal frames', () => {
+  const bytes = new Uint8Array(32)
+  bytes[0] = 0b10100000 // (0,0)=1, (1,0)=0, (2,0)=1
+  bytes.fill(0xff, 8)
+  const bits = Buffer.from(bytes).toString('base64')
+  const edit_mask = {
+    grid_w: 16,
+    grid_h: 16,
+    bits,
+    edited_frac: 0.76,
+    note: '76% of the image was painted over; 24% stays pixel-identical',
+  }
+  const row = align([1, 0, 0, 1, 0, 0], { edit_mask })
+  const parsed = parseImageCompareAlign(row)
+  assert.ok(parsed)
+
+  const decoded = T.decodeEditMaskBits(edit_mask)
+  assert.ok(decoded && decoded.length === 32)
+  assert.equal(T.editMaskCell(decoded, 16, 0, 0), true)
+  assert.equal(T.editMaskCell(decoded, 16, 1, 0), false)
+  assert.equal(T.editMaskCell(decoded, 16, 2, 0), true)
+  assert.equal(T.editMaskCell(decoded, 16, 0, 4), true)
+
+  // Mutual exclusion with diff_boxes.
+  assert.equal(parseImageCompareAlign({ ...row, diff_boxes: [{ x: 0, y: 0, w: 20, h: 20 }] }), null)
+  for (const bad of [
+    { ...edit_mask, grid_w: 15 },
+    { ...edit_mask, grid_h: 129 },
+    { ...edit_mask, grid_w: 16.5 },
+    { ...edit_mask, edited_frac: 0.19 },
+    { ...edit_mask, edited_frac: 0.91 },
+    { ...edit_mask, edited_frac: NaN },
+    { ...edit_mask, bits: '' },
+    { ...edit_mask, bits: 'not-base64!' },
+    { ...edit_mask, bits: Buffer.alloc(31).toString('base64') },
+    { ...edit_mask, bits: Buffer.alloc(33).toString('base64') },
+    { ...edit_mask, note: 'x'.repeat(161) },
+  ]) {
+    assert.equal(parseImageCompareAlign({ ...row, edit_mask: bad }), null, JSON.stringify(bad))
+  }
+
+  const plan = buildTransformPlan(parsed)
+  assert.deepEqual(plan.steps.map(s => s.kind), ['original', 'retouch', 'compare'])
+  assert.equal(plan.steps[1].label, 'Painted edits')
+  assert.match(summarizeAlignment(plan), /painted edits highlighted/)
+
+  const layout = stageLayout(720, 380)
+  const fStart = computeFrame(plan, 0, layout)
+  assert.equal(fStart.showRetouchOverlay, false)
+  assert.equal(fStart.retouchT, 0)
+  assert.equal(fStart.b.opacity, 1)
+
+  const fMerge = computeFrame(plan, 0.09, layout)
+  assert.equal(fMerge.showRetouchOverlay, false)
+  assert.ok(fMerge.b.opacity > 0 && fMerge.b.opacity < 1, 'panel B fades cleanly during pre-retouch merge')
+
+  const fMid = computeFrame(plan, 0.59, layout)
+  assert.equal(fMid.showRetouchOverlay, true)
+  assert.ok(fMid.retouchT > 0.4 && fMid.retouchT < 0.6, 'retouchT sweeps linearly during diagonal brush passes')
+
+  const fEnd = computeFrame(plan, 2, layout)
+  assert.equal(fEnd.retouchT, 1)
+  assert.equal(fEnd.merge, 1)
+
+  for (let pos = 0; pos <= plan.steps.length - 1; pos += 0.05) {
+    const f = computeFrame(plan, pos, layout, { wipe: 0.5 })
+    const nums = [...f.a.matrix, ...f.b.matrix, ...Object.values(f.a.clip), ...Object.values(f.b.clip), f.retouchT, f.merge, f.splitX]
+    assert.ok(nums.every(Number.isFinite), 'finite at pos=' + pos)
+  }
+
+  assert.ok(T.timelineDurationMs(plan) > T.timelineDurationMs(buildTransformPlan(align([1, 0, 0, 1, 0, 0]))))
+})
