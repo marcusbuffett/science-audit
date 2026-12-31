@@ -30,6 +30,50 @@ INTERVAL = re.compile(
     r"\b(ci|lci|uci|lower|upper|lo|hi|min|max|iqr|est|estimate|diff|margin|bound|confidence interval)\b",
     re.IGNORECASE,
 )
+CONTROL_HEADER = re.compile(
+    r"\b(control|ctrl|wt|wild[\s_-]?type|dmso|vehicle|veh|mock|untreated|unstimulated|uninfected|"
+    r"baseline|blank|pbs|saline|sham|buffer|media|medium|standard|ref(?:erence)?|normal|healthy|"
+    r"empty|vector|ev|scramble[d]?|scr|shctrl|sictrl|sinc|shnc|nc|nt|non[\s_-]?targeting|naive|"
+    r"input|igg|isotype|gapdh|actin|tubulin|dapi|neg(?:ative)?|pos(?:itive)?)\b",
+    re.IGNORECASE,
+)
+DUP_STAT_AXIS_HEADER = re.compile(
+    r"\b(conc(?:entration)?|dose|time|sec(?:onds?)?|min(?:utes?)?|hrs?|hours?|days?|years?|age|"
+    r"nm|um|mm|cm|ml|ul|mg|ug|ng|pg|mol|mmolar|umolar|kda|bp|kb|mb|temp(?:erature)?|deg|celsius|"
+    r"kelvin|fahrenheit|wavelength|mass|mz|index|rank|order|bin|position|coord(?:inate)?|x|y|z|"
+    r"axis|standard|calibration|p[\s._-]?(?:val(?:ue)?|adj(?:usted)?|format)|padj|pval|pvalue|"
+    r"adj[\s._-]?p|q[\s._-]?val(?:ue)?|qval|qvalue|fdr|bonferroni|bh|z[\s._-]?score|"
+    r"r[\s._-]?squared?|r2|adj(?:usted)?[\s._-]?r|expected|prob(?:ability|abilities)?)\b",
+    re.IGNORECASE,
+)
+PVAL_HEADER = re.compile(
+    r"\b(p[\s._-]?(?:val(?:ue)?|adj(?:usted)?|format)|padj|pval|pvalue|adj[\s._-]?p|"
+    r"q[\s._-]?val(?:ue)?|qval|qvalue|fdr|bonferroni|bh)\b",
+    re.IGNORECASE,
+)
+
+
+def _benign_duplicate_header_pair(la, lb, same_sheet):
+    na = normalized(la or "")
+    nb = normalized(lb or "")
+    if same_sheet and (not na or not nb or na == nb):
+        return True
+    if not same_sheet and na and na == nb and CONTROL_HEADER.search(na):
+        return True
+    ra = (la or "").strip().lower()
+    rb = (lb or "").strip().lower()
+    if (ra.startswith("neg|") and rb.startswith("pos|") and ra[4:] == rb[4:]) or (
+        ra.startswith("pos|") and rb.startswith("neg|") and ra[4:] == rb[4:]
+    ):
+        return True
+    if {ra, rb} == {"avgp", "topoavgp"}:
+        return True
+    if len(ra) > 2 and len(ra) == len(rb) and ra[:-2] == rb[:-2]:
+        if {ra[-2:], rb[-2:]} in ({".x", ".y"}, {"_x", "_y"}):
+            return True
+    if na and nb and PVAL_HEADER.search(na) and PVAL_HEADER.search(nb):
+        return True
+    return False
 REP = re.compile(r"\b(?:raw|rep(?:licate)?|sample|r)\s*[-#]?\s*\d+\b", re.IGNORECASE)
 CELL_REF = re.compile(r"\$?([A-Z]{1,3})\$?(\d+)")
 AVG_FORMULA = re.compile(r"^=\s*AVERAGE\s*\(", re.IGNORECASE)
@@ -1325,8 +1369,8 @@ def _scan_book(path, paper, disclosed):
                         add("seeded_stream_affine", column=ref(j), **best)
             if j != id_column and not SUMMARY.search(label):
                 # Index by the shape of eight spaced measurements, then verify
-                # the complete series. Exclude linear ramps and integer axes.
-                if precise_series(x, label) and np.std(np.diff(x)) > 1e-7:
+                # the complete series. Exclude linear ramps, monotonic axes, and integer axes.
+                if precise_series(x, label) and not _is_monotonic(x) and np.std(np.diff(x)) > 1e-7:
                     z = x[np.linspace(0, len(x) - 1, 8, dtype=int)] - x[0]
                     key = (len(x), tuple(np.round(z / (abs(z).max() or 1), 7)))
                     samples = tuple(ids.get(row) for row in col)
@@ -1346,6 +1390,14 @@ def _scan_book(path, paper, disclosed):
                                 if abs(delta) < 1e-10
                                 else "additive_offset"
                             )
+                            if rule == "duplicate_column" and (
+                                INTERVAL.search(label)
+                                or INTERVAL.search(other[2] or "")
+                                or DUP_STAT_AXIS_HEADER.search(label)
+                                or DUP_STAT_AXIS_HEADER.search(other[2] or "")
+                                or _benign_duplicate_header_pair(other[2], label, other[0] == sheet)
+                            ):
+                                continue
                             if (
                                 rule == "duplicate_column"
                                 and other[0] != sheet

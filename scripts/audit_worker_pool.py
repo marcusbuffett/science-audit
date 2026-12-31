@@ -188,12 +188,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "poll_interval_sec": 2.0,
     "s1_prestigious_only": False,
     "s1_min_cites": 0,
+    "s1_min_expected_impact": 0.0,
     "s1_rules": [],
     "s1_codex_model": "",
     "s1_codex_effort": "",
     "s1_fallback_rules": [],
     "s1_fallback_prestigious_only": False,
     "s1_prescreen_enabled": False,
+    "s1_prescreen_image_only": True,
+    "s1_prescreen_providers": ["codex"],
     "s1_prescreen_model": "gpt-6.1-terra",
     "s1_prescreen_effort": "low",
     "s1_prescreen_threshold": 0.90,
@@ -206,6 +209,25 @@ DEFAULT_CONFIG: dict[str, Any] = {
     ],
     "providers": DEFAULT_PROVIDERS,
 }
+
+IMAGE_PRESCREEN_RULES = frozenset(
+    {
+        "batch_v21/asift_stretched_reuse",
+        "batch_v21/blurred_or_noisy_reuse",
+        "batch_v21/partial_edit_and_liquify_tampering",
+        "batch_v21/perspective_and_specimen_rephoto",
+        "batch_v21/single_band_blot_reuse",
+        "batch_v21/small_patch_cross_panel_clone",
+        "batch_v21/stain_lut_invariant_reuse",
+        "batch_v12/mirror_affine_overlap",
+        "batch_v12/scale_bar_conflict",
+        "batch_v13/blot_rank_ecc_reuse",
+        "batch_v3/sift_overlap",
+        "batch_v3/sub_band_clone",
+        "batch_v16/supp_pdf_sift_overlap",
+        "batch_v17/cross_paper_image_reuse",
+    }
+)
 
 RATE_LIMIT_PATTERNS = (
     "individual quota reached",
@@ -666,6 +688,10 @@ class ProviderHealth:
     quota_used_pct: float | None = None
     quota_remaining_pct: float | None = None
     quota_reset_at: str | None = None
+    quota_surplus_ratio: float = 1.0
+    quota_hours_to_reset: float | None = None
+    quota_pace_mode: str = "normal"
+    dynamic_max_concurrency: int | None = None
 
 
 class WorkerPoolSupervisor:
@@ -723,6 +749,7 @@ class WorkerPoolSupervisor:
                 if agy_emails and any(em in low for em in agy_emails):
                     matched["agy"] = [b for b in buckets if str(b.get("name") or "").lower().startswith("gemini")]
 
+        now_utc = datetime.now(timezone.utc)
         for pname, buckets in matched.items():
             pcfg = provs_cfg.get(pname) or {}
             h = self._get_health(pname)
@@ -738,14 +765,47 @@ class WorkerPoolSupervisor:
 
             max_used = float(pcfg.get("max_used_pct", 100.0))
             min_rem = max(0.0, 100.0 - max_used)
+            base_max = max(1, int(pcfg.get("max_concurrency", 20)))
+
+            weekly_buckets = [b for b in buckets if str(b.get("window") or "").lower() == "weekly"]
+            pace_bucket = min(weekly_buckets, key=lambda b: float(b.get("remaining_pct", 100.0))) if weekly_buckets else worst
+            pace_rem = float(pace_bucket.get("remaining_pct", 100.0))
+            pace_reset_iso = pace_bucket.get("reset_at")
+            pace_flag = str(pace_bucket.get("flag") or "").upper()
+            usable_rem = max(0.0, pace_rem - min_rem)
+            usable_frac = usable_rem / max(1.0, max_used)
+            hours_left: float | None = None
+            surplus_ratio = 1.0
+            if pace_reset_iso:
+                try:
+                    p_rdt = datetime.fromisoformat(str(pace_reset_iso).replace("Z", "+00:00"))
+                    hours_left = max(0.25, (p_rdt - now_utc).total_seconds() / 3600.0)
+                    window_hours = 168.0 if str(pace_bucket.get("window") or "").lower() == "weekly" else 5.0
+                    time_left_frac = min(1.0, hours_left / window_hours)
+                    surplus_ratio = round(usable_frac / max(0.02, time_left_frac), 3)
+                except Exception:
+                    hours_left = None
+                    surplus_ratio = 1.0
+
+            near_reset_sprint = (
+                usable_rem >= 3.0
+                and (
+                    pace_flag == "EXPIRING_UNUSED"
+                    or (hours_left is not None and hours_left <= 18.0)
+                )
+            )
             if rem <= min_rem + 1e-6:
+                h.quota_hours_to_reset = round(hours_left, 2) if hours_left is not None else None
+                h.quota_surplus_ratio = 0.0
+                h.quota_pace_mode = "paused"
+                h.dynamic_max_concurrency = 0
                 was_paused = h.quota_cap_paused
                 h.quota_cap_paused = True
                 h.last_error = f"quota_cap_{used:.1f}%_limit_{max_used:.0f}%"
                 if reset_iso:
                     try:
                         rdt = datetime.fromisoformat(str(reset_iso).replace("Z", "+00:00"))
-                        reset_delay = (rdt - datetime.now(timezone.utc)).total_seconds() + 30.0
+                        reset_delay = (rdt - now_utc).total_seconds() + 30.0
                         if reset_delay > 0:
                             h.cooldown_until = max(h.cooldown_until, now + min(MAX_QUOTA_COOLDOWN_SEC, reset_delay))
                     except Exception:
@@ -762,6 +822,28 @@ class WorkerPoolSupervisor:
                         }
                     )
             else:
+                if near_reset_sprint:
+                    surplus_ratio = max(surplus_ratio, 1.5)
+                    h.quota_pace_mode = "sprint_reset"
+                    h.dynamic_max_concurrency = base_max
+                elif surplus_ratio >= 1.35:
+                    h.quota_pace_mode = "sprint_surplus"
+                    h.dynamic_max_concurrency = base_max
+                elif surplus_ratio >= 1.10:
+                    h.quota_pace_mode = "surplus"
+                    h.dynamic_max_concurrency = max(2, round(base_max * 0.80))
+                elif surplus_ratio >= 0.90:
+                    h.quota_pace_mode = "on_pace"
+                    h.dynamic_max_concurrency = max(2, round(base_max * 0.55))
+                elif surplus_ratio >= 0.70:
+                    h.quota_pace_mode = "conserve"
+                    h.dynamic_max_concurrency = max(2, round(base_max * 0.30))
+                else:
+                    h.quota_pace_mode = "deep_conserve"
+                    h.dynamic_max_concurrency = max(2, round(base_max * 0.15))
+                h.quota_hours_to_reset = round(hours_left, 2) if hours_left is not None else None
+                h.quota_surplus_ratio = round(surplus_ratio, 3)
+
                 if h.quota_cap_paused:
                     h.quota_cap_paused = False
                     h.cooldown_until = 0.0
@@ -832,16 +914,25 @@ class WorkerPoolSupervisor:
         return sum(1 for s in self.slots.values() if s.stage == stage)
 
     def _pick_provider(
-        self, stage: str, cfg: dict[str, Any], extra_active: dict[str, int] | None = None
+        self,
+        stage: str,
+        cfg: dict[str, Any],
+        extra_active: dict[str, int] | None = None,
+        exclude: set[str] | None = None,
     ) -> tuple[str, dict[str, Any]] | None:
-        plist: list[str] = cfg.get(f"{stage}_providers") or []
+        raw_plist: list[str] = cfg.get(f"{stage}_providers") or []
+        plist = list(dict.fromkeys(raw_plist))
         if not plist:
             return None
         now = time.time()
         n = len(plist)
         start = self._rr_idx[stage] % n
+        best: tuple[float, int, str, dict[str, Any]] | None = None
         for offset in range(n):
-            pname = plist[(start + offset) % n]
+            idx = (start + offset) % n
+            pname = plist[idx]
+            if exclude and pname in exclude:
+                continue
             pcfg = (cfg.get("providers") or {}).get(pname)
             if not pcfg or not pcfg.get("enabled", True):
                 continue
@@ -850,13 +941,20 @@ class WorkerPoolSupervisor:
             h = self._get_health(pname)
             if h.quota_cap_paused or h.cooldown_until > now:
                 continue
-            max_active = 1 if h.probing else int(pcfg.get("max_concurrency", 20))
+            base_max = int(pcfg.get("max_concurrency", 20))
+            max_active = 1 if h.probing else (h.dynamic_max_concurrency if h.dynamic_max_concurrency is not None else base_max)
             active_now = self._active_by_provider(pname) + (extra_active.get(pname, 0) if extra_active else 0)
             if active_now >= max_active:
                 continue
-            self._rr_idx[stage] = (start + offset + 1) % n
-            return pname, pcfg
-        return None
+            score = h.quota_surplus_ratio / (1.0 + (active_now / max(1, max_active)))
+            cand = (score, -offset, pname, pcfg)
+            if best is None or cand[:2] > best[:2]:
+                best = cand
+        if best is None:
+            return None
+        _, neg_offset, pname, pcfg = best
+        self._rr_idx[stage] = (start + (-neg_offset) + 1) % n
+        return pname, pcfg
 
     def _launch_s1_hit(self, cfg: dict[str, Any], worker_id: str, provider: str, pcfg: dict[str, Any], hit: dict[str, Any]) -> None:
         scratch = Path(f"/tmp/{worker_id}")
@@ -882,13 +980,23 @@ class WorkerPoolSupervisor:
             workdir=scratch if provider in ("codex", "agy") else None,
         )
         skip_rules = set(cfg.get("s1_prescreen_skip_rules") or [])
+        prescreen_providers = set(cfg.get("s1_prescreen_providers") or ["codex"])
+        prescreen_image_only = bool(cfg.get("s1_prescreen_image_only", True))
+        prescreen_only_rules = set(cfg.get("s1_prescreen_only_rules") or [])
+        rule_name = str(hit.get("scanner_name") or "")
+        rule_eligible_for_prescreen = (
+            (rule_name in prescreen_only_rules)
+            if prescreen_only_rules
+            else ((rule_name in IMAGE_PRESCREEN_RULES) if prescreen_image_only else (rule_name not in skip_rules))
+        )
         codex_h = self._get_health("codex")
         codex_ok_for_prescreen = (not codex_h.quota_cap_paused) and (codex_h.cooldown_until <= time.time())
         if (
             cfg.get("s1_prescreen_enabled")
+            and provider in prescreen_providers
             and codex_ok_for_prescreen
             and not hit.get("is_breaking_flagship")
-            and hit.get("scanner_name") not in skip_rules
+            and rule_eligible_for_prescreen
             and str(hit.get("paper_id") or "").startswith("PMC")
         ):
             then_file = scratch / "then_cmd.json"
@@ -975,6 +1083,8 @@ class WorkerPoolSupervisor:
             cli_args.append("--prestigious-only")
         if int(cfg.get("s1_min_cites") or 0) > 0:
             cli_args.extend(["--min-cites", str(int(cfg["s1_min_cites"]))])
+        if float(cfg.get("s1_min_expected_impact") or 0.0) > 0.0:
+            cli_args.extend(["--min-expected-impact", str(float(cfg["s1_min_expected_impact"]))])
         rc, data = self._claim(cli_args)
         claimed = (data.get("claimed") or []) if rc == 0 else []
         if len(claimed) < len(wids) and cfg.get("s1_fallback_rules"):
@@ -999,6 +1109,8 @@ class WorkerPoolSupervisor:
                     fb_args.append("--prestigious-only")
                 if int(cfg.get("s1_min_cites") or 0) > 0:
                     fb_args.extend(["--min-cites", str(int(cfg["s1_min_cites"]))])
+                if float(cfg.get("s1_min_expected_impact") or 0.0) > 0.0:
+                    fb_args.extend(["--min-expected-impact", str(float(cfg["s1_min_expected_impact"]))])
                 rc, data = self._claim(fb_args)
                 if rc == 0:
                     claimed.extend(data.get("claimed") or [])
@@ -1018,13 +1130,11 @@ class WorkerPoolSupervisor:
         if not plist:
             return False
         tried: set[str] = set()
-        for _ in range(len(plist)):
-            picked = self._pick_provider("s2", cfg)
+        for _ in range(len(dict.fromkeys(plist))):
+            picked = self._pick_provider("s2", cfg, exclude=tried)
             if not picked:
                 return False
             provider, pcfg = picked
-            if provider in tried:
-                return False
             tried.add(provider)
             self.seq += 1
             worker_id = f"pool-s2-{provider}-{self.seq}"
@@ -1351,6 +1461,10 @@ class WorkerPoolSupervisor:
                     "quota_used_pct": h.quota_used_pct,
                     "quota_remaining_pct": h.quota_remaining_pct,
                     "quota_reset_at": h.quota_reset_at,
+                    "quota_hours_to_reset": h.quota_hours_to_reset,
+                    "quota_surplus_ratio": h.quota_surplus_ratio,
+                    "quota_pace_mode": h.quota_pace_mode,
+                    "dynamic_max_concurrency": h.dynamic_max_concurrency,
                 }
                 for pname, h in self.health.items()
             },

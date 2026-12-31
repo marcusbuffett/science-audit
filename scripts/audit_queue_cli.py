@@ -1209,6 +1209,13 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 where_clauses.append("COALESCE(g.citations, p.citations, 0) >= %s")
                 params.append(args.min_cites)
 
+            min_ei = float(getattr(args, "min_expected_impact", 0.0) or 0.0)
+            if min_ei > 0.0 and not manual_rule and not private_scope:
+                where_clauses.append(
+                    f"(sh.expected_impact IS NULL OR sh.expected_impact >= %s OR sh.scanner_name LIKE 'batch_v21/%%' OR {BREAKING_FLAGSHIP_HIT_SQL})"
+                )
+                params.append(min_ei)
+
             if args.prestigious_only:
                 where_clauses.append(prestigious)
                 params.append(PRESTIGIOUS_KEYS)
@@ -2991,6 +2998,7 @@ def build_parser() -> argparse.ArgumentParser:
     c1.add_argument("--limit", type=int, default=1)
     c1.add_argument("--lease-minutes", type=int, default=30)
     c1.add_argument("--min-cites", type=int, default=0)
+    c1.add_argument("--min-expected-impact", type=float, default=0.0)
     c1.add_argument("--prestigious-only", action="store_true")
     rules = c1.add_mutually_exclusive_group()
     rules.add_argument("--rules", default="")
