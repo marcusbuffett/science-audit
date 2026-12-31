@@ -523,3 +523,15 @@ def test_join_separate_blocks(tmp_path):
     path = workbook(tmp_path / "blocks.xlsx", {"A": rows})
     hits = findings([path], JOIN)
     assert len(hits) == 2 and all(h["n"] == 23 for h in hits)
+
+
+def test_legacy_stream_names_are_mapped(tmp_path):
+    # Raw draws make the legacy seeded_stream hit name the stream "numpy
+    # normal", which sdf._prng_stream() does not accept.
+    z = np.random.RandomState(42).standard_normal(200)
+    raw = workbook(
+        tmp_path / "raw.xlsx", {"S": [["Group A", "Group B"], *zip(z[:100], z[100:])]}
+    )
+    hits = findings([raw], "seeded_stream_affine")
+    assert {(h["method"], h["seed"]) for h in hits} == {("numpy normal", 42)}
+    assert "continuation" in {h["match_mode"] for h in hits}
