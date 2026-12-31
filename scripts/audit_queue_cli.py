@@ -1513,6 +1513,31 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
             paper = dict(paper)
             if not (paper.get("title") or "").strip() and gsc_row.get("title"):
                 paper["title"] = gsc_row["title"]
+            if not (paper.get("title") or "").strip():
+                try:
+                    doi_q = (paper.get("doi") or gsc_row.get("doi") or "").strip()
+                    if doi_q:
+                        oa_key = os.environ.get("OPENALEX_API_KEY", "")
+                        oa_hdr = {"Authorization": f"Bearer {oa_key}"} if oa_key else {}
+                        req = urllib.request.Request(
+                            f"https://api.openalex.org/works/https://doi.org/{urllib.parse.quote(doi_q)}?select=title,display_name",
+                            headers=oa_hdr,
+                        )
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            w = json.loads(resp.read().decode("utf-8"))
+                            t = (w.get("title") or w.get("display_name") or "").strip()
+                            if t:
+                                paper["title"] = t
+                    if not (paper.get("title") or "").strip() and str(paper_id).startswith("PMC"):
+                        url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search?" + urllib.parse.urlencode(
+                            {"query": f"PMCID:{paper_id}", "format": "json", "pageSize": 1, "resultType": "lite"}
+                        )
+                        with urllib.request.urlopen(url, timeout=5) as resp:
+                            items = (json.loads(resp.read().decode("utf-8")).get("resultList") or {}).get("result") or []
+                            if items and items[0].get("title"):
+                                paper["title"] = str(items[0]["title"]).strip().rstrip(".")
+                except Exception:
+                    pass
             if not (paper.get("journal_canonical") or paper.get("journal_raw") or "").strip() and gsc_row.get("journal"):
                 paper["journal_canonical"] = gsc_row["journal"]
             if not paper.get("doi") and gsc_row.get("doi"):

@@ -2302,6 +2302,8 @@ dialog p {
   color: var(--ink);
 }
 .ic-step-caption-n {
+  flex-shrink: 0;
+  white-space: nowrap;
   font: 600 11.5px var(--font-mono);
   color: var(--teal);
 }

@@ -469,9 +469,14 @@ function SingleComparator({ data }: { data: ImageCompareData }) {
 
 export function ChannelStrip({ scores }: { scores?: ChannelCorrelation[] }) {
   if (!scores?.length) return null
-  return <div className="ic-channels" aria-label="Channel correlations">
-    {scores.map((s, i) => <span key={i} data-match={s.matched ?? s.r >= 0.72}
-      style={{ borderColor: s.color }}>{s.label} · r = {s.r.toFixed(2).replace('-', '−')}</span>)}
+  return <div className="ic-channels" aria-label="Color channel match">
+    {scores.map((s, i) => {
+      const matched = s.matched ?? s.r >= 0.72
+      const rStr = s.r.toFixed(2).replace('-', '−')
+      return <span key={i} data-match={matched}
+        title={`Pixel correlation r = ${rStr} (unrelated panels average near 0)`}
+        style={{ borderColor: s.color }}>{s.label} · {matched ? 'Matches' : 'Different'}</span>
+    })}
   </div>
 }
 
