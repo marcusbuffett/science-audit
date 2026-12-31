@@ -171,6 +171,56 @@ DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
     },
 }
 
+S1_LANES: tuple[str, ...] = ("high_impact", "open_data_precision")
+DEFAULT_S1_LANE_WEIGHTS: dict[str, float] = {
+    "high_impact": 0.55,
+    "open_data_precision": 0.45,
+}
+
+
+def allocate_s1_lane_slots(
+    batch_size: int,
+    lane_weights: dict[str, Any] | None = None,
+    active_by_lane: dict[str, int] | None = None,
+) -> dict[str, int]:
+    """Allocate `batch_size` S1 slots proportionally across configured lanes,
+    accounting for currently active S1 slots so steady-state replenishment
+    preserves the target weight mix without starving any lane.
+    """
+    if batch_size <= 0:
+        return {lane: 0 for lane in S1_LANES}
+    raw = lane_weights if isinstance(lane_weights, dict) else DEFAULT_S1_LANE_WEIGHTS
+    pos_weights: dict[str, float] = {}
+    for lane in S1_LANES:
+        try:
+            w = float(raw.get(lane, 0.0))
+        except (TypeError, ValueError):
+            w = 0.0
+        if w > 0.0:
+            pos_weights[lane] = w
+    if not pos_weights:
+        pos_weights = dict(DEFAULT_S1_LANE_WEIGHTS)
+    total_w = sum(pos_weights.values())
+    norm_weights = {lane: w / total_w for lane, w in pos_weights.items()}
+
+    active = {lane: max(0, int((active_by_lane or {}).get(lane, 0))) for lane in norm_weights}
+    alloc = {lane: 0 for lane in S1_LANES}
+    total_after = sum(active.values()) + batch_size
+    lane_order = list(norm_weights.keys())
+
+    for _ in range(batch_size):
+        best_lane = max(
+            lane_order,
+            key=lambda lane: (
+                total_after * norm_weights[lane] - (active[lane] + alloc[lane]),
+                norm_weights[lane],
+                -S1_LANES.index(lane),
+            ),
+        )
+        alloc[best_lane] += 1
+    return alloc
+
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "s1_target": 2,
     "s2_target": 2,
@@ -186,6 +236,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "s5_timeout_sec": 1500,  # 25 min per open-ended Discovery Flywheel audit
     "min_free_ram_gb": 5.0,
     "poll_interval_sec": 2.0,
+    "s1_lanes_enabled": True,
+    "s1_lane_weights": dict(DEFAULT_S1_LANE_WEIGHTS),
     "s1_prestigious_only": False,
     "s1_min_cites": 0,
     "s1_min_expected_impact": 0.0,
@@ -674,6 +726,7 @@ class ActiveSlot:
     log_fh: Any
     started_at: float
     timeout_sec: int
+    lane: str = ""
 
 
 @dataclass
@@ -913,6 +966,13 @@ class WorkerPoolSupervisor:
     def _active_by_stage(self, stage: str) -> int:
         return sum(1 for s in self.slots.values() if s.stage == stage)
 
+    def _active_s1_by_lane(self) -> dict[str, int]:
+        counts = {lane: 0 for lane in S1_LANES}
+        for s in self.slots.values():
+            if s.stage == "s1" and s.lane:
+                counts[s.lane] = counts.get(s.lane, 0) + 1
+        return counts
+
     def _pick_provider(
         self,
         stage: str,
@@ -956,7 +1016,16 @@ class WorkerPoolSupervisor:
         self._rr_idx[stage] = (start + (-neg_offset) + 1) % n
         return pname, pcfg
 
-    def _launch_s1_hit(self, cfg: dict[str, Any], worker_id: str, provider: str, pcfg: dict[str, Any], hit: dict[str, Any]) -> None:
+    def _launch_s1_hit(
+        self,
+        cfg: dict[str, Any],
+        worker_id: str,
+        provider: str,
+        pcfg: dict[str, Any],
+        hit: dict[str, Any],
+        lane: str = "",
+    ) -> None:
+        lane_val = lane or str(hit.get("lane") or "all")
         scratch = Path(f"/tmp/{worker_id}")
         scratch.mkdir(parents=True, exist_ok=True)
         s1_pcfg = dict(pcfg)
@@ -1043,11 +1112,13 @@ class WorkerPoolSupervisor:
             log_fh=log_fh,
             started_at=time.time(),
             timeout_sec=timeout_sec,
+            lane=lane_val,
         )
         append_event(
             {
                 "event": "spawn",
                 "stage": "s1",
+                "lane": lane_val,
                 "worker_id": worker_id,
                 "provider": provider,
                 "model": s1_pcfg["model"],
@@ -1056,6 +1127,26 @@ class WorkerPoolSupervisor:
                 "rule": hit["scanner_name"],
             }
         )
+
+    def _build_lane_claim_args(self, cfg: dict[str, Any], lane: str, wids: list[str]) -> list[str]:
+        cli_args = [
+            "claim-s1",
+            "--worker",
+            wids[0],
+            "--workers",
+            ",".join(wids),
+            "--limit",
+            str(len(wids)),
+            "--lane",
+            lane,
+        ]
+        if cfg.get("s1_prestigious_only"):
+            cli_args.append("--prestigious-only")
+        if int(cfg.get("s1_min_cites") or 0) > 0:
+            cli_args.extend(["--min-cites", str(int(cfg["s1_min_cites"]))])
+        if float(cfg.get("s1_min_expected_impact") or 0.0) > 0.0:
+            cli_args.extend(["--min-expected-impact", str(float(cfg["s1_min_expected_impact"]))])
+        return cli_args
 
     def _spawn_s1_batch(self, cfg: dict[str, Any], batch_size: int) -> int:
         assignments: list[tuple[str, str, dict[str, Any]]] = []
@@ -1072,53 +1163,97 @@ class WorkerPoolSupervisor:
             return 0
         by_worker = {wid: (prov, pcfg) for wid, prov, pcfg in assignments}
         wids = [wid for wid, _, _ in assignments]
-        cli_args = ["claim-s1", "--worker", wids[0], "--workers", ",".join(wids), "--limit", str(len(wids))]
-        if cfg.get("s1_rules"):
-            s1_rules = cfg["s1_rules"]
-            if isinstance(s1_rules, list):
-                s1_rules = ",".join(str(r).strip() for r in s1_rules if str(r).strip())
-            if s1_rules:
-                cli_args.extend(["--rules", str(s1_rules)])
-        if cfg.get("s1_prestigious_only"):
-            cli_args.append("--prestigious-only")
-        if int(cfg.get("s1_min_cites") or 0) > 0:
-            cli_args.extend(["--min-cites", str(int(cfg["s1_min_cites"]))])
-        if float(cfg.get("s1_min_expected_impact") or 0.0) > 0.0:
-            cli_args.extend(["--min-expected-impact", str(float(cfg["s1_min_expected_impact"]))])
-        rc, data = self._claim(cli_args)
-        claimed = (data.get("claimed") or []) if rc == 0 else []
-        if len(claimed) < len(wids) and cfg.get("s1_fallback_rules"):
-            used_wids = {str(h.get("claimed_by") or "") for h in claimed}
+
+        claimed_with_lane: list[tuple[str, dict[str, Any]]] = []
+        if cfg.get("s1_lanes_enabled", True):
+            lane_weights = cfg.get("s1_lane_weights") or DEFAULT_S1_LANE_WEIGHTS
+            lane_alloc = allocate_s1_lane_slots(len(wids), lane_weights, self._active_s1_by_lane())
+            used_wids: set[str] = set()
+            exhausted_lanes: set[str] = set()
+            cursor = 0
+            for lane in S1_LANES:
+                count = lane_alloc.get(lane, 0)
+                if count <= 0:
+                    continue
+                lane_wids = wids[cursor : cursor + count]
+                cursor += count
+                rc, data = self._claim(self._build_lane_claim_args(cfg, lane, lane_wids))
+                got = (data.get("claimed") or []) if rc == 0 else []
+                for hit in got:
+                    claimed_with_lane.append((lane, hit))
+                    if hit.get("claimed_by"):
+                        used_wids.add(str(hit["claimed_by"]))
+                if len(got) < len(lane_wids):
+                    exhausted_lanes.add(lane)
+
             rem_wids = [w for w in wids if w not in used_wids]
-            fb_rules = cfg["s1_fallback_rules"]
-            if isinstance(fb_rules, list):
-                fb_rules = ",".join(str(r).strip() for r in fb_rules if str(r).strip())
-            if fb_rules and rem_wids:
-                fb_args = [
-                    "claim-s1",
-                    "--worker",
-                    rem_wids[0],
-                    "--workers",
-                    ",".join(rem_wids),
-                    "--limit",
-                    str(len(rem_wids)),
-                    "--rules",
-                    str(fb_rules),
-                ]
-                if cfg.get("s1_fallback_prestigious_only", True) or cfg.get("s1_prestigious_only"):
-                    fb_args.append("--prestigious-only")
-                if int(cfg.get("s1_min_cites") or 0) > 0:
-                    fb_args.extend(["--min-cites", str(int(cfg["s1_min_cites"]))])
-                if float(cfg.get("s1_min_expected_impact") or 0.0) > 0.0:
-                    fb_args.extend(["--min-expected-impact", str(float(cfg["s1_min_expected_impact"]))])
-                rc, data = self._claim(fb_args)
-                if rc == 0:
-                    claimed.extend(data.get("claimed") or [])
+            if rem_wids:
+                spillover_order = sorted(
+                    (lane for lane in S1_LANES if lane not in exhausted_lanes),
+                    key=lambda lane: (-float((lane_weights or {}).get(lane, 0.0)), S1_LANES.index(lane)),
+                )
+                for lane in spillover_order:
+                    if not rem_wids:
+                        break
+                    rc, data = self._claim(self._build_lane_claim_args(cfg, lane, rem_wids))
+                    got = (data.get("claimed") or []) if rc == 0 else []
+                    for hit in got:
+                        claimed_with_lane.append((lane, hit))
+                        if hit.get("claimed_by"):
+                            used_wids.add(str(hit["claimed_by"]))
+                    if len(got) < len(rem_wids):
+                        exhausted_lanes.add(lane)
+                    rem_wids = [w for w in wids if w not in used_wids]
+        else:
+            cli_args = ["claim-s1", "--worker", wids[0], "--workers", ",".join(wids), "--limit", str(len(wids))]
+            if cfg.get("s1_rules"):
+                s1_rules = cfg["s1_rules"]
+                if isinstance(s1_rules, list):
+                    s1_rules = ",".join(str(r).strip() for r in s1_rules if str(r).strip())
+                if s1_rules:
+                    cli_args.extend(["--rules", str(s1_rules)])
+            if cfg.get("s1_prestigious_only"):
+                cli_args.append("--prestigious-only")
+            if int(cfg.get("s1_min_cites") or 0) > 0:
+                cli_args.extend(["--min-cites", str(int(cfg["s1_min_cites"]))])
+            if float(cfg.get("s1_min_expected_impact") or 0.0) > 0.0:
+                cli_args.extend(["--min-expected-impact", str(float(cfg["s1_min_expected_impact"]))])
+            rc, data = self._claim(cli_args)
+            claimed = (data.get("claimed") or []) if rc == 0 else []
+            if len(claimed) < len(wids) and cfg.get("s1_fallback_rules"):
+                used_wids = {str(h.get("claimed_by") or "") for h in claimed}
+                rem_wids = [w for w in wids if w not in used_wids]
+                fb_rules = cfg["s1_fallback_rules"]
+                if isinstance(fb_rules, list):
+                    fb_rules = ",".join(str(r).strip() for r in fb_rules if str(r).strip())
+                if fb_rules and rem_wids:
+                    fb_args = [
+                        "claim-s1",
+                        "--worker",
+                        rem_wids[0],
+                        "--workers",
+                        ",".join(rem_wids),
+                        "--limit",
+                        str(len(rem_wids)),
+                        "--rules",
+                        str(fb_rules),
+                    ]
+                    if cfg.get("s1_fallback_prestigious_only", True) or cfg.get("s1_prestigious_only"):
+                        fb_args.append("--prestigious-only")
+                    if int(cfg.get("s1_min_cites") or 0) > 0:
+                        fb_args.extend(["--min-cites", str(int(cfg["s1_min_cites"]))])
+                    if float(cfg.get("s1_min_expected_impact") or 0.0) > 0.0:
+                        fb_args.extend(["--min-expected-impact", str(float(cfg["s1_min_expected_impact"]))])
+                    rc, data = self._claim(fb_args)
+                    if rc == 0:
+                        claimed.extend(data.get("claimed") or [])
+            claimed_with_lane = [("all", hit) for hit in claimed]
+
         spawned = 0
-        for idx, hit in enumerate(claimed):
+        for idx, (hit_lane, hit) in enumerate(claimed_with_lane):
             wid = str(hit.get("claimed_by") or wids[idx])
             provider, pcfg = by_worker.get(wid, assignments[min(idx, len(assignments) - 1)][1:])
-            self._launch_s1_hit(cfg, wid, provider, pcfg, hit)
+            self._launch_s1_hit(cfg, wid, provider, pcfg, hit, lane=hit_lane)
             spawned += 1
         return spawned
 
@@ -1411,19 +1546,20 @@ class WorkerPoolSupervisor:
 
             # Clean up worker scratch directory
             shutil.rmtree(slot.scratch_dir, ignore_errors=True)
-            append_event(
-                {
-                    "event": "finish",
-                    "stage": slot.stage,
-                    "worker_id": slot.slot_id,
-                    "provider": slot.provider,
-                    "model": slot.model,
-                    "item_id": slot.item_id,
-                    "status": status,
-                    "rc": rc,
-                    "duration_sec": dur,
-                }
-            )
+            finish_event: dict[str, Any] = {
+                "event": "finish",
+                "stage": slot.stage,
+                "worker_id": slot.slot_id,
+                "provider": slot.provider,
+                "model": slot.model,
+                "item_id": slot.item_id,
+                "status": status,
+                "rc": rc,
+                "duration_sec": dur,
+            }
+            if slot.lane:
+                finish_event["lane"] = slot.lane
+            append_event(finish_event)
 
         for sid in done_ids:
             self.slots.pop(sid, None)
@@ -1448,6 +1584,7 @@ class WorkerPoolSupervisor:
                 "s5": self._active_by_stage("s5"),
                 "total": len(self.slots),
             },
+            "active_s1_by_lane": self._active_s1_by_lane(),
             "totals": {"completed": self.total_completed, "failed": self.total_failed},
             "providers": {
                 pname: {
@@ -1472,6 +1609,7 @@ class WorkerPoolSupervisor:
                 {
                     "slot_id": s.slot_id,
                     "stage": s.stage,
+                    "lane": s.lane or None,
                     "provider": s.provider,
                     "model": s.model,
                     "item_id": s.item_id,

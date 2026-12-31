@@ -91,22 +91,72 @@ ZERO_TP_RULES: tuple[str, ...] = (
     "batch_v18/bh_rank_inversion",
 )
 
+CROSS_PAPER_RULES: tuple[str, ...] = (
+    "batch_v17/cross_paper_image_reuse",
+    "batch_v16/cross_paper_column_affine",
+    "batch_v16/cross_paper_curve_reuse",
+    "batch_v16/cross_paper_tail_dx_reuse",
+    "batch_v16/cross_paper_workbook_genealogy",
+)
+
+HIGH_PRECISION_OPEN_DATA_RULES: tuple[str, ...] = (
+    "batch_v6/seeded_stream_affine",
+    "batch_v16/prng_deep_stream",
+    "batch_v8/volatile_rand_formula",
+    "batch_v10/fractional_tail_null_scored",
+    "batch_v15/digit_edit_replicate_clone",
+    "batch_v14/misidentified_cell_line_claim",
+    "batch_v3/wrong_gene_primers",
+    "batch_v14/mouse_wrong_gene_primer_or_shrna",
+    "batch_v15/sibling_escalation",
+    "batch_v5/affine_replicate_formula",
+    "batch_v7/cross_sheet_column_scale",
+    "batch_v18/complementary_proportion_sd_consistency",
+    "batch_v10/within_column_shifted_tails",
+    "batch_v10/any_position_midpoint_and_sd_mean",
+    "batch_v3/exact_midpoint",
+    "batch_v16/km_vector_step_quantization_and_risk_lattice",
+    "batch_v11/cross_modal_km_closure",
+    "batch_v14/ipd_verbatim_patient_clones",
+    "batch_v14/xlsx_hidden_row_pvalue_flip",
+    "batch_v14/omics_sex_gene_contradiction",
+)
+
+LOW_IMPACT_REPORTING_RULES: tuple[str, ...] = (
+    "batch_v7/fraction_pct_mismatch",
+    "batch_v4/statcheck_p",
+    "batch_v7/arm_sum_mismatch",
+    "batch_v7/pooled_outside_subgroups",
+    "batch_v3/effect_outside_ci",
+    "batch_v4/f1_exceeds_harmonic_bound",
+    "batch_v3/accuracy_outside_sens_spec",
+    "batch_v7/youden_mismatch",
+)
+
+SOFT_QUARANTINE_MIN_CONFIRMED = 10
+VALID_S1_LANES: tuple[str, ...] = ("all", "high_impact", "open_data_precision")
+
 IMAGE_PRIORITY_RULES: tuple[str, ...] = (
     "batch_v21/asift_stretched_reuse",
     "batch_v21/blurred_or_noisy_reuse",
     "batch_v21/perspective_and_specimen_rephoto",
     "batch_v21/stain_lut_invariant_reuse",
     "batch_v21/partial_edit_and_liquify_tampering",
+    "batch_v21/single_band_blot_reuse",
+    "batch_v21/small_patch_cross_panel_clone",
     "batch_v12/dapi_channel_mismatch",
     "batch_v12/mirror_affine_overlap",
+    "batch_v12/scale_bar_conflict",
     "batch_v12/sift_overlap",
     "batch_v13/intra_panel_clone_stamp",
+    "batch_v13/blot_rank_ecc_reuse",
     "batch_v17/cross_paper_image_reuse",
 )
 
 # High-EV rules prioritized first by claim-s1.
 GOLD_RULES: tuple[str, ...] = (
     *IMAGE_PRIORITY_RULES,
+    *CROSS_PAPER_RULES[1:],
     "batch_v20/cross_sheet_repeated_timepoint_consistency",
     "batch_v20/hematology_subset_conservation",
     "batch_v20/sd_from_mean_only_and_proportional_clusters",
@@ -137,11 +187,6 @@ GOLD_RULES: tuple[str, ...] = (
     "batch_v17/km_reconstructed_hr_mismatch",
     "batch_v17/fcs_raw_forensics",
     "batch_v17/pdb_crystallography_anomaly",
-    "batch_v17/cross_paper_image_reuse",
-    "batch_v16/cross_paper_column_affine",
-    "batch_v16/cross_paper_curve_reuse",
-    "batch_v16/cross_paper_tail_dx_reuse",
-    "batch_v16/cross_paper_workbook_genealogy",
     "batch_v16/km_vector_step_quantization_and_risk_lattice",
     "batch_v16/spec_bezier_handdrawn_spectrum",
     "batch_v16/ctgov_false_prospective_registration",
@@ -149,8 +194,14 @@ GOLD_RULES: tuple[str, ...] = (
     "batch_v11/rct_bolland_categorical_and_variance_balance",
     "batch_v11/fig_vs_sd_phantom_significance",
     "batch_v11/fig_vs_sd_sd_sem_or_bar_mismatch",
+    "batch_v11/vector_dot_phantom_pvalue",
     "batch_v14/preprint_authorship_swap",
     "batch_v14/preprint_silent_n_or_p_flip",
+    "batch_v14/ipd_verbatim_patient_clones",
+    "batch_v14/xlsx_hidden_row_pvalue_flip",
+    "batch_v14/omics_sex_gene_contradiction",
+    "batch_v14/llm_prompt_leakage",
+    "batch_v14/ethics_timeline_impossibility",
     "batch_v15/sibling_escalation",
     "batch_v15/lag_shifted_scaled_cycle_clone",
     "batch_v15/digit_edit_replicate_clone",
@@ -172,10 +223,13 @@ GOLD_RULES: tuple[str, ...] = (
     "batch_v10/cross_panel_sd_scaling",
     "batch_v10/opposing_group_offset_formula",
     "batch_v10/digit_alphabet_precision_anomaly",
+    "batch_v8/volatile_rand_formula",
+    "batch_v6/seeded_stream_affine",
     "batch_v3/wrong_gene_primers",
     "batch_v3/wrong_gene_knockdown",
     "batch_v7/cross_sheet_column_scale",
     "batch_v3/raw_replicate_formula",
+    "batch_v3/exact_midpoint",
     "batch_v5/affine_replicate_formula",
 )
 
@@ -192,6 +246,8 @@ MID_RULES: tuple[str, ...] = (
     "batch_v10/rank1_synthetic_replicates",
     "batch_v10/keyboard_decimal_tail_run",
     "batch_v11/cross_modal_km_closure",
+    "batch_v8/offset_clone_splice",
+    "batch_v3/sift_overlap",
     "batch_v3/duplicate_column",
     "batch_v3/trace_clone",
     "batch_v3/multiplicative_offset",
@@ -210,6 +266,14 @@ MID_RULES: tuple[str, ...] = (
 )
 
 OFFSET_CLONE_RULE = "batch_v8/offset_clone_splice"
+
+ALL_ACTIVE_RULES: tuple[str, ...] = tuple(
+    r
+    for r in dict.fromkeys(
+        (*GOLD_RULES, *MID_RULES, *CROSS_PAPER_RULES, *HIGH_PRECISION_OPEN_DATA_RULES)
+    )
+    if r not in ZERO_TP_RULES
+)
 
 LOW_YIELD_RULES: tuple[str, ...] = (
     "batch_v10/rank1_synthetic_replicates",
@@ -379,6 +443,15 @@ BREAKING_FLAGSHIP_HIT_SQL = """(
 )"""
 
 BIG_PHARMA_HIT_SQL = "(COALESCE(g.impact_signals ? 'big_pharma', FALSE))"
+
+HIGH_IMPACT_PAPER_SQL = f"""(
+    COALESCE(g.citations, p.citations, 0) >= 100
+    OR COALESCE(g.predicted_grade = 'S', FALSE)
+    OR {BREAKING_FLAGSHIP_HIT_SQL}
+    OR COALESCE(g.impact_signals ? 'openalex_pdf_gcs_uri', FALSE)
+    OR COALESCE(g.impact_signals ? 'blast_radius', FALSE)
+    OR {BIG_PHARMA_HIT_SQL}
+)"""
 
 EXCLUDED_TABULAR_JOURNAL_SUBSTRINGS: tuple[str, ...] = (
     "Physics",
@@ -1068,8 +1141,43 @@ def _rule_reviews(conn) -> dict[str, dict[str, Any]]:
     return reviews
 
 
+def _confirmed_counts_by_rule(conn) -> dict[str, int]:
+    return {
+        r["scanner_name"]: int(r["n"])
+        for r in conn.execute(
+            """
+            SELECT sh.scanner_name, COUNT(*) AS n
+            FROM findings f
+            JOIN scanner_hits sh ON sh.id = f.source_hit_id
+            WHERE f.effective_verdict = 'confirmed'
+            GROUP BY 1
+            """
+        )
+    }
+
+
+def _quarantine_tiers(conn) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    reviews = _rule_reviews(conn)
+    confirmed = _confirmed_counts_by_rule(conn)
+    hard: dict[str, dict[str, Any]] = {}
+    soft: dict[str, dict[str, Any]] = {}
+    for name, row in reviews.items():
+        if not row["reason"] or name in ZERO_TP_RULES:
+            continue
+        conf_n = confirmed.get(name, 0)
+        entry = {**row, "confirmed": conf_n}
+        if conf_n >= SOFT_QUARANTINE_MIN_CONFIRMED:
+            entry["quarantine_tier"] = "soft"
+            soft[name] = entry
+        else:
+            entry["quarantine_tier"] = "hard"
+            hard[name] = entry
+    return hard, soft
+
+
 def _auto_quarantined_rules(conn) -> dict[str, dict[str, Any]]:
-    return {name: row for name, row in _rule_reviews(conn).items() if row["reason"]}
+    hard, soft = _quarantine_tiers(conn)
+    return {**hard, **soft}
 
 
 def _yield_text(promoted: int, reviewed: int) -> str:
@@ -1085,16 +1193,7 @@ def cmd_rule_health(args: argparse.Namespace) -> int:
                 "SELECT scanner_name, COUNT(*) AS n FROM scanner_hits WHERE status = 'new' GROUP BY 1"
             )
         }
-        confirmed = {
-            r["scanner_name"]: r["n"]
-            for r in conn.execute(
-                """
-                SELECT sh.scanner_name, COUNT(*) AS n
-                FROM findings f JOIN scanner_hits sh ON sh.id = f.source_hit_id
-                WHERE f.effective_verdict = 'confirmed' GROUP BY 1
-                """
-            )
-        }
+        confirmed = _confirmed_counts_by_rule(conn)
 
     rows = []
     for name in sorted(reviews.keys() | pending.keys()):
@@ -1104,11 +1203,12 @@ def cmd_rule_health(args: argparse.Namespace) -> int:
         })
         if not row["reviewed_14d"] and name not in pending:
             continue
+        conf_n = confirmed.get(name, 0)
         if name in ZERO_TP_RULES:
             tier = "ZERO_TP"
             row["reason"] = "Static exclusion"
         elif row["reason"]:
-            tier = "AUTO_QUARANTINED"
+            tier = "SOFT_QUARANTINED" if conf_n >= SOFT_QUARANTINE_MIN_CONFIRMED else "HARD_QUARANTINED"
         elif name in GOLD_RULES:
             tier = "GOLD"
         elif name in MID_RULES:
@@ -1116,7 +1216,7 @@ def cmd_rule_health(args: argparse.Namespace) -> int:
         else:
             tier = "OTHER"
         rows.append({
-            **row, "tier": tier, "confirmed": confirmed.get(name, 0), "pending": pending.get(name, 0),
+            **row, "tier": tier, "confirmed": conf_n, "pending": pending.get(name, 0),
             "promotion_pct": round(100 * row["promoted"] / row["reviewed"], 2) if row["reviewed"] else None,
             "promotion_pct_14d": round(100 * row["promoted_14d"] / row["reviewed_14d"], 2)
             if row["reviewed_14d"] else None,
@@ -1143,6 +1243,9 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
     lease_min = max(5, int(args.lease_minutes))
     rules_filter = [r.strip() for r in (args.rules or "").split(",") if r.strip()]
     private_scope = (getattr(args, "private_scope", "") or "").strip()
+    lane = (getattr(args, "lane", "all") or "all").strip()
+    if lane not in VALID_S1_LANES:
+        raise ValueError(f"Invalid --lane {lane!r}; expected one of {VALID_S1_LANES}")
 
     with connect() as conn:
         with conn.cursor() as cur:
@@ -1160,6 +1263,15 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
 
             # 2) Build prioritized, lock-free claim query (1 hit per distinct paper).
             prestigious = prestigious_sql("COALESCE(NULLIF(g.journal, ''), p.journal_canonical, '')")
+            manual_rule = getattr(args, "rule", None)
+            if manual_rule:
+                hard_excluded: list[str] = []
+                soft_excluded: list[str] = []
+            else:
+                hard_q, soft_q = _quarantine_tiers(conn)
+                hard_excluded = sorted(set(ZERO_TP_RULES) | set(hard_q))
+                soft_excluded = sorted(set(soft_q) - set(hard_excluded))
+
             where_clauses = [
                 f"({FETCHABLE_SOURCE_SQL} OR sh.scanner_name = 'batch_v18/social_science_replication_forensics' OR COALESCE(sh.evidence_json::text, '') ~* 'osf:|zenodo:|github:|osf\\.io|zenodo\\.org|github\\.com')",
                 "sh.status = 'new'",
@@ -1172,9 +1284,22 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 # Cell-line & wrong-gene-primer hits on standard venues <50c almost never meet the critical-only bar
                 f"(sh.scanner_name NOT IN ('batch_v14/misidentified_cell_line_claim', 'batch_v14/mouse_wrong_gene_primer_or_shrna') OR COALESCE(g.citations, p.citations, 0) >= 50 OR {prestigious})",
             ]
-            manual_rule = getattr(args, "rule", None)
-            excluded = [] if manual_rule else sorted(set(ZERO_TP_RULES).union(_auto_quarantined_rules(conn)))
-            params: list[Any] = [excluded, PRESTIGIOUS_KEYS]
+            params: list[Any] = [hard_excluded, PRESTIGIOUS_KEYS]
+
+            # Impact-tiered quarantine: soft-quarantined proven rules stay blocked on low-impact papers
+            # but remain allowed on high-impact papers.
+            if soft_excluded:
+                where_clauses.append(
+                    f"(NOT (sh.scanner_name = ANY(%s)) OR {HIGH_IMPACT_PAPER_SQL})"
+                )
+                params.append(soft_excluded)
+
+            # Cut low-impact minor reporting noise below 100 citations unless breaking flagship.
+            if not manual_rule and not private_scope:
+                where_clauses.append(
+                    f"(NOT (sh.scanner_name = ANY(%s)) OR COALESCE(g.citations, p.citations, 0) >= 100 OR {BREAKING_FLAGSHIP_HIT_SQL})"
+                )
+                params.append(list(LOW_IMPACT_REPORTING_RULES))
 
             # Exclude tabular Physics/Geo/Climate/Astronomy/ML/Sustainability noise
             excl_sql = " AND ".join(
@@ -1193,19 +1318,47 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
             else:
                 where_clauses.append("NOT sh.is_private")
 
+            active_pool = sorted(
+                (set(ALL_ACTIVE_RULES) | set(soft_excluded)) - set(hard_excluded)
+            )
             if manual_rule:
                 where_clauses.append("sh.scanner_name = ANY(%s)")
                 params.append([manual_rule])
+            elif not private_scope and lane == "high_impact":
+                where_clauses.append(
+                    f"({HIGH_IMPACT_PAPER_SQL} OR sh.scanner_name = ANY(%s))"
+                )
+                params.append(list(CROSS_PAPER_RULES))
+                if rules_filter:
+                    where_clauses.append(
+                        f"(sh.scanner_name = ANY(%s) OR {BREAKING_FLAGSHIP_HIT_SQL} OR sh.scanner_name = ANY(%s) OR ({BIG_PHARMA_HIT_SQL} AND sh.scanner_name = ANY(%s)))"
+                    )
+                    params.extend([rules_filter, list(CROSS_PAPER_RULES), active_pool])
+                else:
+                    where_clauses.append(
+                        f"(sh.scanner_name = ANY(%s) OR {BREAKING_FLAGSHIP_HIT_SQL})"
+                    )
+                    params.append(active_pool)
+            elif not private_scope and lane == "open_data_precision":
+                od_rules = sorted(set(HIGH_PRECISION_OPEN_DATA_RULES) - set(hard_excluded))
+                if rules_filter:
+                    od_rules = sorted(set(od_rules) & set(rules_filter))
+                where_clauses.append("sh.scanner_name = ANY(%s)")
+                params.append(od_rules)
+                where_clauses.append(
+                    f"(COALESCE(g.citations, p.citations, 0) >= 20 OR (COALESCE(g.year, p.year, 0) >= 2024 AND ({prestigious} OR {BREAKING_FLAGSHIP_HIT_SQL})))"
+                )
+                params.append(PRESTIGIOUS_KEYS)
             elif rules_filter:
                 where_clauses.append(
                     f"(sh.scanner_name = ANY(%s) OR {BREAKING_FLAGSHIP_HIT_SQL} OR ({BIG_PHARMA_HIT_SQL} AND sh.scanner_name = ANY(%s)))"
                 )
-                params.extend([rules_filter, [*GOLD_RULES, *MID_RULES]])
+                params.extend([rules_filter, active_pool])
             elif not private_scope:
                 where_clauses.append(
                     f"(sh.scanner_name = ANY(%s) OR {BREAKING_FLAGSHIP_HIT_SQL})"
                 )
-                params.append([*GOLD_RULES, *MID_RULES])
+                params.append(active_pool)
 
             if args.min_cites > 0:
                 where_clauses.append("COALESCE(g.citations, p.citations, 0) >= %s")
@@ -1214,9 +1367,9 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
             min_ei = float(getattr(args, "min_expected_impact", 0.0) or 0.0)
             if min_ei > 0.0 and not manual_rule and not private_scope:
                 where_clauses.append(
-                    f"(sh.expected_impact IS NULL OR sh.expected_impact >= %s OR sh.scanner_name LIKE 'batch_v21/%%' OR {BREAKING_FLAGSHIP_HIT_SQL} OR ({BIG_PHARMA_HIT_SQL} AND sh.scanner_name = ANY(%s)))"
+                    f"(sh.expected_impact IS NULL OR sh.expected_impact >= %s OR sh.scanner_name LIKE 'batch_v21/%%' OR sh.scanner_name = ANY(%s) OR {BREAKING_FLAGSHIP_HIT_SQL} OR ({BIG_PHARMA_HIT_SQL} AND sh.scanner_name = ANY(%s)))"
                 )
-                params.extend([min_ei, [*GOLD_RULES, *MID_RULES]])
+                params.extend([min_ei, list(CROSS_PAPER_RULES), active_pool])
 
             if args.prestigious_only:
                 where_clauses.append(prestigious)
@@ -1226,6 +1379,52 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
             if not worker_list:
                 worker_list = [args.worker] * limit
 
+            if lane == "high_impact":
+                raw_order = (
+                    "is_breaking_flagship DESC, is_cross_paper DESC, "
+                    "(sh.expected_impact IS NOT NULL) DESC, sh.expected_impact DESC NULLS LAST, "
+                    "cites DESC, rule_tier ASC, venue_tier ASC, sh.score DESC, sh.id DESC"
+                )
+                ranked_order = (
+                    "paper_id, is_breaking_flagship DESC, is_cross_paper DESC, "
+                    "(expected_impact IS NOT NULL) DESC, expected_impact DESC NULLS LAST, "
+                    "cites DESC, rule_tier ASC, venue_tier ASC, score DESC, id DESC"
+                )
+                picked_order = (
+                    "r.is_breaking_flagship DESC, r.is_cross_paper DESC, "
+                    "(r.expected_impact IS NOT NULL) DESC, r.expected_impact DESC NULLS LAST, "
+                    "r.cites DESC, r.rule_tier ASC, r.venue_tier ASC, sh.score DESC, sh.id DESC"
+                )
+            elif lane == "open_data_precision":
+                raw_order = (
+                    "(sh.expected_impact IS NOT NULL) DESC, sh.expected_impact DESC NULLS LAST, "
+                    "cites DESC, rule_tier ASC, venue_tier ASC, sh.score DESC, sh.id DESC"
+                )
+                ranked_order = (
+                    "paper_id, (expected_impact IS NOT NULL) DESC, expected_impact DESC NULLS LAST, "
+                    "cites DESC, rule_tier ASC, venue_tier ASC, score DESC, id DESC"
+                )
+                picked_order = (
+                    "(r.expected_impact IS NOT NULL) DESC, r.expected_impact DESC NULLS LAST, "
+                    "r.cites DESC, r.rule_tier ASC, r.venue_tier ASC, sh.score DESC, sh.id DESC"
+                )
+            else:
+                raw_order = (
+                    "is_breaking_flagship DESC, is_cross_paper DESC, is_big_pharma DESC, "
+                    "(sh.expected_impact IS NOT NULL) DESC, sh.expected_impact DESC NULLS LAST, "
+                    "rule_tier ASC, venue_tier ASC, cites DESC, sh.score DESC, sh.id DESC"
+                )
+                ranked_order = (
+                    "paper_id, is_breaking_flagship DESC, is_cross_paper DESC, is_big_pharma DESC, "
+                    "(expected_impact IS NOT NULL) DESC, expected_impact DESC NULLS LAST, "
+                    "rule_tier ASC, venue_tier ASC, cites DESC, score DESC, id DESC"
+                )
+                picked_order = (
+                    "r.is_breaking_flagship DESC, r.is_cross_paper DESC, r.is_big_pharma DESC, "
+                    "(r.expected_impact IS NOT NULL) DESC, r.expected_impact DESC NULLS LAST, "
+                    "r.rule_tier ASC, r.venue_tier ASC, r.cites DESC, sh.score DESC, sh.id DESC"
+                )
+
             sql = f"""
                 WITH raw_ranked AS (
                     SELECT sh.id,
@@ -1234,6 +1433,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                            sh.score,
                            sh.expected_impact,
                            {BREAKING_FLAGSHIP_HIT_SQL} AS is_breaking_flagship,
+                           (sh.scanner_name = ANY(%s)) AS is_cross_paper,
                            {BIG_PHARMA_HIT_SQL} AS is_big_pharma,
                            COALESCE(NULLIF(g.journal, ''), p.journal_canonical, '') AS journal,
                            COALESCE(g.citations, p.citations, 0) AS cites,
@@ -1255,33 +1455,20 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                     LEFT JOIN grade_s_candidates g ON g.pmcid = sh.paper_id
                     LEFT JOIN papers p ON p.pmcid = sh.paper_id
                     WHERE {' AND '.join(where_clauses)}
-                    ORDER BY is_breaking_flagship DESC,
-                             is_big_pharma DESC,
-                             (sh.expected_impact IS NOT NULL) DESC,
-                             sh.expected_impact DESC NULLS LAST,
-                             rule_tier ASC, venue_tier ASC, cites DESC, sh.score DESC, sh.id DESC
+                    ORDER BY {raw_order}
                     LIMIT %s
                 ),
                 ranked AS (
                     SELECT DISTINCT ON (paper_id) *
                     FROM raw_ranked
-                    ORDER BY paper_id,
-                             is_breaking_flagship DESC,
-                             is_big_pharma DESC,
-                             (expected_impact IS NOT NULL) DESC,
-                             expected_impact DESC NULLS LAST,
-                             rule_tier ASC, venue_tier ASC, cites DESC, score DESC, id DESC
+                    ORDER BY {ranked_order}
                 ),
                 picked AS (
                     SELECT sh.id
                     FROM scanner_hits sh
                     JOIN ranked r ON r.id = sh.id
                     WHERE sh.status = 'new'
-                    ORDER BY r.is_breaking_flagship DESC,
-                             r.is_big_pharma DESC,
-                             (r.expected_impact IS NOT NULL) DESC,
-                             r.expected_impact DESC NULLS LAST,
-                             r.rule_tier ASC, r.venue_tier ASC, r.cites DESC, sh.score DESC, sh.id DESC
+                    ORDER BY {picked_order}
                     FOR UPDATE OF sh SKIP LOCKED
                     LIMIT %s
                 ),
@@ -1300,12 +1487,17 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 WHERE sh.id = assigned.id
                 RETURNING sh.id, sh.paper_id, sh.scanner_name, sh.score, sh.summary, sh.evidence_json, sh.source_metadata, sh.claimed_by
             """
-            full_params = (
-                [list(GOLD_RULES), list(MID_RULES), PRESTIGIOUS_KEYS]
-                + params
-                + [max(limit * 20, 60), limit, worker_list, args.worker]
-            )
-            full_params = [list(IMAGE_PRIORITY_RULES), list(LOW_YIELD_RULES), OFFSET_CLONE_RULE, *full_params]
+            select_params: list[Any] = [
+                list(CROSS_PAPER_RULES),
+                list(IMAGE_PRIORITY_RULES),
+                list(LOW_YIELD_RULES),
+                OFFSET_CLONE_RULE,
+                list(GOLD_RULES),
+                list(MID_RULES),
+                PRESTIGIOUS_KEYS,
+            ]
+            tail_params: list[Any] = [max(limit * 20, 60), limit, worker_list, args.worker]
+            full_params = select_params + params + tail_params
             cur.execute(sql, full_params)
             claimed = [dict(r) for r in cur.fetchall()]
 
@@ -1332,6 +1524,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 )
                 meta = cur.fetchone()
                 item["paper_meta"] = dict(meta) if meta else {}
+                item["lane"] = lane
                 item["is_prestigious_venue"] = journal_key(item["paper_meta"].get("journal")) in PRESTIGIOUS_KEYS
                 smeta = item.get("source_metadata") if isinstance(item.get("source_metadata"), dict) else {}
                 evj = item.get("evidence_json") if isinstance(item.get("evidence_json"), dict) else {}
@@ -1358,7 +1551,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                     item["private_scope"] = private_scope
         conn.commit()
 
-    print(json.dumps({"worker": args.worker, "claimed": claimed}, default=str))
+    print(json.dumps({"worker": args.worker, "lane": lane, "claimed": claimed}, default=str))
     return 0
 
 
@@ -2714,8 +2907,11 @@ def cmd_claim_discovery(args: argparse.Namespace) -> int:
                       AND {FETCHABLE_SOURCE_SQL}
                       AND NOT COALESCE(g.is_private, FALSE)
                       AND (
-                          {prestigious_sql("g.journal")}
-                          OR COALESCE(g.citations, 0) >= 100
+                          COALESCE(g.citations, 0) >= 250
+                          OR (COALESCE(g.year, 0) >= 2024 AND {prestigious_sql("g.journal")})
+                          OR (COALESCE(g.citations, 0) >= 100 AND COALESCE(g.has_source_data, FALSE))
+                          OR COALESCE(g.impact_signals ? 'ctgov', FALSE)
+                          OR COALESCE(g.impact_signals ? 'openalex_pdf_gcs_uri', FALSE)
                       )
                       AND NOT COALESCE((g.impact_signals->>'discovery_done')::boolean, FALSE)
                       AND (g.impact_signals->'discovery_lease'->>'claimed_at') IS NULL
@@ -2931,8 +3127,9 @@ def cmd_status(_args: argparse.Namespace) -> int:
                 """
             )
             f_stats = dict(cur.fetchone())
-            auto = _auto_quarantined_rules(conn)
-            excluded = set(ZERO_TP_RULES).union(auto)
+            hard_q, soft_q = _quarantine_tiers(conn)
+            hard_excluded = set(ZERO_TP_RULES) | set(hard_q)
+            auto = {**hard_q, **soft_q}
 
             cur.execute(
                 """
@@ -2944,10 +3141,14 @@ def cmd_status(_args: argparse.Namespace) -> int:
                        COUNT(*) FILTER (WHERE status = 'under_review' AND claimed_by LIKE 'pool-s1-%%') AS active_s1_leases
                 FROM scanner_hits
                 """,
-                (sorted(set(GOLD_RULES) - excluded), sorted(set(MID_RULES) - excluded),
-                 list(ZERO_TP_RULES), sorted(excluded)),
+                (sorted(set(GOLD_RULES) - hard_excluded), sorted(set(MID_RULES) - hard_excluded),
+                 list(ZERO_TP_RULES), sorted(hard_excluded)),
             )
             h_stats = dict(cur.fetchone())
+            if hard_q:
+                h_stats["hard_quarantined_rules"] = {name: r["reason"] for name, r in hard_q.items()}
+            if soft_q:
+                h_stats["soft_quarantined_rules"] = {name: r["reason"] for name, r in soft_q.items()}
             additional = {name: r["reason"] for name, r in auto.items() if name not in ZERO_TP_RULES}
             if additional:
                 h_stats["auto_quarantined_rules"] = additional
@@ -3006,6 +3207,12 @@ def build_parser() -> argparse.ArgumentParser:
     c1.add_argument("--min-cites", type=int, default=0)
     c1.add_argument("--min-expected-impact", type=float, default=0.0)
     c1.add_argument("--prestigious-only", action="store_true")
+    c1.add_argument(
+        "--lane",
+        choices=VALID_S1_LANES,
+        default="all",
+        help="Review lane: high_impact, open_data_precision, or all (default)",
+    )
     rules = c1.add_mutually_exclusive_group()
     rules.add_argument("--rules", default="")
     rules.add_argument("--rule", help="Manually claim one named rule, bypassing quarantine")

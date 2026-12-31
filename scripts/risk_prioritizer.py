@@ -53,6 +53,17 @@ from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import OrdinalEncoder
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.audit_queue_cli import (
+    ALL_ACTIVE_RULES,
+    CROSS_PAPER_RULES,
+    HIGH_PRECISION_OPEN_DATA_RULES,
+    LOW_IMPACT_REPORTING_RULES,
+    ZERO_TP_RULES,
+)
+
 MODEL_DIR = REPO_ROOT / "data_tmp" / "risk_model"
 MODEL_PATH = MODEL_DIR / "scorer.joblib"
 DEFAULT_STUDY_DIR = Path(
@@ -251,6 +262,36 @@ PRESTIGIOUS_NORM: set[str] = {
     "Theranostics",
 }
 
+FLAGSHIP_VENUES_NORM: set[str] = {
+    "Nature",
+    "Science",
+    "Cell",
+    "New England Journal of Medicine",
+    "The Lancet",
+    "JAMA",
+    "Nature Medicine",
+    "Nature Biotechnology",
+    "Nature Genetics",
+    "Nature Immunology",
+    "Nature Neuroscience",
+    "Nature Cell Biology",
+    "Nature Cancer",
+    "Cancer Cell",
+    "Immunity",
+    "Neuron",
+    "Molecular Cell",
+    "Cell Metabolism",
+    "Cell Stem Cell",
+    "Science Translational Medicine",
+    "Science Immunology",
+    "The Lancet Oncology",
+    "The Lancet Neurology",
+    "The Lancet Infectious Diseases",
+}
+
+CROSS_PAPER_PREFIXES = ("batch_v17/cross_paper_", "batch_v16/cross_paper_")
+CROSS_PAPER_MULTIPLIER = 3.5
+
 IMAGE_PREFIXES = ("batch_v21/", "batch_v12/", "batch_v13/", "batch_v17/cross_paper_image")
 IMAGE_EXACT = {
     "batch_v3/sift_overlap",
@@ -286,7 +327,7 @@ STAT_RULES = {
     "batch_v11/vector_dot_phantom_pvalue",
     "batch_v11/rct_bolland_categorical_and_variance_balance",
 }
-SD_PREFIXES = ("batch_v8/", "batch_v9/", "batch_v10/", "batch_v15/", "batch_v19/", "batch_v20/")
+SD_PREFIXES = ("batch_v8/", "batch_v9/", "batch_v10/", "batch_v15/", "batch_v16/cross_paper_", "batch_v19/", "batch_v20/")
 SD_EXACT = {
     "batch_v3/duplicate_column",
     "batch_v3/trace_clone",
@@ -610,29 +651,101 @@ def _fit_hgb(X: np.ndarray, y: np.ndarray, n_cat: int) -> tuple[HistGradientBoos
     return final_clf, auc, t10, b50
 
 
+def scoreable_rules() -> list[str]:
+    return sorted(set(ALL_ACTIVE_RULES) - set(ZERO_TP_RULES))
+
+
+def is_cross_paper_rule(scanner_name: str | None) -> bool:
+    s = (scanner_name or "").strip()
+    return s in CROSS_PAPER_RULES or any(s.startswith(p) for p in CROSS_PAPER_PREFIXES)
+
+
+def rule_baseline_p_eff(
+    scanner_name: str,
+    scanner_priors: dict[str, dict[str, Any]] | None = None,
+) -> float:
+    prior = (scanner_priors or {}).get(scanner_name)
+    if isinstance(prior, dict) and int(prior.get("n") or 0) >= 5:
+        p_out = float(prior.get("p_out") or 0.0)
+        p_conf = float(prior.get("p_conf") or 0.0)
+        return max(0.01, 0.85 * p_out + 0.15 * p_conf)
+    if is_cross_paper_rule(scanner_name):
+        return 0.76
+    if scanner_name in HIGH_PRECISION_OPEN_DATA_RULES:
+        return 0.25
+    if scanner_name in LOW_IMPACT_REPORTING_RULES:
+        return 0.03
+    return 0.15
+
+
+def compute_effective_probability(
+    p_out: float,
+    p_conf: float,
+    scanner_name: str,
+    *,
+    eff_cites: int,
+    journal_norm: str,
+    is_big_pharma: bool = False,
+    has_blast_radius: bool = False,
+    scanner_priors: dict[str, dict[str, Any]] | None = None,
+) -> float:
+    raw = 0.85 * float(p_out) + 0.15 * float(p_conf)
+    is_protected = (
+        int(eff_cites or 0) >= 100
+        or journal_norm in FLAGSHIP_VENUES_NORM
+        or is_big_pharma
+        or has_blast_radius
+    )
+    if is_protected:
+        return max(raw, rule_baseline_p_eff(scanner_name, scanner_priors))
+    return raw
+
+
 def compute_impact_weight(
     eff_cites: int,
     year: int | None,
     journal_norm: str,
     has_clinical_link: bool,
+    *,
+    has_blast_radius: bool = False,
+    is_big_pharma: bool = False,
 ) -> tuple[float, float]:
     y = int(year) if year and 1980 <= int(year) <= 2027 else 2022
     age = max(1, 2026 - y)
-    cite_vel = max(0.0, float(eff_cites) / age)
-    is_prest = journal_norm in PRESTIGIOUS_NORM
-    is_hi = eff_cites >= 50 or cite_vel >= 10.0
+    cites = max(0, int(eff_cites or 0))
+    cite_vel = float(cites) / age
 
-    impact = (
-        0.55 * math.log1p(cite_vel)
-        + 0.45 * math.log1p(max(0, eff_cites))
-        + (1.25 if is_prest else 0.0)
-        + (1.00 if is_hi else 0.0)
-        + (0.85 if has_clinical_link else 0.0)
-    )
-    # Prevent drifting into ignored bottom-of-the-barrel papers
-    if not is_prest and not has_clinical_link and y <= 2024 and cite_vel < 0.5 and eff_cites < 10:
-        impact *= 0.15
-    return max(0.05, impact), cite_vel
+    cites_term = 1.0 + (cites**0.65) / 8.0
+    vel_term = 1.0 + 0.25 * (cite_vel**0.5)
+
+    if journal_norm in FLAGSHIP_VENUES_NORM:
+        venue_mult = 2.0
+    elif journal_norm in PRESTIGIOUS_NORM:
+        venue_mult = 1.45
+    else:
+        venue_mult = 1.0
+
+    clin_mult = 1.45 if has_clinical_link else 1.0
+    if has_blast_radius:
+        clin_mult *= 1.35
+    if is_big_pharma:
+        clin_mult *= 1.25
+
+    impact = cites_term * (0.55 + 0.45 * vel_term) * venue_mult * clin_mult
+
+    # Suppress ignored bottom-of-the-barrel older papers
+    is_prest = journal_norm in PRESTIGIOUS_NORM
+    if (
+        not is_prest
+        and not has_clinical_link
+        and not has_blast_radius
+        and not is_big_pharma
+        and y <= 2024
+        and cite_vel < 0.5
+        and cites < 10
+    ):
+        impact *= 0.25
+    return max(0.1, impact), cite_vel
 
 
 def modality_multiplier(
@@ -650,6 +763,8 @@ def modality_multiplier(
     llm_high: bool | None = None,
 ) -> float:
     mult = 1.0
+    if is_cross_paper_rule(scanner_name):
+        mult *= CROSS_PAPER_MULTIPLIER
     if repeat_corr:
         mult *= 1.35
     elif repeat_any:
@@ -1120,8 +1235,8 @@ def cmd_enrich_queue(args: argparse.Namespace) -> int:
     conf_corr: set[str] = bundle["confirmed_corr_aids"]
     conf_any: set[str] = bundle["confirmed_any_aids"]
 
-    cfg_path = REPO_ROOT / "data_tmp" / "worker_pool" / "config.json"
-    rules = json.loads(cfg_path.read_text(encoding="utf-8")).get("s1_rules") or []
+    rules = scoreable_rules()
+    zero_tp = list(ZERO_TP_RULES)
 
     with db_connect() as conn, conn.cursor() as cur:
         if args.scope == "discovery":
@@ -1163,7 +1278,12 @@ def cmd_enrich_queue(args: argparse.Namespace) -> int:
                     LEFT JOIN paper_risk_profiles prp ON prp.pmcid = sh.paper_id
                     WHERE sh.status = 'new'
                       AND NOT sh.is_private
-                      AND sh.scanner_name = ANY(%s)
+                      AND NOT (sh.scanner_name = ANY(%s))
+                      AND (
+                          sh.scanner_name = ANY(%s)
+                          OR COALESCE((sh.source_metadata->>'breaking_flagship')::boolean, FALSE)
+                          OR COALESCE((sh.evidence_json->>'breaking_flagship')::boolean, FALSE)
+                      )
                       AND prp.pmcid IS NULL
                       AND COALESCE(NULLIF(g.doi, ''), p.doi, '') <> ''
                     ORDER BY sh.paper_id, (sh.scanner_name LIKE 'batch_v21/%%') DESC, sh.score DESC
@@ -1175,7 +1295,7 @@ def cmd_enrich_queue(args: argparse.Namespace) -> int:
                          citations DESC
                 LIMIT %s
                 """,
-                (rules, args.limit),
+                (zero_tp, rules, args.limit),
             )
         todo = [dict(r) for r in cur.fetchall()]
 
@@ -1220,9 +1340,10 @@ def cmd_score_queue(args: argparse.Namespace) -> int:
     enc_full: OrdinalEncoder = bundle["enc_full"]
     clf_conf: HistGradientBoostingClassifier = bundle["clf_conf"]
     clf_out: HistGradientBoostingClassifier = bundle["clf_out"]
+    scanner_priors: dict[str, dict[str, Any]] = bundle.get("scanner_priors") or {}
 
-    cfg_path = REPO_ROOT / "data_tmp" / "worker_pool" / "config.json"
-    rules = json.loads(cfg_path.read_text(encoding="utf-8")).get("s1_rules") or []
+    rules = scoreable_rules()
+    zero_tp = list(ZERO_TP_RULES)
 
     t0 = time.time()
     with db_connect() as conn, conn.cursor() as cur:
@@ -1242,6 +1363,8 @@ def cmd_score_queue(args: argparse.Namespace) -> int:
                    COALESCE(g.year, p.year) AS db_year,
                    COALESCE(g.citations, p.citations, 0) AS db_cites,
                    COALESCE(g.has_source_data, FALSE) AS has_source_data,
+                   COALESCE(g.impact_signals ? 'big_pharma', FALSE) AS is_big_pharma,
+                   COALESCE(g.impact_signals ? 'blast_radius', FALSE) AS has_blast_radius,
                    (
                        jsonb_array_length(COALESCE(g.citing_ncts, '[]'::jsonb)) > 0
                        OR jsonb_array_length(COALESCE(g.guideline_pmids, '[]'::jsonb)) > 0
@@ -1271,9 +1394,14 @@ def cmd_score_queue(args: argparse.Namespace) -> int:
             LEFT JOIN paper_risk_profiles prp ON prp.pmcid = sh.paper_id
             WHERE sh.status = 'new'
               AND NOT sh.is_private
-              AND sh.scanner_name = ANY(%s)
+              AND NOT (sh.scanner_name = ANY(%s))
+              AND (
+                  sh.scanner_name = ANY(%s)
+                  OR COALESCE((sh.source_metadata->>'breaking_flagship')::boolean, FALSE)
+                  OR COALESCE((sh.evidence_json->>'breaking_flagship')::boolean, FALSE)
+              )
             """,
-            (rules,),
+            (zero_tp, rules),
         )
         rows = cur.fetchall()
 
@@ -1282,7 +1410,7 @@ def cmd_score_queue(args: argparse.Namespace) -> int:
         return 0
 
     feat_rows: list[dict[str, Any]] = []
-    meta_rows: list[tuple[int, float, float, str, str, str, bool, bool, float | None]] = []
+    meta_rows: list[tuple[Any, ...]] = []
     enriched_n = 0
 
     for r in rows:
@@ -1292,7 +1420,16 @@ def cmd_score_queue(args: argparse.Namespace) -> int:
         jnorm = r["prp_jnorm"] or normalize_journal(r["journal"])
         year = r["oa_year"] or r["db_year"]
         eff_cites = max(int(r["db_cites"] or 0), int(r["oa_cites"] or 0))
-        impact, cvel = compute_impact_weight(eff_cites, year, jnorm, bool(r["has_clin"]))
+        is_big_pharma = bool(r["is_big_pharma"])
+        has_blast_radius = bool(r["has_blast_radius"])
+        impact, cvel = compute_impact_weight(
+            eff_cites,
+            year,
+            jnorm,
+            bool(r["has_clin"]),
+            has_blast_radius=has_blast_radius,
+            is_big_pharma=is_big_pharma,
+        )
         mod = scanner_modality(r["scanner_name"])
         cc = r["corr_country"] or "Unknown"
         rep_corr = bool(r["repeat_corr_author"])
@@ -1342,6 +1479,10 @@ def cmd_score_queue(args: argparse.Namespace) -> int:
                 r["llm_high"],
                 bool(r["is_breaking_flagship"]),
                 int(r["breaking_tier"] or 2),
+                eff_cites,
+                jnorm,
+                is_big_pharma,
+                has_blast_radius,
             )
         )
 
@@ -1352,8 +1493,38 @@ def cmd_score_queue(args: argparse.Namespace) -> int:
 
     updates: list[tuple[float, int]] = []
     scores_arr: list[float] = []
-    for i, (hid, impact, cvel, mod, sname, cc, rep_corr, rep_any, hscore, ecls, tband, ngr, nsup, lhi, is_brk, brk_tier) in enumerate(meta_rows):
-        p_eff = 0.65 * float(p_out[i]) + 0.35 * float(p_conf[i])
+    for i, (
+        hid,
+        impact,
+        cvel,
+        mod,
+        sname,
+        cc,
+        rep_corr,
+        rep_any,
+        hscore,
+        ecls,
+        tband,
+        ngr,
+        nsup,
+        lhi,
+        is_brk,
+        brk_tier,
+        eff_cites,
+        jnorm,
+        is_big_pharma,
+        has_blast_radius,
+    ) in enumerate(meta_rows):
+        p_eff = compute_effective_probability(
+            float(p_out[i]),
+            float(p_conf[i]),
+            sname,
+            eff_cites=eff_cites,
+            journal_norm=jnorm,
+            is_big_pharma=is_big_pharma,
+            has_blast_radius=has_blast_radius,
+            scanner_priors=scanner_priors,
+        )
         mult = modality_multiplier(mod, sname, cc, cvel, rep_corr, rep_any, hscore, ecls, tband, ngr, nsup, lhi)
         ei = round(impact * p_eff * mult, 6)
         if is_brk:
@@ -1430,6 +1601,8 @@ def cmd_score_discovery(_args: argparse.Namespace) -> int:
                    COALESCE(g.citations, 0) AS db_cites,
                    g.year AS db_year,
                    COALESCE(g.has_source_data, FALSE) AS has_source_data,
+                   COALESCE(g.impact_signals ? 'big_pharma', FALSE) AS is_big_pharma,
+                   COALESCE(g.impact_signals ? 'blast_radius', FALSE) AS has_blast_radius,
                    (
                        jsonb_array_length(COALESCE(g.citing_ncts, '[]'::jsonb)) > 0
                        OR jsonb_array_length(COALESCE(g.guideline_pmids, '[]'::jsonb)) > 0
@@ -1451,7 +1624,14 @@ def cmd_score_discovery(_args: argparse.Namespace) -> int:
         jnorm = r["journal_norm"] or "Unknown"
         y = r["oa_year"] or r["db_year"]
         eff_cites = max(int(r["db_cites"] or 0), int(r["oa_cites"] or 0))
-        impact, cvel = compute_impact_weight(eff_cites, y, jnorm, bool(r["has_clin"]))
+        impact, cvel = compute_impact_weight(
+            eff_cites,
+            y,
+            jnorm,
+            bool(r["has_clin"]),
+            has_blast_radius=bool(r["has_blast_radius"]),
+            is_big_pharma=bool(r["is_big_pharma"]),
+        )
         rep_corr = bool(r["repeat_corr_author"])
         rep_any = bool(r["repeat_any_author"])
         feat_rows.append(
@@ -1490,7 +1670,7 @@ def cmd_score_discovery(_args: argparse.Namespace) -> int:
         po = float(p_out[i])
         pc = float(p_conf[i])
         mult = 1.35 if rep_corr else (1.12 if rep_any else 1.0)
-        ei = round(impact * (0.65 * po + 0.35 * pc) * mult, 6)
+        ei = round(impact * (0.85 * po + 0.15 * pc) * mult, 6)
         pmcids.append(pmcid)
         po_l.append(round(po, 5))
         pc_l.append(round(pc, 5))
