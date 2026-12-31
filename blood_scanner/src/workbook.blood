@@ -833,7 +833,7 @@ priv fn volatile_hits(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.Workbo
     }
     if count > 0 {
         let cells = std.text.join(samples, ",")
-        emit(mut hits, wb, "live_volatile_rand_formula", sheet.columns[first],
+        emit(mut hits, wb, "volatile_rand_formula", sheet.columns[first],
             "\"affected_cells\":$count,\"total_cells\":${sheet.total_cells},\"sample_cells\":[$cells]")
     }
 }
@@ -1402,14 +1402,14 @@ test "workbook_synthetic_xlsx" {
     assert wb.total_formula_cells == 22
     assert wb.volatile_formula_cells == 1
     assert wb.sheets[0].total_cells == 115
-    assert has(hits, "live_volatile_rand_formula")
+    assert has(hits, "volatile_rand_formula")
     assert has(hits, "exact_midpoint")
     assert has(hits, "partial_column_scale")
     assert has(hits, "workbook_formula_override")
     assert has(hits, "seeded_stream")
     for h in hits {
         assert (try std.json.decode<std.json.Value>(h.detail_json)).is_ok()
-        if h.rule == "live_volatile_rand_formula" {
+        if h.rule == "volatile_rand_formula" {
             assert h.detail_json.contains("G2")
             assert h.detail_json.contains("=RANDBETWEEN(1,100)")
         }

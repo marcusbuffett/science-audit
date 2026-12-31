@@ -408,3 +408,21 @@ test "review_cap_priority_and_pdf_gate" {
     let vector = blood_scanner.make_hit("pdf_duplicate_trace", "pdf", "", "high", 0.99, "a", "plot", "{\"n\":12}")
     assert group_and_filter_hits([vector], false, false, 256).is_empty()
 }
+
+test "review_workbook_rule_versions" {
+    let cases: Vec<(str, str)> = [
+        ("volatile_rand_formula", "batch_v8/volatile_rand_formula"),
+        ("cross_sheet_fractional_tail", "batch_v9/cross_sheet_fractional_tail"),
+        ("fractional_tail_null_scored", "batch_v10/fractional_tail_null_scored"),
+        ("within_column_shifted_tails", "batch_v10/within_column_shifted_tails"),
+        ("digit_edit_replicate_clone", "batch_v15/digit_edit_replicate_clone"),
+        ("lagged_piecewise_gain_cycling_noise", "batch_v19/lagged_piecewise_gain_cycling_noise"),
+    ]
+    for entry in cases {
+        let (rule, expected) = entry
+        let hit = blood_scanner.make_hit(rule, "source_data", "blood_v1/$rule", "high", 0.98, "book.xlsx", rule, "{}")
+        assert scanner_name(hit) == expected
+        let leads = group_and_filter_hits([hit], true, false, 256)
+        assert leads.len() == 1 && leads[0].scanner_name == expected
+    }
+}

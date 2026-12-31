@@ -10,6 +10,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONPATH=/home/marcus/projects/science-audit
 Environment=PATH=/home/marcus/.local/share/science-audit-scanner/venv/bin:/home/marcus/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=GENCODE=/home/marcus/projects/science-audit/corpus_local/reference/gencode.v47.transcripts.fa.gz
+Environment=GENCODE_MOUSE=/home/marcus/projects/science-audit/corpus_local/reference/gencode.vM36.transcripts.fa.gz
 Environment=GCP_PROJECT=mbuffett-personal
 Environment=OPENBLAS_NUM_THREADS=1
 Environment=OMP_NUM_THREADS=1

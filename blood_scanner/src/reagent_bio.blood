@@ -1,131 +1,1809 @@
 namespace blood_scanner.reagent_bio
 
-priv struct Claim {
-    gene: str
-    strand: str
-    seq: str
-    row: u64
+// ---------------------------------------------------------------------------
+// Text / nucleotide helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+priv fn is_word_or_dash(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 95u8 || b == 45u8
+}
+
+priv fn safe_slice(s: str, lo: u64, hi: u64) -> str {
+    let n = s.len()
+    let a = if lo > n { n } else { lo }
+    let b = if hi > n { n } else { hi }
+    while a > 0u64 && a < n && (s.byte(a) & 192u8) == 128u8 { a -= 1u64 }
+    while b < n && (s.byte(b) & 192u8) == 128u8 { b += 1u64 }
+    if a >= b { return "" }
+    s[a..b].clone()
+}
+
+priv fn norm_ws(s: str) -> str {
+    let cleaned = s.replace("\u{00a0}", " ")
+    std.text.join(std.text.split_whitespace(cleaned), " ")
+}
+
+priv fn norm_dashes(s: str) -> str {
+    s.replace("‐", "-")
+        .replace("‑", "-")
+        .replace("‒", "-")
+        .replace("–", "-")
+        .replace("—", "-")
+        .replace("−", "-")
+        .replace("﹣", "-")
+        .replace("－", "-")
 }
 
 priv fn complement(seq: str) -> str {
     let out = std.bytes.Bytes.new()
-    for i in 0..seq.len() {
-        let b = seq.byte(seq.len() - i - 1)
-        out.push_byte(if b == 65 { 84 } else if b == 84 { 65 } else if b == 67 { 71 } else { 67 })
+    for i in 0u64..seq.len() {
+        let b = seq.byte(seq.len() - i - 1u64)
+        out.push_byte(if b == 65u8 { 84u8 } else if b == 84u8 { 65u8 } else if b == 67u8 { 71u8 } else { 67u8 })
     }
     out.to_str() ?? ""
 }
 
 priv fn nucleotide(b: u8) -> bool {
-    b == 65 || b == 67 || b == 71 || b == 84 || b == 85
+    b == 65u8 || b == 67u8 || b == 71u8 || b == 84u8 || b == 85u8
 }
 
 priv fn oligo(word: str) -> bool {
-    for i in 0..word.len() {
+    for i in 0u64..word.len() {
         if !nucleotide(word.byte(i)) { return false }
     }
     !word.is_empty()
 }
 
-priv fn words(text: str) -> Vec<str> {
+priv fn low_complexity(seq: str) -> bool {
+    if seq.is_empty() { return true }
+    let ca = 0u64
+    let cc = 0u64
+    let cg = 0u64
+    let ct = 0u64
+    for i in 0u64..seq.len() {
+        let b = seq.byte(i)
+        if b == 65u8 { ca += 1u64 }
+        else if b == 67u8 { cc += 1u64 }
+        else if b == 71u8 { cg += 1u64 }
+        else if b == 84u8 { ct += 1u64 }
+    }
+    let distinct = (if ca > 0u64 { 1u64 } else { 0u64 })
+        + (if cc > 0u64 { 1u64 } else { 0u64 })
+        + (if cg > 0u64 { 1u64 } else { 0u64 })
+        + (if ct > 0u64 { 1u64 } else { 0u64 })
+    if distinct < 3u64 { return true }
+    let mx = std.num.max(std.num.max(ca, cc), std.num.max(cg, ct))
+    mx * 100u64 > seq.len() * 65u64
+}
+
+priv fn split_sentences(text: str) -> Vec<str> {
     let out: Vec<str> = []
+    let start = 0u64
     let i = 0u64
-    while i < text.len() {
-        if !std.text.is_ascii_alnum(text.byte(i)) {
-            i += 1
-            continue
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if (b == 46u8 || b == 33u8 || b == 63u8) && i + 1u64 < n && std.text.is_ascii_space(text.byte(i + 1u64)) {
+            let seg = text[start..i + 1u64].trim()
+            if !seg.is_empty() { out.push(seg) }
+            i += 1u64
+            while i < n && std.text.is_ascii_space(text.byte(i)) { i += 1u64 }
+            start = i
+        } else {
+            i += 1u64
         }
-        let start = i
-        while i < text.len() && std.text.is_ascii_alnum(text.byte(i)) { i += 1 }
-        out.push(text[start..i].clone())
+    }
+    if start < n {
+        let seg = text[start..n].trim()
+        if !seg.is_empty() { out.push(seg) }
     }
     out
 }
 
-priv fn claims_in(text: str, row: u64, mut claims: Vec<Claim>) {
-    if text.len() < 16 { return }
-    let tokens = words(text)
-    let ignored: Vec<str> = ["RNA", "DNA", "CDNA", "QPCR", "PCR", "RT", "RTQPCR", "MRNA", "PRIMER", "PRIMERS", "SEQUENCE", "SEQUENCES", "OLIGO", "OLIGOS", "GENE", "TARGET", "SENSE", "ANTISENSE", "HUMAN", "MOUSE", "THE", "AND", "FOR", "WAS", "WERE"]
-    let exclude: Vec<str> = ["CONTROL","NC","NTC","CTRL","SCRAMBLE","SCRAMBLED","SINC","SHNC","NONTARGETING","NEGATIVE","MUTAGENESIS","DUPLEX"]
-    let gene = ""
-    let strand = ""
-    let i = 0u64
-    let first = claims.len()
-    while i < tokens.len() && claims.len() < 4096 {
-        let raw = tokens[i]
-        let w = std.text.ascii_upper_str(raw)
-        i += 1
-        if exclude.contains(w) { break }
-        if w == "FORWARD" || w == "FWD" || w == "F" {
-            strand = "forward"
-            continue
-        }
-        if w == "REVERSE" || w == "REV" || w == "R" {
-            strand = "reverse"
-            continue
-        }
-        if w == "SIRNA" || w == "SHRNA" || w == "SI" || w == "SH" {
-            strand = if w.starts_with("SI") { "siRNA" } else { "shRNA" }
-            continue
-        }
-        if oligo(w) && !gene.is_empty() && (w.len() >= 3 || raw == w) {
-            let seq = w.clone()
-            while i < tokens.len() {
-                let next = std.text.ascii_upper_str(tokens[i])
-                if !oligo(next) || (seq.len() >= 16 && next.len() >= 16) || (next.len() < 3 && next != tokens[i]) { break }
-                seq.push(next)
-                i += 1
-            }
-            if seq.len() >= 16 && seq.len() <= 60 {
-                let orient = if strand.is_empty() { "primer" } else { strand.clone() }
-                claims.push(Claim { gene: gene.clone(), strand: orient, seq: seq.replace("U", "T"), row })
-                if strand == "forward" || strand == "reverse" { strand = "" }
-            }
-            continue
-        }
-        if w.len() < 2 || w.len() > 20 || !std.text.is_ascii_alpha(w.byte(0)) { continue }
-        if ignored.contains(w) { continue }
-        if (raw.starts_with("si") || raw.starts_with("sh")) && raw.len() > 3 && std.text.is_ascii_upper(raw.byte(2)) {
-            strand = if raw.starts_with("si") { "siRNA" } else { "shRNA" }
-            gene = w[2..w.len()].clone()
-        } else if std.text.is_ascii_upper(raw.byte(0)) && !(w.len() >= 16 && oligo(w)) {
-            gene = w.clone()
-        }
-    }
-    if claims.len() == first + 2 && claims[first].gene == claims[first+1].gene && claims[first].strand == "primer" && claims[first+1].strand == "primer" {
-        claims[first].strand = "forward"
-        claims[first+1].strand = "reverse"
+// ---------------------------------------------------------------------------
+// Shared JATS XML parser (handles full JATS XML and minimal test fragments)
+// ---------------------------------------------------------------------------
+
+priv struct ParsedParagraph {
+    text: str
+    section_title: str
+    section_kind: str
+    row_id: u64
+}
+
+priv struct ParsedTable {
+    index: u64
+    label: str
+    caption: str
+    headers: Vec<str>
+    rows: Vec<Vec<str>>
+    section_title: str
+}
+
+priv struct ParsedArticle {
+    article_type: str
+    title: str
+    abstract_text: str
+    is_retraction_or_correction: bool
+    paragraphs: Vec<ParsedParagraph>
+    tables: Vec<ParsedTable>
+    full_body_text: str
+}
+
+priv struct SecFrame {
+    depth: u64
+    sec_type: str
+    title: str
+}
+
+priv struct JatsRx {
+    methods: regex.Matcher
+    results: regex.Matcher
+    disc: regex.Matcher
+    intro: regex.Matcher
+    non_research: regex.Matcher
+}
+
+priv fn compile_jats_rx() -> JatsRx fails { regex.Refused } {
+    JatsRx {
+        methods: regex.Matcher.compile(r"\b(?:materials?\s+and\s+methods?|methods?|experimental|procedures?|cell\s+culture|cell\s+lines?|reagents?|antibodies|star\s+methods|key\s+resources?|quantitative\s+(?:real[- ]?time\s+)?(?:rt[- ]?)?pcr)\b", .{})?,
+        results: regex.Matcher.compile(r"\b(?:results?|findings?)\b", .{})?,
+        disc: regex.Matcher.compile(r"\b(?:discussion|conclusions?|limitations?)\b", .{})?,
+        intro: regex.Matcher.compile(r"\b(?:introduction|background)\b", .{})?,
+        non_research: regex.Matcher.compile(r"\b(?:erratum|corrigendum|correction|retraction|retracted|expression of concern|editorial|commentary|letter to the editor|systematic review|meta[- ]?analysis|study protocol|bibliometric)\b", .{})?,
     }
 }
 
-priv fn extract(input: [u8]) -> Vec<Claim> fails { xml.Error } {
+priv fn classify_section(title: str, sec_type: str, rx: JatsRx) -> str {
+    let combined = std.text.ascii_lower_str("$sec_type $title").trim()
+    if combined.is_empty() { return "other" }
+    if regex.is_match(rx.methods, combined) { return "methods" }
+    if regex.is_match(rx.results, combined) { return "results" }
+    if regex.is_match(rx.disc, combined) { return "discussion" }
+    if regex.is_match(rx.intro, combined) { return "intro" }
+    "other"
+}
+
+priv fn sec_info(secs: [SecFrame], rx: JatsRx) -> (str, str) {
+    let titles: Vec<str> = []
+    let types: Vec<str> = []
+    for s in secs {
+        if !s.title.is_empty() { titles.push(s.title.clone()) }
+        if !s.sec_type.is_empty() { types.push(s.sec_type.clone()) }
+    }
+    let full_title = std.text.join(titles, " / ")
+    let sec_type = std.text.join(types, " ")
+    let kind = classify_section(full_title, sec_type, rx)
+    (full_title, kind)
+}
+
+priv fn decompress_if_gzip(input: [u8]) -> Vec<u8> {
+    if input.len() < 2u64 || input[0] != 31u8 || input[1] != 139u8 {
+        let out = Vec.with_capacity<u8>(input.len())
+        for b in input { out.push(b) }
+        return out
+    }
+    let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 67108864 })
+    let out = Vec.new<u8>()
+    let chunk: Vec<u8> = []
+    let pos = 0u64
+    while pos < input.len() {
+        let end = std.num.min(pos + 65536u64, input.len())
+        loop {
+            let res = try dec.push_bounded(input[pos..end], 262144u64, mut chunk)
+            let .Ok((used, made)) = res else { return [] }
+            for b in chunk { out.push(b) }
+            chunk.clear()
+            pos += used
+            if made < 262144u64 { break }
+        }
+    }
+    while !dec.is_finished() {
+        let res = try dec.finish_bounded(262144u64, mut chunk)
+        let .Ok(_) = res else { return [] }
+        for b in chunk { out.push(b) }
+        chunk.clear()
+    }
+    out
+}
+
+priv fn parse_jats_raw(input: [u8], rx: JatsRx) -> ParsedArticle fails { xml.Error } {
     let scan = xml.Scanner.new()
     let pos = 0u64
-    let claims: Vec<Claim> = []
-    let block = ""
-    let text = ""
-    let row = 0u64
+
+    let article_type = ""
+    let title = ""
+    let abstract_text = ""
+    let is_corr = false
+    let paragraphs: Vec<ParsedParagraph> = []
+    let tables: Vec<ParsedTable> = []
+    let bare_rows: Vec<Vec<str>> = []
+    let body_chunks: Vec<str> = []
+
+    let depth = 0u64
+    let skip_ref_depth = 0u64
+    let secs: Vec<SecFrame> = []
+
+    let in_article_title = 0u64
+    let title_buf = ""
+    let in_abstract = 0u64
+    let abs_buf = ""
+    let in_sec_title = 0u64
+    let sec_title_buf = ""
+
+    let in_table_wrap = 0u64
+    let tw_label = ""
+    let tw_caption = ""
+    let in_tw_label = 0u64
+    let in_tw_caption = 0u64
+    let in_table = 0u64
+    let in_thead = 0u64
+    let tbl_headers: Vec<str> = []
+    let tbl_rows: Vec<Vec<str>> = []
+    let tbl_sec_title = ""
+
+    let in_tr = 0u64
+    let tr_is_bare = false
+    let tr_is_header = true
+    let tr_has_cell = false
+    let cur_row: Vec<str> = []
+    let in_cell = 0u64
+    let cell_buf = ""
+
+    let in_p = 0u64
+    let p_buf = ""
+    let row_counter = 0u64
+
     while blood_scanner.review.next_xml(mut scan, input, mut pos)? is .Some(t) {
         let buf = scan.buffer()
-        if t.kind is .StartTag && (t.named(buf, "tr") || (block.is_empty() && t.named(buf, "p"))) {
-            block = if t.named(buf, "tr") { "tr" } else { "p" }
-            text = ""
-            row += 1
-        } else if !block.is_empty() {
-            if t.kind is .EndTag && t.named(buf, block) {
-                if text.len() <= 65536 {
-                    for part in text.split(".") { claims_in(part, row, mut claims) }
+        if t.kind is .Text || t.kind is .Cdata {
+            if skip_ref_depth > 0u64 { continue }
+            let part = if t.kind is .Text { xml.decode(t.content(buf)) } else { std.text.from_utf8_slice(t.content(buf)) ?? "" }
+            if in_article_title > 0u64 && title_buf.len() < 4096u64 { title_buf.push(part) }
+            if in_abstract > 0u64 && abs_buf.len() < 65536u64 { abs_buf.push(part) }
+            if in_sec_title > 0u64 && sec_title_buf.len() < 1024u64 { sec_title_buf.push(part) }
+            if in_tw_label > 0u64 && tw_label.len() < 512u64 { tw_label.push(part) }
+            if in_tw_caption > 0u64 && tw_caption.len() < 16384u64 { tw_caption.push(part) }
+            if in_cell > 0u64 && cell_buf.len() < 16384u64 { cell_buf.push(part) }
+            if in_p > 0u64 && p_buf.len() < 65536u64 { p_buf.push(part) }
+            continue
+        }
+        if !(t.kind is .StartTag || t.kind is .EndTag || t.kind is .EmptyTag) { continue }
+        let name = std.text.from_utf8_lossy(t.local(buf))
+
+        if t.kind is .StartTag || t.kind is .EmptyTag {
+            let is_empty = t.kind is .EmptyTag
+            if !is_empty { depth += 1u64 }
+            let cur_depth = if is_empty { depth + 1u64 } else { depth }
+
+            if name == "article" && article_type.is_empty() {
+                if t.attr(buf, "article-type") is .Some(a) {
+                    article_type = std.text.ascii_lower_str(a.value(buf).trim())
                 }
-                block = ""
-            } else if text.len() <= 65536 {
-                if t.kind is .Text { text.push(xml.decode(t.content(buf))) }
-                if t.kind is .Cdata { text.push(std.text.from_utf8_slice(t.content(buf)) ?? "") }
-                if t.kind is .EndTag && (t.named(buf, "td") || t.named(buf, "th") || t.named(buf, "p")) { text.push(" ") }
+            } else if name == "related-article" {
+                if t.attr(buf, "related-article-type") is .Some(a) {
+                    let rt = std.text.ascii_lower_str(a.value(buf))
+                    if rt.contains("retract") || rt.contains("correct") || rt.contains("errat") {
+                        is_corr = true
+                    }
+                }
+            }
+
+            if !is_empty {
+                if skip_ref_depth == 0u64 && name == "ref-list" {
+                    skip_ref_depth = cur_depth
+                }
+                if skip_ref_depth == 0u64 {
+                    if name == "article-title" && in_article_title == 0u64 {
+                        in_article_title = cur_depth
+                        title_buf = ""
+                    } else if name == "abstract" && in_abstract == 0u64 {
+                        in_abstract = cur_depth
+                        if !abs_buf.is_empty() { abs_buf.push(" ") }
+                    } else if name == "sec" {
+                        let st = if t.attr(buf, "sec-type") is .Some(a) { a.value(buf) } else { "" }
+                        secs.push(SecFrame { depth: cur_depth, sec_type: st, title: "" })
+                    } else if name == "title" && in_sec_title == 0u64 && in_table_wrap == 0u64 && in_table == 0u64 && !secs.is_empty() && secs[secs.len() - 1u64].depth + 1u64 == cur_depth {
+                        in_sec_title = cur_depth
+                        sec_title_buf = ""
+                    } else if name == "table-wrap" && in_table_wrap == 0u64 {
+                        in_table_wrap = cur_depth
+                        tw_label = ""
+                        tw_caption = ""
+                    } else if name == "label" && in_table_wrap > 0u64 && in_table == 0u64 && in_tw_label == 0u64 {
+                        in_tw_label = cur_depth
+                    } else if name == "caption" && in_table_wrap > 0u64 && in_table == 0u64 && in_tw_caption == 0u64 {
+                        in_tw_caption = cur_depth
+                    } else if name == "table" && in_table == 0u64 {
+                        in_table = cur_depth
+                        tbl_headers.clear()
+                        tbl_rows.clear()
+                        let (st, _) = sec_info(secs, rx)
+                        tbl_sec_title = st
+                    } else if name == "thead" && in_table > 0u64 && in_thead == 0u64 {
+                        in_thead = cur_depth
+                    } else if name == "tr" && in_tr == 0u64 {
+                        in_tr = cur_depth
+                        tr_is_bare = in_table == 0u64
+                        tr_is_header = true
+                        tr_has_cell = false
+                        cur_row.clear()
+                    } else if (name == "td" || name == "th") && in_tr > 0u64 && in_cell == 0u64 {
+                        in_cell = cur_depth
+                        cell_buf = ""
+                        tr_has_cell = true
+                        if name == "td" { tr_is_header = false }
+                    } else if name == "p" && in_p == 0u64 && in_table == 0u64 && in_table_wrap == 0u64 && in_abstract == 0u64 && in_tr == 0u64 {
+                        in_p = cur_depth
+                        p_buf = ""
+                    } else if name == "p" && in_abstract > 0u64 {
+                        if !abs_buf.is_empty() { abs_buf.push(" ") }
+                    } else if name == "p" && in_tw_caption > 0u64 {
+                        if !tw_caption.is_empty() { tw_caption.push(" ") }
+                    } else if name == "p" && in_cell > 0u64 {
+                        if !cell_buf.is_empty() { cell_buf.push(" ") }
+                    }
+                }
+            }
+        } else {
+            // EndTag
+            let cur_depth = depth
+            if skip_ref_depth == 0u64 {
+                if in_article_title == cur_depth {
+                    if title.is_empty() { title = norm_ws(title_buf) }
+                    in_article_title = 0u64
+                }
+                if in_abstract == cur_depth {
+                    in_abstract = 0u64
+                }
+                if in_sec_title == cur_depth {
+                    if !secs.is_empty() {
+                        let cleaned_t = norm_ws(sec_title_buf)
+                        if !cleaned_t.is_empty() { secs[secs.len() - 1u64].title = cleaned_t }
+                    }
+                    in_sec_title = 0u64
+                }
+                if in_tw_label == cur_depth { in_tw_label = 0u64 }
+                if in_tw_caption == cur_depth { in_tw_caption = 0u64 }
+                if in_cell == cur_depth {
+                    cur_row.push(norm_ws(cell_buf))
+                    in_cell = 0u64
+                }
+                if in_tr == cur_depth {
+                    if tr_has_cell {
+                        if tr_is_bare {
+                            bare_rows.push(std.mem.take(mut cur_row))
+                        } else if (in_thead > 0u64 || tr_is_header) && tbl_rows.is_empty() {
+                            if tbl_headers.is_empty() {
+                                tbl_headers = std.mem.take(mut cur_row)
+                            } else if cur_row.len() == tbl_headers.len() {
+                                for k in 0u64..tbl_headers.len() {
+                                    let b = cur_row[k]
+                                    if !b.is_empty() && b != tbl_headers[k] {
+                                        tbl_headers[k] = norm_ws("${tbl_headers[k]} $b")
+                                    }
+                                }
+                                cur_row.clear()
+                            } else {
+                                tbl_headers = std.mem.take(mut cur_row)
+                            }
+                        } else {
+                            tbl_rows.push(std.mem.take(mut cur_row))
+                        }
+                    }
+                    in_tr = 0u64
+                }
+                if in_thead == cur_depth { in_thead = 0u64 }
+                if in_table == cur_depth {
+                    if !tbl_rows.is_empty() || !tbl_headers.is_empty() {
+                        let cap_clean = norm_ws(tw_caption)
+                        let lbl_clean = norm_ws(tw_label)
+                        if !cap_clean.is_empty() { body_chunks.push(cap_clean.clone()) }
+                        for r in tbl_rows { body_chunks.push(std.text.join(r, " ")) }
+                        tables.push(ParsedTable {
+                            index: tables.len() + 1u64,
+                            label: lbl_clean,
+                            caption: cap_clean,
+                            headers: std.mem.take(mut tbl_headers),
+                            rows: std.mem.take(mut tbl_rows),
+                            section_title: tbl_sec_title.clone(),
+                        })
+                    }
+                    in_table = 0u64
+                }
+                if in_table_wrap == cur_depth { in_table_wrap = 0u64 }
+                if in_p == cur_depth {
+                    let txt = norm_ws(p_buf)
+                    if !txt.is_empty() {
+                        row_counter += 1u64
+                        let (st, sk) = sec_info(secs, rx)
+                        paragraphs.push(ParsedParagraph { text: txt.clone(), section_title: st, section_kind: sk, row_id: row_counter })
+                        body_chunks.push(txt)
+                    }
+                    in_p = 0u64
+                }
+                if !secs.is_empty() && secs[secs.len() - 1u64].depth == cur_depth {
+                    let _ = try secs.pop()
+                }
+            }
+            if skip_ref_depth == cur_depth { skip_ref_depth = 0u64 }
+            if depth > 0u64 { depth -= 1u64 }
+        }
+    }
+
+    if !bare_rows.is_empty() {
+        for r in bare_rows { body_chunks.push(std.text.join(r, " ")) }
+        tables.push(ParsedTable {
+            index: tables.len() + 1u64,
+            label: "",
+            caption: "",
+            headers: [],
+            rows: move bare_rows,
+            section_title: "",
+        })
+    }
+
+    abstract_text = norm_ws(abs_buf)
+    if !abstract_text.is_empty() {
+        let all_p: Vec<ParsedParagraph> = [ParsedParagraph { text: abstract_text.clone(), section_title: "Abstract", section_kind: "abstract", row_id: 0u64 }]
+        for p in move paragraphs { all_p.push(move p) }
+        paragraphs = move all_p
+    }
+
+    if !is_corr {
+        if article_type == "correction" || article_type == "erratum" || article_type == "retraction" || article_type == "addendum" || article_type == "expression-of-concern" || regex.is_match(rx.non_research, std.text.ascii_lower_str(title)) {
+            is_corr = true
+        }
+    }
+
+    ParsedArticle {
+        article_type,
+        title,
+        abstract_text,
+        is_retraction_or_correction: is_corr,
+        paragraphs,
+        tables,
+        full_body_text: std.text.join(body_chunks, " "),
+    }
+}
+
+priv fn parse_jats(input: [u8]) -> Option<ParsedArticle> {
+    if input.is_empty() { return .None }
+    let bytes = decompress_if_gzip(input)
+    if bytes.is_empty() { return .None }
+    let rx = compile_jats_rx() catch { regex.Refused { .. } => return .None }
+    (try parse_jats_raw(bytes, rx)).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Gene alias / synonym / stopword helpers (human + mouse ortholog-aware)
+// ---------------------------------------------------------------------------
+
+priv fn synonym_map(su: str) -> str {
+    match su {
+        "IL-1Β" | "IL-1B" | "IL1Β" => "IL1B"
+        "IL-1Α" | "IL-1A" | "IL1Α" => "IL1A"
+        "IL-6" => "IL6"
+        "IL-10" => "IL10"
+        "IL-4" => "IL4"
+        "IL-2" => "IL2"
+        "IL-17A" | "IL-17" => "IL17A"
+        "IL-18" => "IL18"
+        "IL-23A" => "IL23A"
+        "IL-12B" => "IL12B"
+        "IL-12A" => "IL12A"
+        "IL-33" => "IL33"
+        "TNF-Α" | "TNF-A" | "TNFA" | "TNFΑ" => "TNF"
+        "IFN-Γ" | "IFN-G" => "IFNG"
+        "IFN-Β" | "IFN-B" => "IFNB1"
+        "TGF-Β1" | "TGF-B1" | "TGF-Β" | "TGF-B" | "TGFB" => "TGFB1"
+        "COX-2" | "COX2" => "PTGS2"
+        "COX-1" | "COX1" => "PTGS1"
+        "HO-1" | "HO1" => "HMOX1"
+        "MCP-1" | "MCP1" => "CCL2"
+        "MIP-1Α" | "MIP-1A" => "CCL3"
+        "MIP-1Β" | "MIP-1B" => "CCL4"
+        "RANTES" => "CCL5"
+        "KC" => "CXCL1"
+        "PD-L1" | "PDL1" => "CD274"
+        "PD-1" | "PD1" => "PDCD1"
+        "ZO-1" | "ZO1" => "TJP1"
+        "PGC-1Α" | "PGC-1A" | "PGC1A" | "PGC-1" => "PPARGC1A"
+        "PGC-1Β" | "PGC-1B" => "PPARGC1B"
+        "HIF-1Α" | "HIF-1A" => "HIF1A"
+        "PPAR-Γ" | "PPAR-G" => "PPARG"
+        "PPAR-Α" | "PPAR-A" => "PPARA"
+        "PPAR-Δ" | "PPAR-D" => "PPARD"
+        "MMP-9" => "MMP9"
+        "MMP-2" => "MMP2"
+        "MMP-3" => "MMP3"
+        "MMP-13" => "MMP13"
+        "TIMP-1" => "TIMP1"
+        "TIMP-2" => "TIMP2"
+        "SIRT-1" => "SIRT1"
+        "UCP-1" => "UCP1"
+        "UCP-2" => "UCP2"
+        "UCP-3" => "UCP3"
+        "INOS" => "NOS2"
+        "ENOS" => "NOS3"
+        "NNOS" => "NOS1"
+        "Β-ACTIN" | "BETA-ACTIN" | "B-ACTIN" => "ACTB"
+        "Α-SMA" | "ALPHA-SMA" | "A-SMA" => "ACTA2"
+        "E-CADHERIN" => "CDH1"
+        "N-CADHERIN" => "CDH2"
+        "F4/80" => "ADGRE1"
+        "CD11B" => "ITGAM"
+        "CD11C" => "ITGAX"
+        "CD31" => "PECAM1"
+        "LC3B" | "LC3" => "MAP1LC3B"
+        "P62" => "SQSTM1"
+        "P53" | "TP53" => "TRP53"
+        "P21" => "CDKN1A"
+        "P16" => "CDKN2A"
+        "NRF2" => "NFE2L2"
+        "OCT4" => "POU5F1"
+        "DRP1" | "DRP-1" => "DNM1L"
+        "GLUT4" => "SLC2A4"
+        "GLUT1" => "SLC2A1"
+        "SREBP-1C" | "SREBP1C" | "SREBP-1" | "SREBP1" => "SREBF1"
+        "ACC1" => "ACACA"
+        "ATGL" => "PNPLA2"
+        "HSL" => "LIPE"
+        "ARNTL" => "BMAL1"
+        "GRP78" | "BIP" => "HSPA5"
+        "CHOP" => "DDIT3"
+        "HRS" => "HGS"
+        _ => ""
+    }
+}
+
+priv fn alias_group_id(sym: str) -> u32 {
+    match sym {
+        "TRP53" | "TP53" | "P53" => 1u32
+        "BMAL1" | "ARNTL" => 2u32
+        "ACAT1" | "SOAT1" => 3u32
+        "LAT2" | "SLC7A8" => 4u32
+        "PGC" | "PPARGC1A" | "PGC1A" => 5u32
+        "SRA1" | "MSR1" => 6u32
+        "FAS" | "FASN" => 7u32
+        "NAT1" | "EIF4G2" => 8u32
+        "M6PR" | "IGF2R" => 9u32
+        "PKD1" | "PRKD1" => 10u32
+        "P21" | "CDKN1A" => 11u32
+        "P16" | "CDKN2A" => 12u32
+        "P62" | "SQSTM1" => 13u32
+        "NRF2" | "NFE2L2" => 14u32
+        "OCT4" | "POU5F1" => 15u32
+        "DRP1" | "DNM1L" => 16u32
+        "HO1" | "HMOX1" => 17u32
+        "COX2" | "PTGS2" | "MTCO2" | "CO2" => 18u32
+        "COX1" | "PTGS1" | "MTCO1" | "CO1" => 19u32
+        "INOS" | "NOS2" => 20u32
+        "ENOS" | "NOS3" => 21u32
+        "NNOS" | "NOS1" => 22u32
+        "MCP1" | "CCL2" | "JE" => 23u32
+        "MIP1A" | "CCL3" => 24u32
+        "MIP1B" | "CCL4" => 25u32
+        "RANTES" | "CCL5" => 26u32
+        "PDL1" | "CD274" => 27u32
+        "PD1" | "PDCD1" => 28u32
+        "ZO1" | "TJP1" => 29u32
+        "CD31" | "PECAM1" => 30u32
+        "CD11B" | "ITGAM" => 31u32
+        "CD11C" | "ITGAX" => 32u32
+        "F480" | "ADGRE1" | "EMR1" => 33u32
+        "GRP78" | "HSPA5" | "BIP" => 34u32
+        "CHOP" | "DDIT3" => 35u32
+        "LC3B" | "MAP1LC3B" | "MAP1LC3A" | "LC3" => 36u32
+        "ACC1" | "ACACA" => 37u32
+        "ATGL" | "PNPLA2" => 38u32
+        "HSL" | "LIPE" => 39u32
+        "GLUT4" | "SLC2A4" => 40u32
+        "GLUT1" | "SLC2A1" => 41u32
+        "GLUT2" | "SLC2A2" => 42u32
+        "SREBP1" | "SREBF1" | "SREBP1C" => 43u32
+        "SREBP2" | "SREBF2" => 44u32
+        "CPLA2" | "PLA2G4A" => 45u32
+        "TLR2" | "CD282" => 46u32
+        "TLR4" | "CD284" => 47u32
+        "CD206" | "MRC1" => 48u32
+        "CD45" | "PTPRC" => 49u32
+        "CD133" | "PROM1" => 50u32
+        "CD90" | "THY1" => 51u32
+        "CD105" | "ENG" => 52u32
+        "CD73" | "NT5E" => 53u32
+        "CD39" | "ENTPD1" => 54u32
+        "CD144" | "CDH5" => 55u32
+        "CD326" | "EPCAM" => 56u32
+        "CK19" | "KRT19" => 57u32
+        "CK18" | "KRT18" => 58u32
+        "CK8" | "KRT8" => 59u32
+        "SMA" | "ASMA" | "ACTA2" => 60u32
+        "IBA1" | "AIF1" => 61u32
+        "NEUN" | "RBFOX3" => 62u32
+        "MAP2" | "MTAP2" => 63u32
+        "TUJ1" | "TUBB3" => 64u32
+        "KI67" | "MKI67" => 65u32
+        "ERK1" | "MAPK3" => 66u32
+        "ERK2" | "MAPK1" => 67u32
+        "P38" | "MAPK14" => 68u32
+        "JNK1" | "MAPK8" => 69u32
+        "JNK2" | "MAPK9" => 70u32
+        "P65" | "RELA" => 71u32
+        "IKBA" | "NFKBIA" => 72u32
+        "AMPK" | "AMPKA1" | "PRKAA1" | "AMPKA2" | "PRKAA2" => 73u32
+        "MTOR" | "FRAP1" => 74u32
+        "P70S6K" | "S6K1" | "RPS6KB1" => 75u32
+        "4EBP1" | "EIF4EBP1" => 76u32
+        "CATENIN" | "BCATENIN" | "CTNNB1" => 77u32
+        "CYCLIND1" | "CCND1" => 78u32
+        "CYCLINE1" | "CCNE1" => 79u32
+        "CYCLINA2" | "CCNA2" => 80u32
+        "CYCLINB1" | "CCNB1" => 81u32
+        "RB" | "RB1" => 82u32
+        "VEGF" | "VEGFA" => 83u32
+        "FGF2" | "BFGF" => 84u32
+        "CXCR4" | "CD184" => 85u32
+        "CCR2" | "CD192" => 86u32
+        "SDF1" | "CXCL12" => 87u32
+        "IP10" | "CXCL10" => 88u32
+        "MIG" | "CXCL9" => 89u32
+        "IL8" | "CXCL8" => 90u32
+        "MIP2" | "MIP2A" | "CXCL2" => 91u32
+        "KC" | "GROA" | "CXCL1" => 92u32
+        "GCSF" | "CSF3" => 93u32
+        "GMCSF" | "CSF2" => 94u32
+        "MCSF" | "CSF1" => 95u32
+        "RANKL" | "TNFSF11" => 96u32
+        "OPG" | "TNFRSF11B" => 97u32
+        "TRAIL" | "TNFSF10" => 98u32
+        "FASL" | "FASLG" => 99u32
+        "CD40L" | "CD40LG" => 100u32
+        "BAFF" | "TNFSF13B" => 101u32
+        "APRIL" | "TNFSF13" => 102u32
+        "OX40" | "TNFRSF4" => 103u32
+        "41BB" | "TNFRSF9" => 104u32
+        "GITR" | "TNFRSF18" => 105u32
+        "CTLA4" | "CD152" => 106u32
+        "TIM3" | "HAVCR2" => 107u32
+        "LAG3" | "CD223" => 108u32
+        "TIGIT" | "VSIG9" => 109u32
+        "B7H3" | "CD276" => 110u32
+        "VISTA" | "VSIR" => 111u32
+        "STING" | "STING1" | "TMEM173" => 112u32
+        "CGAS" | "MB21D1" => 113u32
+        "MAVS" | "IPS1" | "VISA" => 114u32
+        "ASC" | "PYCARD" => 115u32
+        "NALP3" | "NLRP3" | "CIAS1" => 116u32
+        "GSDMD" | "DFNA5L" => 117u32
+        "GSDME" | "DFNA5" => 118u32
+        "RIPK1" | "RIP1" => 119u32
+        "RIPK3" | "RIP3" => 120u32
+        "GPX4" | "PHGPX" => 121u32
+        "XCT" | "SLC7A11" => 122u32
+        "ACSL4" | "FACL4" => 123u32
+        "TFR1" | "TFRC" => 124u32
+        "FPN1" | "SLC40A1" => 125u32
+        "DMT1" | "SLC11A2" => 126u32
+        "HAMP" | "HAMP1" | "HAMP2" => 127u32
+        "ABCA1" | "ABC1" => 128u32
+        "SCARB1" | "SRB1" => 129u32
+        "PCSK9" | "NARC1" => 130u32
+        "FXR" | "NR1H4" => 131u32
+        "LXRA" | "NR1H3" => 132u32
+        "LXRB" | "NR1H2" => 133u32
+        "PXR" | "NR1I2" => 134u32
+        "CAR" | "NR1I3" => 135u32
+        "SHP" | "NR0B2" => 136u32
+        "GR" | "NR3C1" => 137u32
+        "MR" | "NR3C2" => 138u32
+        "ERA" | "ESR1" => 139u32
+        "ERB" | "ESR2" => 140u32
+        "PR" | "PGR" => 141u32
+        "HNF4A" | "TCF14" => 142u32
+        "FOXO1" | "FKHR" => 143u32
+        "FOXO3" | "FOXO3A" | "FKHRL1" => 144u32
+        "FOXA2" | "HNF3B" => 145u32
+        "PDX1" | "IPF1" => 146u32
+        "MAFA" | "RIPE3B1" => 147u32
+        "INS1" | "INS2" | "INS" => 148u32
+        "ADIPONECTIN" | "ADIPOQ" => 149u32
+        "LEPTIN" | "LEP" => 150u32
+        "RESISTIN" | "RETN" => 151u32
+        "PEPCK" | "PCK1" => 152u32
+        "G6PASE" | "G6PC" | "G6PC1" => 153u32
+        "GCK" | "HK4" => 154u32
+        "CPT1" | "CPT1A" | "CPT1B" => 155u32
+        "MCAD" | "ACADM" => 156u32
+        "LCAD" | "ACADL" => 157u32
+        "VLAD" | "ACADVL" => 158u32
+        "AOX" | "ACOX1" => 159u32
+        "SCD1" | "SCD" => 160u32
+        "PLIN2" | "ADRP" | "ADFP" => 161u32
+        "FABP4" | "AP2" => 162u32
+        "CD36" | "FAT" => 163u32
+        "PRDM16" | "MEL1" => 164u32
+        "DIO2" | "D2" => 165u32
+        "CYTC" | "CYCS" => 166u32
+        "TFAM" | "MTTFA" => 167u32
+        "PARKIN" | "PRKN" | "PARK2" => 168u32
+        "BECLIN1" | "BECN1" => 169u32
+        "ATG5" | "APG5L" => 170u32
+        "ATG7" | "APG7L" => 171u32
+        "ULK1" | "ATG1" => 172u32
+        "LAMP1" | "CD107A" => 173u32
+        "LAMP2" | "CD107B" => 174u32
+        "COL1" | "COL1A1" | "COL1A2" => 175u32
+        "COL3" | "COL3A1" => 176u32
+        "COL4" | "COL4A1" | "COL4A2" => 177u32
+        "FN" | "FN1" => 178u32
+        "OPN" | "SPP1" => 179u32
+        "BSP" | "IBSP" => 180u32
+        "OCN" | "BGLAP" | "BGLAP2" => 181u32
+        "ALP" | "ALPL" => 182u32
+        "RUNX2" | "CBFA1" => 183u32
+        "OSX" | "SP7" => 184u32
+        "ACAN" | "AGC1" => 185u32
+        "COL2" | "COL2A1" => 186u32
+        "COL10" | "COL10A1" => 187u32
+        "MYOD" | "MYOD1" => 188u32
+        "MYH1" | "MYH2" | "MYH4" | "MYHC" => 189u32
+        "MYH7" | "BMHC" => 190u32
+        "ANP" | "NPPA" => 191u32
+        "BNP" | "NPPB" => 192u32
+        "SERCA2A" | "ATP2A2" => 193u32
+        "PLN" | "PLB" => 194u32
+        "CX43" | "GJA1" => 195u32
+        "PIEZO1" | "FAM38A" => 196u32
+        "TRPV1" | "VR1" => 197u32
+        "PSD95" | "DLG4" => 198u32
+        "DAT" | "SLC6A3" => 199u32
+        "SERT" | "SLC6A4" => 200u32
+        "GAD67" | "GAD1" => 201u32
+        "GAD65" | "GAD2" => 202u32
+        "VGLUT1" | "SLC17A7" => 203u32
+        "VGLUT2" | "SLC17A6" => 204u32
+        "VGAT" | "SLC32A1" => 205u32
+        "PLP1" | "PLP" => 206u32
+        "NG2" | "CSPG4" => 207u32
+        "PDGFRA" | "CD140A" => 208u32
+        "PDGFRB" | "CD140B" => 209u32
+        "P2RY12" | "P2Y12" => 210u32
+        "A20" | "TNFAIP3" => 211u32
+        "TBET" | "TBX21" => 212u32
+        "RORGT" | "RORC" => 213u32
+        "BLIMP1" | "PRDM1" => 214u32
+        "TCF1" | "TCF7" => 215u32
+        "EOMES" | "TBR2" => 216u32
+        "GRANZYMEB" | "GZMB" => 217u32
+        "PERFORIN" | "PRF1" => 218u32
+        "36B4" | "RPLP0" | "ARBP" => 219u32
+        "HPRT" | "HPRT1" => 220u32
+        "PPIA" | "CYPA" | "CYCLOPHILINA" => 221u32
+        "PPIB" | "CYPB" | "CYCLOPHILINB" => 222u32
+        "TUBA1A" | "TUBA1B" | "TUBA1C" => 223u32
+        "TUBB" | "TUBB5" => 224u32
+        "GAPDH" | "GAPD" => 225u32
+        "ACTB" | "BACTIN" => 226u32
+        "HGS" | "HRS" => 227u32
+        "MTCO3" | "COX3" | "CO3" => 228u32
+        "MTCYTB" | "CYTB" => 229u32
+        "MTND1" | "ND1" => 230u32
+        "MTND2" | "ND2" => 231u32
+        "MTND4" | "ND4" => 232u32
+        "MTATP6" | "ATP6" => 233u32
+        "MTATP8" | "ATP8" => 234u32
+        "LGALS3" | "MAC2" | "GAL3" => 235u32
+        "CHIL3" | "YM1" | "CHI3L3" => 236u32
+        "RETNLB" | "FIZZ2" => 237u32
+        "RETNLG" | "FIZZ1" | "RETNLA" | "HIMF" => 238u32
+        "ARG1" | "ARGINASE1" => 239u32
+        "KLF4" | "GKLF" => 240u32
+        "ZEB1" | "TCF8" => 241u32
+        "ZEB2" | "SIP1" => 242u32
+        "SNAI1" | "SNAIL" | "SNAIL1" => 243u32
+        "SNAI2" | "SLUG" | "SNAIL2" => 244u32
+        "TWIST1" | "TWIST" => 245u32
+        "CDH1" | "ECAD" | "ECADHERIN" => 246u32
+        "CDH2" | "NCAD" | "NCADHERIN" => 247u32
+        "VIM" | "VIMENTIN" => 248u32
+        "ITGB1" | "CD29" => 249u32
+        "ITGAV" | "CD51" => 250u32
+        "ITGA5" | "CD49E" => 251u32
+        "ICAM1" | "CD54" => 252u32
+        "VCAM1" | "CD106" => 253u32
+        "SELE" | "ESELECTIN" | "CD62E" => 254u32
+        "SELP" | "PSELECTIN" | "CD62P" => 255u32
+        "SELL" | "LSELECTIN" | "CD62L" => 256u32
+        "F3" | "TF" | "TISSUEFACTOR" => 257u32
+        "SERPINE1" | "PAI1" => 258u32
+        "PLAT" | "TPA" => 259u32
+        "PLAU" | "UPA" => 260u32
+        "PLAUR" | "UPAR" => 261u32
+        "MMP1" | "MMP1A" | "MMP1B" => 262u32
+        "KRT5" | "CK5" => 263u32
+        "KRT14" | "CK14" => 264u32
+        "KRT1" | "CK1" => 265u32
+        "KRT10" | "CK10" => 266u32
+        "LGR5" | "GPR49" => 267u32
+        "ATOH1" | "MATH1" => 268u32
+        "PTCH1" | "PTCH" => 269u32
+        "AXIN2" | "CONDUCTIN" => 270u32
+        "TCF4" | "TCF7L2" => 271u32
+        "YAP" | "YAP1" => 272u32
+        "TAZ" | "WWTR1" => 273u32
+        "CTGF" | "CCN2" => 274u32
+        "CYR61" | "CCN1" => 275u32
+        "ANKRD1" | "CARP" => 276u32
+        "MST1" | "STK4" => 277u32
+        "MST2" | "STK3" => 278u32
+        "FTL1" | "FTL" => 279u32
+        "XBP1" | "XBP1S" | "XBP1U" => 280u32
+        "ATF4" | "CREB2" => 281u32
+        "ATF6" | "ATF6A" => 282u32
+        "ERN1" | "IRE1" | "IRE1A" => 283u32
+        "EIF2AK3" | "PERK" => 284u32
+        "PPP1R15A" | "GADD34" => 285u32
+        "DNAJB9" | "ERDJ4" => 286u32
+        "PDIA4" | "ERP72" => 287u32
+        "HSP90AA1" | "HSP90" => 288u32
+        "HSPA1A" | "HSPA1B" | "HSP70" => 289u32
+        "HSPB1" | "HSP27" | "HSP25" => 290u32
+        "HSPD1" | "HSP60" => 291u32
+        "SIRT1" | "SIR2" => 292u32
+        "NAMPT" | "VISFATIN" | "PBEF" => 293u32
+        "PARP1" | "PARP" => 294u32
+        "CHEK1" | "CHK1" => 295u32
+        "CHEK2" | "CHK2" => 296u32
+        "H2AX" | "H2AFX" => 297u32
+        "BAK1" | "BAK" => 298u32
+        "BCL2L1" | "BCLXL" => 299u32
+        "BCL2L11" | "BIM" => 300u32
+        "BBC3" | "PUMA" => 301u32
+        "PMAIP1" | "NOXA" => 302u32
+        "CASP3" | "CASPASE3" => 303u32
+        "CASP8" | "CASPASE8" => 304u32
+        "CASP9" | "CASPASE9" => 305u32
+        "CASP1" | "CASPASE1" => 306u32
+        "CASP11" | "CASP4" => 307u32
+        "XIAP" | "BIRC4" => 308u32
+        "BIRC5" | "SURVIVIN" => 309u32
+        "CIAP1" | "BIRC2" => 310u32
+        "CIAP2" | "BIRC3" => 311u32
+        "SMAC" | "DIABLO" => 312u32
+        "AIF" | "AIFM1" => 313u32
+        _ => 0u32
+    }
+}
+
+priv fn are_aliases(a: str, b: str) -> bool {
+    let ua_raw = std.text.ascii_upper_str(a)
+    let ub_raw = std.text.ascii_upper_str(b)
+    if ua_raw == ub_raw { return true }
+    let ua = ua_raw.replace("-", "")
+    let ub = ub_raw.replace("-", "")
+    if ua == ub { return true }
+    let ga = alias_group_id(ua)
+    if ga != 0u32 && ga == alias_group_id(ub) { return true }
+    false
+}
+
+priv fn is_divergent_antisense(claimed: str, matched: str) -> bool {
+    let c = std.text.ascii_upper_str(claimed)
+    let m = std.text.ascii_upper_str(matched)
+    if m == "$c-AS1" || m == "$c-AS2" || m == "$c-DT" || m == "${c}OS" || m == "${c}OS1" || m == "${c}OS2" { return true }
+    if c == "$m-AS1" || c == "$m-AS2" || c == "$m-DT" || c == "${m}OS" || c == "${m}OS1" || c == "${m}OS2" { return true }
+    false
+}
+
+priv fn is_symbol_stopword(w: str) -> bool {
+    match w {
+        "THE" | "AND" | "FOR" | "NOT" | "ARE" | "WAS" | "WERE" | "WITH" | "FROM" | "THAT" | "THIS" |
+        "HAVE" | "HAS" | "HAD" | "CAN" | "MAY" | "ALL" | "ONE" | "TWO" | "TEN" | "SIX" | "SET" |
+        "END" | "TOP" | "RUN" | "AGE" | "DAY" | "SEX" | "ARM" | "USE" | "PER" | "VIA" | "OUT" |
+        "OFF" | "NEW" | "OLD" | "LOW" | "HIGH" | "MAX" | "MIN" | "MIX" | "ADD" | "CUT" | "MAP" |
+        "BIT" | "CAP" | "TAG" | "SEQ" | "REF" | "KIT" | "CAT" | "BAD" | "GAS" | "FAT" | "YES" |
+        "NET" | "RAW" | "RED" | "LOG" | "LOT" | "KEY" | "LAB" | "ROW" | "BOX" | "BAR" | "FIT" |
+        "HIT" | "HOT" | "ICE" | "ILL" | "ION" | "JAR" | "JOB" | "LED" | "LEG" | "LET" | "LIP" |
+        "MAN" | "MAT" | "MEN" | "MID" | "ODD" | "OPT" | "OUR" | "OWN" | "PAD" | "PAN" | "PAR" |
+        "PAT" | "PAY" | "PEG" | "PEN" | "PET" | "PIG" | "PIN" | "PIT" | "POD" | "POP" | "POT" |
+        "PRE" | "PRO" | "PUB" | "PUT" | "RAN" | "REP" | "RIB" | "RID" | "RIG" | "RIM" | "ROD" |
+        "RUB" | "SAD" | "SAT" | "SAW" | "SAY" | "SEA" | "SEE" | "SHE" | "SHY" | "SIN" | "SIP" |
+        "SIT" | "SKY" | "SON" | "SUM" | "SUN" | "TAB" | "TAP" | "TAX" | "TEA" | "TIE" | "TIN" |
+        "TIP" | "TOO" | "TRY" | "TUB" | "VAN" | "WAR" | "WAY" | "WEB" | "WET" | "WHO" | "WHY" |
+        "WIN" | "WIT" | "WON" | "YET" | "YOU" | "ACT" | "AIM" | "ART" | "BIG" | "BUT" | "CAR" |
+        "DID" | "DOC" | "EAR" | "EAT" | "EGG" | "FAR" | "FEW" | "FLY" | "FUN" | "GET" | "GOT" |
+        "HAT" | "HER" | "HIM" | "HIS" | "HOW" | "INK" | "ITS" | "KID" | "LAP" | "LAW" | "LAY" |
+        "LID" | "LIE" | "NOW" | "RNA" | "DNA" | "PCR" | "QPCR" | "RTPCR" | "RT-PCR" | "RTQPCR" | "MRNA" |
+        "CDNA" | "GDNA" | "SIRNA" | "SHRNA" | "SGRNA" | "GRNA" | "MIRNA" | "LNCRNA" | "RRNA" |
+        "TRNA" | "FWD" | "REV" | "FW" | "RV" | "FP" | "RP" | "NC" | "NT" | "NTC" | "CTRL" | "CTR" |
+        "WT" | "KO" | "KD" | "OE" | "KI" | "HET" | "HOM" | "GFP" | "EGFP" | "YFP" | "CFP" | "RFP" |
+        "LUC" | "CRE" | "NEO" | "LACZ" | "DAPI" | "PBS" | "FBS" | "BSA" | "DMSO" | "DMEM" | "RPMI" |
+        "EDTA" | "SDS" | "PAGE" | "PVDF" | "TBST" | "PBST" | "SYBR" | "TAQ" | "CHIP" | "QRT" |
+        "MOUSE" | "MICE" | "MURINE" | "HUMAN" | "RAT" | "GENE" | "GENES" | "PRIMER" | "PRIMERS" |
+        "OLIGO" | "OLIGOS" | "FORWARD" | "REVERSE" | "SENSE" | "ANTISENSE" | "TARGET" | "SEQUENCE" | "SEQUENCES" |
+        "NAME" | "NAMES" | "SYMBOL" | "TABLE" | "SIZE" | "LENGTH" | "PRODUCT" | "AMPLICON" |
+        "SPECIES" | "TYPE" | "GROUP" | "CONTROL" | "MOCK" | "VECTOR" | "EMPTY" | "SCRAMBLE" |
+        "SCRAMBLED" | "NEGATIVE" | "POSITIVE" | "TOTAL" | "REAL" | "TIME" | "DATA" | "CELL" |
+        "CELLS" | "LINE" | "LINES" | "TISSUE" | "LIVER" | "BRAIN" | "LUNG" | "HEART" | "KIDNEY" |
+        "SPLEEN" | "COLON" | "BLOOD" | "BONE" | "SKIN" | "MUSCLE" | "TUMOR" | "CANCER" | "NORMAL" |
+        "WILD" | "MUTANT" | "CLONE" | "ASSAY" | "CYCLE" | "RATIO" | "LEVEL" | "FACTOR" | "PROTEIN" |
+        "ALPHA" | "BETA" | "GAMMA" | "DELTA" | "KAPPA" | "LAMBDA" | "SIGMA" | "OMEGA" | "ID" |
+        "NO" | "NUM" | "GC" | "TM" | "BP" | "KB" | "MB" | "NG" | "UG" | "MG" | "ML" | "UL" | "MM" |
+        "UM" | "NM" | "PM" | "HR" | "HRS" | "SEC" | "WK" | "MO" | "YR" | "SD" | "SE" | "SEM" | "CI" |
+        "OR" | "RR" | "U6" | "18S" | "28S" | "5S" | "M13" | "T7" | "SP6" | "CMV" | "SV40" | "PGK" |
+        "EF1A" | "CAG" | "ROSA26" | "PLKO" | "PGL3" | "PCDNA" | "PRIMER3" | "BLAST" | "NCBI" | "MGI" |
+        "ENSEMBL" | "REFSEQ" | "GENBANK" | "ACCESSION" | "NOTE" | "NOTES" | "SOURCE" | "VENDOR" |
+        "CATALOG" | "BRAND" | "F1" | "F2" | "F3" | "F4" | "F5" | "R1" | "R2" | "R3" | "R4" | "R5" |
+        "P1" | "P2" | "P3" | "S1" | "S2" | "S3" | "S4" | "T1" | "T2" | "T3" | "M1" | "M2" | "M3" |
+        "G1" | "G2" | "G3" | "HP" | "CP" | "RPE" | "AGA" | "HC1" | "HC4" | "HC8" |
+        "MET" | "SRC" | "RET" | "JUN" | "FOS" | "MYC" | "BOK" | "BID" | "BIK" | "BIM" | "TAT" |
+        "FAN" | "BAN" | "TAN" | "DAN" | "ACE" | "AID" | "AIR" | "AMP" | "ARC" | "ASK" | "BAG" |
+        "BAT" | "BAY" | "BED" | "BET" | "BIN" | "BIO" | "BOW" | "BOY" | "BUD" | "BUG" | "BUS" |
+        "BUY" | "CAB" | "CAM" | "COD" | "COL" | "CON" | "COP" | "COW" | "COX" | "CRY" | "CUP" |
+        "DEN" | "DIE" | "DIG" | "DIM" | "DIP" | "DOG" | "DON" | "DOT" | "DRY" | "DUE" | "DYE" |
+        "ERA" | "ERR" | "ETA" | "EYE" | "FED" | "FEE" | "FIG" | "FIN" | "FIX" | "FLU" | "FOG" |
+        "FOX" | "FRY" | "GAP" | "GEL" | "GEM" | "GEN" | "GUT" | "GUY" | "GYM" | "HAG" | "HAM" |
+        "HEM" | "HEN" | "HEP" | "HEX" | "HID" | "HIP" | "HUG" | "HUM" | "HUT" | "INN" | "INS" |
+        "IVY" | "JAM" | "JAW" | "JET" | "JOG" | "JOY" | "JUG" | "KIN" | "LAC" | "LAD" | "LAG" |
+        "LAM" | "LAX" | "LEA" | "LEU" | "LIB" | "LIT" | "MAC" | "MAD" | "MAG" | "MAR" | "MED" |
+        "MEM" | "MIC" | "MIG" | "MIL" | "MIR" | "MIS" | "MOB" | "MOD" | "MOL" | "MOM" | "MON" |
+        "MUD" | "MUG" | "MUS" | "MUT" | "NAP" | "NIL" | "NOD" | "NOR" | "NOS" | "NUT" | "OAK" |
+        "OAR" | "OAT" | "OHM" | "OIL" | "ORE" | "OVA" | "OWL" | "PAC" | "PAL" | "PAP" | "PAW" |
+        "PEA" | "PEP" | "PHI" | "PIC" | "PIE" | "PLY" | "POL" | "PSI" | "PUG" | "PUN" | "PUP" |
+        "RAD" | "RAG" | "RAM" | "RAP" | "RAY" | "REC" | "REG" | "REM" | "RES" | "RHO" | "RIP" |
+        "ROB" | "ROC" | "ROM" | "ROT" | "RUG" | "RUM" | "RUT" | "RYE" | "SAC" | "SAG" | "SAL" |
+        "SAP" | "SEN" | "SER" | "SEW" | "SIB" | "SIC" | "SIM" | "SIR" | "SIS" | "SKI" | "SOD" |
+        "SOL" | "SOM" | "SOP" | "SOS" | "SOW" | "SOY" | "SPA" | "SPY" | "SUB" | "SUE" | "SUP" |
+        "SYN" | "TAD" | "TAM" | "TAR" | "TAU" | "TEL" | "THO" | "THY" | "TIC" | "TIL" | "TOE" |
+        "TOM" | "TON" | "TOR" | "TOT" | "TOW" | "TOY" | "TUG" | "TUN" | "UPS" | "URN" | "VAC" |
+        "VAR" | "VAS" | "VAT" | "VEG" | "VET" | "VEX" | "VID" | "VIE" | "VIM" | "VIS" | "VOW" |
+        "WAD" | "WAG" | "WAX" | "WED" | "WEE" | "WIG" | "WOE" | "WOK" | "WOO" | "WRY" | "YAK" |
+        "YAM" | "YAP" | "YAW" | "YEN" | "YEW" | "YIN" | "ZAG" | "ZAP" | "ZED" | "ZIG" | "ZIP" |
+        "ZOO" | "FOLLOWING" | "METHODS" | "RESULTS" | "TABLE" | "FIGURE" | "BRIEFLY" | "USING" |
+        "AFTER" | "BEFORE" | "DURING" | "REACTIONS" | "CYCLING" | "CONDITIONS" | "AMPLIFICATION" |
+        "SANGON" | "INVITROGEN" | "SIGMA" | "THERMO" | "FISHER" | "TAKARA" | "QIAGEN" | "PROMEGA" |
+        "ADDGENE" | "RIBOBIO" | "GENEPHARMA" | "BIO" | "RAD" | "APPLIED" | "BIOSYSTEMS" | "RT" => true
+        _ => false
+    }
+}
+
+priv fn is_table_3letter_allowlist(w: str) -> bool {
+    match w {
+        "TNF" | "BAX" | "FAS" | "FOS" | "JUN" | "MYC" | "AKT" | "SRC" | "MET" | "KIT" | "RET" |
+        "ATM" | "ATR" | "ALB" | "AFP" | "TTR" | "VIM" | "FN1" | "SHH" | "LEP" | "INS" | "GCG" |
+        "IL2" | "IL4" | "IL6" | "CAT" | "BID" | "BAD" | "BIK" | "BIM" | "BOK" | "MAX" | "ERG" |
+        "FYN" | "LCK" | "LYN" | "HCK" | "SYK" | "VAV" | "REL" | "MYB" | "TBP" | "B2M" | "HGS" |
+        "SMO" | "ENG" | "AIF" | "CD4" | "CD8" | "PGR" | "VDR" | "AHR" | "HSL" | "MBP" | "MOG" |
+        "PLP" | "AQP" | "THY" | "KLF" | "PAX" | "SOX" | "HOX" | "TBX" | "WNT" | "BMP" | "FGF" |
+        "IGF" | "TGF" | "IFN" | "CCL" | "MMP" | "TLR" | "NLR" | "RIG" | "IRF" | "MAP" | "JAK" |
+        "CDK" | "RB1" | "P53" | "P21" | "P16" | "P62" | "LC3" | "SOD" | "GPX" | "NOS" | "COX" |
+        "LOX" | "UCP" | "CPT" | "ACC" | "SCD" | "LPL" | "HIF" | "NRF" | "OCT" | "LGR" | "HES" |
+        "DLL" | "JAG" | "YAP" | "TAZ" | "MST" | "ATG" | "ULK" | "SYP" | "DAT" | "GAD" | "ASC" |
+        "BIP" | "GRP" | "XBP" | "ATF" | "IRE" | "PER" | "CRY" | "ROR" | "DBP" | "ESR" | "SHP" |
+        "FXR" | "LXR" | "PXR" | "CAR" | "HNF" | "FOX" | "PDX" | "MAF" | "GCK" | "PCK" | "OPN" |
+        "BSP" | "OCN" | "ALP" | "OSX" | "MYH" | "ANP" | "BNP" | "PLN" | "RYR" | "VWF" | "TPA" |
+        "UPA" | "PAI" | "FLG" | "IVL" | "LOR" | "MUC" | "BMI" | "GLI" | "FTH" | "FTL" | "NQO" |
+        "GCL" | "HSP" | "SIR" | "NAM" | "CHK" | "RAD" | "BAK" | "BCL" | "MCL" | "ZEB" => true
+        _ => false
+    }
+}
+
+priv fn strip_trailing_orient(s: str) -> str {
+    let n = s.len()
+    let end = n
+    while end > 0u64 && is_ascii_digit(s.byte(end - 1u64)) { end -= 1u64 }
+    let sep = end
+    while sep > 0u64 && s.byte(sep - 1u64) != 45u8 && s.byte(sep - 1u64) != 95u8 { sep -= 1u64 }
+    if sep > 1u64 {
+        let suf = std.text.ascii_upper_str(s[sep..end].clone())
+        if suf == "F" || suf == "R" || suf == "FWD" || suf == "REV" || suf == "S" || suf == "AS" {
+            return s[0u64..sep - 1u64].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn canonical_gene_symbol(raw: str) -> str {
+    let s = norm_dashes(raw.trim())
+    let su0 = std.text.ascii_upper_str(s).replace(" ", "")
+    let syn0 = synonym_map(su0)
+    if !syn0.is_empty() { return syn0 }
+
+    // Strip lowercase sh/si/sg prefix ONLY when followed by separator or uppercase
+    // (never strip Title-Case gene roots like Shmt2, Shh, Shank1, Sirt1, Sgk1).
+    if s.len() >= 3u64 && (s.starts_with("sh") || s.starts_with("si") || s.starts_with("sg")) {
+        let b2 = s.byte(2u64)
+        if b2 == 45u8 || b2 == 95u8 {
+            if s.len() > 3u64 { s = s[3u64..s.len()].clone() }
+        } else if std.text.is_ascii_upper(b2) {
+            s = s[2u64..s.len()].clone()
+        }
+    }
+
+    s = strip_trailing_orient(s)
+
+    // Strip leading mouse species prefix: mGapdh, m-Gapdh, m_Il6, muGapdh, msGapdh
+    if s.len() >= 4u64 && (s.starts_with("mu") || s.starts_with("ms")) {
+        let idx = if s.byte(2u64) == 45u8 || s.byte(2u64) == 95u8 { 3u64 } else { 2u64 }
+        if idx < s.len() && std.text.is_ascii_upper(s.byte(idx)) && s.len() - idx >= 2u64 {
+            s = s[idx..s.len()].clone()
+        }
+    } else if s.len() >= 3u64 && s.byte(0u64) == 109u8 {
+        let idx = if s.byte(1u64) == 45u8 || s.byte(1u64) == 95u8 { 2u64 } else { 1u64 }
+        if idx < s.len() && std.text.is_ascii_upper(s.byte(idx)) && s.len() - idx >= 2u64 {
+            s = s[idx..s.len()].clone()
+        }
+    }
+
+    let su = std.text.ascii_upper_str(s)
+    let syn1 = synonym_map(su)
+    if !syn1.is_empty() { return syn1 }
+    su
+}
+
+priv fn is_primary_gene(gene: str, biotype: str) -> bool {
+    let bt = std.text.ascii_lower_str(biotype)
+    if bt.contains("pseudogene") || bt == "tec" { return false }
+    if gene.is_empty() { return false }
+    // GM\d+
+    if gene.len() >= 3u64 && gene.starts_with("GM") {
+        let all_d = for i in 2u64..gene.len() {
+            if !is_ascii_digit(gene.byte(i)) { break false }
+        } else { true }
+        if all_d { return false }
+    }
+    // ENSMUSG\d+
+    if gene.len() >= 8u64 && gene.starts_with("ENSMUSG") && is_ascii_digit(gene.byte(7u64)) {
+        return false
+    }
+    // AC\d+\.\d+ or AL\d+\.\d+
+    if gene.len() >= 5u64 && (gene.starts_with("AC") || gene.starts_with("AL")) && is_ascii_digit(gene.byte(2u64)) && gene.contains(".") {
+        return false
+    }
+    // \d+[A-Z0-9]+RIK
+    if gene.len() >= 5u64 && is_ascii_digit(gene.byte(0u64)) && gene.ends_with("RIK") {
+        return false
+    }
+    // .*-PS\d*
+    if (try gene.rfind("-PS")).ok() is .Some(idx) {
+        let ok = for i in idx + 3u64..gene.len() {
+            if !is_ascii_digit(gene.byte(i)) { break false }
+        } else { true }
+        if ok { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// General oligo claim extraction (tightened prose parsing + clause isolation)
+// ---------------------------------------------------------------------------
+
+priv struct Claim {
+    gene: str
+    strand: str
+    seq: str
+    row: u64
+    genomic_ctx: bool
+    mouse_ctx: bool
+    non_mouse_ctx: bool
+}
+
+priv struct Tok {
+    text: str
+    is_semi: bool
+    is_dot: bool
+}
+
+priv fn tokenize_with_breaks(text: str) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == 59u8 {
+            out.push(Tok { text: ";", is_semi: true, is_dot: false })
+            i += 1u64
+            continue
+        }
+        if (b == 46u8 || b == 33u8 || b == 63u8) && (i + 1u64 == n || std.text.is_ascii_space(text.byte(i + 1u64))) {
+            out.push(Tok { text: ".", is_semi: false, is_dot: true })
+            i += 1u64
+            continue
+        }
+        if !std.text.is_ascii_alnum(b) {
+            i += 1u64
+            continue
+        }
+        let start = i
+        while i < n && std.text.is_ascii_alnum(text.byte(i)) { i += 1u64 }
+        out.push(Tok { text: text[start..i].clone(), is_semi: false, is_dot: false })
+    }
+    out
+}
+
+priv struct ReagentRx {
+    genomic: regex.Matcher
+    mouse_local: regex.Matcher
+    non_mouse_local: regex.Matcher
+    mouse_paper: regex.Matcher
+    control: regex.Matcher
+    knockdown: regex.Matcher
+    primer_prose: regex.Matcher
+    fwd_marker: regex.Matcher
+    rev_marker: regex.Matcher
+    nt_run: regex.Matcher
+    dtdt_tail: regex.Matcher
+    alias_sym: regex.Matcher
+    mouse_sym: regex.Matcher
+}
+
+priv fn compile_reagent_rx() -> ReagentRx fails { regex.Refused } {
+    ReagentRx {
+        genomic: regex.Matcher.compile(r"\b(?:promoter|chip(?:[-_ ]?q?pcr)?|chromatin\s+immunoprecipitation|binding\s+site|enhancer|mutagenesis|site[- ]?directed|quik?k?change|genotyp(?:e|ing)|knockout\s+verification|flox(?:ed)?|loxp|cre[- ]?lox|cloning|restriction|subclon|overexpression\s+construct|plasmid|bisulfite|methylation[- ]specific|msp|sequencing\s+primer|sanger|intron(?:ic)?|genomic\s+dna|gdna|exon\s*\d+|crispr\s+edit|indel|t7e1|surveyor|amplicon\s+seq|southern|northern|rip[- ]?q?pcr|clip[- ]?seq|cut&run|cut&tag|atac)\b", .{})?,
+        mouse_local: regex.Matcher.compile(r"\b(?:mouse|mice|murine|mus\s+musculus|mmu[-_])\b", .{})?,
+        non_mouse_local: regex.Matcher.compile(r"\b(?:human|homo\s+sapiens|hsa[-_]|rat|rattus|rno[-_]|zebrafish|danio|drosophila|bovine|porcine|pig|rabbit|canine|dog|monkey|macaque|yeast|saccharomyces|e\.?\s*coli|bacterial|virus|viral|sars[- ]?cov|hiv|hbv|hcv|ebv|cmv|hsv|influenza|plasmodium|candida|arabidopsis|plant|rice|maize|wheat|chicken|gallus|xenopus|caenorhabditis|c\.?\s*elegans)\b", .{})?,
+        mouse_paper: regex.Matcher.compile(r"\b(?:mouse|mice|murine|mus\s+musculus|c57bl/?6[jn]?|balb/?c|fvb/?n?|129s\d?|nod/?scid|nsg|db/db|ob/ob|apoe-/-|raw\s*264\.7|3t3[- ]?l1|nih/?3t3|b16[- ]?f10|4t1|mc38|ct26|bv[- ]?2|c2c12|neuro[- ]?2a|mefs?|bmdms?|splenocytes?|bone\s+marrow[- ]derived)\b", .{})?,
+        control: regex.Matcher.compile(r"\b(?:(?:si|sh|sg)(?:rna)?[- ]?)?(?:nc|ntc|ctrl|control|neg\.?\s*ctrl|scrambl(?:e|ed)|negative\s+control|non[- ]?targeting|mock|empty\s+vector|luciferase|gfp|egfp|lacz|cre|neo|rtta|cas9)\b|\b(?:sh|si)(?:nt|nc|scr)\b", .{})?,
+        knockdown: regex.Matcher.compile(r"(?:\b(?:si|sh|sg|SI|SH|SG)(?:rna|RNA)?[-_ ]|\b(?:si|sh|sg)[A-Z][a-zA-Z0-9])", .{})?,
+        primer_prose: regex.Matcher.compile(r"\b(?:primer|forward|fwd|reverse|rev|sense|antisense|upstream|downstream|q?rt[- ]?pcr|qpcr)\b", .{})?,
+        fwd_marker: regex.Matcher.compile(r"\b(?:forward|fwd|sense)\b|[-_]f\b", .{})?,
+        rev_marker: regex.Matcher.compile(r"\b(?:reverse|rev|antisense)\b|[-_]r\b", .{})?,
+        nt_run: regex.Matcher.compile(r"\b[ACGTUacgtu]{4,}\b", .{})?,
+        dtdt_tail: regex.Matcher.compile(r"([ACGTUacgtu]{16,})\s*[dD][tT]\s*[dD][tT]", .{})?,
+        alias_sym: regex.Matcher.compile(r"(?:il[- ]?1[βb]|il[- ]?1[αa]|il[- ]?\d{1,2}[ab]?|tnf[- ]?[αa]|ifn[- ]?[γgαaβb]|tgf[- ]?[βb][123]?|cox[- ]?[12]|ho[- ]?1|mcp[- ]?1|mip[- ]?1[αaβb]|pd[- ]?l1|pd[- ]?1|zo[- ]?1|pgc[- ]?1[αaβb]|hif[- ]?1[αa]|ppar[- ]?[αaγgδd]|mmp[- ]?\d{1,2}|timp[- ]?[1234]|sirt[- ]?[1-7]|ucp[- ]?[123]|inos|enos|nnos|(?:β|beta)[- ]?actin|(?:α|alpha)[- ]?sma|e[- ]?cadherin|n[- ]?cadherin|f4/80|cd11b|cd11c|cd31|lc3b?|p62|p53|p21|p16|nrf2|oct4|drp1|glut4|srebp[- ]?1c?|acc1|atgl|bmal1|grp78|bip|chop)", .{})?,
+        mouse_sym: regex.Matcher.compile(r"(?:(?:sh|si|sg|mu|ms|m)[-_]?)?(?:mt-[A-Z][a-z0-9]{1,8}|H2-[A-Z][a-z0-9]{1,6}|[A-Z][a-z][A-Za-z0-9]{0,12}(?:-[A-Za-z0-9]{1,6})?|[A-Z][A-Z0-9]{1,12}(?:-[A-Z0-9]{1,6})?)", .{})?,
+    }
+}
+
+priv fn has_potential_oligo(text: str) -> bool {
+    let run = 0u64
+    let n = text.len()
+    for i in 0u64..n {
+        let b = text.byte(i)
+        let u = std.text.ascii_upper(b)
+        if nucleotide(u) {
+            run += 1u64
+            if run >= 8u64 { return true }
+        } else if b == 32u8 && run >= 4u64 {
+            // allow single space split inside oligo
+        } else {
+            run = 0u64
+        }
+    }
+    false
+}
+
+priv fn has_genomic_ctx(text: str, rx: ReagentRx) -> bool {
+    regex.is_match(rx.genomic, std.text.ascii_lower_str(norm_dashes(text)))
+}
+
+priv fn has_mouse_local(text: str, rx: ReagentRx) -> bool {
+    regex.is_match(rx.mouse_local, std.text.ascii_lower_str(norm_dashes(text)))
+}
+
+priv fn has_non_mouse_local(text: str, rx: ReagentRx) -> bool {
+    regex.is_match(rx.non_mouse_local, std.text.ascii_lower_str(norm_dashes(text)))
+}
+
+priv fn claims_in(text: str, row: u64, in_prose: bool, genomic_ctx: bool, mouse_ctx: bool, non_mouse_ctx: bool, mut claims: Vec<Claim>) {
+    if text.len() < 16u64 { return }
+    let tokens = tokenize_with_breaks(norm_dashes(text))
+    let exclude: Vec<str> = ["CONTROL", "NC", "NTC", "CTRL", "SCRAMBLE", "SCRAMBLED", "SINC", "SHNC", "NONTARGETING", "NEGATIVE", "MUTAGENESIS", "DUPLEX"]
+    let gene = ""
+    let pending_fwd_gene = ""
+    let strand = ""
+    let last_bound_strand = ""
+    let bound_count = 0u64
+    let tokens_since_gene = 0u64
+    let skip_clause = false
+    let i = 0u64
+    let clause_first = claims.len()
+
+    while i < tokens.len() && claims.len() < 4096u64 {
+        let tok = tokens[i]
+        i += 1u64
+
+        if tok.is_semi || tok.is_dot {
+            if !skip_clause && claims.len() == clause_first + 2u64
+                && claims[clause_first].gene == claims[clause_first + 1u64].gene
+                && claims[clause_first].strand == "primer"
+                && claims[clause_first + 1u64].strand == "primer" {
+                claims[clause_first].strand = "forward"
+                claims[clause_first + 1u64].strand = "reverse"
+            }
+            if tok.is_semi && !skip_clause && bound_count == 1u64 && last_bound_strand == "forward" && !gene.is_empty() {
+                pending_fwd_gene = gene.clone()
+            } else {
+                pending_fwd_gene = ""
+            }
+            gene = ""
+            strand = ""
+            last_bound_strand = ""
+            bound_count = 0u64
+            tokens_since_gene = 0u64
+            skip_clause = false
+            clause_first = claims.len()
+            continue
+        }
+
+        if skip_clause { continue }
+
+        let raw = tok.text
+        let w = std.text.ascii_upper_str(raw)
+        if exclude.contains(w) {
+            if !in_prose { break }
+            skip_clause = true
+            gene = ""
+            pending_fwd_gene = ""
+            strand = ""
+            bound_count = 0u64
+            continue
+        }
+
+        if !gene.is_empty() && in_prose {
+            tokens_since_gene += 1u64
+            if tokens_since_gene > 12u64 {
+                gene = ""
+                strand = ""
+                bound_count = 0u64
+                tokens_since_gene = 0u64
+            }
+        }
+
+        if w == "FORWARD" || w == "FWD" || w == "F" {
+            strand = "forward"
+            pending_fwd_gene = ""
+            continue
+        }
+        if w == "REVERSE" || w == "REV" || w == "R" || w == "ANTISENSE" {
+            if gene.is_empty() && !pending_fwd_gene.is_empty() {
+                gene = pending_fwd_gene.clone()
+                tokens_since_gene = 0u64
+                bound_count = 1u64
+            }
+            pending_fwd_gene = ""
+            strand = "reverse"
+            continue
+        }
+        if w == "SIRNA" || w == "SHRNA" || w == "SGRNA" || w == "SI" || w == "SH" || w == "SG" {
+            pending_fwd_gene = ""
+            strand = if w.starts_with("SI") { "siRNA" } else if w.starts_with("SG") { "sgRNA" } else { "shRNA" }
+            continue
+        }
+
+        if oligo(w) && !gene.is_empty() && (w.len() >= 3u64 || raw == w) {
+            let seq = w.clone()
+            while i < tokens.len() && !tokens[i].is_semi && !tokens[i].is_dot {
+                let next_raw = tokens[i].text
+                let next = std.text.ascii_upper_str(next_raw)
+                if !oligo(next) || (seq.len() >= 16u64 && next.len() >= 16u64) || (next.len() < 3u64 && next != next_raw) { break }
+                seq.push(next)
+                i += 1u64
+            }
+            if seq.len() >= 16u64 && seq.len() <= 60u64 {
+                let orient = if strand.is_empty() { "primer" } else { strand.clone() }
+                let seq_dna = seq.replace("U", "T")
+                claims.push(Claim {
+                    gene: gene.clone(),
+                    strand: orient.clone(),
+                    seq: seq_dna,
+                    row,
+                    genomic_ctx,
+                    mouse_ctx,
+                    non_mouse_ctx,
+                })
+                bound_count += 1u64
+                last_bound_strand = orient.clone()
+                tokens_since_gene = 0u64
+                pending_fwd_gene = ""
+                if strand == "forward" || strand == "reverse" { strand = "" }
+                if in_prose && (bound_count >= 2u64 || orient == "siRNA" || orient == "shRNA" || orient == "sgRNA") {
+                    gene = ""
+                    strand = ""
+                    bound_count = 0u64
+                    tokens_since_gene = 0u64
+                }
+            }
+            continue
+        }
+
+        if w.len() < 2u64 || w.len() > 20u64 || !std.text.is_ascii_alpha(w.byte(0u64)) { continue }
+        if is_symbol_stopword(w) {
+            if in_prose || !is_table_3letter_allowlist(w) { continue }
+        }
+        if (raw.starts_with("si") || raw.starts_with("sh") || raw.starts_with("sg")) && raw.len() > 3u64 && std.text.is_ascii_upper(raw.byte(2u64)) {
+            strand = if raw.starts_with("si") { "siRNA" } else if raw.starts_with("sg") { "sgRNA" } else { "shRNA" }
+            gene = canonical_gene_symbol(raw)
+            bound_count = 0u64
+            tokens_since_gene = 0u64
+            pending_fwd_gene = ""
+        } else if raw.len() >= 3u64 && raw.byte(0u64) == 109u8 && std.text.is_ascii_upper(raw.byte(1u64)) && !(w.len() >= 16u64 && oligo(w)) {
+            // mGapdh, mIl6, mTrp53
+            let cand = canonical_gene_symbol(raw)
+            if !is_symbol_stopword(cand) || !in_prose {
+                gene = cand
+                bound_count = 0u64
+                tokens_since_gene = 0u64
+                pending_fwd_gene = ""
+            }
+        } else if std.text.is_ascii_upper(raw.byte(0u64)) && !(w.len() >= 16u64 && oligo(w)) {
+            let cand = canonical_gene_symbol(raw)
+            if !cand.is_empty() && (!is_symbol_stopword(cand) || (!in_prose && is_table_3letter_allowlist(cand))) {
+                gene = cand
+                bound_count = 0u64
+                tokens_since_gene = 0u64
+                pending_fwd_gene = ""
             }
         }
     }
+
+    if !skip_clause && claims.len() == clause_first + 2u64
+        && claims[clause_first].gene == claims[clause_first + 1u64].gene
+        && claims[clause_first].strand == "primer"
+        && claims[clause_first + 1u64].strand == "primer" {
+        claims[clause_first].strand = "forward"
+        claims[clause_first + 1u64].strand = "reverse"
+    }
+}
+
+priv fn extract_general_claims(article: ParsedArticle, rx: ReagentRx) -> Vec<Claim> {
+    let claims: Vec<Claim> = []
+    let row_id = 0u64
+    for tbl in article.tables {
+        let meta = "${tbl.label} ${tbl.caption} ${std.text.join(tbl.headers, " ")}"
+        let tbl_genomic = has_genomic_ctx(meta, rx)
+        let tbl_mouse = has_mouse_local(meta, rx) && !has_non_mouse_local(meta, rx)
+        let tbl_non_mouse = has_non_mouse_local(meta, rx) && !has_mouse_local(meta, rx)
+        for row in tbl.rows {
+            row_id += 1u64
+            let joined = std.text.join(row, " ")
+            if !has_potential_oligo(joined) { continue }
+            let g_ctx = tbl_genomic || has_genomic_ctx(joined, rx)
+            let m_ctx = has_mouse_local(joined, rx) || (tbl_mouse && !has_non_mouse_local(joined, rx))
+            let nm_ctx = has_non_mouse_local(joined, rx) || (tbl_non_mouse && !has_mouse_local(joined, rx))
+            claims_in(joined, row_id, false, g_ctx, m_ctx, nm_ctx, mut claims)
+        }
+    }
+    for para in article.paragraphs {
+        if para.section_kind == "abstract" { continue }
+        row_id += 1u64
+        if !has_potential_oligo(para.text) { continue }
+        let g_ctx = has_genomic_ctx(para.section_title, rx) || has_genomic_ctx(para.text, rx)
+        let m_ctx = has_mouse_local(para.text, rx)
+        let nm_ctx = has_non_mouse_local(para.text, rx)
+        claims_in(para.text, row_id, true, g_ctx, m_ctx, nm_ctx, mut claims)
+    }
     claims
 }
+
+// ---------------------------------------------------------------------------
+// Mouse primer-pair / knockdown claim extraction (ported from reagent_bio_v14)
+// ---------------------------------------------------------------------------
+
+priv struct MouseOligoClaim {
+    kind: str         // "primer_pair" or "knockdown"
+    label: str
+    raw_label: str
+    seqs: Vec<str>
+    context: str
+    source_kind: str  // "table" or "prose"
+    explicit_mouse: bool
+}
+
+priv struct Span {
+    lo: u64
+    hi: u64
+    text: str
+}
+
+priv fn glue_split_runs(s: str, rx: ReagentRx) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let copied = 0u64
+    let prev_end = 0u64
+    let prev_len = 0u64
+    for m in rx.nt_run.captures_all(s) {
+        let .Some(sp) = m.get(0u64) else { continue }
+        let cur_len = sp.hi - sp.lo
+        let joinable = prev_len > 0u64
+            && sp.lo == prev_end + 1u64
+            && s.byte(prev_end) == 32u8
+            && (prev_len < 17u64 || cur_len < 17u64)
+            && prev_len + cur_len <= 80u64
+        if joinable {
+            out.push_str(s[copied..prev_end])
+            copied = sp.lo
+            prev_len = 0u64
+        } else {
+            prev_len = cur_len
+        }
+        prev_end = sp.hi
+    }
+    out.push_str(s[copied..s.len()])
+    out.to_str() ?? s.clone()
+}
+
+priv fn strip_dtdt_tails(s: str, rx: ReagentRx) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let copied = 0u64
+    for m in rx.dtdt_tail.captures_all(s) {
+        let .Some(full_sp) = m.get(0u64) else { continue }
+        let .Some(seq_sp) = m.get(1u64) else { continue }
+        out.push_str(s[copied..full_sp.lo])
+        out.push_str(s[seq_sp.lo..seq_sp.hi])
+        out.push_str("TT")
+        copied = full_sp.hi
+    }
+    if copied == 0u64 { return s.clone() }
+    out.push_str(s[copied..s.len()])
+    out.to_str() ?? s.clone()
+}
+
+priv fn find_nt_words(s: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        if !std.text.is_ascii_alnum(s.byte(i)) {
+            i += 1u64
+            continue
+        }
+        let start = i
+        let all_nt = true
+        while i < n && std.text.is_ascii_alnum(s.byte(i)) {
+            let u = std.text.ascii_upper(s.byte(i))
+            if !nucleotide(u) { all_nt = false }
+            i += 1u64
+        }
+        let len = i - start
+        if all_nt && len >= 18u64 && len <= 80u64 {
+            out.push(Span { lo: start, hi: i, text: s[start..i].clone() })
+        }
+    }
+    out
+}
+
+priv fn is_hairpin_prefix(p: str) -> bool {
+    p.is_empty() || p == "CCGG" || p == "GATCC" || p == "GATCCCC" || p == "TCGAG" || p == "CACC" || p == "ACCG" || p == "TTTG"
+}
+
+priv fn extract_hairpin_stem(seq: str) -> str {
+    let loops: Vec<str> = ["CTCGAG", "TTCAAGAGA", "TCAAGAG", "AAGTTCTCT", "TCTCTTGAA", "CTTCCTGTCAGA"]
+    let found = ""
+    let count = 0u64
+    for lp in loops {
+        let start_search = 0u64
+        while start_search + lp.len() <= seq.len() {
+            let .Some(rel) = (try seq[start_search..seq.len()].find(lp)).ok() else { break }
+            let m_st = start_search + rel
+            let m_en = m_st + lp.len()
+            start_search = m_st + 1u64
+            for n in 19u64..24u64 {
+                if m_st < n || m_en + n > seq.len() { continue }
+                let st = m_st - n
+                let arm = seq[st..m_st].clone()
+                let tail = seq[m_en + n..seq.len()].clone()
+                let pref = seq[0u64..st].clone()
+                if is_hairpin_prefix(pref) && seq[m_en..m_en + n] == complement(arm) && (tail.is_empty() || (tail.starts_with("TTT") && tail.len() <= 12u64)) {
+                    if found.is_empty() {
+                        found = arm
+                        count = 1u64
+                    } else if found != arm {
+                        count += 1u64
+                    }
+                }
+            }
+        }
+    }
+    if count == 1u64 { found } else { "" }
+}
+
+priv fn has_mouse_paper_context(article: ParsedArticle, rx: ReagentRx) -> bool {
+    let combined = std.text.ascii_lower_str("${article.title} ${article.abstract_text} ${article.full_body_text}")
+    regex.is_match(rx.mouse_paper, combined)
+}
+
+priv fn has_control_tag(label_part: str, rx: ReagentRx) -> bool {
+    regex.is_match(rx.control, std.text.ascii_lower_str(norm_dashes(label_part)))
+}
+
+priv fn has_knockdown_tag(label_part: str, rx: ReagentRx) -> bool {
+    regex.is_match(rx.knockdown, label_part)
+}
+
+priv fn has_primer_prose_kw(label_part: str, rx: ReagentRx) -> bool {
+    regex.is_match(rx.primer_prose, std.text.ascii_lower_str(norm_dashes(label_part)))
+}
+
+priv fn is_misparsed_symbol(text: str, start: u64, end: u64) -> bool {
+    let raw = text[start..end].clone()
+    let before = text[0u64..start].clone()
+    let after = text[end..text.len()].clone()
+    // Parenthetical oligo IDs like (F3) / (R2)
+    if raw.len() >= 2u64 && (raw.byte(0u64) == 70u8 || raw.byte(0u64) == 82u8) {
+        let all_d = for k in 1u64..raw.len() {
+            if !is_ascii_digit(raw.byte(k)) { break false }
+        } else { true }
+        if all_d && before.ends_with("(") && after.starts_with(")") { return true }
+    }
+    // "PTH receptor"
+    if !after.is_empty() && std.text.is_ascii_space(after.byte(0u64)) {
+        let rest = std.text.ascii_lower_str(after.trim_start())
+        if rest.starts_with("receptor") && (rest.len() == 8u64 || !std.text.is_ascii_alnum(rest.byte(8u64))) {
+            return true
+        }
+    }
+    // Numeric or non-ASCII prefixed name: 12-LOX, β1-AR
+    if before.ends_with("-") && before.len() >= 2u64 {
+        let prev_b = before.byte(before.len() - 2u64)
+        if is_ascii_digit(prev_b) || prev_b >= 128u8 { return true }
+    }
+    let ru = std.text.ascii_upper_str(raw)
+    if ru == "TF" && before.trim_end().ends_with("(") && after.starts_with(")") && std.text.ascii_lower_str(before).contains("transcription factor") {
+        return true
+    }
+    if ru == "SRY" && std.text.ascii_lower_str(after).contains("sex determining region") {
+        return true
+    }
+    if ru == "CAD" && before.ends_with("-") {
+        let bl = std.text.ascii_upper_str(before)
+        if bl.ends_with("E-") || bl.ends_with("N-") || bl.ends_with("P-") || bl.ends_with("VE-") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_label_symbol(label_text: str, is_table_cell: bool, rx: ReagentRx) -> (str, str, bool) {
+    let cleaned = norm_dashes(label_text)
+
+    // 1. Check explicit multi-token biomedical aliases (IL-1β, TNF-α, β-actin, E-cadherin, etc.)
+    let low = std.text.ascii_lower_str(cleaned)
+    let last_alias = ""
+    for m in rx.alias_sym.captures_all(low) {
+        let .Some(sp) = m.get(0u64) else { continue }
+        if sp.lo > 0u64 && std.text.is_ascii_alnum(low.byte(sp.lo - 1u64)) { continue }
+        if sp.hi < low.len() && std.text.is_ascii_alnum(low.byte(sp.hi)) { continue }
+        last_alias = low[sp.lo..sp.hi].clone()
+    }
+    if !last_alias.is_empty() {
+        let canon = canonical_gene_symbol(last_alias)
+        if !canon.is_empty() { return (canon, last_alias, false) }
+    }
+
+    // 2. General mouse/human gene symbol matcher
+    let best_canon = ""
+    let best_raw = ""
+    let best_explicit_mouse = false
+    let word_count = std.text.split_whitespace(cleaned).len()
+
+    for m in rx.mouse_sym.captures_all(cleaned) {
+        let .Some(sp) = m.get(0u64) else { continue }
+        if sp.lo > 0u64 && is_word_or_dash(cleaned.byte(sp.lo - 1u64)) { continue }
+        if sp.hi < cleaned.len() && std.text.is_ascii_alnum(cleaned.byte(sp.hi)) { continue }
+        let raw = cleaned[sp.lo..sp.hi].clone()
+        if is_misparsed_symbol(cleaned, sp.lo, sp.hi) { continue }
+        // Reject explicit human/rat prefixes like hGAPDH, h-IL6, rGapdh
+        if raw.len() >= 3u64 && (raw.byte(0u64) == 104u8 || raw.byte(0u64) == 114u8) {
+            let idx = if raw.byte(1u64) == 45u8 || raw.byte(1u64) == 95u8 { 2u64 } else { 1u64 }
+            if idx < raw.len() && std.text.is_ascii_upper(raw.byte(idx)) { continue }
+        }
+        let canon = canonical_gene_symbol(raw)
+        if canon.len() < 2u64 { continue }
+        let all_d = for k in 0u64..canon.len() {
+            if !is_ascii_digit(canon.byte(k)) { break false }
+        } else { true }
+        if all_d { continue }
+        if is_symbol_stopword(canon) {
+            if !(is_table_cell && is_table_3letter_allowlist(canon) && word_count <= 4u64) { continue }
+        }
+        let exp_m = (raw.len() >= 3u64 && raw.byte(0u64) == 109u8 && (std.text.is_ascii_upper(raw.byte(1u64)) || raw.byte(1u64) == 45u8 || raw.byte(1u64) == 95u8))
+            || raw.starts_with("mu") || raw.starts_with("ms")
+        best_canon = canon
+        best_raw = raw
+        best_explicit_mouse = exp_m
+    }
+
+    (best_canon, best_raw, best_explicit_mouse)
+}
+
+priv fn build_mouse_claim(
+    label_part: str,
+    full_row: str,
+    seqs_raw: [str],
+    is_table: bool,
+    table_ctx: str,
+    row_explicit_mouse: bool,
+    rx: ReagentRx,
+) -> Option<MouseOligoClaim> {
+    if has_non_mouse_local(full_row, rx) && !has_mouse_local(full_row, rx) { return .None }
+    if has_control_tag(label_part, rx) { return .None }
+    let duplex = has_knockdown_tag(label_part, rx)
+    if !duplex && has_genomic_ctx(full_row, rx) { return .None }
+
+    let seqs: Vec<str> = []
+    for s in seqs_raw { seqs.push(std.text.ascii_upper_str(s).replace("U", "T")) }
+
+    let ctx_trim = safe_slice(full_row, 0u64, 220u64)
+    let ctx = "$table_ctx | $ctx_trim"
+    let sk = if is_table { "table" } else { "prose" }
+
+    if duplex {
+        if seqs.is_empty() { return .None }
+        let s0 = seqs[0u64].clone()
+        if s0.len() > 40u64 {
+            let stem = extract_hairpin_stem(s0)
+            if stem.is_empty() { return .None }
+            s0 = stem
+        } else if s0.len() == 21u64 && s0.ends_with("TT") && std.text.ascii_lower_str(label_part).contains("si") {
+            s0 = s0[0u64..19u64].clone()
+        }
+        if s0.len() < 18u64 || s0.len() > 30u64 || low_complexity(s0) { return .None }
+        let (sym, raw_tok, exp_m) = extract_label_symbol(label_part, is_table, rx)
+        if sym.is_empty() { return .None }
+        return .Some(MouseOligoClaim {
+            kind: "knockdown",
+            label: sym,
+            raw_label: raw_tok,
+            seqs: [s0],
+            context: ctx,
+            source_kind: sk,
+            explicit_mouse: row_explicit_mouse || exp_m || has_mouse_local(full_row, rx),
+        })
+    } else {
+        if seqs.len() != 2u64 { return .None }
+        let f_seq = seqs[0u64].clone()
+        let r_seq = seqs[1u64].clone()
+        if f_seq.len() < 18u64 || f_seq.len() > 35u64 || r_seq.len() < 18u64 || r_seq.len() > 35u64 { return .None }
+        if f_seq == r_seq || f_seq == complement(r_seq) { return .None }
+        if low_complexity(f_seq) || low_complexity(r_seq) { return .None }
+        if !is_table && !has_primer_prose_kw(label_part, rx) { return .None }
+        let (sym, raw_tok, exp_m) = extract_label_symbol(label_part, is_table, rx)
+        if sym.is_empty() { return .None }
+        return .Some(MouseOligoClaim {
+            kind: "primer_pair",
+            label: sym,
+            raw_label: raw_tok,
+            seqs: [f_seq, r_seq],
+            context: ctx,
+            source_kind: sk,
+            explicit_mouse: row_explicit_mouse || exp_m || has_mouse_local(full_row, rx),
+        })
+    }
+}
+
+priv fn extract_mouse_claims(article: ParsedArticle, rx: ReagentRx) -> Vec<MouseOligoClaim> {
+    if article.is_retraction_or_correction { return [] }
+    let claims: Vec<MouseOligoClaim> = []
+
+    // 1. Tables
+    for tbl in article.tables {
+        let header_str = std.text.join(tbl.headers, " ")
+        let tbl_meta = "${tbl.label} ${tbl.caption} $header_str".trim()
+        if has_genomic_ctx(tbl_meta, rx) { continue }
+
+        let active_species = "unknown"
+        if has_non_mouse_local(tbl_meta, rx) && !has_mouse_local(tbl_meta, rx) {
+            active_species = "non_mouse"
+        } else if has_mouse_local(tbl_meta, rx) && !has_non_mouse_local(tbl_meta, rx) {
+            active_species = "mouse"
+        }
+
+        let has_pending = false
+        let pend_label = ""
+        let pend_seq = ""
+        let pend_row = ""
+        let cap_short = if !tbl.label.is_empty() { tbl.label.clone() } else { safe_slice(tbl.caption, 0u64, 60u64) }
+        let tctx = "Table ${tbl.index} ($cap_short)"
+
+        for row in tbl.rows {
+            let raw_row = std.text.join(row, " ")
+            let joined = if has_potential_oligo(raw_row) { strip_dtdt_tails(glue_split_runs(raw_row, rx), rx) } else { raw_row }
+            let seq_matches = find_nt_words(joined)
+
+            if seq_matches.is_empty() {
+                has_pending = false
+                if has_mouse_local(joined, rx) && !has_non_mouse_local(joined, rx) {
+                    active_species = "mouse"
+                } else if has_non_mouse_local(joined, rx) && !has_mouse_local(joined, rx) {
+                    active_species = "non_mouse"
+                }
+                continue
+            }
+
+            if active_species == "non_mouse" && !has_mouse_local(joined, rx) {
+                has_pending = false
+                continue
+            }
+
+            let row_exp_mouse = active_species == "mouse" || has_mouse_local(joined, rx)
+
+            if seq_matches.len() == 2u64 {
+                has_pending = false
+                let label_part = joined[0u64..seq_matches[0u64].lo].clone()
+                if build_mouse_claim(label_part, joined, [seq_matches[0u64].text.clone(), seq_matches[1u64].text.clone()], true, tctx, row_exp_mouse, rx) is .Some(c) {
+                    claims.push(move c)
+                }
+            } else if seq_matches.len() == 1u64 {
+                let label_part = joined[0u64..seq_matches[0u64].lo].clone()
+                let low = std.text.ascii_lower_str(joined)
+                if has_knockdown_tag(label_part, rx) {
+                    has_pending = false
+                    if build_mouse_claim(label_part, joined, [seq_matches[0u64].text.clone()], true, tctx, row_exp_mouse, rx) is .Some(c) {
+                        claims.push(move c)
+                    }
+                } else if regex.is_match(rx.fwd_marker, low) {
+                    has_pending = true
+                    pend_label = label_part
+                    pend_seq = seq_matches[0u64].text.clone()
+                    pend_row = joined
+                } else if has_pending && regex.is_match(rx.rev_marker, low) {
+                    let f_label = pend_label.clone()
+                    let f_seq = pend_seq.clone()
+                    let f_row = pend_row.clone()
+                    has_pending = false
+                    let (rev_sym, _, _) = extract_label_symbol(label_part, true, rx)
+                    let (fwd_sym, _, _) = extract_label_symbol(f_label, true, rx)
+                    if !rev_sym.is_empty() && !fwd_sym.is_empty() && rev_sym != fwd_sym { continue }
+                    if build_mouse_claim(f_label, "$f_row / $joined", [f_seq, seq_matches[0u64].text.clone()], true, tctx, row_exp_mouse, rx) is .Some(c) {
+                        claims.push(move c)
+                    }
+                } else {
+                    has_pending = false
+                }
+            } else {
+                has_pending = false
+            }
+        }
+    }
+
+    // 2. Methods / other prose paragraphs (semicolon-delimited primer/shRNA lists)
+    for para in article.paragraphs {
+        if para.section_kind != "methods" && para.section_kind != "other" { continue }
+        if !has_potential_oligo(para.text) { continue }
+        if has_genomic_ctx(para.section_title, rx) { continue }
+        let sec_short = if !para.section_title.is_empty() { safe_slice(para.section_title, 0u64, 40u64) } else { "Methods" }
+        let pctx = "Prose ($sec_short)"
+        for seg in para.text.split(";") {
+            if !has_potential_oligo(seg) { continue }
+            let seg_clean = strip_dtdt_tails(glue_split_runs(seg, rx), rx)
+            let seq_matches = find_nt_words(seg_clean)
+            if seq_matches.is_empty() || seq_matches.len() > 2u64 { continue }
+            let raw_label = seg_clean[0u64..seq_matches[0u64].lo].clone()
+            let label_part = if (try raw_label.rfind(". ")).ok() is .Some(dot_idx) {
+                raw_label[dot_idx + 2u64..raw_label.len()].clone()
+            } else {
+                raw_label
+            }
+            let row_exp_mouse = has_mouse_local(seg_clean, rx)
+            if seq_matches.len() == 2u64 {
+                let between = seg_clean[seq_matches[0u64].hi..seq_matches[1u64].lo]
+                if between.contains(". ") { continue }
+                if build_mouse_claim(label_part, seg_clean, [seq_matches[0u64].text.clone(), seq_matches[1u64].text.clone()], false, pctx, row_exp_mouse, rx) is .Some(c) {
+                    claims.push(move c)
+                }
+            } else if seq_matches.len() == 1u64 && has_knockdown_tag(label_part, rx) {
+                if build_mouse_claim(label_part, seg_clean, [seq_matches[0u64].text.clone()], false, pctx, row_exp_mouse, rx) is .Some(c) {
+                    claims.push(move c)
+                }
+            }
+        }
+    }
+
+    claims
+}
+
+// ---------------------------------------------------------------------------
+// Local sequence consistency checks
+// ---------------------------------------------------------------------------
 
 priv fn hit(asset: str, rule: str, c: Claim, other: str, summary: str) -> blood_scanner.Hit {
     blood_scanner.make_hit(rule, "reagent", "batch_v3/$rule", "high", 0.95, asset, summary,
@@ -139,8 +1817,8 @@ priv fn local_hits(asset: str, claims: [Claim]) -> Vec<blood_scanner.Hit> {
     let seen = Set.new<str>()
     for c in claims {
         if owners.get_view(c.seq) is .Some(owner) {
-            if owner != c.gene && seen.insert("dup:${c.seq}:${c.gene}") {
-                let h = hit(asset, "duplicate_reagent_sequence", c, owner, "$owner and ${c.gene} share the printed sequence ${c.seq}")
+            if owner != c.gene && !are_aliases(owner.to_owned(), c.gene) && seen.insert("dup:${c.seq}:${c.gene}") {
+                let h = hit(asset, "duplicate_reagent_sequence", c, owner.to_owned(), "$owner and ${c.gene} share the printed sequence ${c.seq}")
                 h.scanner_name = "batch_v5/duplicate_reagent_sequence"
                 out.push(h)
             }
@@ -160,18 +1838,44 @@ priv fn local_hits(asset: str, claims: [Claim]) -> Vec<blood_scanner.Hit> {
 }
 
 pub fn scan_xml_reagents(asset: str, xml_bytes: [u8]) -> Vec<blood_scanner.Hit> {
-    local_hits(asset, extract(xml_bytes) ?? [])
+    let .Some(article) = parse_jats(xml_bytes) else { return [] }
+    if article.is_retraction_or_correction || !has_potential_oligo(article.full_body_text) { return [] }
+    let rx = compile_reagent_rx() catch { regex.Refused { .. } => return [] }
+    local_hits(asset, extract_general_claims(article, rx))
+}
+
+// ---------------------------------------------------------------------------
+// Unified Streaming GENCODE Reference Matcher (human + mouse, amplicon-aware)
+// ---------------------------------------------------------------------------
+
+priv struct TargetSpec {
+    gene: str
+    is_pair: bool
 }
 
 priv struct Probe {
     seq: str
-    claim: u64
+    target: u64
+    slot: u8
+    is_rev: bool
+}
+
+priv struct TxSite {
+    target: u64
+    slot: u8
+    rel_st: u64
+    rel_en: u64
+    is_rev: bool
 }
 
 priv struct Reference {
     gene: str
+    biotype: str
     known: Set<str>
-    matches: Vec<str>
+    claimed_hit: Vec<bool>
+    primary_match: Vec<str>
+    amplicon_bp: Vec<u64>
+    tx_sites: Vec<TxSite>
     header: std.bytes.Bytes
     reading: bool
     window: Vec<u8>
@@ -180,67 +1884,145 @@ priv struct Reference {
 }
 
 priv fn base(b: u8) -> u64 {
-    if b == 65 { 0 } else if b == 67 { 1 } else if b == 71 { 2 } else { 3 }
+    if b == 65u8 { 0u64 } else if b == 67u8 { 1u64 } else if b == 71u8 { 2u64 } else { 3u64 }
 }
 
-priv fn index_claims(claims: [Claim]) -> Map<u64, Vec<Probe>> {
-    let index = Map.new<u64, Vec<Probe>>()
-    for i in 0..claims.len() {
-        for seq in [claims[i].seq.clone(), complement(claims[i].seq)] {
-            let key = 0u64
-            for j in seq.len()-16..seq.len() { key = key * 4 + base(seq.byte(j)) }
-            let probes = index.remove(key) ?? []
-            probes.push(Probe { seq: seq.clone(), claim: i })
-            index.insert(key, probes)
-        }
-    }
-    index
+priv fn add_probe(mut index: Map<u64, Vec<Probe>>, seq: str, target: u64, slot: u8, is_rev: bool) {
+    if seq.len() < 16u64 || seq.len() > 64u64 { return }
+    let key = 0u64
+    for j in seq.len() - 16u64..seq.len() { key = key * 4u64 + base(seq.byte(j)) }
+    let probes = index.remove(key) ?? []
+    probes.push(Probe { seq: seq.clone(), target, slot, is_rev })
+    index.insert(key, probes)
 }
 
-priv fn header_gene(header: str) -> str {
+priv fn header_gene_and_biotype(header: str) -> (str, str) {
     let fields = header.split("|")
-    if fields.len() >= 6 { return std.text.ascii_upper_str(fields[5]) }
+    if fields.len() >= 6u64 {
+        let g = std.text.ascii_upper_str(fields[5u64].trim())
+        let bt = if fields.len() >= 8u64 { std.text.ascii_lower_str(fields[7u64].trim()) } else { "" }
+        return (g, bt)
+    }
     let parts = std.text.split_whitespace(header)
     for item in parts {
-        if item.starts_with("gene=") || item.starts_with("gene:") { return std.text.ascii_upper_str(item[5..item.len()].clone()) }
+        if item.starts_with("gene=") || item.starts_with("gene:") {
+            return (std.text.ascii_upper_str(item[5u64..item.len()].clone()), "")
+        }
     }
-    if parts.len() == 1 { return std.text.ascii_upper_str(parts[0]) }
-    ""
+    if parts.len() == 1u64 { return (std.text.ascii_upper_str(parts[0u64]), "") }
+    ("", "")
 }
 
-priv fn consume(mut r: Reference, data: [u8], index: Map<u64, Vec<Probe>>) {
+priv fn record_primary_gene(mut r: Reference, tid: u64, gene: str, amp: u64) {
+    let cur = r.primary_match[tid]
+    if cur == "*" || cur == gene { return }
+    if cur.is_empty() {
+        r.primary_match[tid] = gene.clone()
+        if amp > 0u64 && r.amplicon_bp[tid] == 0u64 { r.amplicon_bp[tid] = amp }
+    } else {
+        r.primary_match[tid] = "*"
+    }
+}
+
+priv fn flush_transcript(mut r: Reference, targets: [TargetSpec]) {
+    if r.tx_sites.is_empty() || r.gene.is_empty() {
+        r.tx_sites.clear()
+        return
+    }
+    let g = r.gene.clone()
+    let primary = is_primary_gene(g, r.biotype)
+
+    // First handle single-oligo targets and claimed_hit checks; collect pair targets touched in this transcript
+    let pair_tids: Vec<u64> = []
+    for s in r.tx_sites {
+        let tid = s.target
+        if r.claimed_hit[tid] { continue }
+        if are_aliases(targets[tid].gene, g) {
+            r.claimed_hit[tid] = true
+            continue
+        }
+        if !targets[tid].is_pair {
+            if primary { record_primary_gene(mut r, tid, g, 0u64) }
+        } else {
+            if !pair_tids.contains(tid) { pair_tids.push(tid) }
+        }
+    }
+
+    // For primer-pair targets, check valid opposite-strand 50..600 bp amplicon on this transcript
+    if primary {
+        for tid in pair_tids {
+            if r.claimed_hit[tid] || r.primary_match[tid] == "*" || r.primary_match[tid] == g { continue }
+            let found_amp = 0u64
+            for i in 0u64..r.tx_sites.len() {
+                let sa = r.tx_sites[i]
+                if sa.target != tid || sa.slot != 0u8 { continue }
+                for j in 0u64..r.tx_sites.len() {
+                    let sb = r.tx_sites[j]
+                    if sb.target != tid || sb.slot != 1u8 || sa.is_rev == sb.is_rev { continue }
+                    let l_st = if !sa.is_rev { sa.rel_st } else { sb.rel_st }
+                    let l_en = if !sa.is_rev { sa.rel_en } else { sb.rel_en }
+                    let r_st = if !sa.is_rev { sb.rel_st } else { sa.rel_st }
+                    let r_en = if !sa.is_rev { sb.rel_en } else { sa.rel_en }
+                    if l_en <= r_st && r_en >= l_st {
+                        let amp_len = r_en - l_st
+                        if amp_len >= 50u64 && amp_len <= 600u64 {
+                            found_amp = amp_len
+                            break
+                        }
+                    }
+                }
+                if found_amp > 0u64 { break }
+            }
+            if found_amp > 0u64 {
+                record_primary_gene(mut r, tid, g, found_amp)
+            }
+        }
+    }
+
+    r.tx_sites.clear()
+}
+
+priv fn consume(mut r: Reference, data: [u8], index: Map<u64, Vec<Probe>>, targets: [TargetSpec]) {
     for b in data {
-        if b == 62 {
+        if b == 62u8 {
+            flush_transcript(mut r, targets)
             r.reading = true
             r.header.clear()
-            r.count = 0
-            r.key = 0
+            r.count = 0u64
+            r.key = 0u64
         } else if r.reading {
-            if b == 10 || b == 13 {
+            if b == 10u8 || b == 13u8 {
                 r.reading = false
-                r.gene = header_gene(r.header.to_str() ?? "")
+                let (g, bt) = header_gene_and_biotype(r.header.to_str() ?? "")
+                r.gene = g
+                r.biotype = bt
                 if !r.gene.is_empty() { let _ = r.known.insert(r.gene.clone()) }
-            } else if r.header.len() < 8192 { r.header.push_byte(b) }
+            } else if r.header.len() < 8192u64 { r.header.push_byte(b) }
         } else if !std.text.is_ascii_space(b) {
             let nt = std.text.ascii_upper(b)
             if !nucleotide(nt) || r.gene.is_empty() {
-                r.count = 0
-                r.key = 0
+                r.count = 0u64
+                r.key = 0u64
                 continue
             }
-            r.window[r.count % 64] = if nt == 85 { 84 } else { nt }
-            r.count += 1
-            r.key = (r.key * 4 + base(nt)) & 4294967295
-            if r.count < 16 { continue }
+            r.window[r.count % 64u64] = if nt == 85u8 { 84u8 } else { nt }
+            r.count += 1u64
+            r.key = (r.key * 4u64 + base(nt)) & 4294967295u64
+            if r.count < 16u64 { continue }
             if index.get_view(r.key) is .Some(probes) {
                 for p in probes {
-                    if r.count < p.seq.len() || r.matches[p.claim] == "*" || r.matches[p.claim] == r.gene { continue }
-                    let ok = for j in 0..p.seq.len()-16 {
-                        if p.seq.byte(j) != r.window[(r.count - p.seq.len() + j) % 64] { break false }
+                    if r.count < p.seq.len() || r.claimed_hit[p.target] { continue }
+                    let ok = for j in 0u64..p.seq.len() - 16u64 {
+                        if p.seq.byte(j) != r.window[(r.count - p.seq.len() + j) % 64u64] { break false }
                     } else { true }
                     if ok {
-                        let name = if r.matches[p.claim].is_empty() { r.gene.clone() } else { "*" }
-                        r.matches[p.claim] = name
+                        r.tx_sites.push(TxSite {
+                            target: p.target,
+                            slot: p.slot,
+                            rel_st: r.count - p.seq.len(),
+                            rel_en: r.count,
+                            is_rev: p.is_rev,
+                        })
                     }
                 }
             }
@@ -248,47 +2030,588 @@ priv fn consume(mut r: Reference, data: [u8], index: Map<u64, Vec<Probe>>) {
     }
 }
 
-priv fn reference(mut r: Reference, input: [u8], index: Map<u64, Vec<Probe>>) fails { std.compress.gzip.Error } {
-    if input.len() < 2 || input[0] != 31 || input[1] != 139 {
-        consume(mut r, input, index)
+priv fn scan_reference(input: [u8], index: Map<u64, Vec<Probe>>, targets: [TargetSpec]) -> Option<Reference> {
+    if input.is_empty() { return .None }
+    let r = Reference {
+        gene: "",
+        biotype: "",
+        known: Set.new(),
+        claimed_hit: Vec.filled(targets.len(), false),
+        primary_match: Vec.filled(targets.len(), ""),
+        amplicon_bp: Vec.filled(targets.len(), 0u64),
+        tx_sites: [],
+        header: std.bytes.Bytes.new(),
+        reading: false,
+        window: Vec.filled(64u64, 0u8),
+        count: 0u64,
+        key: 0u64,
+    }
+    let res = try reference_stream(mut r, input, index, targets)
+    if res.is_err() { return .None }
+    flush_transcript(mut r, targets)
+    .Some(move r)
+}
+
+priv fn reference_stream(mut r: Reference, input: [u8], index: Map<u64, Vec<Probe>>, targets: [TargetSpec]) fails { std.compress.gzip.Error } {
+    if input.len() < 2u64 || input[0u64] != 31u8 || input[1u64] != 139u8 {
+        consume(mut r, input, index, targets)
         return
     }
     let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 2147483648 })
     let chunk: Vec<u8> = []
     let pos = 0u64
     while pos < input.len() {
-        let end = std.num.min(pos + 65536, input.len())
+        let end = std.num.min(pos + 65536u64, input.len())
         loop {
-            let (used, made) = decoder.push_bounded(input[pos..end], 262144, mut chunk)?
-            consume(mut r, chunk, index)
+            let (used, made) = decoder.push_bounded(input[pos..end], 262144u64, mut chunk)?
+            consume(mut r, chunk, index, targets)
             chunk.clear()
             pos += used
-            if made < 262144 { break }
+            if made < 262144u64 { break }
         }
     }
     while !decoder.is_finished() {
-        let _ = decoder.finish_bounded(262144, mut chunk)?
-        consume(mut r, chunk, index)
+        let _ = decoder.finish_bounded(262144u64, mut chunk)?
+        consume(mut r, chunk, index, targets)
         chunk.clear()
     }
 }
 
-pub fn scan_xml_reagents_with_fasta(asset: str, xml_bytes: [u8], fasta_bytes: [u8]) -> Vec<blood_scanner.Hit> {
-    let claims = extract(xml_bytes) ?? []
-    let hits = local_hits(asset, claims)
-    if claims.is_empty() { return hits }
-    let r = Reference { gene: "", known: Set.new(), matches: Vec.filled(claims.len(), ""), header: std.bytes.Bytes.new(), reading: false, window: Vec.filled(64, 0u8), count: 0, key: 0 }
-    let result = try reference(mut r, fasta_bytes, index_claims(claims))
-    if result.is_err() { return hits }
-    for i in 0..claims.len() {
-        let c = claims[i]
-        let gene = r.matches[i]
-        if gene.is_empty() || gene == "*" || gene == c.gene || !r.known.contains(c.gene) { continue }
-        let rule = if c.strand == "siRNA" || c.strand == "shRNA" { "wrong_gene_knockdown" } else { "wrong_gene_primers" }
-        hits.push(hit(asset, rule, c, gene, "Printed ${c.gene} ${c.strand} sequence matches only $gene in the supplied reference"))
+priv fn known_or_alias(known: Set<str>, sym: str) -> bool {
+    let u = std.text.ascii_upper_str(sym)
+    if known.contains(u) { return true }
+    let u_nodash = u.replace("-", "")
+    if known.contains(u_nodash) { return true }
+    // Check key ortholog pairs (e.g., TP53 <-> TRP53, BMAL1 <-> ARNTL)
+    if u == "TP53" && known.contains("TRP53") { return true }
+    if u == "TRP53" && known.contains("TP53") { return true }
+    if u == "ARNTL" && known.contains("BMAL1") { return true }
+    if u == "BMAL1" && known.contains("ARNTL") { return true }
+    if u == "HPRT" && known.contains("HPRT1") { return true }
+    if u == "HPRT1" && known.contains("HPRT") { return true }
+    false
+}
+
+pub fn scan_xml_reagents_with_refs(
+    asset: str,
+    xml_bytes: [u8],
+    human_fasta: [u8],
+    mouse_fasta: [u8],
+) -> Vec<blood_scanner.Hit> {
+    let .Some(article) = parse_jats(xml_bytes) else { return [] }
+    if article.is_retraction_or_correction || !has_potential_oligo(article.full_body_text) { return [] }
+    let rx = compile_reagent_rx() catch { regex.Refused { .. } => return [] }
+
+    let general_claims = extract_general_claims(article, rx)
+    let hits = local_hits(asset, general_claims)
+
+    let have_human = !human_fasta.is_empty()
+    let have_mouse = !mouse_fasta.is_empty()
+    if !have_human && !have_mouse { return hits }
+
+    let mouse_claims = if have_mouse { extract_mouse_claims(article, rx) } else { [] }
+    if general_claims.is_empty() && mouse_claims.is_empty() { return hits }
+
+    let paper_is_mouse = if have_mouse { has_mouse_paper_context(article, rx) } else { false }
+
+    // Build combined targets: [0..general_claims.len()) = general claims; [general_claims.len()..) = mouse claims
+    let n_gen = general_claims.len()
+    let targets: Vec<TargetSpec> = []
+    let index = Map.new<u64, Vec<Probe>>()
+
+    for i in 0u64..n_gen {
+        let c = general_claims[i]
+        targets.push(TargetSpec { gene: c.gene.clone(), is_pair: false })
+        add_probe(mut index, c.seq.clone(), i, 0u8, false)
+        add_probe(mut index, complement(c.seq), i, 0u8, true)
     }
+    for j in 0u64..mouse_claims.len() {
+        let mc = mouse_claims[j]
+        let tid = n_gen + j
+        let is_pair = mc.kind == "primer_pair"
+        targets.push(TargetSpec { gene: mc.label.clone(), is_pair })
+        for slot in 0u64..mc.seqs.len() {
+            let s = mc.seqs[slot]
+            add_probe(mut index, s.clone(), tid, slot.to_u8(), false)
+            add_probe(mut index, complement(s), tid, slot.to_u8(), true)
+        }
+    }
+
+    let human_ref: Option<Reference> = if have_human { scan_reference(human_fasta, index, targets) } else { .None }
+    let mouse_ref: Option<Reference> = if have_mouse { scan_reference(mouse_fasta, index, targets) } else { .None }
+
+    let mouse_flagged_seqs = Set.new<str>()
+
+    // 1. Mouse wrong-gene primer/shRNA hits (batch_v14/mouse_wrong_gene_primer_or_shrna)
+    if mouse_ref is .Some(mref) {
+        let seen_mouse_pairs = Set.new<str>()
+        for j in 0u64..mouse_claims.len() {
+            let mc = mouse_claims[j]
+            let tid = n_gen + j
+            if mref.claimed_hit[tid] { continue }
+            if human_ref is .Some(href) {
+                if href.claimed_hit[tid] { continue }
+            }
+            if !known_or_alias(mref.known, mc.label) { continue }
+
+            // Gate non-mouse-context papers unless claim is explicitly mouse, human_fasta is absent,
+            // or the claimed symbol is mouse-only (known in mouse GENCODE and absent from human GENCODE).
+            if !paper_is_mouse && !mc.explicit_mouse && have_human {
+                let in_human = if human_ref is .Some(href) { known_or_alias(href.known, mc.label) } else { false }
+                if in_human { continue }
+            }
+
+            let matched_gene = mref.primary_match[tid]
+            if matched_gene.is_empty() || matched_gene == "*" { continue }
+            if are_aliases(mc.label, matched_gene) || (!mc.raw_label.is_empty() && are_aliases(mc.raw_label, matched_gene)) { continue }
+            if is_divergent_antisense(mc.label, matched_gene) { continue }
+
+            if !seen_mouse_pairs.insert("${mc.label}:$matched_gene") { continue }
+
+            let seqs_json = std.json.encode<Vec<str>>(mc.seqs)
+            let amp = mref.amplicon_bp[tid]
+            let amp_field = if amp > 0u64 { ",\"amplicon_bp\":$amp" } else { "" }
+            let h_checked = if human_ref.is_some() { "true" } else { "false" }
+            let detail = "{\"kind\":${std.json.encode(mc.kind)},\"claimed_gene\":${std.json.encode(mc.label)},\"claimed_raw\":${std.json.encode(mc.raw_label)},\"matched_gene\":${std.json.encode(matched_gene)},\"sequences\":$seqs_json,\"human_crosschecked\":$h_checked,\"source_kind\":${std.json.encode(mc.source_kind)},\"context\":${std.json.encode(mc.context)}$amp_field}"
+            hits.push(blood_scanner.make_hit(
+                "mouse_wrong_gene_primer_or_shrna",
+                "reagent_bio_v14",
+                "batch_v14/mouse_wrong_gene_primer_or_shrna",
+                "high",
+                0.95,
+                asset,
+                "Printed mouse ${mc.label} ${mc.kind} sequence matches only $matched_gene in GENCODE Mouse",
+                detail,
+            ))
+            for s in mc.seqs { let _ = mouse_flagged_seqs.insert(s.clone()) }
+        }
+    }
+
+    // 2. Human wrong-gene primer/knockdown hits (suppressed if sequence matches claimed gene in EITHER human OR mouse!)
+    if human_ref is .Some(href) {
+        for i in 0u64..n_gen {
+            let c = general_claims[i]
+            if c.genomic_ctx { continue }
+            if mouse_flagged_seqs.contains(c.seq) { continue }
+            if href.claimed_hit[i] { continue }
+            if mouse_ref is .Some(mref) {
+                if mref.claimed_hit[i] { continue }
+                // Suppress human-only FPs on explicitly mouse-labeled primers when mouse reference is present
+                if c.mouse_ctx && !c.non_mouse_ctx { continue }
+            }
+            let matched_gene = href.primary_match[i]
+            if matched_gene.is_empty() || matched_gene == "*" || !known_or_alias(href.known, c.gene) { continue }
+            if are_aliases(c.gene, matched_gene) || is_divergent_antisense(c.gene, matched_gene) { continue }
+            let rule = if c.strand == "siRNA" || c.strand == "shRNA" || c.strand == "sgRNA" { "wrong_gene_knockdown" } else { "wrong_gene_primers" }
+            hits.push(hit(asset, rule, c, matched_gene, "Printed ${c.gene} ${c.strand} sequence matches only $matched_gene in the supplied reference"))
+        }
+    }
+
     hits
 }
+
+pub fn scan_xml_reagents_with_fasta(asset: str, xml_bytes: [u8], fasta_bytes: [u8]) -> Vec<blood_scanner.Hit> {
+    scan_xml_reagents_with_refs(asset, xml_bytes, fasta_bytes, [])
+}
+
+// ---------------------------------------------------------------------------
+// RULE: misidentified_cell_line_claim (batch_v14 / ICLAC + Cellosaurus)
+// ---------------------------------------------------------------------------
+
+priv struct CellLineSpec {
+    canonical: str
+    cvcl: str
+    true_origin: str
+    false_tissue_label: str
+    origin_tok: str
+    name_pat: str
+    tissue_pat: str
+    case_sensitive: bool
+    require_adjacent_cell_noun: bool
+    extra_exclude_pat: str
+    extra_require_pat: str
+}
+
+priv fn cell_line_specs() -> Vec<CellLineSpec> {
+    let gastric = r"\b(?:gastric|stomach|gc\s+cell)\b"
+    let liver = r"\b(?:hepatic|hepatocytes?|hepatocellular|hepatoma|liver|hcc)\b"
+    [
+        CellLineSpec {
+            canonical: "BGC-823", cvcl: "CVCL_3360",
+            true_origin: "HeLa (cervical adenocarcinoma)", false_tissue_label: "gastric cancer",
+            origin_tok: "hela", name_pat: r"bgc[- ]?823", tissue_pat: gastric.clone(),
+            case_sensitive: false, require_adjacent_cell_noun: false,
+            extra_exclude_pat: "", extra_require_pat: "",
+        },
+        CellLineSpec {
+            canonical: "SGC-7901", cvcl: "CVCL_0520",
+            true_origin: "HeLa (cervical adenocarcinoma)", false_tissue_label: "gastric cancer",
+            origin_tok: "hela", name_pat: r"sgc[- ]?7901", tissue_pat: gastric.clone(),
+            case_sensitive: false, require_adjacent_cell_noun: false,
+            extra_exclude_pat: "", extra_require_pat: "",
+        },
+        CellLineSpec {
+            canonical: "MGC-803", cvcl: "CVCL_5334",
+            true_origin: "HeLa hybrid (contaminated; no known authentic stock)", false_tissue_label: "gastric cancer",
+            origin_tok: "hela", name_pat: r"mgc[- ]?803|mgc80-3", tissue_pat: gastric,
+            case_sensitive: false, require_adjacent_cell_noun: false,
+            extra_exclude_pat: "", extra_require_pat: "",
+        },
+        CellLineSpec {
+            canonical: "SMMC-7721", cvcl: "CVCL_0534",
+            true_origin: "HeLa (cervical adenocarcinoma)", false_tissue_label: "hepatocellular carcinoma / liver",
+            origin_tok: "hela", name_pat: r"smmc[- ]?7721", tissue_pat: liver.clone(),
+            case_sensitive: false, require_adjacent_cell_noun: false,
+            extra_exclude_pat: "", extra_require_pat: "",
+        },
+        CellLineSpec {
+            canonical: "BEL-7402", cvcl: "CVCL_5492",
+            true_origin: "HeLa (cervical adenocarcinoma)", false_tissue_label: "hepatocellular carcinoma / liver",
+            origin_tok: "hela", name_pat: r"bel[- ]?7402", tissue_pat: liver.clone(),
+            case_sensitive: false, require_adjacent_cell_noun: false,
+            extra_exclude_pat: "", extra_require_pat: "",
+        },
+        CellLineSpec {
+            canonical: "QGY-7701", cvcl: "CVCL_6715",
+            true_origin: "HeLa (cervical adenocarcinoma)", false_tissue_label: "hepatocellular carcinoma / liver",
+            origin_tok: "hela", name_pat: r"qgy[- ]?7701", tissue_pat: liver.clone(),
+            case_sensitive: false, require_adjacent_cell_noun: false,
+            extra_exclude_pat: "", extra_require_pat: "",
+        },
+        CellLineSpec {
+            canonical: "QGY-7703", cvcl: "CVCL_6716",
+            true_origin: "HeLa (cervical adenocarcinoma)", false_tissue_label: "hepatocellular carcinoma / liver",
+            origin_tok: "hela", name_pat: r"qgy[- ]?7703", tissue_pat: liver.clone(),
+            case_sensitive: false, require_adjacent_cell_noun: false,
+            extra_exclude_pat: "", extra_require_pat: "",
+        },
+        CellLineSpec {
+            canonical: "L-02", cvcl: "CVCL_6926",
+            true_origin: "HeLa (cervical adenocarcinoma)", false_tissue_label: "normal human hepatocytes / liver",
+            origin_tok: "hela", name_pat: r"hl[- ]?7702|l[- ]?[o0]2", tissue_pat: liver.clone(),
+            case_sensitive: false, require_adjacent_cell_noun: true,
+            extra_exclude_pat: "", extra_require_pat: "",
+        },
+        CellLineSpec {
+            canonical: "Chang Liver", cvcl: "CVCL_0238",
+            true_origin: "HeLa (cervical adenocarcinoma)", false_tissue_label: "normal human liver / hepatocytes",
+            origin_tok: "hela", name_pat: r"chang[- ]?liver", tissue_pat: liver,
+            case_sensitive: false, require_adjacent_cell_noun: false,
+            extra_exclude_pat: "", extra_require_pat: "",
+        },
+        CellLineSpec {
+            canonical: "Intestine 407", cvcl: "CVCL_1907",
+            true_origin: "HeLa (cervical adenocarcinoma)", false_tissue_label: "intestinal epithelial",
+            origin_tok: "hela", name_pat: r"(?:int|intestine)[- ]?407", tissue_pat: r"\b(?:intestinal|intestine|jejunum|ileum|enterocyte)\b",
+            case_sensitive: false, require_adjacent_cell_noun: false,
+            extra_exclude_pat: "", extra_require_pat: "",
+        },
+        CellLineSpec {
+            canonical: "HEp-2", cvcl: "CVCL_1906",
+            true_origin: "HeLa (cervical adenocarcinoma)", false_tissue_label: "laryngeal carcinoma",
+            origin_tok: "hela", name_pat: r"hep[- ]?2", tissue_pat: r"\b(?:laryngeal|larynx)\b",
+            case_sensitive: false, require_adjacent_cell_noun: false,
+            extra_exclude_pat: r"\b(?:antinuclear|ana|immunofluorescence\s+substrate|autoantibod|rsv|respiratory\s+syncytial)\b",
+            extra_require_pat: "",
+        },
+        CellLineSpec {
+            canonical: "KB", cvcl: "CVCL_0372",
+            true_origin: "HeLa (cervical adenocarcinoma)", false_tissue_label: "oral / nasopharyngeal epidermoid carcinoma",
+            origin_tok: "hela", name_pat: r"KB", tissue_pat: r"\b(?:oral|mouth|epidermoid|nasopharyngeal|gingival)\b",
+            case_sensitive: true, require_adjacent_cell_noun: true,
+            extra_exclude_pat: "", extra_require_pat: "",
+        },
+        CellLineSpec {
+            canonical: "WISH", cvcl: "CVCL_1909",
+            true_origin: "HeLa (cervical adenocarcinoma)", false_tissue_label: "human amnion",
+            origin_tok: "hela", name_pat: r"WISH", tissue_pat: r"\b(?:amnion|amniotic)\b",
+            case_sensitive: true, require_adjacent_cell_noun: true,
+            extra_exclude_pat: "", extra_require_pat: "",
+        },
+        CellLineSpec {
+            canonical: "ECV-304", cvcl: "CVCL_2029",
+            true_origin: "T24 (urinary bladder carcinoma)", false_tissue_label: "human umbilical vein endothelial (HUVEC)",
+            origin_tok: "t24", name_pat: r"ecv[- ]?304", tissue_pat: r"\b(?:endothelial|huvec|umbilical\s+vein)\b",
+            case_sensitive: false, require_adjacent_cell_noun: false,
+            extra_exclude_pat: "", extra_require_pat: "",
+        },
+        CellLineSpec {
+            canonical: "MDA-MB-435", cvcl: "CVCL_0417",
+            true_origin: "M14 (human melanoma)", false_tissue_label: "breast / mammary carcinoma",
+            origin_tok: "m14", name_pat: r"mda[ .-]?(?:mb[ .-]?)?435s?", tissue_pat: r"\b(?:breast|mammary)\b",
+            case_sensitive: false, require_adjacent_cell_noun: false,
+            extra_exclude_pat: "", extra_require_pat: "",
+        },
+        CellLineSpec {
+            canonical: "NCI-ADR-RES", cvcl: "CVCL_1452",
+            true_origin: "OVCAR-8 (ovarian adenocarcinoma)", false_tissue_label: "breast / MCF-7 cancer",
+            origin_tok: "ovcar-8", name_pat: r"nci[- /]adr[- ]res", tissue_pat: r"\b(?:breast|mammary|mcf[- ]?7)\b",
+            case_sensitive: false, require_adjacent_cell_noun: false,
+            extra_exclude_pat: "", extra_require_pat: "",
+        },
+        CellLineSpec {
+            canonical: "U-87MG ATCC", cvcl: "CVCL_0022",
+            true_origin: "Misidentified glioblastoma line (unknown male donor, NOT 1968 Uppsala female line)",
+            false_tissue_label: "original 1968 Uppsala U-87MG provenance",
+            origin_tok: "hela", name_pat: r"u[- ]?87(?:[- ]?mg)?", tissue_pat: r"\b(?:atcc|htb-14)\b",
+            case_sensitive: false, require_adjacent_cell_noun: false,
+            extra_exclude_pat: "", extra_require_pat: r"\b(?:original|uppsala|1968)\b",
+        },
+    ]
+}
+
+priv fn has_adjacent_cell_noun(text: str, hi: u64, adj_rx: regex.Matcher) -> bool {
+    if hi >= text.len() { return false }
+    let tail = std.text.ascii_lower_str(safe_slice(text, hi, hi + 120u64))
+    regex.is_match(adj_rx, tail)
+}
+
+priv fn find_cell_line_spans(
+    raw_text: str,
+    low_text: str,
+    name_rx: regex.Matcher,
+    spec: CellLineSpec,
+    adj_rx: regex.Matcher,
+) -> Vec<(u64, u64)> {
+    let hay = if spec.case_sensitive { raw_text } else { low_text }
+    let out: Vec<(u64, u64)> = []
+    for m in name_rx.captures_all(hay) {
+        let .Some(sp) = m.get(0u64) else { continue }
+        if sp.lo > 0u64 && is_word_or_dash(hay.byte(sp.lo - 1u64)) { continue }
+        if sp.hi < hay.len() && is_word_or_dash(hay.byte(sp.hi)) { continue }
+        if spec.require_adjacent_cell_noun && !has_adjacent_cell_noun(hay, sp.hi, adj_rx) { continue }
+        out.push((sp.lo, sp.hi))
+    }
+    out
+}
+
+priv fn article_discloses_cell_line(
+    article: ParsedArticle,
+    spec: CellLineSpec,
+    full_low: str,
+    disclosure_rx: regex.Matcher,
+    origin_ctx_rx: regex.Matcher,
+) -> bool {
+    if regex.is_match(disclosure_rx, full_low) { return true }
+    let origin_rx = try regex.Matcher.compile("\\b${spec.origin_tok}\\b", .{})
+    let .Ok(orx) = origin_rx else { return false }
+    for para in article.paragraphs {
+        let pl = std.text.ascii_lower_str(norm_dashes(para.text))
+        if regex.is_match(orx, pl) && regex.is_match(origin_ctx_rx, pl) {
+            return true
+        }
+    }
+    false
+}
+
+priv struct Witness {
+    section: str
+    quote: str
+}
+
+priv fn encode_witnesses_json(ws: [Witness]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    for i in 0u64..ws.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"section\":")
+        out.push_str(std.json.encode(ws[i].section))
+        out.push_str(",\"quote\":")
+        out.push_str(std.json.encode(ws[i].quote))
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+    out.to_str() ?? "[]"
+}
+
+priv fn scan_misidentified_inner(asset: str, article: ParsedArticle) -> Vec<blood_scanner.Hit> fails { regex.Refused } {
+    if article.is_retraction_or_correction { return [] }
+    if !article.article_type.is_empty()
+        && article.article_type != "research-article"
+        && article.article_type != "brief-report"
+        && article.article_type != "rapid-communication"
+        && article.article_type != "short-communication" {
+        return []
+    }
+
+    let meta_auth_rx = regex.Matcher.compile(
+        r"\b(?:misidentifi(?:ed|cation)|cross[- ]?contaminat(?:ed|ion)|cell\s+line\s+authenticat|iclac|cellosaurus|contaminated\s+cell\s+lines?|str\s+profil\w*\s+of\s+(?:human\s+)?cell\s+lines?|problematic\s+cell\s+lines?|hela\s+contaminat)\b",
+        .{},
+    )?
+    let title_abs_low = std.text.ascii_lower_str(norm_dashes("${article.title} ${article.abstract_text}"))
+    if regex.is_match(meta_auth_rx, title_abs_low) { return [] }
+
+    let full_dash = norm_dashes(article.full_body_text)
+    if full_dash.is_empty() { return [] }
+    let full_dash_low = std.text.ascii_lower_str(full_dash)
+
+    // Fast pre-filter before compiling per-spec patterns
+    let any_line_ci_rx = regex.Matcher.compile(
+        r"(?:bgc[- ]?823|sgc[- ]?7901|mgc[- ]?803|mgc80-3|smmc[- ]?7721|bel[- ]?7402|qgy[- ]?7701|qgy[- ]?7703|hl[- ]?7702|l[- ]?[o0]2|chang[- ]?liver|(?:int|intestine)[- ]?407|hep[- ]?2|ecv[- ]?304|mda[ .-]?(?:mb[ .-]?)?435s?|nci[- /]adr[- ]res|u[- ]?87(?:[- ]?mg)?)",
+        .{},
+    )?
+    let any_line_cs_rx = regex.Matcher.compile(r"\b(?:KB|WISH)\b", .{})?
+    if !regex.is_match(any_line_ci_rx, full_dash_low) && !regex.is_match(any_line_cs_rx, full_dash) {
+        return []
+    }
+
+    let disclosure_rx = regex.Matcher.compile(
+        r"\b(?:misidentifi\w*|cross[- ]?contaminat\w*|iclac|cellosaurus|hela[- ]?(?:contaminat\w*|deriv\w*|hybrid|origin)|contaminated\s+with\s+hela|actually\s+(?:a\s+)?(?:hela|m14|t24|ovcar[- ]?8|melanoma|bladder|ovarian)|reclassif\w*\s+as\s+(?:m14|melanoma|hela|t24|ovarian)|hybrid\s+origin|originally\s+thought\s+to\s+be|formerly\s+(?:thought|considered|classified)|known\s+to\s+be\s+(?:contaminated|misidentified|hela|m14))\b",
+        .{},
+    )?
+    let origin_ctx_rx = regex.Matcher.compile(
+        r"\b(?:origin|deriv\w*|contamin\w*|identit\w*|authenticat\w*|misidentif\w*|subline|same\s+as|identical\s+to)\b",
+        .{},
+    )?
+    let neg_sent_rx = regex.Matcher.compile(
+        r"\b(?:not|never|excluded|avoided|eliminated|previously\s+thought|reported\s+by|originally\s+thought|misclassified|contaminated|hela|m14|t24|ovcar[- ]?8)\b",
+        .{},
+    )?
+    let active_use_rx = regex.Matcher.compile(
+        r"\b(?:obtained\s+from|purchased\s+from|acquired\s+from|bought\s+from|provided\s+by|gifted\s+by|supplied\s+by|cultured\s+in|maintained\s+in|grown\s+in|incubated\s+in|seeded\s+(?:in|into|onto)|transfected|transduced|treated\s+with|stimulated\s+with|harvested|lysed|xenograft|inoculated|injected\s+into|atcc|cell\s+bank|chinese\s+academy\s+of\s+sciences|procell|bncc|icell|dmem|rpmi[- ]?1640|10%\s*fbs)\b",
+        .{},
+    )?
+    let cell_noun_rx = regex.Matcher.compile(r"\b(?:cells?|lines?|hepatocytes?)\b", .{})?
+    let adj_noun_rx = regex.Matcher.compile(
+        r"^(?:\s*\([^)]{1,40}\))?\s+(?:cells?|cell\s+lines?|lines?|hepatocytes?|human\s+(?:normal\s+)?(?:liver|hepatic|oral|amnion|epidermoid))\b",
+        .{},
+    )?
+    let cite_rx = regex.Matcher.compile(r"\b(?:et\s+al\.|previous\s+stud|earlier\s+stud|reported\s+that|showed\s+that)\b", .{})?
+    let tbl_active_rx = regex.Matcher.compile(r"\b(?:cell\s+line|resource|source|atcc|cell\s+bank|culture)\b", .{})?
+    let str_rx = regex.Matcher.compile(r"\b(?:strs?|short\s+tandem\s+repeat\w*)\b", .{})?
+    let str_auth_verb_rx = regex.Matcher.compile(r"authenticat|profil|identif|verifi", .{})?
+
+    let all_text_low = "$title_abs_low $full_dash_low"
+
+    // Collect STR authentication quotes for editorial context
+    let str_quotes: Vec<str> = []
+    for para in article.paragraphs {
+        if str_quotes.len() >= 2u64 { break }
+        let pl = std.text.ascii_lower_str(para.text)
+        if regex.is_match(str_rx, pl) && regex.is_match(str_auth_verb_rx, pl) {
+            for m in str_rx.captures_all(pl) {
+                let .Some(sp) = m.get(0u64) else { continue }
+                let lo = if sp.lo > 100u64 { sp.lo - 100u64 } else { 0u64 }
+                let hi = sp.hi + 140u64
+                str_quotes.push(safe_slice(para.text, lo, hi))
+                break
+            }
+        }
+    }
+
+    let specs = cell_line_specs()
+    let hits: Vec<blood_scanner.Hit> = []
+
+    for spec in specs {
+        let name_rx = regex.Matcher.compile(spec.name_pat, .{})?
+        let body_spans = find_cell_line_spans(full_dash, full_dash_low, name_rx, spec, adj_noun_rx)
+        if body_spans.is_empty() { continue }
+        if article_discloses_cell_line(article, spec, all_text_low, disclosure_rx, origin_ctx_rx) { continue }
+
+        let tissue_rx = regex.Matcher.compile(spec.tissue_pat, .{})?
+        let has_excl = !spec.extra_exclude_pat.is_empty()
+        let excl_rx = if has_excl { regex.Matcher.compile(spec.extra_exclude_pat, .{})? } else { tissue_rx }
+        let has_req = !spec.extra_require_pat.is_empty()
+        let req_rx = if has_req { regex.Matcher.compile(spec.extra_require_pat, .{})? } else { tissue_rx }
+
+        let actively_used = false
+        let active_use_quote = ""
+        let witnesses: Vec<Witness> = []
+
+        for para in article.paragraphs {
+            let pt = norm_dashes(para.text)
+            let pl = std.text.ascii_lower_str(pt)
+            let p_spans = find_cell_line_spans(pt, pl, name_rx, spec, adj_noun_rx)
+            if p_spans.is_empty() { continue }
+
+            if para.section_kind == "methods" || regex.is_match(active_use_rx, pl) {
+                if !actively_used {
+                    actively_used = true
+                    let (lo0, hi0) = p_spans[0u64]
+                    let qlo = if lo0 > 120u64 { lo0 - 120u64 } else { 0u64 }
+                    active_use_quote = safe_slice(pt, qlo, hi0 + 140u64)
+                }
+            }
+
+            if witnesses.len() >= 4u64 { continue }
+            for sent in split_sentences(pt) {
+                if witnesses.len() >= 4u64 { break }
+                let sl = std.text.ascii_lower_str(sent)
+                let s_spans = find_cell_line_spans(sent, sl, name_rx, spec, adj_noun_rx)
+                for sp in s_spans {
+                    if witnesses.len() >= 4u64 { break }
+                    let (mlo, mhi) = sp
+                    let elo = if mlo > 160u64 { mlo - 160u64 } else { 0u64 }
+                    let excerpt = safe_slice(sent, elo, mhi + 160u64)
+                    let elow = std.text.ascii_lower_str(excerpt)
+                    if regex.is_match(neg_sent_rx, elow) { continue }
+                    if has_excl && regex.is_match(excl_rx, elow) { continue }
+                    if has_req && !regex.is_match(req_rx, elow) { continue }
+                    if !regex.is_match(tissue_rx, elow) { continue }
+                    if !regex.is_match(cell_noun_rx, elow) { continue }
+                    if (para.section_kind == "intro" || para.section_kind == "discussion") && regex.is_match(cite_rx, elow) {
+                        continue
+                    }
+                    let sec_lbl = if !para.section_title.is_empty() { para.section_title.clone() } else { para.section_kind.clone() }
+                    witnesses.push(Witness { section: sec_lbl, quote: excerpt })
+                }
+            }
+        }
+
+        for tbl in article.tables {
+            let tbl_text = "${tbl.label} ${tbl.caption} ${std.text.join(tbl.headers, " ")}"
+            let tbl_low = std.text.ascii_lower_str(norm_dashes(tbl_text))
+            for row in tbl.rows {
+                let rt = norm_dashes(std.text.join(row, " "))
+                let rl = std.text.ascii_lower_str(rt)
+                let r_spans = find_cell_line_spans(rt, rl, name_rx, spec, adj_noun_rx)
+                if r_spans.is_empty() { continue }
+                if regex.is_match(tbl_active_rx, "$tbl_low $rl") {
+                    actively_used = true
+                    if active_use_quote.is_empty() { active_use_quote = safe_slice(rt, 0u64, 240u64) }
+                }
+                for sp in r_spans {
+                    if witnesses.len() >= 4u64 { break }
+                    let (mlo, mhi) = sp
+                    let elo = if mlo > 140u64 { mlo - 140u64 } else { 0u64 }
+                    let excerpt = safe_slice(rt, elo, mhi + 140u64)
+                    let elow = std.text.ascii_lower_str(excerpt)
+                    if regex.is_match(neg_sent_rx, elow) { continue }
+                    if has_excl && regex.is_match(excl_rx, elow) { continue }
+                    if has_req && !regex.is_match(req_rx, elow) { continue }
+                    if regex.is_match(tissue_rx, elow) && (regex.is_match(cell_noun_rx, elow) || tbl_low.contains("cell")) {
+                        witnesses.push(Witness { section: "Table ${tbl.index}", quote: excerpt })
+                    }
+                }
+            }
+        }
+
+        if !actively_used || witnesses.is_empty() { continue }
+
+        let detail = "{\"cell_line\":${std.json.encode(spec.canonical)},\"cellosaurus_id\":${std.json.encode(spec.cvcl)},\"registry_url\":${std.json.encode("https://www.cellosaurus.org/${spec.cvcl}")},\"claimed_tissue\":${std.json.encode(spec.false_tissue_label)},\"true_origin\":${std.json.encode(spec.true_origin)},\"active_use_quote\":${std.json.encode(active_use_quote)},\"witnesses\":${encode_witnesses_json(witnesses)},\"str_authentication_claims\":${std.json.encode<Vec<str>>(str_quotes)},\"disclosed_in_article\":false}"
+        hits.push(blood_scanner.make_hit(
+            "misidentified_cell_line_claim",
+            "reagent_bio_v14",
+            "batch_v14/misidentified_cell_line_claim",
+            "high",
+            0.95,
+            asset,
+            "${spec.canonical} (${spec.cvcl}) used as ${spec.false_tissue_label} without disclosing true origin: ${spec.true_origin}",
+            detail,
+        ))
+    }
+
+    hits
+}
+
+pub fn scan_xml_misidentified_cell_lines(asset: str, xml_bytes: [u8]) -> Vec<blood_scanner.Hit> {
+    let .Some(article) = parse_jats(xml_bytes) else { return [] }
+    scan_misidentified_inner(asset, article) catch { regex.Refused { .. } => [] }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
 test "reagent_bio_jats_and_reference" {
     let article = "<article><tr><td>GENE1</td><td>5′-ACGTACGT ACCTGCTA-3′</td><td>ACGTACGTACCTGCTA</td></tr><p>GENE2 forward: ACGTACGTACCTGCTA</p><p>siRNA GENE1: UAGCAUGCUACGUACGUA</p></article>"
@@ -313,11 +2636,141 @@ test "reagent_bio_ambiguous_and_controls" {
 test "reagent_bio_chunk_boundaries_and_corruption" {
     let article = "<p>shRNA GENE1: GGTACGTACGTACCTGCTA</p>"
     let fasta = ">GENE1\n"
-    for _ in 0u64..8191 { fasta.push("CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC") }
+    for _ in 0u64..8191u64 { fasta.push("CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC") }
     fasta.push("\n>GENE2\nGGTACGTACGTACCTGCTA\n")
     let gzip = std.compress.gzip.compress(fasta)
-    let matches = scan_xml_reagents_with_fasta("a",article,gzip)
-    assert matches.len() == 1 && matches[0].rule == "wrong_gene_knockdown"
-    assert scan_xml_reagents_with_fasta("a",article,gzip[0..gzip.len()-1]).is_empty()
-    assert scan_xml_reagents_with_fasta("a",article,">GENE1\nCC\n>GENE2\nAATACGTACGTACCTGCTA\n").is_empty()
+    let matches = scan_xml_reagents_with_fasta("a", article, gzip)
+    assert matches.len() == 1u64 && matches[0u64].rule == "wrong_gene_knockdown"
+    assert scan_xml_reagents_with_fasta("a", article, gzip[0u64..gzip.len() - 1u64]).is_empty()
+    assert scan_xml_reagents_with_fasta("a", article, ">GENE1\nCC\n>GENE2\nAATACGTACGTACCTGCTA\n").is_empty()
+}
+
+test "reagent_bio_mouse_suppression_and_detection" {
+    // Mouse study: Gapdh primer matches mouse Gapdh (NOT human GAPDH) -> must suppress human FP!
+    // Meanwhile, Trp53 primer pair actually amplifies mouse Actb (90bp amplicon) -> must emit mouse_wrong_gene_primer_or_shrna!
+    let gapdh_f = "AGGTCGGTGTGAACGGATTTG"
+    let gapdh_r = "TGTAGACCATGTAGTTGAGGTCA"
+    let actb_f = "GGCTGTATTCCCCTCCATCG"
+    let actb_r = "CCAGTTGGTAACAATGCCATGT"
+    let actb_r_rc = complement(actb_r)
+    let gapdh_r_rc = complement(gapdh_r)
+    let pad50 = "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTAC"
+
+    let xml = "<article article-type=\"research-article\"><body><sec><title>Materials and Methods</title><p>C57BL/6 mice were used for qPCR analysis.</p><table-wrap><label>Table 1</label><caption><p>Mouse primer sequences</p></caption><table><thead><tr><th>Gene</th><th>Forward</th><th>Reverse</th></tr></thead><tbody><tr><td>Gapdh</td><td>5'-${gapdh_f}-3'</td><td>5'-${gapdh_r}-3'</td></tr><tr><td>Trp53</td><td>5'-${actb_f}-3'</td><td>5'-${actb_r}-3'</td></tr></tbody></table></table-wrap></sec></body></article>"
+
+    // Human FASTA puts mouse Gapdh forward sequence inside an unrelated human gene OTHER1 to simulate human-only FP!
+    let human_fasta = ">tx1|g1|x|x|x|GAPDH|100|protein_coding|\nTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT\n>tx2|g2|x|x|x|OTHER1|100|protein_coding|\nAA${gapdh_f}TT\n>tx3|g3|x|x|x|TP53|100|protein_coding|\nGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG\n"
+    let mouse_fasta = ">ENSMUST1|ENSMUSG1|x|x|Gapdh-201|Gapdh|200|protein_coding|\nAA${gapdh_f}${pad50}${gapdh_r_rc}TT\n>ENSMUST2|ENSMUSG2|x|x|Trp53-201|Trp53|200|protein_coding|\nGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG\n>ENSMUST3|ENSMUSG3|x|x|Actb-201|Actb|200|protein_coding|\nAA${actb_f}${pad50}${actb_r_rc}TT\n>ENSMUST4|ENSMUSG4|x|x|Gm12345-201|Gm12345|200|processed_pseudogene|\nAA${actb_f}${pad50}${actb_r_rc}TT\n"
+
+    let hits = scan_xml_reagents_with_refs("paper.xml", xml, human_fasta, mouse_fasta)
+    let has_mouse_hit = false
+    let has_human_fp = false
+    for h in hits {
+        if h.rule == "mouse_wrong_gene_primer_or_shrna" && h.module == "reagent_bio_v14" {
+            has_mouse_hit = true
+            assert h.detail_json.contains("\"claimed_gene\":\"TRP53\"")
+            assert h.detail_json.contains("\"matched_gene\":\"ACTB\"")
+            assert h.detail_json.contains("\"amplicon_bp\":")
+        }
+        if h.rule == "wrong_gene_primers" {
+            has_human_fp = true
+        }
+    }
+    assert has_mouse_hit
+    assert !has_human_fp
+
+    // Human crosscheck suppression: if a mouse claim's sequence actually matches the claimed gene in human GENCODE, suppress!
+    let human_with_tp53 = "${human_fasta}>tx4|g4|x|x|x|TP53|200|protein_coding|\nAA${actb_f}${pad50}${actb_r_rc}TT\n"
+    let suppressed = scan_xml_reagents_with_refs("paper.xml", xml, human_with_tp53, mouse_fasta)
+    for h in suppressed {
+        assert h.rule != "mouse_wrong_gene_primer_or_shrna"
+    }
+}
+
+test "reagent_bio_prose_non_cross_binding" {
+    let seq_a1 = "ACGTACGTACCTGCTACG"
+    let seq_a2 = "TGCATGCATGGACGATGC"
+    let seq_b1 = "CGATCGATCGTTAACCGG"
+    let seq_b2 = "GCTAGCTAGCAATTGGCC"
+    let xml = "<article><body><sec><title>Methods</title><p>Primers were GENEA forward: ${seq_a1}, reverse: ${seq_a2}; GENEB forward: ${seq_b1}, reverse: ${seq_b2}; and unrelated sequence GGCCTTAACCGGTTAAGG without a gene label.</p></body></article>"
+    let fasta = ">tx1|g1|x|x|x|GENEA|100|protein_coding|\n${seq_a1}AAAA${seq_a2}\n>tx2|g2|x|x|x|GENEB|100|protein_coding|\n${seq_b1}AAAA${seq_b2}\n>tx3|g3|x|x|x|GENEC|100|protein_coding|\nGGCCTTAACCGGTTAAGG\n"
+    // Must not cross-bind GENEA to GENEB's sequences or GENEB to the unlabeled sequence
+    let hits = scan_xml_reagents_with_fasta("prose.xml", xml, fasta)
+    assert hits.is_empty()
+}
+
+test "reagent_bio_misidentified_cell_line_positive_and_exclusions" {
+    // 1. Positive case: BGC-823 actively used as gastric cancer cell line without disclosure
+    let pos_xml = "<article article-type=\"research-article\"><front><article-meta><title-group><article-title>Role of X in gastric cancer</article-title></title-group></article-meta></front><body><sec><title>Materials and Methods</title><p>Human gastric cancer cell line BGC-823 was purchased from the Cell Bank of the Chinese Academy of Sciences and cultured in RPMI-1640 with 10% FBS. All cell lines were authenticated by STR profiling.</p></sec><sec><title>Results</title><p>BGC-823 gastric cancer cells showed elevated proliferation.</p></sec></body></article>"
+    let pos_hits = scan_xml_misidentified_cell_lines("pos.xml", pos_xml)
+    assert pos_hits.len() == 1u64
+    assert pos_hits[0u64].rule == "misidentified_cell_line_claim"
+    assert pos_hits[0u64].module == "reagent_bio_v14"
+    assert pos_hits[0u64].detail_json.contains("\"cell_line\":\"BGC-823\"")
+    assert pos_hits[0u64].detail_json.contains("\"cellosaurus_id\":\"CVCL_3360\"")
+    assert pos_hits[0u64].detail_json.contains("STR profiling")
+
+    // 2. Disclosure exclusion: article explicitly discloses HeLa contamination / ICLAC
+    let disc_xml = "<article article-type=\"research-article\"><front><article-meta><title-group><article-title>Role of X in gastric cancer</article-title></title-group></article-meta></front><body><sec><title>Materials and Methods</title><p>Human gastric cancer cell line BGC-823 was cultured in RPMI-1640 with 10% FBS. Note that BGC-823 is known to be cross-contaminated with HeLa according to ICLAC.</p></sec></body></article>"
+    assert scan_xml_misidentified_cell_lines("disc.xml", disc_xml).is_empty()
+
+    // 3. HEp-2 ANA autoimmune substrate exclusion
+    let hep2_ana = "<article article-type=\"research-article\"><body><sec><title>Methods</title><p>HEp-2 laryngeal cells cultured in DMEM were used as an antinuclear antibody (ANA) immunofluorescence substrate.</p></sec></body></article>"
+    assert scan_xml_misidentified_cell_lines("hep2.xml", hep2_ana).is_empty()
+
+    // 4. Case-sensitive + adjacent cell noun guard for KB and L-02
+    let kb_neg = "<article article-type=\"research-article\"><body><sec><title>Methods</title><p>Oral epithelial cells were lysed and 100 kb fragments were cultured in DMEM.</p></sec></body></article>"
+    assert scan_xml_misidentified_cell_lines("kb_neg.xml", kb_neg).is_empty()
+
+    let kb_pos = "<article article-type=\"research-article\"><body><sec><title>Methods</title><p>Human oral epidermoid carcinoma KB cells were obtained from ATCC and cultured in DMEM with 10% FBS.</p></sec></body></article>"
+    let kb_hits = scan_xml_misidentified_cell_lines("kb_pos.xml", kb_pos)
+    assert kb_hits.len() == 1u64 && kb_hits[0u64].detail_json.contains("\"cell_line\":\"KB\"")
+
+    // 5. Review / retraction exclusion
+    let rev_xml = "<article article-type=\"review-article\"><body><sec><title>Methods</title><p>Human gastric cancer cell line BGC-823 was purchased from ATCC and cultured in DMEM.</p></sec></body></article>"
+    assert scan_xml_misidentified_cell_lines("rev.xml", rev_xml).is_empty()
+
+    // 6. Additional curated lines + paragraph true-origin disclosure + U-87MG extra_require guard + review mapping
+    let mda_pos = "<article article-type=\"research-article\"><body><sec><title>Methods</title><p>Human breast cancer cell line MDA-MB-435 was obtained from ATCC and maintained in DMEM with 10% FBS.</p></sec></body></article>"
+    let mda_hits = scan_xml_misidentified_cell_lines("mda.xml", mda_pos)
+    assert mda_hits.len() == 1u64 && mda_hits[0u64].detail_json.contains("\"cell_line\":\"MDA-MB-435\"")
+    let grouped = blood_scanner.review.group_and_filter_hits(mda_hits, true, false, 256u64)
+    assert grouped.len() == 1u64 && grouped[0u64].scanner_name == "batch_v14/misidentified_cell_line_claim"
+    assert (std.json.Cursor.new(grouped[0u64].detail_json).field("cellosaurus_id")?.as_str() ?? "") == "CVCL_0417"
+
+    let mda_disclosed = "<article article-type=\"research-article\"><body><sec><title>Methods</title><p>Human breast cancer cell line MDA-MB-435 was obtained from ATCC and maintained in DMEM. Previous identity analyses established its M14 melanoma origin.</p></sec></body></article>"
+    assert scan_xml_misidentified_cell_lines("mda_d.xml", mda_disclosed).is_empty()
+
+    let u87_normal = "<article article-type=\"research-article\"><body><sec><title>Methods</title><p>Glioblastoma U-87MG cells were obtained from ATCC (HTB-14) and cultured in DMEM.</p></sec></body></article>"
+    assert scan_xml_misidentified_cell_lines("u87.xml", u87_normal).is_empty()
+
+    let l02_pos = "<article article-type=\"research-article\"><body><sec><title>Methods</title><p>Human normal liver L-02 cells were purchased from Cell Bank and cultured in RPMI-1640.</p></sec></body></article>"
+    let l02_hits = scan_xml_misidentified_cell_lines("l02.xml", l02_pos)
+    assert l02_hits.len() == 1u64 && l02_hits[0u64].detail_json.contains("\"cell_line\":\"L-02\"")
+}
+
+test "reagent_bio_mouse_hairpin_tworow_and_exclusions" {
+    // 1. Mouse shRNA hairpin stem extraction in prose -> emits mouse_wrong_gene_primer_or_shrna
+    let stem = "GCTAGCATGCATGCTAGCATG"
+    let hairpin = "CCGG${stem}CTCGAG${complement(stem)}TTTTTG"
+    let xml_hp = "<article article-type=\"research-article\"><body><sec><title>Materials and Methods</title><p>C57BL/6 mice were transduced with shTrp53: ${hairpin}.</p></sec></body></article>"
+    let mouse_fasta = ">ENSMUST1|ENSMUSG1|x|x|Trp53-201|Trp53|200|protein_coding|\nCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\n>ENSMUST2|ENSMUSG2|x|x|Nos2-201|Nos2|200|protein_coding|\nAA${stem}TT\n"
+    let hp_hits = scan_xml_reagents_with_refs("hp.xml", xml_hp, [], mouse_fasta)
+    assert hp_hits.len() == 1u64
+    assert hp_hits[0u64].rule == "mouse_wrong_gene_primer_or_shrna"
+    let grouped = blood_scanner.review.group_and_filter_hits(hp_hits, true, false, 256u64)
+    assert grouped.len() == 1u64 && grouped[0u64].scanner_name == "batch_v14/mouse_wrong_gene_primer_or_shrna"
+    assert (std.json.Cursor.new(grouped[0u64].detail_json).field("matched_gene")?.as_str() ?? "") == "NOS2"
+
+    // 2. Alias suppression: shRNA labeled iNOS matching Nos2 must NOT fire!
+    let xml_alias = "<article article-type=\"research-article\"><body><sec><title>Methods</title><p>Murine BMDMs were treated with sh-iNOS: ${hairpin}.</p></sec></body></article>"
+    assert scan_xml_reagents_with_refs("alias.xml", xml_alias, [], mouse_fasta).is_empty()
+
+    // 3. ChIP / promoter exclusion: ChIP-qPCR primers must NOT fire!
+    let f1 = "AGGTCGGTGTGAACGGATTTG"
+    let r1 = "TGTAGACCATGTAGTTGAGGTCA"
+    let pad50 = "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTAC"
+    let xml_chip = "<article article-type=\"research-article\"><body><sec><title>ChIP-qPCR</title><p>Mouse BMDMs were used. Promoter ChIP primers for Trp53 forward ${f1} reverse ${r1}.</p></sec></body></article>"
+    let mf2 = ">ENSMUST1|ENSMUSG1|x|x|Trp53-201|Trp53|200|protein_coding|\nCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\n>ENSMUST2|ENSMUSG2|x|x|Actb-201|Actb|200|protein_coding|\nAA${f1}${pad50}${complement(r1)}TT\n"
+    assert scan_xml_reagents_with_refs("chip.xml", xml_chip, [], mf2).is_empty()
 }
