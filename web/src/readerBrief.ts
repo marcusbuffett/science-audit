@@ -17,6 +17,17 @@ interface EvidenceMapItem {
   label: string
 }
 
+export type AuthorResponseStatus = 'correction_pending' | 'responded' | 'disputed'
+
+export interface AuthorResponse {
+  status?: AuthorResponseStatus
+  author?: string
+  date?: string
+  summary: string
+  link_url?: string
+  link_label?: string
+}
+
 export interface ReaderBrief {
   study_type?: string
   paper_overview?: string
@@ -41,6 +52,7 @@ export interface ReaderBrief {
   correction_status?: 'separate_issue' | 'addresses_this_finding' | 'partial'
   correction_summary?: string
   correction_url?: string
+  author_response?: AuthorResponse
   glossary?: Record<string, string>
   influence_notes?: AxisNotes
   key_references?: RichRef[]
@@ -108,10 +120,61 @@ function normalizeVisual(rb: Record<string, unknown>): StructuredVisualData | un
   return undefined
 }
 
+export function safeHttpsUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('https://')) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:' || !parsed.hostname) return undefined
+    return trimmed
+  } catch {
+    return undefined
+  }
+}
+
+function normalizeAuthorResponse(raw: unknown): AuthorResponse | undefined {
+  if (typeof raw === 'string') {
+    const summary = raw.trim()
+    return summary ? { summary } : undefined
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const obj = raw as Record<string, unknown>
+  const summary = typeof obj.summary === 'string' ? obj.summary.trim() : ''
+  if (!summary) return undefined
+
+  const out: AuthorResponse = { summary }
+  if (
+    obj.status === 'correction_pending' ||
+    obj.status === 'responded' ||
+    obj.status === 'disputed'
+  ) {
+    out.status = obj.status
+  }
+  if (typeof obj.author === 'string' && obj.author.trim()) {
+    out.author = obj.author.trim()
+  }
+  if (typeof obj.date === 'string' && obj.date.trim()) {
+    out.date = obj.date.trim()
+  }
+  const linkUrl = safeHttpsUrl(obj.link_url)
+  if (linkUrl) {
+    out.link_url = linkUrl
+    if (typeof obj.link_label === 'string' && obj.link_label.trim()) {
+      out.link_label = obj.link_label.trim()
+    }
+  }
+  return out
+}
+
 export function getReaderBrief(evidence: unknown): ReaderBrief | null {
   if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) return null
-  const raw = (evidence as Record<string, unknown>).reader_brief
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const ev = evidence as Record<string, unknown>
+  const raw = ev.reader_brief
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    const topLevelResponse = normalizeAuthorResponse(ev.author_response)
+    return topLevelResponse ? { author_response: topLevelResponse } : null
+  }
   const rb = raw as Record<string, unknown>
   const normalized: ReaderBrief = { ...(rb as ReaderBrief) }
   if (!normalized.what_we_found && typeof rb.what_happened === 'string' && rb.what_happened.trim()) {
@@ -121,5 +184,12 @@ export function getReaderBrief(evidence: unknown): ReaderBrief | null {
     normalized.scope_explanation = rb.why_it_matters
   }
   normalized.visual = normalizeVisual(rb)
+  const authorResponse =
+    normalizeAuthorResponse(rb.author_response) ?? normalizeAuthorResponse(ev.author_response)
+  if (authorResponse) {
+    normalized.author_response = authorResponse
+  } else {
+    delete normalized.author_response
+  }
   return normalized
 }

@@ -342,6 +342,93 @@ fn render_paper_ssr_html(v: &Value, pmcid: &str) -> String {
     out
 }
 
+struct AuthorResponseSsr {
+    status: Option<String>,
+    author: Option<String>,
+    date: Option<String>,
+    summary: String,
+    link_url: Option<String>,
+    link_label: Option<String>,
+}
+
+fn parse_safe_https_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("https://") {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let rest = &trimmed["https://".len()..];
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn extract_author_response_value(val: &Value) -> Option<AuthorResponseSsr> {
+    if let Some(s) = val.as_str() {
+        let summary = strip_html_tags(s);
+        if summary.is_empty() {
+            return None;
+        }
+        return Some(AuthorResponseSsr {
+            status: None,
+            author: None,
+            date: None,
+            summary,
+            link_url: None,
+            link_label: None,
+        });
+    }
+    let obj = val.as_object()?;
+    let summary = strip_html_tags(obj.get("summary")?.as_str()?);
+    if summary.is_empty() {
+        return None;
+    }
+    let status = obj
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "correction_pending" | "responded" | "disputed"))
+        .map(str::to_owned);
+    let author = obj
+        .get("author")
+        .and_then(Value::as_str)
+        .map(strip_html_tags)
+        .filter(|s| !s.is_empty());
+    let date = obj
+        .get("date")
+        .and_then(Value::as_str)
+        .map(strip_html_tags)
+        .filter(|s| !s.is_empty());
+    let link_url = obj
+        .get("link_url")
+        .and_then(Value::as_str)
+        .and_then(parse_safe_https_url);
+    let link_label = if link_url.is_some() {
+        obj.get("link_label")
+            .and_then(Value::as_str)
+            .map(strip_html_tags)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    Some(AuthorResponseSsr {
+        status,
+        author,
+        date,
+        summary,
+        link_url,
+        link_label,
+    })
+}
+
+fn extract_author_response(evidence: &Value) -> Option<AuthorResponseSsr> {
+    extract_author_response_value(&evidence["reader_brief"]["author_response"])
+        .or_else(|| extract_author_response_value(&evidence["author_response"]))
+}
+
 fn render_finding_ssr_html(v: &Value, id: i64) -> String {
     let f = &v["finding"];
     let p = &v["paper"];
@@ -390,6 +477,36 @@ fn render_finding_ssr_html(v: &Value, id: i64) -> String {
     out.push_str(&format!("<h1>{}</h1>", html_escape(&headline)));
     if !summary.is_empty() {
         out.push_str(&format!("<p class=\"lead\">{}</p>", html_escape(&summary)));
+    }
+    if let Some(ar) = extract_author_response(&f["evidence_json"]) {
+        let heading = match ar.status.as_deref() {
+            Some("correction_pending") => "Author response — Formal correction pending.",
+            Some("disputed") => "Author response — Disputed.",
+            _ => "Author response.",
+        };
+        let attribution = match (ar.author.as_deref(), ar.date.as_deref()) {
+            (Some(a), Some(d)) => format!(" ({a} · {d})"),
+            (Some(a), None) => format!(" ({a})"),
+            (None, Some(d)) => format!(" ({d})"),
+            (None, None) => String::new(),
+        };
+        out.push_str("<aside class=\"notice notice-author\" aria-label=\"Author response\"><p><strong>");
+        out.push_str(heading);
+        out.push_str("</strong>");
+        if !attribution.is_empty() {
+            out.push_str(&html_escape(&attribution));
+        }
+        out.push(' ');
+        out.push_str(&html_escape(&ar.summary));
+        if let Some(ref url) = ar.link_url {
+            let label = ar.link_label.as_deref().unwrap_or("View supporting document");
+            out.push_str(&format!(
+                " <a href=\"{}\" rel=\"noopener noreferrer\">{}</a>",
+                html_escape(url),
+                html_escape(label)
+            ));
+        }
+        out.push_str("</p></aside>");
     }
     if !what.is_empty() {
         out.push_str("<h2>What we found</h2>");
@@ -2450,6 +2567,95 @@ mod tests {
         let (a, b) = synthetic_pair([-0.97, 0.0, 0.0, 0.97, 291.0, 0.0], (300, 220), |c| c);
         let mirrored = compare_art(&ic_json([-0.97, 0.0, 0.0, 0.97, 291.0, 0.0], (300, 220), None), &a, &b);
         assert_eq!(mirrored.disclosure, "Aligned: mirrored, scaled");
+    }
+
+    #[test]
+    fn finding_ssr_renders_structured_and_legacy_author_responses_safely() {
+        let base_paper = serde_json::json!({
+            "title": "Example Study",
+            "pmcid": "PMC1234567",
+            "journal_canonical": "Nature",
+            "year": 2026,
+            "authors": ["Quan Wu"]
+        });
+
+        let pending = serde_json::json!({
+            "paper": base_paper,
+            "finding": {
+                "lay_title": "Headline",
+                "lay_summary": "Summary text",
+                "effective_severity": "high",
+                "conclusion_impact": "undermines_key_figure",
+                "evidence_json": {
+                    "reader_brief": {
+                        "author_response": {
+                            "status": "correction_pending",
+                            "author": "Quan Wu (corresponding author, Kyoto University)",
+                            "date": "2026-12-31",
+                            "summary": "Authors confirmed the figure overlap and submitted a formal correction.",
+                            "link_url": "https://example.org/response.pdf",
+                            "link_label": "Read author note"
+                        }
+                    }
+                }
+            }
+        });
+        let html = render_finding_ssr_html(&pending, 9038);
+        assert!(html.contains("Author response — Formal correction pending."));
+        assert!(html.contains("Quan Wu (corresponding author, Kyoto University) · 2026-12-31"));
+        assert!(html.contains("Authors confirmed the figure overlap and submitted a formal correction."));
+        assert!(html.contains(r#"<a href="https://example.org/response.pdf" rel="noopener noreferrer">Read author note</a>"#));
+
+        let disputed_unsafe = serde_json::json!({
+            "paper": base_paper,
+            "finding": {
+                "lay_title": "Headline",
+                "effective_severity": "high",
+                "conclusion_impact": "undermines_key_figure",
+                "evidence_json": {
+                    "reader_brief": {
+                        "author_response": {
+                            "status": "disputed",
+                            "summary": "Authors maintain the panels show distinct samples.",
+                            "link_url": "javascript:alert(1)"
+                        }
+                    }
+                }
+            }
+        });
+        let html_disputed = render_finding_ssr_html(&disputed_unsafe, 42);
+        assert!(html_disputed.contains("Author response — Disputed."));
+        assert!(html_disputed.contains("Authors maintain the panels show distinct samples."));
+        assert!(!html_disputed.contains("javascript:"));
+        assert!(!html_disputed.contains("View supporting document"));
+
+        let legacy_string = serde_json::json!({
+            "paper": base_paper,
+            "finding": {
+                "lay_title": "Headline",
+                "effective_severity": "high",
+                "conclusion_impact": "undermines_key_figure",
+                "evidence_json": {
+                    "author_response": "The corresponding author attributed the mismatch to a file upload error."
+                }
+            }
+        });
+        let html_legacy = render_finding_ssr_html(&legacy_string, 3308);
+        assert!(html_legacy.contains("<strong>Author response.</strong>"));
+        assert!(html_legacy.contains("The corresponding author attributed the mismatch to a file upload error."));
+
+        let absent = serde_json::json!({
+            "paper": base_paper,
+            "finding": {
+                "lay_title": "Headline",
+                "effective_severity": "high",
+                "conclusion_impact": "undermines_key_figure",
+                "evidence_json": { "reader_brief": {} }
+            }
+        });
+        let html_absent = render_finding_ssr_html(&absent, 1);
+        assert!(!html_absent.contains("Author response"));
+        assert!(!html_absent.contains("notice-author"));
     }
 
     /// Renders a real finding's card from a saved `findings.get` payload, fetching its panels over the network:
