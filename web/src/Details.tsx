@@ -8,7 +8,7 @@ import { FindingDetailSkeleton, PaperDetailSkeleton } from './components/Skeleto
 import { DetailExplainer } from './components/featured/DetailExplainer'
 import { RandomFindingButton } from './components/RandomFindingButton'
 import { ShareMenu } from './components/ShareMenu'
-import { getReaderBrief, type ReaderBrief } from './readerBrief'
+import { getReaderBrief, safeHttpsUrl, type AuthorResponse, type ReaderBrief } from './readerBrief'
 import { ExternalLink } from './components/ExternalLink'
 import { useEffect, useMemo, useState } from 'react'
 import { useParams } from 'react-router-dom'
@@ -96,6 +96,49 @@ function NoticeBanners({
         </div>
       )}
     </div>
+  )
+}
+
+export function AuthorResponseBanner({ response }: { response?: AuthorResponse | null }) {
+  const summaryText = response?.summary.trim()
+  if (!response || !summaryText) return null
+
+  const heading =
+    response.status === 'correction_pending'
+      ? 'Author response — Formal correction pending.'
+      : response.status === 'disputed'
+        ? 'Author response — Disputed.'
+        : 'Author response.'
+
+  const variantClass =
+    response.status === 'correction_pending'
+      ? 'notice-author-pending'
+      : response.status === 'disputed'
+        ? 'notice-author-disputed'
+        : 'notice-author-responded'
+
+  const attribution = [response.author?.trim(), response.date?.trim()].filter(Boolean).join(' · ')
+  const linkUrl = safeHttpsUrl(response.link_url)
+  const linkLabel = response.link_label?.trim() || 'View supporting document'
+
+  return (
+    <aside className={`notice notice-author ${variantClass}`} aria-label="Author response">
+      <div className="notice-author-head">
+        <strong>{heading}</strong>
+        {attribution && <span className="notice-author-meta">{attribution}</span>}
+      </div>
+      <p className="notice-author-body">
+        {summaryText}
+        {linkUrl && (
+          <>
+            {' '}
+            <a href={linkUrl} target="_blank" rel="noreferrer" className="notice-link">
+              {linkLabel} ↗
+            </a>
+          </>
+        )}
+      </p>
+    </aside>
   )
 }
 
@@ -339,6 +382,7 @@ export function FindingDetail() {
 
         {/* Top notices: only Retracted, Expression of Concern, or corrections addressing THIS finding */}
         <NoticeBanners paper={paper} brief={brief} placement="top" />
+        <AuthorResponseBanner response={brief?.author_response} />
       </section>
 
       {/* Animated explainer video right below the hero card (including paired crops alongside interactive ImageComparator below) */}
