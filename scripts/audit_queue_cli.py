@@ -432,6 +432,7 @@ def prestigious_sql(column: str) -> str:
 
 FETCHABLE_SOURCE_SQL = r"""(
     g.pmcid LIKE 'PMC%%'
+    OR (g.impact_signals ? 'openalex_pdf_gcs_uri')
     OR (g.impact_signals ? 'staged_gcs_prefix'
         AND COALESCE((g.impact_signals->>'staged_files')::int, 0) > 0)
     OR COALESCE(g.source_urls::text, '') ~* 'zenodo\.org|osf\.io|figshare\.com|github\.com|dryad|storage\.googleapis\.com'
@@ -1515,7 +1516,8 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                            g.s3_bucket,
                            g.s3_key, g.source_urls,
                            g.impact_signals->>'staged_gcs_prefix' AS staged_gcs_prefix,
-                           g.impact_signals->>'staged_local_dir' AS staged_local_dir
+                           g.impact_signals->>'staged_local_dir' AS staged_local_dir,
+                           g.impact_signals->>'openalex_pdf_gcs_uri' AS openalex_pdf_gcs_uri
                     FROM (SELECT %s::text AS pmcid) k
                     LEFT JOIN papers p ON p.pmcid = k.pmcid
                     LEFT JOIN grade_s_candidates g ON g.pmcid = k.pmcid
