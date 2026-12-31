@@ -12,7 +12,12 @@ from psycopg.rows import dict_row
 from scripts import audit_queue_cli as qcli
 
 
-def _claim_one(capsys: pytest.CaptureFixture[str], *, min_expected_impact: float = 0.0) -> list[dict]:
+def _claim_one(
+    capsys: pytest.CaptureFixture[str],
+    *,
+    min_expected_impact: float = 0.0,
+    rules: str = "",
+) -> list[dict]:
     argv = [
         "claim-s1",
         "--worker",
@@ -22,6 +27,8 @@ def _claim_one(capsys: pytest.CaptureFixture[str], *, min_expected_impact: float
     ]
     if min_expected_impact > 0.0:
         argv.extend(["--min-expected-impact", str(min_expected_impact)])
+    if rules:
+        argv.extend(["--rules", rules])
     args = qcli.build_parser().parse_args(argv)
     assert qcli.cmd_claim_s1(args) == 0
     return json.loads(capsys.readouterr().out)["claimed"]
@@ -100,26 +107,23 @@ def test_claim_s1_ranks_big_pharma_after_breaking_and_before_regular_preserving_
         )
 
     # 1. Breaking flagship is claimed first despite lower expected_impact and citations.
-    first = _claim_one(capsys, min_expected_impact=1.0)
+    first = _claim_one(capsys, min_expected_impact=1.0, rules="batch_v21/asift_stretched_reuse")
     assert [h["paper_id"] for h in first] == ["PMC7000001"]
 
-    # 2. Big Pharma MID-rule hit is claimed second, ahead of higher-EI / higher-citation non-pharma GOLD hit.
-    second = _claim_one(capsys, min_expected_impact=1.0)
+    # 2. Big Pharma MID-rule hit is claimed second (higher expected_impact first),
+    #    even when --rules does not list its rule.
+    second = _claim_one(capsys, min_expected_impact=1.0, rules="batch_v21/asift_stretched_reuse")
     assert [h["paper_id"] for h in second] == ["PMC7000002"]
 
-    # 3. Regular non-pharma hit is claimed third.
-    third = _claim_one(capsys, min_expected_impact=1.0)
-    assert [h["paper_id"] for h in third] == ["PMC7000003"]
+    # 3. Low-EI GOLD Big Pharma hit is claimed third (bypasses min_expected_impact floor
+    #    because risk_prioritizer down-weights Big Pharma's low base error rate).
+    third = _claim_one(capsys, min_expected_impact=1.0, rules="batch_v21/asift_stretched_reuse")
+    assert [h["paper_id"] for h in third] == ["PMC7000005"]
 
-    # 4. With min_expected_impact=1.0, neither the unvetted low-tier rule (PMC7000004)
-    #    nor the below-threshold expected_impact Big Pharma hit (PMC7000005) may bypass filters.
-    fourth = _claim_one(capsys, min_expected_impact=1.0)
-    assert fourth == []
+    # 4. Regular non-pharma hit is claimed fourth.
+    fourth = _claim_one(capsys, min_expected_impact=1.0, rules="batch_v21/asift_stretched_reuse")
+    assert [h["paper_id"] for h in fourth] == ["PMC7000003"]
 
-    # 5. Without min_expected_impact, the GOLD Big Pharma hit (PMC7000005) becomes claimable,
-    #    while the unvetted low-tier rule (PMC7000004) remains blocked by GOLD_RULES/MID_RULES.
-    fifth = _claim_one(capsys, min_expected_impact=0.0)
-    assert [h["paper_id"] for h in fifth] == ["PMC7000005"]
-
-    sixth = _claim_one(capsys, min_expected_impact=0.0)
-    assert sixth == []
+    # 5. Unvetted low-tier Big Pharma rule (PMC7000004) remains strictly blocked.
+    fifth = _claim_one(capsys, min_expected_impact=0.0, rules="batch_v21/asift_stretched_reuse")
+    assert fifth == []

@@ -1198,9 +1198,9 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 params.append([manual_rule])
             elif rules_filter:
                 where_clauses.append(
-                    f"(sh.scanner_name = ANY(%s) OR {BREAKING_FLAGSHIP_HIT_SQL})"
+                    f"(sh.scanner_name = ANY(%s) OR {BREAKING_FLAGSHIP_HIT_SQL} OR ({BIG_PHARMA_HIT_SQL} AND sh.scanner_name = ANY(%s)))"
                 )
-                params.append(rules_filter)
+                params.extend([rules_filter, [*GOLD_RULES, *MID_RULES]])
             elif not private_scope:
                 where_clauses.append(
                     f"(sh.scanner_name = ANY(%s) OR {BREAKING_FLAGSHIP_HIT_SQL})"
@@ -1214,9 +1214,9 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
             min_ei = float(getattr(args, "min_expected_impact", 0.0) or 0.0)
             if min_ei > 0.0 and not manual_rule and not private_scope:
                 where_clauses.append(
-                    f"(sh.expected_impact IS NULL OR sh.expected_impact >= %s OR sh.scanner_name LIKE 'batch_v21/%%' OR {BREAKING_FLAGSHIP_HIT_SQL})"
+                    f"(sh.expected_impact IS NULL OR sh.expected_impact >= %s OR sh.scanner_name LIKE 'batch_v21/%%' OR {BREAKING_FLAGSHIP_HIT_SQL} OR ({BIG_PHARMA_HIT_SQL} AND sh.scanner_name = ANY(%s)))"
                 )
-                params.append(min_ei)
+                params.extend([min_ei, [*GOLD_RULES, *MID_RULES]])
 
             if args.prestigious_only:
                 where_clauses.append(prestigious)
