@@ -105,8 +105,15 @@ def format_min_priority(value: float) -> str:
     return str(int(val)) if val.is_integer() else str(val)
 
 
-def desired_spot_vms(pending: int, *, cap_vms: int, papers_per_vm: int = PAPERS_PER_VM) -> int:
-    if pending <= 0 or cap_vms <= 0:
+def desired_spot_vms(
+    pending: int,
+    *,
+    cap_vms: int,
+    papers_per_vm: int = PAPERS_PER_VM,
+    min_pending: int = 1,
+) -> int:
+    floor = max(1, int(min_pending))
+    if pending < floor or cap_vms <= 0:
         return 0
     per_vm = max(1, int(papers_per_vm))
     needed = (pending + per_vm - 1) // per_vm
@@ -639,6 +646,8 @@ def main(argv: list[str] | None = None) -> None:
                         help="Spot VM name prefix (isolates priority-keeper VMs from bulk OA VMs)")
     parser.add_argument("--papers-per-vm", type=int, default=PAPERS_PER_VM,
                         help="Pending papers per desired Spot VM for proportional scaling")
+    parser.add_argument("--min-pending", type=int, default=1,
+                        help="Minimum pending papers required before launching any Spot VM (must be >= 1)")
     parser.add_argument("--target-vms", type=int, default=12)
     parser.add_argument("--auto-scale-to-quota", action="store_true")
     parser.add_argument("--machine-type", default="n2-highcpu-32")
@@ -658,6 +667,8 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--min-priority must be a finite number >= 0")
     if args.papers_per_vm <= 0:
         parser.error("--papers-per-vm must be >= 1")
+    if args.min_pending < 1:
+        parser.error("--min-pending must be >= 1")
 
     vm_prefix = normalize_vm_prefix(args.vm_prefix)
     state_file = state_file_for_prefix(vm_prefix)
@@ -668,7 +679,12 @@ def main(argv: list[str] | None = None) -> None:
         else 0
     )
     refill = args.scan_mode == "normal" and args.auto_refill and not args.dry_run
-    pending_limit = max(1, args.target_vms * args.papers_per_vm, args.refill_threshold if refill else 0)
+    pending_limit = max(
+        1,
+        args.target_vms * args.papers_per_vm,
+        args.refill_threshold if refill else 0,
+        args.min_pending,
+    )
     status = queue_status(
         mode=args.scan_mode,
         pending_limit=pending_limit,
@@ -717,7 +733,12 @@ def main(argv: list[str] | None = None) -> None:
         if args.auto_scale_to_quota or args.scan_mode == "images_only" or args.min_priority > 0
         else args.target_vms
     )
-    desired = desired_spot_vms(pending_total, cap_vms=cap_vms, papers_per_vm=args.papers_per_vm)
+    desired = desired_spot_vms(
+        pending_total,
+        cap_vms=cap_vms,
+        papers_per_vm=args.papers_per_vm,
+        min_pending=args.min_pending,
+    )
     need = max(0, desired - len(active))
     launched_names: list[str] = []
     planned_names: list[str] = []
@@ -783,6 +804,7 @@ def main(argv: list[str] | None = None) -> None:
         "scan_mode": args.scan_mode,
         "vm_prefix": vm_prefix,
         "min_priority": args.min_priority,
+        "min_pending": args.min_pending,
         "papers_per_vm": args.papers_per_vm,
         "dry_run": args.dry_run,
         "requeued_stale": requeued,

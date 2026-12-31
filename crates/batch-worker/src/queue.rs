@@ -87,6 +87,7 @@ pub struct Paper {
     pub journal: Option<String>,
     pub year: Option<i32>,
     pub s3_key: Option<String>,
+    #[allow(dead_code)]
     pub ftp_path: Option<String>,
     pub corpus_source: String,
     pub impact_signals: Value,

@@ -378,6 +378,8 @@ BREAKING_FLAGSHIP_HIT_SQL = """(
     OR COALESCE((sh.evidence_json->>'breaking_flagship')::boolean, FALSE)
 )"""
 
+BIG_PHARMA_HIT_SQL = "(COALESCE(g.impact_signals ? 'big_pharma', FALSE))"
+
 EXCLUDED_TABULAR_JOURNAL_SUBSTRINGS: tuple[str, ...] = (
     "Physics",
     "Geoscience",
@@ -1232,6 +1234,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                            sh.score,
                            sh.expected_impact,
                            {BREAKING_FLAGSHIP_HIT_SQL} AS is_breaking_flagship,
+                           {BIG_PHARMA_HIT_SQL} AS is_big_pharma,
                            COALESCE(NULLIF(g.journal, ''), p.journal_canonical, '') AS journal,
                            COALESCE(g.citations, p.citations, 0) AS cites,
                            CASE
@@ -1253,6 +1256,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                     LEFT JOIN papers p ON p.pmcid = sh.paper_id
                     WHERE {' AND '.join(where_clauses)}
                     ORDER BY is_breaking_flagship DESC,
+                             is_big_pharma DESC,
                              (sh.expected_impact IS NOT NULL) DESC,
                              sh.expected_impact DESC NULLS LAST,
                              rule_tier ASC, venue_tier ASC, cites DESC, sh.score DESC, sh.id DESC
@@ -1263,6 +1267,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                     FROM raw_ranked
                     ORDER BY paper_id,
                              is_breaking_flagship DESC,
+                             is_big_pharma DESC,
                              (expected_impact IS NOT NULL) DESC,
                              expected_impact DESC NULLS LAST,
                              rule_tier ASC, venue_tier ASC, cites DESC, score DESC, id DESC
@@ -1273,6 +1278,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                     JOIN ranked r ON r.id = sh.id
                     WHERE sh.status = 'new'
                     ORDER BY r.is_breaking_flagship DESC,
+                             r.is_big_pharma DESC,
                              (r.expected_impact IS NOT NULL) DESC,
                              r.expected_impact DESC NULLS LAST,
                              r.rule_tier ASC, r.venue_tier ASC, r.cites DESC, sh.score DESC, sh.id DESC

@@ -333,45 +333,6 @@ async fn s3(http: &mut Http, p: &Paper, stage: &mut Stage, mode: Mode) -> Result
     Ok(())
 }
 
-async fn ncbi_package(http: &mut Http, p: &Paper, stage: &mut Stage, mode: Mode) -> Result<()> {
-    let href = if let Some(path) = p.ftp_path.as_ref().filter(|s| !s.is_empty()) {
-        path.clone()
-    } else {
-        let mut url = Url::parse("https://www.ncbi.nlm.nih.gov/pmc/utils/oa/oa.fcgi")?;
-        url.query_pairs_mut().append_pair("id", &p.id);
-        let data = bytes(http, url, 1 << 20).await?;
-        let mut xml = quick_xml::Reader::from_reader(&data[..]);
-        loop {
-            use quick_xml::events::Event;
-            match xml.read_event()? {
-                Event::Empty(tag) | Event::Start(tag)
-                    if tag.name().as_ref() == b"link"
-                        && tag
-                            .try_get_attribute("format")?
-                            .is_some_and(|attr| attr.value.as_ref() == b"tgz") =>
-                {
-                    let attr = tag
-                        .try_get_attribute("href")?
-                        .context("missing package URL")?;
-                    break String::from_utf8(attr.value.into_owned())?;
-                }
-                Event::Eof => anyhow::bail!("no NCBI package"),
-                _ => (),
-            }
-        }
-    };
-    let mut url = Url::parse("https://ftp.ncbi.nlm.nih.gov/pub/pmc/")?;
-    let parsed = url.join(&href)?;
-    let path = parsed.path().trim_start_matches('/');
-    ensure!(
-        path.starts_with("pub/pmc/") && path.ends_with(".tar.gz"),
-        "invalid NCBI package"
-    );
-    url.set_path(path);
-    let data = bytes(http, url, LIMIT).await?;
-    stage.unpack(GzDecoder::new(&data[..]), mode)
-}
-
 async fn europe(http: &mut Http, p: &Paper, stage: &mut Stage, mode: Mode) -> Result<()> {
     let base = format!("https://www.ebi.ac.uk/europepmc/webservices/rest/{}/", p.id);
     let data = bytes(http, Url::parse(&format!("{base}fullTextXML"))?, LIMIT).await?;
@@ -900,11 +861,9 @@ pub async fn fetch(http: &mut Http, p: &Paper, mode: Mode) -> Result<Stage> {
         ensure!(stage.files != 0, "no downloadable source data");
         return Ok(stage);
     } else {
-        for provider in ["s3", "ncbi", "europe"] {
+        for provider in ["s3", "europe"] {
             let result = match provider {
                 "s3" => s3(http, p, &mut stage, mode).await,
-                "ncbi" if mode == Mode::Xml => continue,
-                "ncbi" => ncbi_package(http, p, &mut stage, mode).await,
                 _ => europe(http, p, &mut stage, mode).await,
             }
             .and_then(|_| {

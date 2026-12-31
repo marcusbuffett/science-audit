@@ -20,6 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 LAUNCH_SCRIPT = ROOT / "infra/launch_spot_scanner.sh"
 SERVICE_FILE = ROOT / "infra/systemd/science-audit-priority-keeper.service"
 TIMER_FILE = ROOT / "infra/systemd/science-audit-priority-keeper.timer"
+RISK_SCORER_SERVICE_FILE = ROOT / "infra/systemd/science-audit-risk-scorer.service"
+RISK_SCORER_TIMER_FILE = ROOT / "infra/systemd/science-audit-risk-scorer.timer"
 
 
 class _FakeResult:
@@ -139,6 +141,32 @@ def test_desired_spot_vms_proportional_scaling(
 ) -> None:
     assert (
         keeper.desired_spot_vms(pending, cap_vms=cap_vms, papers_per_vm=papers_per_vm)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("pending", "min_pending", "expected"),
+    [
+        (0, 25, 0),
+        (1, 25, 0),
+        (24, 25, 0),
+        (25, 25, 1),
+        (26, 25, 1),
+        (12000, 25, 1),
+        (12001, 25, 2),
+        (0, 0, 0),
+        (1, 0, 1),
+        (1, -5, 1),
+    ],
+)
+def test_desired_spot_vms_min_pending_floor(
+    pending: int, min_pending: int, expected: int
+) -> None:
+    assert (
+        keeper.desired_spot_vms(
+            pending, cap_vms=6, papers_per_vm=12000, min_pending=min_pending
+        )
         == expected
     )
 
@@ -283,6 +311,93 @@ def test_keeper_main_idle_and_active_json_status(
     assert refill_calls == []
 
 
+def test_keeper_main_min_pending_floor_and_validation(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    monkeypatch.setattr(keeper, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(keeper, "STATE_FILE", tmp_path / "fleet_keeper_state.json")
+    monkeypatch.setattr(keeper, "requeue_stale_oa_claims", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(keeper, "global_cpu_quota", lambda _project: (512, 64))
+    monkeypatch.setattr(keeper, "resolve_scanner_image", lambda _project: "us-central1-docker.pkg.dev/p/r/img:blood-v1")
+    monkeypatch.setattr(keeper, "list_active_spot_vms", lambda _project, vm_prefix=keeper.VM_PREFIX: [])
+    monkeypatch.setattr(keeper.time, "sleep", lambda _s: None)
+
+    launches: list[dict] = []
+    monkeypatch.setattr(keeper, "launch_vm", lambda **kw: launches.append(kw) or True)
+
+    # Below --min-pending 25 (e.g. 24 stray papers) -> 0 VMs launched
+    monkeypatch.setattr(
+        keeper,
+        "queue_status",
+        lambda **_kw: {
+            "pmc_oa_pending": 24,
+            "europe_pmc_ft_pending": 0,
+            "nihms_pending": 0,
+            "blast_radius_pmc_pending": 0,
+            "oa_claimed": 0,
+        },
+    )
+    keeper.main(
+        [
+            "--min-priority",
+            "10000",
+            "--min-pending",
+            "25",
+            "--vm-prefix",
+            "science-audit-spot-prio",
+            "--target-vms",
+            "6",
+            "--papers-per-vm",
+            "12000",
+        ]
+    )
+    out_lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    below = json.loads(out_lines[-1])
+    assert below["min_pending"] == 25
+    assert below["pending_total"] == 24
+    assert below["desired_vms"] == 0
+    assert below["launched_vms"] == 0
+    assert launches == []
+
+    # At --min-pending 25 -> 1 VM launched
+    monkeypatch.setattr(
+        keeper,
+        "queue_status",
+        lambda **_kw: {
+            "pmc_oa_pending": 25,
+            "europe_pmc_ft_pending": 0,
+            "nihms_pending": 0,
+            "blast_radius_pmc_pending": 0,
+            "oa_claimed": 0,
+        },
+    )
+    keeper.main(
+        [
+            "--min-priority",
+            "10000",
+            "--min-pending",
+            "25",
+            "--vm-prefix",
+            "science-audit-spot-prio",
+            "--target-vms",
+            "6",
+            "--papers-per-vm",
+            "12000",
+        ]
+    )
+    out_lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    at_floor = json.loads(out_lines[-1])
+    assert at_floor["min_pending"] == 25
+    assert at_floor["pending_total"] == 25
+    assert at_floor["desired_vms"] == 1
+    assert at_floor["launched_vms"] == 1
+    assert len(launches) == 1
+
+    # Invalid --min-pending < 1 is rejected by CLI parser
+    with pytest.raises(SystemExit):
+        keeper.main(["--min-pending", "0"])
+
+
 def test_launch_vm_env_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
     captured_envs: list[dict[str, str]] = []
 
@@ -391,6 +506,7 @@ def test_priority_keeper_systemd_units() -> None:
     for flag in (
         "--project mbuffett-personal",
         "--min-priority 10000",
+        "--min-pending 25",
         "--vm-prefix science-audit-spot-prio",
         "--target-vms 6",
         "--papers-per-vm 12000",
@@ -407,3 +523,30 @@ def test_priority_keeper_systemd_units() -> None:
     assert "OnUnitActiveSec=10min" in timer
     assert "Persistent=true" in timer
     assert "Unit=science-audit-priority-keeper.service" in timer
+
+
+def test_risk_scorer_systemd_units() -> None:
+    assert RISK_SCORER_SERVICE_FILE.is_file()
+    assert RISK_SCORER_TIMER_FILE.is_file()
+
+    service = RISK_SCORER_SERVICE_FILE.read_text()
+    timer = RISK_SCORER_TIMER_FILE.read_text()
+
+    assert "[Unit]" in service
+    assert "[Service]" in service
+    assert "Type=oneshot" in service
+    assert "WorkingDirectory=%h/projects/science-audit" in service
+    assert "Environment=PYTHONUNBUFFERED=1" in service
+    assert "Environment=PYTHONPATH=%h/projects/science-audit" in service
+    assert "%h/.local/share/mise/shims" in service
+    assert "uv run %h/projects/science-audit/scripts/risk_prioritizer.py score-queue" in service
+    assert "Nice=10" in service
+
+    assert "[Unit]" in timer
+    assert "[Timer]" in timer
+    assert "[Install]" in timer
+    assert "OnBootSec=5min" in timer
+    assert "OnUnitActiveSec=30min" in timer
+    assert "Persistent=true" in timer
+    assert "Unit=science-audit-risk-scorer.service" in timer
+    assert "WantedBy=timers.target" in timer

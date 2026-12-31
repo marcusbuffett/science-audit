@@ -1,0 +1,14 @@
+[Unit]
+Description=Audit Science Periodic Expected-Impact Risk Scorer (score-queue)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/science-audit
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=%h/projects/science-audit
+Environment=PATH=%h/.local/share/mise/shims:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env uv run %h/projects/science-audit/scripts/risk_prioritizer.py score-queue
+Nice=10
+TimeoutStartSec=900

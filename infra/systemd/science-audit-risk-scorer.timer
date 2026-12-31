@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Audit Science Expected-Impact Risk Scorer every 30 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=30min
+Persistent=true
+Unit=science-audit-risk-scorer.service
+
+[Install]
+WantedBy=timers.target
