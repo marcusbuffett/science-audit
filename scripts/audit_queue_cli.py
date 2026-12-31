@@ -781,10 +781,35 @@ def ensure_image_compare_align(
     existing_align = ic.get("align")
     if existing_align is not None:
         align_errs = validate_image_compare_align(existing_align)
-        if not align_errs:
+        if align_errs:
+            errs.extend(align_errs)
             return False, errs
-        errs.extend(align_errs)
-        return False, errs
+        photo_keys = ("shared_channels", "color_match", "blur_match", "shading_match", "local_warp", "diff_boxes")
+        if not errs and not any(k in existing_align for k in photo_keys):
+            try:
+                import cv2
+                from scripts.backfill_image_compare_align import attach_color_match, load_image
+                from scripts.image_compare_color import overlap_metrics
+
+                img_a = load_image(url_a)
+                img_b = load_image(url_b)
+                if (
+                    img_a is not None
+                    and img_b is not None
+                    and img_a.shape[:2] == (existing_align["a_h"], existing_align["a_w"])
+                    and img_b.shape[:2] == (existing_align["b_h"], existing_align["b_w"])
+                ):
+                    cand = {"ok": True, "align": dict(existing_align)}
+                    attach_color_match(cand, img_a, img_b)
+                    metrics = overlap_metrics(img_a, img_b, existing_align, cand["align"])
+                    if metrics is not None:
+                        (old_f, old_t), (new_f, new_t) = metrics
+                        if new_t <= old_t + 0.001 and new_f <= old_f + 0.003 and cand["align"] != existing_align:
+                            ic["align"] = cand["align"]
+                            mutated = True
+            except Exception:
+                pass
+        return mutated, errs
 
     if errs:
         return False, errs

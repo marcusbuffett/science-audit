@@ -238,6 +238,11 @@ def _isolate(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray, str,
     shared = (correlation >= 0.72) & (np.minimum(sa, sb) >= 0.03)
     rms = np.sqrt(np.mean((a - b) ** 2, axis=0))
     different = (correlation <= 0.58) & (np.maximum(sa, sb) >= 0.035) & (rms >= 0.035)
+    if not shared.any():
+        strongly_diff = (correlation <= 0.30) & (np.maximum(sa, sb) >= 0.035) & (rms >= 0.035)
+        if strongly_diff.any():
+            shared = (correlation >= 0.68) & (np.minimum(sa, sb) >= 0.03) & ~strongly_diff
+            different = strongly_diff
     if shared.any() and different.any():
         model = np.zeros((3, 4))
         ch = None
@@ -761,9 +766,10 @@ def _active_channels(align) -> np.ndarray:
     return np.ones(3, dtype=bool)
 
 
-def _render_errors(align, a, b, shading_gain=None):
+def _render_errors(align, a, b, shading_gain=None, *, active=None):
     a, b = _apply_color_pipeline(align, a, b, shading_gain=shading_gain)
-    active = _active_channels(align)
+    if active is None:
+        active = _active_channels(align)
     return np.mean((a[:, active] - b[:, active]) ** 2, axis=1)
 
 
@@ -771,21 +777,30 @@ def _color_rms(align, a, b):
     return float(np.sqrt(_render_errors(align, a, b).mean()))
 
 
-def _overlap_errors(align, img_a, warped, mask, *, matrix=None, b_shape=None, local_warp=None):
+def _overlap_errors(align, img_a, warped, mask, *, matrix=None, b_shape=None, local_warp=None, active=None):
     a, b = _soften(img_a, warped, align.get("blur_match"))
     shading_gain = None
     if shading := align.get("shading_match"):
         if matrix is not None and b_shape is not None:
             gain_map = _shading_map(shading, b_shape[0], b_shape[1], matrix, img_a.shape[0], img_a.shape[1], local_warp=local_warp)
             shading_gain = gain_map[mask]
-    return _render_errors(align, a[mask][:, ::-1] / 255.0, b[mask][:, ::-1] / 255.0, shading_gain=shading_gain)
+    return _render_errors(align, a[mask][:, ::-1] / 255.0, b[mask][:, ::-1] / 255.0, shading_gain=shading_gain, active=active)
 
 
 def _improves(img_a, warped, mask, region, before, after):
-    old = _overlap_errors(before, img_a, warped, mask)
-    new = _overlap_errors(after, img_a, warped, mask)
+    all_rgb = np.ones(3, dtype=bool)
+    old = _overlap_errors(before, img_a, warped, mask, active=all_rgb)
+    new = _overlap_errors(after, img_a, warped, mask, active=all_rgb)
     interior = region[mask]
-    return new.mean() <= old.mean() and new[interior].mean() < old[interior].mean()
+    if not (new.mean() <= old.mean() and new[interior].mean() < old[interior].mean()):
+        return False
+    act_after = _active_channels(after)
+    if not act_after.all() and _active_channels(before).all():
+        old_act = _overlap_errors(before, img_a, warped, mask, active=act_after)
+        new_act = _overlap_errors(after, img_a, warped, mask, active=act_after)
+        if new_act.mean() > old_act.mean() + 1e-6:
+            return False
+    return True
 
 
 def _isolated_steps(a, b, model_a, note, model_b=None):
@@ -961,8 +976,13 @@ def overlap_metrics(img_a, img_b, original, updated):
         return None
     keep = int(0.95 * count)
 
+    all_rgb = np.ones(3, dtype=bool)
+
     def measure(align, warped, mat):
-        errors = _overlap_errors(align, img_a, warped, common, matrix=mat, b_shape=img_b.shape[:2], local_warp=align.get("local_warp"))
+        errors = _overlap_errors(
+            align, img_a, warped, common, matrix=mat, b_shape=img_b.shape[:2],
+            local_warp=align.get("local_warp"), active=all_rgb,
+        )
         trimmed = np.partition(errors[interior], keep - 1)[:keep]
         return float(np.sqrt(errors.mean())), float(np.sqrt(trimmed.mean()))
 
