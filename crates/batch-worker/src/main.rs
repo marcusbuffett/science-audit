@@ -259,7 +259,7 @@ async fn run(runner: &Runner, action: Action) -> Result<()> {
                     )
                     .await?;
                 ensure!(
-                    scan.xmls + scan.workbooks + scan.figures > 0,
+                    scan.xmls + scan.workbooks + scan.figures + stage.pdf > 0,
                     "no supported assets scanned"
                 );
                 if index_only {

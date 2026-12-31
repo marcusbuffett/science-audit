@@ -453,13 +453,14 @@ priv fn scan_paper_input(
             blobs.push(input.figures[i].data.clone())
         }
         if cfg.want_pdf {
+            let max_pdf_imgs: u64 = if input.figures.len() == 0u64 { 48u64 } else { 12u64 }
             for i in 0u64..input.pdfs.len() {
                 let pname = input.pdfs[i].name
-                if !is_main_article_pdf(pname, input.paper_id) {
+                if input.figures.len() == 0u64 || !is_main_article_pdf(pname, input.paper_id) {
                     let embedded = blood_scanner.pdf_vector.extract_pdf_embedded_jpegs(
                         pname,
                         input.pdfs[i].data,
-                        12u64,
+                        max_pdf_imgs,
                     )
                     for e in 0u64..embedded.len() {
                         let (ename, ebytes) = embedded[e]
@@ -601,6 +602,7 @@ priv fn extract_panels(papers: [PaperInput], sscd: Option<blood_scanner.sscd.Ssc
         let panels = Vec.new<PanelExport>()
         let crops = Vec.new<(u64, image.Image)>()
         let caps = image.Caps { max_pixels: 40_000_000u64, max_chunks: 1_000_000u64 }
+        let fig_count: u64 = input.figures.len()
         for figure in input.figures {
             let (_h, ps) = blood_scanner.visual.scan_image_bytes(input.paper_id, figure.name, figure.data)
             if with_crops && !ps.is_empty() {
@@ -616,7 +618,33 @@ priv fn extract_panels(papers: [PaperInput], sscd: Option<blood_scanner.sscd.Ssc
             }
             panels.append_move(move ps)
         }
-        (PaperPanelOut { paper_id: input.paper_id.clone(), figures: input.figures.len(), panels: move panels }, move crops)
+        if fig_count == 0u64 && !input.pdfs.is_empty() {
+            for pdf in input.pdfs {
+                let embedded = blood_scanner.pdf_vector.extract_pdf_embedded_jpegs(
+                    pdf.name,
+                    pdf.data,
+                    48u64,
+                )
+                for e in 0u64..embedded.len() {
+                    let (ename, ebytes) = embedded[e]
+                    fig_count += 1u64
+                    let (_h, ps) = blood_scanner.visual.scan_image_bytes(input.paper_id, ename, ebytes)
+                    if with_crops && !ps.is_empty() {
+                        if (try image.decode(ebytes, caps)).ok() is .Some(img) {
+                            for j in 0u64..ps.len() {
+                                let p = ps[j]
+                                let crop = crop_rgba_region(img.pixels, img.w, p.x, p.y, p.w, p.h)
+                                if crop.len() == (p.w * p.h * 4u32).to_u64() {
+                                    crops.push((panels.len() + j, image.Image { w: p.w, h: p.h, pixels: move crop }))
+                                }
+                            }
+                        }
+                    }
+                    panels.append_move(move ps)
+                }
+            }
+        }
+        (PaperPanelOut { paper_id: input.paper_id.clone(), figures: fig_count, panels: move panels }, move crops)
     })
     let results = Vec.with_capacity<PaperPanelOut>(papers.len())
     let images = Vec.new<image.Image>()
