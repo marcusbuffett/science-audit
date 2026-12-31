@@ -62,6 +62,7 @@ from scripts.audit_queue_cli import (
     HIGH_PRECISION_OPEN_DATA_RULES,
     LOW_IMPACT_REPORTING_RULES,
     ZERO_TP_RULES,
+    _rule_reviews,
 )
 
 MODEL_DIR = REPO_ROOT / "data_tmp" / "risk_model"
@@ -301,12 +302,17 @@ IMAGE_EXACT = {
     "batch_v3/fluorescence",
     "batch_v3/blot_speckle",
     "batch_v3/facs_constellation",
+    "batch_v3/pdf_duplicate_xobject_image",
+    "batch_v3/pdf_duplicate_trace",
+    "batch_v3/pdf_duplicate_dot_cloud",
     "batch_v16/supp_pdf_sift_overlap",
     "batch_v16/supp_pdf_phash_overlap",
 }
 REAGENT_RULES = {
     "batch_v3/wrong_gene_primers",
     "batch_v3/wrong_gene_knockdown",
+    "batch_v3/identical_fwd_rev_primer",
+    "batch_v5/duplicate_reagent_sequence",
     "batch_v14/misidentified_cell_line_claim",
     "batch_v14/mouse_wrong_gene_primer_or_shrna",
 }
@@ -323,9 +329,11 @@ STAT_RULES = {
     "batch_v4/regression_exp_beta",
     "batch_v4/f1_exceeds_harmonic_bound",
     "batch_v4/regression_ratio_ci",
+    "batch_v5/repeated_stat_collision",
     "batch_v11/fig_vs_sd_phantom_significance",
     "batch_v11/vector_dot_phantom_pvalue",
     "batch_v11/rct_bolland_categorical_and_variance_balance",
+    "batch_v16/km_impossible_step_lattice",
 }
 SD_PREFIXES = ("batch_v8/", "batch_v9/", "batch_v10/", "batch_v15/", "batch_v16/cross_paper_", "batch_v19/", "batch_v20/")
 SD_EXACT = {
@@ -335,6 +343,12 @@ SD_EXACT = {
     "batch_v3/additive_offset",
     "batch_v3/multiplicative_offset",
     "batch_v3/exact_midpoint",
+    "batch_v3/identical_difference_vectors",
+    "batch_v3/precision_cliff_splice",
+    "batch_v3/duplicate_replicate_block",
+    "batch_v3/fractional_tail_clone",
+    "batch_v3/multiset_permutation_clone",
+    "batch_v3/microdata_duplicate_rows",
     "batch_v5/affine_replicate_formula",
     "batch_v6/seeded_stream_affine",
     "batch_v14/xlsx_hidden_row_pvalue_flip",
@@ -678,6 +692,29 @@ def rule_baseline_p_eff(
     return 0.15
 
 
+def live_recent_yield_cap(
+    scanner_name: str,
+    live_reviews: dict[str, dict[str, Any]] | None,
+) -> tuple[float | None, float]:
+    row = (live_reviews or {}).get(scanner_name)
+    if not row:
+        return None, 1.0
+    rates: list[float] = []
+    rev_14d = int(row.get("reviewed_14d") or 0)
+    prom_14d = int(row.get("promoted_14d") or 0)
+    if rev_14d >= 80:
+        rates.append((prom_14d + 0.5) / (rev_14d + 2.0))
+    rev_48h = int(row.get("reviewed_48h") or 0)
+    prom_48h = int(row.get("promoted_48h") or 0)
+    if rev_48h >= 80:
+        rates.append((prom_48h + 0.5) / (rev_48h + 2.0))
+    if not rates:
+        return None, 1.0
+    live_rate = min(rates)
+    penalty = 0.35 if row.get("reason") else 1.0
+    return live_rate, penalty
+
+
 def compute_effective_probability(
     p_out: float,
     p_conf: float,
@@ -688,6 +725,7 @@ def compute_effective_probability(
     is_big_pharma: bool = False,
     has_blast_radius: bool = False,
     scanner_priors: dict[str, dict[str, Any]] | None = None,
+    live_reviews: dict[str, dict[str, Any]] | None = None,
 ) -> float:
     raw = 0.85 * float(p_out) + 0.15 * float(p_conf)
     is_protected = (
@@ -696,9 +734,11 @@ def compute_effective_probability(
         or is_big_pharma
         or has_blast_radius
     )
-    if is_protected:
-        return max(raw, rule_baseline_p_eff(scanner_name, scanner_priors))
-    return raw
+    p_eff = max(raw, rule_baseline_p_eff(scanner_name, scanner_priors)) if is_protected else raw
+    live_cap, penalty = live_recent_yield_cap(scanner_name, live_reviews)
+    if live_cap is not None:
+        p_eff = min(p_eff, live_cap) * penalty
+    return p_eff
 
 
 def compute_impact_weight(
@@ -1347,6 +1387,7 @@ def cmd_score_queue(args: argparse.Namespace) -> int:
 
     t0 = time.time()
     with db_connect() as conn, conn.cursor() as cur:
+        live_reviews = _rule_reviews(conn)
         cur.execute(
             """
             SELECT sh.id,
@@ -1524,6 +1565,7 @@ def cmd_score_queue(args: argparse.Namespace) -> int:
             is_big_pharma=is_big_pharma,
             has_blast_radius=has_blast_radius,
             scanner_priors=scanner_priors,
+            live_reviews=live_reviews,
         )
         mult = modality_multiplier(mod, sname, cc, cvel, rep_corr, rep_any, hscore, ecls, tband, ngr, nsup, lhi)
         ei = round(impact * p_eff * mult, 6)
