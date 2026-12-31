@@ -1076,21 +1076,27 @@ def should_skip_existing_row(row: dict[str, Any] | None) -> str | None:
     return None
 
 
-def build_landmarks_query_specs(*, min_citations: int) -> list[dict[str, str]]:
+def build_landmarks_query_specs(
+    *,
+    min_citations: int,
+    min_year: int = 0,
+    landmark_spec: str = "all",
+) -> list[dict[str, str]]:
     cite_gt = max(0, int(min_citations) - 1)
     domains = "|".join(LANDMARK_DOMAIN_IDS)
     fields = "|".join(LANDMARK_PHYSICAL_FIELD_IDS)
     issns = "|".join(BREAKING_FLAGSHIP_ISSNS)
+    year_clause = f",publication_year:>{int(min_year) - 1}" if int(min_year or 0) > 0 else ""
     base = "has_content.pdf:true,locations.source.type:journal,type:article,has_pmcid:false"
-    return [
+    all_specs = [
         {
             "name": "landmarks_bio_health",
-            "filter": f"{base},primary_topic.domain.id:{domains},cited_by_count:>{cite_gt}",
+            "filter": f"{base}{year_clause},primary_topic.domain.id:{domains},cited_by_count:>{cite_gt}",
             "sort": "cited_by_count:desc",
         },
         {
             "name": "landmarks_materials_energy",
-            "filter": f"{base},primary_topic.field.id:{fields},cited_by_count:>{cite_gt}",
+            "filter": f"{base}{year_clause},primary_topic.field.id:{fields},cited_by_count:>{cite_gt}",
             "sort": "cited_by_count:desc",
         },
         {
@@ -1099,6 +1105,10 @@ def build_landmarks_query_specs(*, min_citations: int) -> list[dict[str, str]]:
             "sort": "cited_by_count:desc",
         },
     ]
+    if landmark_spec == "all":
+        return all_specs
+    target = f"landmarks_{landmark_spec}"
+    return [s for s in all_specs if s["name"] == target]
 
 
 def build_breaking_flagships_query_spec(*, days: int) -> dict[str, str]:
@@ -1778,6 +1788,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Minimum citations for landmarks cohort (default: 200).",
     )
     ap.add_argument(
+        "--min-year",
+        type=int,
+        default=0,
+        help="Optional minimum publication year for landmarks cohort (0 = no lower bound).",
+    )
+    ap.add_argument(
+        "--landmark-spec",
+        choices=("all", "bio_health", "materials_energy", "recent_flagships"),
+        default="all",
+        help="Restrict landmarks cohort to a specific query bucket (default: all).",
+    )
+    ap.add_argument(
         "--days",
         type=int,
         default=30,
@@ -1939,7 +1961,11 @@ def main(argv: list[str] | None = None) -> int:
                 conn.read_only = True
 
         if args.cohort == "landmarks":
-            specs = build_landmarks_query_specs(min_citations=args.min_citations)
+            specs = build_landmarks_query_specs(
+                min_citations=args.min_citations,
+                min_year=args.min_year,
+                landmark_spec=args.landmark_spec,
+            )
             candidates, discovery_stats = discover_cursor_cohort(
                 client, conn, cohort="landmarks", specs=specs, limit=args.limit
             )

@@ -1497,7 +1497,7 @@ dialog p {
   margin-top: 14px;
   color: #26294a;
   background: #f3f3fa;
-  border-left-color: var(--indigo);
+  border: 1px solid #e1e2f0;
 }
 .notices-stack + .notice-author {
   margin-top: 10px;
@@ -1505,12 +1505,12 @@ dialog p {
 .notice-author-pending {
   color: #144952;
   background: #eef6f7;
-  border-left-color: #2b7a88;
+  border-color: #d3e5e8;
 }
 .notice-author-disputed {
   color: #5c3108;
   background: #fdf4e7;
-  border-left-color: var(--amber);
+  border-color: #f0dcc0;
 }
 .notice-author-head {
   display: flex;
