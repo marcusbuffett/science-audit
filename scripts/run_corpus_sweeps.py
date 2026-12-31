@@ -447,30 +447,32 @@ def _run_v17_external_sweeps(work_dir: Path) -> dict[str, str]:
     sweeps = []
     if _available_ram_gb() >= 48.0:
         bucket = os.getenv("GCS_CORPUS_BUCKET", "mbuffett-science-audit-corpus")
-        for name, directory, prefix, modes in (
-            ("panel_index_sscd", "panel_index_sscd", "shards_sscd", "auto"),
-            ("panel_index_legacy_hashes_blots", "panel_index_legacy", "shards", "hashes,blots"),
+        for name, directory, prefix, modes, incremental in (
+            ("panel_index_sscd_v2", "panel_index_sscd_v2", "shards_sscd_v2", "auto", True),
+            ("panel_index_sscd", "panel_index_sscd", "shards_sscd", "auto", False),
+            ("panel_index_legacy_hashes_blots", "panel_index_legacy", "shards", "hashes,blots", False),
         ):
-            sweeps.append(
-                (
-                    name,
-                    [
-                        PYTHON_BIN,
-                        str(ROOT / "scripts" / "sweep_panel_index_gcs.py"),
-                        "--work-dir",
-                        str(work_dir / directory),
-                        "--gcs-uri",
-                        f"gs://{bucket}/panel_index/{prefix}",
-                        "--modes",
-                        modes,
-                        "--verify-sift",
-                        "--max-pairs",
-                        "150",
-                        "--enqueue",
-                    ],
-                    2400,
-                )
-            )
+            cmd = [
+                PYTHON_BIN,
+                str(ROOT / "scripts" / "sweep_panel_index_gcs.py"),
+                "--work-dir",
+                str(work_dir / directory),
+                "--gcs-uri",
+                f"gs://{bucket}/panel_index/{prefix}",
+                "--modes",
+                modes,
+                "--verify-sift",
+                "--max-pairs",
+                "150",
+                "--enqueue",
+            ]
+            if incremental:
+                cmd.extend([
+                    "--state-file",
+                    str(work_dir / directory / "state.json"),
+                    "--only-new-shards",
+                ])
+            sweeps.append((name, cmd, 2400))
     sweeps.extend(
         [
             (
