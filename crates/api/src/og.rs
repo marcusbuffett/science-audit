@@ -3,6 +3,7 @@ use crate::{
     align::{self, AlignSpec, Rect},
     analytics,
     cache::get_or_load_swr,
+    doi::{self, DoiLookupResponse, DoiStatus},
     findings,
     ratelimit::extract_client_ip,
     scorecard,
@@ -105,6 +106,391 @@ fn format_number(n: i64) -> String {
     out.chars().rev().collect()
 }
 
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clean_doi(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("https://doi.org/")
+        .or_else(|| trimmed.strip_prefix("http://doi.org/"))
+        .or_else(|| trimmed.strip_prefix("https://dx.doi.org/"))
+        .or_else(|| trimmed.strip_prefix("http://dx.doi.org/"))
+        .or_else(|| trimmed.strip_prefix("doi:"))
+        .unwrap_or(trimmed)
+        .trim();
+    (!stripped.is_empty()).then(|| stripped.to_owned())
+}
+
+fn build_scholarly_article_ld(
+    title: &str,
+    doi_opt: Option<&str>,
+    journal: &str,
+    year: Option<i64>,
+    authors: &[String],
+) -> Value {
+    let mut article = serde_json::Map::new();
+    article.insert("@type".into(), Value::String("ScholarlyArticle".into()));
+    if !title.is_empty() {
+        article.insert("name".into(), Value::String(title.to_owned()));
+        article.insert("headline".into(), Value::String(title.to_owned()));
+    }
+    if let Some(d) = doi_opt {
+        let doi_url = format!("https://doi.org/{d}");
+        article.insert("identifier".into(), Value::String(doi_url.clone()));
+        article.insert("sameAs".into(), Value::String(doi_url.clone()));
+        article.insert("url".into(), Value::String(doi_url));
+    }
+    if !authors.is_empty() {
+        let people: Vec<Value> = authors
+            .iter()
+            .take(50)
+            .map(|name| {
+                serde_json::json!({
+                    "@type": "Person",
+                    "name": name,
+                })
+            })
+            .collect();
+        article.insert("author".into(), Value::Array(people));
+    }
+    if !journal.is_empty() {
+        article.insert(
+            "isPartOf".into(),
+            serde_json::json!({
+                "@type": "Periodical",
+                "name": journal,
+            }),
+        );
+    }
+    if let Some(y) = year {
+        article.insert("datePublished".into(), Value::String(y.to_string()));
+    }
+    Value::Object(article)
+}
+
+fn build_review_ld(
+    base_url: &str,
+    page_url: &str,
+    review_name: &str,
+    review_body: &str,
+    date_published: Option<&str>,
+    date_modified: Option<&str>,
+    item_reviewed: Value,
+) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert("@context".into(), Value::String("https://schema.org".into()));
+    obj.insert("@type".into(), Value::String("Review".into()));
+    obj.insert("name".into(), Value::String(review_name.to_owned()));
+    obj.insert("url".into(), Value::String(page_url.to_owned()));
+    obj.insert(
+        "author".into(),
+        serde_json::json!({
+            "@type": "Organization",
+            "name": SITE_NAME,
+            "url": base_url,
+        }),
+    );
+    obj.insert(
+        "publisher".into(),
+        serde_json::json!({
+            "@type": "Organization",
+            "name": SITE_NAME,
+            "url": base_url,
+        }),
+    );
+    if !review_body.is_empty() {
+        obj.insert("reviewBody".into(), Value::String(review_body.to_owned()));
+    }
+    if let Some(dp) = date_published.filter(|s| !s.is_empty()) {
+        obj.insert("datePublished".into(), Value::String(dp.to_owned()));
+    }
+    if let Some(dm) = date_modified.filter(|s| !s.is_empty()) {
+        obj.insert("dateModified".into(), Value::String(dm.to_owned()));
+    }
+    obj.insert("itemReviewed".into(), item_reviewed);
+    serde_json::to_string(&Value::Object(obj)).unwrap_or_default()
+}
+
+fn build_website_ld(base_url: &str) -> String {
+    serde_json::to_string(&serde_json::json!({
+        "@context": "https://schema.org",
+        "@type": "WebSite",
+        "name": SITE_NAME,
+        "url": format!("{base_url}/"),
+        "description": DEFAULT_DESC,
+        "potentialAction": {
+            "@type": "SearchAction",
+            "target": format!("{base_url}/?q={{search_term_string}}"),
+            "query-input": "required name=search_term_string"
+        }
+    }))
+    .unwrap_or_default()
+}
+
+fn render_paper_ssr_html(v: &Value, pmcid: &str) -> String {
+    let p = &v["paper"];
+    let title = strip_html_tags(p["title"].as_str().unwrap_or(pmcid));
+    let doi_opt = p["doi"].as_str().and_then(clean_doi);
+    let journal = p["journal_canonical"].as_str().unwrap_or("");
+    let year = p["year"].as_i64().map(|y| y.to_string()).unwrap_or_default();
+    let citations = p["citations"].as_i64().unwrap_or(0);
+    let authors = doi::extract_author_names(&p["authors"]);
+    let findings = v["headline_findings"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut out = String::with_capacity(2048);
+    out.push_str("<main class=\"wrap\"><article class=\"inner reading\">");
+    out.push_str("<p class=\"kicker\">Paper audit dossier · Audit Science</p>");
+    out.push_str(&format!("<h1>{}</h1>", html_escape(&title)));
+    if !authors.is_empty() {
+        let shown: Vec<&str> = authors.iter().take(25).map(String::as_str).collect();
+        let suffix = if authors.len() > 25 { " et al." } else { "" };
+        out.push_str(&format!(
+            "<p class=\"fd-authors\">{}{}</p>",
+            html_escape(&shown.join(", ")),
+            suffix
+        ));
+    }
+    out.push_str("<div class=\"meta\">");
+    if !journal.is_empty() {
+        out.push_str(&format!("<b>{}</b> ", html_escape(journal)));
+    }
+    if !year.is_empty() {
+        out.push_str(&format!("<span>{}</span> ", html_escape(&year)));
+    }
+    out.push_str(&format!("<span>{} citations</span> ", format_number(citations)));
+    out.push_str(&format!("<span>{}</span>", html_escape(pmcid)));
+    if let Some(ref d) = doi_opt {
+        let esc = html_escape(d);
+        out.push_str(&format!(
+            " · <a href=\"https://doi.org/{esc}\" rel=\"noopener noreferrer\">DOI: {esc}</a>"
+        ));
+    }
+    out.push_str("</div>");
+
+    if p["is_retracted"].as_bool().unwrap_or(false) {
+        out.push_str("<p><strong>Retracted paper.</strong> The journal has retracted this article.</p>");
+    }
+    if p["has_expression_of_concern"].as_bool().unwrap_or(false) {
+        out.push_str("<p><strong>Expression of concern.</strong> The journal has issued an editorial expression of concern.</p>");
+    }
+    if p["has_correction"].as_bool().unwrap_or(false) {
+        out.push_str("<p><strong>Correction published.</strong> A published correction exists for this paper.</p>");
+    }
+
+    out.push_str(&format!(
+        "<h2>Confirmed audit findings ({})</h2>",
+        findings.len()
+    ));
+    for f in findings {
+        let fid = f["id"].as_i64().unwrap_or(0);
+        let headline = strip_html_tags(
+            f["lay_title"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| f["title"].as_str())
+                .unwrap_or("Audit finding"),
+        );
+        let summary = strip_html_tags(
+            f["lay_summary"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| f["summary"].as_str())
+                .unwrap_or(""),
+        );
+        let sev = f["effective_severity"].as_str().unwrap_or("");
+        let impact = f["conclusion_impact"].as_str().unwrap_or("");
+        out.push_str("<section>");
+        if fid > 0 {
+            out.push_str(&format!(
+                "<h3><a href=\"/finding/{fid}\">{}</a></h3>",
+                html_escape(&headline)
+            ));
+        } else {
+            out.push_str(&format!("<h3>{}</h3>", html_escape(&headline)));
+        }
+        if !sev.is_empty() || !impact.is_empty() {
+            out.push_str(&format!(
+                "<p>{} · {}</p>",
+                html_escape(sev),
+                html_escape(&impact.replace('_', " "))
+            ));
+        }
+        if !summary.is_empty() {
+            out.push_str(&format!("<p>{}</p>", html_escape(&summary)));
+        }
+        out.push_str("</section>");
+    }
+    out.push_str("</article></main>");
+    out
+}
+
+fn render_finding_ssr_html(v: &Value, id: i64) -> String {
+    let f = &v["finding"];
+    let p = &v["paper"];
+    let headline = strip_html_tags(
+        f["lay_title"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| f["title"].as_str())
+            .unwrap_or("Audit finding"),
+    );
+    let summary = strip_html_tags(
+        f["lay_summary"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| f["summary"].as_str())
+            .unwrap_or(""),
+    );
+    let what = strip_html_tags(
+        f["evidence_json"]["reader_brief"]["what_we_found"]
+            .as_str()
+            .or_else(|| f["lay_what_happened"].as_str())
+            .unwrap_or(""),
+    );
+    let why = strip_html_tags(
+        f["evidence_json"]["reader_brief"]["scope_explanation"]
+            .as_str()
+            .or_else(|| f["lay_why_it_matters"].as_str())
+            .unwrap_or(""),
+    );
+    let paper_title = strip_html_tags(p["title"].as_str().unwrap_or(""));
+    let pmcid = p["pmcid"].as_str().unwrap_or("");
+    let doi_opt = p["doi"].as_str().and_then(clean_doi);
+    let journal = p["journal_canonical"].as_str().unwrap_or("");
+    let year = p["year"].as_i64().map(|y| y.to_string()).unwrap_or_default();
+    let authors = doi::extract_author_names(&p["authors"]);
+    let sev = f["effective_severity"].as_str().unwrap_or("");
+    let impact = f["conclusion_impact"].as_str().unwrap_or("");
+
+    let mut out = String::with_capacity(2048);
+    out.push_str("<main class=\"wrap\"><article class=\"inner reading\">");
+    out.push_str(&format!(
+        "<p class=\"kicker\">Audit Science · Finding #{id} · {} · {}</p>",
+        html_escape(sev),
+        html_escape(&impact.replace('_', " "))
+    ));
+    out.push_str(&format!("<h1>{}</h1>", html_escape(&headline)));
+    if !summary.is_empty() {
+        out.push_str(&format!("<p class=\"lead\">{}</p>", html_escape(&summary)));
+    }
+    if !what.is_empty() {
+        out.push_str("<h2>What we found</h2>");
+        out.push_str(&format!("<p>{}</p>", html_escape(&what)));
+    }
+    if !why.is_empty() {
+        out.push_str("<h2>Why it matters</h2>");
+        out.push_str(&format!("<p>{}</p>", html_escape(&why)));
+    }
+    if !paper_title.is_empty() {
+        out.push_str("<section><h2>Audited paper</h2>");
+        if !pmcid.is_empty() {
+            out.push_str(&format!(
+                "<p><a href=\"/paper/{}\">{}</a></p>",
+                html_escape(pmcid),
+                html_escape(&paper_title)
+            ));
+        } else {
+            out.push_str(&format!("<p>{}</p>", html_escape(&paper_title)));
+        }
+        if !authors.is_empty() {
+            let shown: Vec<&str> = authors.iter().take(25).map(String::as_str).collect();
+            let suffix = if authors.len() > 25 { " et al." } else { "" };
+            out.push_str(&format!(
+                "<p>{}{}</p>",
+                html_escape(&shown.join(", ")),
+                suffix
+            ));
+        }
+        out.push_str("<p>");
+        if !journal.is_empty() {
+            out.push_str(&format!("<b>{}</b> ", html_escape(journal)));
+        }
+        if !year.is_empty() {
+            out.push_str(&format!("({}) ", html_escape(&year)));
+        }
+        if let Some(ref d) = doi_opt {
+            let esc = html_escape(d);
+            out.push_str(&format!(
+                "DOI: <a href=\"https://doi.org/{esc}\" rel=\"noopener noreferrer\">{esc}</a>"
+            ));
+        }
+        out.push_str("</p></section>");
+    }
+    out.push_str("</article></main>");
+    out
+}
+
+fn render_doi_status_ssr_html(lookup: &DoiLookupResponse) -> String {
+    let doi_esc = html_escape(&lookup.doi);
+    let mut out = String::with_capacity(1024);
+    out.push_str("<main class=\"wrap\"><article class=\"inner reading\">");
+    match lookup.status {
+        DoiStatus::AuditedClean => {
+            out.push_str("<p class=\"kicker\">Audit Science · DOI Audit Status</p>");
+            if let Some(ref p) = lookup.paper {
+                let title = strip_html_tags(&p.title);
+                if !title.is_empty() {
+                    out.push_str(&format!("<h1>{}</h1>", html_escape(&title)));
+                } else {
+                    out.push_str(&format!("<h1>DOI {doi_esc}</h1>"));
+                }
+                if !p.authors.is_empty() {
+                    let shown: Vec<&str> = p.authors.iter().take(25).map(String::as_str).collect();
+                    let suffix = if p.authors.len() > 25 { " et al." } else { "" };
+                    out.push_str(&format!(
+                        "<p>{}{}</p>",
+                        html_escape(&shown.join(", ")),
+                        suffix
+                    ));
+                }
+                out.push_str("<p>");
+                if !p.journal.is_empty() {
+                    out.push_str(&format!("<b>{}</b> ", html_escape(&p.journal)));
+                }
+                if let Some(y) = p.year {
+                    out.push_str(&format!("({y}) "));
+                }
+                out.push_str(&format!(
+                    "DOI: <a href=\"https://doi.org/{doi_esc}\" rel=\"noopener noreferrer\">{doi_esc}</a>"
+                ));
+                out.push_str("</p>");
+            } else {
+                out.push_str(&format!("<h1>DOI {doi_esc}</h1>"));
+            }
+            out.push_str("<p><strong>Audited · 0 confirmed public findings.</strong> This paper has been screened by Audit Science&rsquo;s automated forensic detectors and currently has no confirmed public findings. Automated screening checks specific reproducible patterns (figures, source data, statistics, reagents) and does not guarantee a study is error-free.</p>");
+        }
+        _ => {
+            out.push_str("<p class=\"kicker\">Audit Science · DOI Audit Status</p>");
+            out.push_str(&format!("<h1>DOI {doi_esc}</h1>"));
+            out.push_str("<p><strong>Not yet audited.</strong> This DOI is not yet in Audit Science&rsquo;s public audited corpus.</p>");
+            out.push_str(&format!(
+                "<p>Original publisher link: <a href=\"https://doi.org/{doi_esc}\" rel=\"noopener noreferrer\">https://doi.org/{doi_esc}</a></p>"
+            ));
+        }
+    }
+    out.push_str("<p><a href=\"/\">Browse confirmed findings</a> · <a href=\"/methodology\">Methodology</a></p>");
+    out.push_str("</article></main>");
+    out
+}
+
 struct Meta<'a> {
     title: String,
     description: String,
@@ -112,6 +498,9 @@ struct Meta<'a> {
     image: String,
     image_alt: String,
     og_type: &'a str,
+    robots: Option<&'a str>,
+    json_ld: Option<String>,
+    ssr_body: Option<String>,
 }
 
 fn inject_html(template: &str, meta: &Meta<'_>, initial_entries: &[(&str, &Bytes)]) -> Bytes {
@@ -120,14 +509,30 @@ fn inject_html(template: &str, meta: &Meta<'_>, initial_entries: &[(&str, &Bytes
     let social_title = t
         .strip_prefix("Audit Science — ")
         .or_else(|| t.strip_suffix(" — Audit Science"))
+        .or_else(|| t.strip_suffix(" | Audit Science"))
         .unwrap_or(&t);
     let d = html_escape(&meta.description);
     let u = html_escape(&meta.url);
     let img = html_escape(&meta.image);
     let alt = html_escape(&meta.image_alt);
+    let robots_tag = meta
+        .robots
+        .map(|r| format!("\n    <meta name=\"robots\" content=\"{}\"/>", html_escape(r)))
+        .unwrap_or_default();
+    let json_ld_tag = meta
+        .json_ld
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            format!(
+                "\n    <script type=\"application/ld+json\">{}</script>",
+                json_script_escape(s)
+            )
+        })
+        .unwrap_or_default();
     let head_tags = format!(
         r#"<title>{t}</title>
-    <meta name="description" content="{d}"/>
+    <meta name="description" content="{d}"/>{robots_tag}
     <link rel="canonical" href="{u}"/>
     <meta property="og:site_name" content="{SITE_NAME}"/>
     <meta property="og:type" content="{}"/>
@@ -143,7 +548,7 @@ fn inject_html(template: &str, meta: &Meta<'_>, initial_entries: &[(&str, &Bytes
     <meta name="twitter:title" content="{social_title}"/>
     <meta name="twitter:description" content="{d}"/>
     <meta name="twitter:image" content="{img}"/>
-    <meta name="twitter:image:alt" content="{alt}"/>"#,
+    <meta name="twitter:image:alt" content="{alt}"/>{json_ld_tag}"#,
         meta.og_type
     );
 
@@ -171,6 +576,15 @@ fn inject_html(template: &str, meta: &Meta<'_>, initial_entries: &[(&str, &Bytes
     let injection = format!("{head_tags}\n    {payload}\n  </head>");
     if html.contains("</head>") {
         html = html.replacen("</head>", &injection, 1);
+    }
+    if let Some(ref body) = meta.ssr_body {
+        if html.contains("<div id=\"root\"></div>") {
+            html = html.replacen(
+                "<div id=\"root\"></div>",
+                &format!("<div id=\"root\">{body}</div>"),
+                1,
+            );
+        }
     }
     Bytes::from(html.into_bytes())
 }
@@ -218,6 +632,9 @@ fn home_meta(base_url: &str, counts: Option<&AuditCounts>) -> Meta<'static> {
         image: format!("{base_url}/og/default.png"),
         image_alt: SITE_NAME.to_owned(),
         og_type: "website",
+        robots: None,
+        json_ld: Some(build_website_ld(base_url)),
+        ssr_body: None,
     };
     if let Some(counts) = counts {
         meta.image.push_str(&format!("?v={}", counts.version()));
@@ -294,6 +711,9 @@ pub async fn pipeline_page(State(state): State<AppState>) -> Response {
         image: format!("{}/og/default.png", state.base_url),
         image_alt: "Audit Science".to_owned(),
         og_type: "website",
+        robots: None,
+        json_ld: None,
+        ssr_body: None,
     };
     let template = state.index_html.replacen(
         "</head>",
@@ -334,6 +754,9 @@ pub async fn explore_page(State(state): State<AppState>) -> Response {
                 image: format!("{}/og/default.png", st.base_url),
                 image_alt: "Audit Science concentration explorer".to_owned(),
                 og_type: "website",
+                robots: None,
+                json_ld: None,
+                ssr_body: None,
             };
             Ok::<Bytes, ApiError>(inject_html(&st.index_html, &meta, &initial))
         },
@@ -372,6 +795,9 @@ pub async fn scorecard_page(State(state): State<AppState>) -> Response {
                 image: format!("{}/og/default.png", st.base_url),
                 image_alt: "Audit Science journal scorecard".to_owned(),
                 og_type: "website",
+                robots: None,
+                json_ld: None,
+                ssr_body: None,
             };
             Ok::<Bytes, ApiError>(inject_html(&st.index_html, &meta, &initial))
         },
@@ -387,6 +813,9 @@ pub async fn scorecard_page(State(state): State<AppState>) -> Response {
                 image: format!("{}/og/default.png", state.base_url),
                 image_alt: "Audit Science journal scorecard".to_owned(),
                 og_type: "website",
+                robots: None,
+                json_ld: None,
+                ssr_body: None,
             };
             html_bytes_response(
                 StatusCode::OK,
@@ -418,6 +847,9 @@ pub async fn methodology_page(State(state): State<AppState>) -> Response {
                 image: format!("{}/og/default.png", st.base_url),
                 image_alt: "Audit Science methodology".to_owned(),
                 og_type: "article",
+                robots: None,
+                json_ld: None,
+                ssr_body: None,
             };
             Ok::<Bytes, ApiError>(inject_html(&st.index_html, &meta, &initial))
         },
@@ -429,21 +861,151 @@ pub async fn methodology_page(State(state): State<AppState>) -> Response {
     }
 }
 
+pub fn not_found_html_response(state: &AppState) -> Response {
+    let meta = Meta {
+        title: format!("Not Found — {SITE_NAME}"),
+        description: DEFAULT_DESC.to_owned(),
+        url: format!("{}/", state.base_url),
+        image: format!("{}/og/default.png", state.base_url),
+        image_alt: SITE_NAME.to_owned(),
+        og_type: "website",
+        robots: Some("noindex, follow"),
+        json_ld: None,
+        ssr_body: None,
+    };
+    html_bytes_response(
+        StatusCode::NOT_FOUND,
+        inject_html(&state.index_html, &meta, &[]),
+        HTML_NOT_FOUND_CACHE,
+    )
+}
+
+pub async fn doi_status_page(
+    state: &AppState,
+    lookup: &DoiLookupResponse,
+    raw_json: &Bytes,
+) -> Response {
+    let ov = findings::overview_bytes(state).await.ok();
+    let mut initial: Vec<(&str, &Bytes)> = Vec::new();
+    if let Some(ref b) = ov {
+        initial.push(("stats.overview", b));
+    }
+    let doi_key = format!("doi.lookup:{}", lookup.doi.to_ascii_lowercase());
+    initial.push((&doi_key, raw_json));
+
+    let page_url = format!("{}/{}", state.base_url, lookup.doi);
+    let ssr_body = render_doi_status_ssr_html(lookup);
+
+    let meta = match lookup.status {
+        DoiStatus::AuditedClean => {
+            let (title_text, journal, year, authors) = match lookup.paper {
+                Some(ref p) => (
+                    strip_html_tags(&p.title),
+                    p.journal.as_str(),
+                    p.year.map(i64::from),
+                    p.authors.as_slice(),
+                ),
+                None => (String::new(), "", None, &[][..]),
+            };
+            let page_title = if !title_text.is_empty() {
+                format!(
+                    "{} ({}) — Audited · 0 Findings | {SITE_NAME}",
+                    truncate(&title_text, 64),
+                    lookup.doi
+                )
+            } else {
+                format!("{} — Audited · 0 Findings | {SITE_NAME}", lookup.doi)
+            };
+            let venue = [
+                journal.to_owned(),
+                year.map(|y| y.to_string()).unwrap_or_default(),
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+            let desc = if !title_text.is_empty() {
+                let venue_part = if venue.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {venue}")
+                };
+                truncate(
+                    &format!(
+                        "Audit status for \"{}\" (DOI: {}{venue_part}): screened by Audit Science with 0 confirmed public findings.",
+                        title_text, lookup.doi
+                    ),
+                    240,
+                )
+            } else {
+                format!(
+                    "DOI {} was screened by Audit Science with 0 confirmed public findings.",
+                    lookup.doi
+                )
+            };
+            let article_ld = build_scholarly_article_ld(
+                if title_text.is_empty() {
+                    &lookup.doi
+                } else {
+                    &title_text
+                },
+                Some(&lookup.doi),
+                journal,
+                year,
+                authors,
+            );
+            let review_ld = build_review_ld(
+                &state.base_url,
+                &page_url,
+                &format!("Automated audit status for {}", lookup.doi),
+                "Screened by Audit Science automated forensic detectors with 0 confirmed public findings.",
+                None,
+                lookup
+                    .paper
+                    .as_ref()
+                    .and_then(|p| p.scanned_at)
+                    .map(|dt| dt.to_rfc3339())
+                    .as_deref(),
+                article_ld,
+            );
+            Meta {
+                title: page_title,
+                description: desc,
+                url: page_url,
+                image: format!("{}/og/default.png", state.base_url),
+                image_alt: format!("Audit status for {}", lookup.doi),
+                og_type: "article",
+                robots: None,
+                json_ld: Some(review_ld),
+                ssr_body: Some(ssr_body),
+            }
+        }
+        _ => Meta {
+            title: format!("{} — Not Yet Audited | {SITE_NAME}", lookup.doi),
+            description: format!(
+                "DOI {} is not yet in Audit Science's public audited corpus.",
+                lookup.doi
+            ),
+            url: page_url,
+            image: format!("{}/og/default.png", state.base_url),
+            image_alt: format!("Audit status for {}", lookup.doi),
+            og_type: "website",
+            robots: Some("noindex, follow"),
+            json_ld: None,
+            ssr_body: Some(ssr_body),
+        },
+    };
+
+    html_bytes_response(
+        StatusCode::OK,
+        inject_html(&state.index_html, &meta, &initial),
+        HTML_CACHE_CONTROL,
+    )
+}
+
 pub async fn finding_page(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     if id <= 0 {
-        let meta = Meta {
-            title: format!("Not Found — {SITE_NAME}"),
-            description: DEFAULT_DESC.to_owned(),
-            url: format!("{}/", state.base_url),
-            image: format!("{}/og/default.png", state.base_url),
-            image_alt: SITE_NAME.to_owned(),
-            og_type: "website",
-        };
-        return html_bytes_response(
-            StatusCode::NOT_FOUND,
-            inject_html(&state.index_html, &meta, &[]),
-            HTML_NOT_FOUND_CACHE,
-        );
+        return not_found_html_response(&state);
     }
     let cache_key = format!("html:finding:{id}");
     if let Some(hit) = state.cache.entities.get(&cache_key) {
@@ -468,45 +1030,120 @@ pub async fn finding_page(State(state): State<AppState>, Path(id): Path<i64>) ->
                     initial.push(("stats.overview", b));
                 }
                 let detail_key = format!("findings.get:{id}");
+                let page_url = format!("{}/finding/{id}", st.base_url);
                 let mut meta = Meta {
                     title: format!("Finding #{id} — {SITE_NAME}"),
                     description: DEFAULT_DESC.to_owned(),
-                    url: format!("{}/finding/{id}", st.base_url),
+                    url: page_url.clone(),
                     image: format!("{}/og/finding/{id}.png", st.base_url),
                     image_alt: format!("Audit Science finding #{id}"),
                     og_type: "article",
+                    robots: None,
+                    json_ld: None,
+                    ssr_body: None,
                 };
                 initial.push((&detail_key, &det_bytes));
                 if let Ok(v) = serde_json::from_slice::<Value>(&det_bytes) {
                     let f = &v["finding"];
                     let p = &v["paper"];
-                    let headline = f["lay_title"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| f["title"].as_str())
-                        .unwrap_or("Audit finding");
+                    let headline = strip_html_tags(
+                        f["lay_title"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| f["title"].as_str())
+                            .unwrap_or("Audit finding"),
+                    );
+                    let paper_title = strip_html_tags(p["title"].as_str().unwrap_or(""));
+                    let doi_opt = p["doi"].as_str().and_then(clean_doi);
                     let journal = p["journal_canonical"].as_str().unwrap_or("");
-                    let year = p["year"]
-                        .as_i64()
-                        .map(|y| y.to_string())
-                        .unwrap_or_default();
+                    let year_num = p["year"].as_i64();
+                    let year = year_num.map(|y| y.to_string()).unwrap_or_default();
                     let venue = [journal, &year]
                         .into_iter()
                         .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
                         .join(" ");
-                    let summary = f["lay_summary"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| f["summary"].as_str())
-                        .unwrap_or(DEFAULT_DESC);
-                    meta.title = if venue.is_empty() {
-                        format!("{} — {SITE_NAME}", truncate(headline, 96))
-                    } else {
-                        format!("{} ({venue}) — {SITE_NAME}", truncate(headline, 86))
+                    let summary = strip_html_tags(
+                        f["lay_summary"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| f["summary"].as_str())
+                            .unwrap_or(DEFAULT_DESC),
+                    );
+                    let what = strip_html_tags(
+                        f["evidence_json"]["reader_brief"]["what_we_found"]
+                            .as_str()
+                            .or_else(|| f["lay_what_happened"].as_str())
+                            .unwrap_or(""),
+                    );
+                    let authors = doi::extract_author_names(&p["authors"]);
+
+                    meta.title = match (paper_title.is_empty(), doi_opt.as_deref()) {
+                        (false, Some(d)) => format!(
+                            "{} — {} ({d}) | {SITE_NAME}",
+                            truncate(&headline, 62),
+                            truncate(&paper_title, 44),
+                        ),
+                        (false, None) => format!(
+                            "{} — {} | {SITE_NAME}",
+                            truncate(&headline, 68),
+                            truncate(&paper_title, 48),
+                        ),
+                        (true, Some(d)) => {
+                            format!("{} ({d}) — {SITE_NAME}", truncate(&headline, 76))
+                        }
+                        (true, None) => {
+                            if venue.is_empty() {
+                                format!("{} — {SITE_NAME}", truncate(&headline, 96))
+                            } else {
+                                format!("{} ({venue}) — {SITE_NAME}", truncate(&headline, 86))
+                            }
+                        }
                     };
-                    meta.description = truncate(summary, 210);
-                    meta.image_alt = truncate(headline, 120);
+
+                    let mut context_parts: Vec<String> = Vec::new();
+                    if let Some(ref d) = doi_opt {
+                        context_parts.push(format!("DOI: {d}"));
+                    }
+                    if !venue.is_empty() {
+                        context_parts.push(venue.clone());
+                    }
+                    let desc_raw = if !paper_title.is_empty() && !context_parts.is_empty() {
+                        format!(
+                            "{} ({}): {summary}",
+                            truncate(&paper_title, 78),
+                            context_parts.join(", ")
+                        )
+                    } else if !paper_title.is_empty() {
+                        format!("{}: {summary}", truncate(&paper_title, 82))
+                    } else {
+                        summary.clone()
+                    };
+                    meta.description = truncate(&desc_raw, 240);
+                    meta.image_alt = truncate(&headline, 120);
+
+                    let review_body = if !what.is_empty() && what != summary {
+                        format!("{summary} {what}")
+                    } else {
+                        summary
+                    };
+                    let article_ld = build_scholarly_article_ld(
+                        &paper_title,
+                        doi_opt.as_deref(),
+                        journal,
+                        year_num,
+                        &authors,
+                    );
+                    meta.json_ld = Some(build_review_ld(
+                        &st.base_url,
+                        &page_url,
+                        &headline,
+                        &review_body,
+                        f["created_at"].as_str(),
+                        f["updated_at"].as_str(),
+                        article_ld,
+                    ));
+                    meta.ssr_body = Some(render_finding_ssr_html(&v, id));
                 }
                 Ok::<Bytes, ApiError>(inject_html(&st.index_html, &meta, &initial))
             },
@@ -523,6 +1160,9 @@ pub async fn finding_page(State(state): State<AppState>, Path(id): Path<i64>) ->
                 image: format!("{}/og/default.png", state.base_url),
                 image_alt: format!("Audit Science finding #{id}"),
                 og_type: "article",
+                robots: Some("noindex, follow"),
+                json_ld: None,
+                ssr_body: None,
             };
             html_bytes_response(
                 StatusCode::NOT_FOUND,
@@ -538,6 +1178,9 @@ pub async fn finding_page(State(state): State<AppState>, Path(id): Path<i64>) ->
                 image: format!("{}/og/default.png", state.base_url),
                 image_alt: format!("Audit Science finding #{id}"),
                 og_type: "article",
+                robots: None,
+                json_ld: None,
+                ssr_body: None,
             };
             html_bytes_response(
                 StatusCode::OK,
@@ -550,19 +1193,7 @@ pub async fn finding_page(State(state): State<AppState>, Path(id): Path<i64>) ->
 
 pub async fn paper_page(State(state): State<AppState>, Path(pmcid): Path<String>) -> Response {
     if !findings::is_valid_pmcid(&pmcid) {
-        let meta = Meta {
-            title: format!("Not Found — {SITE_NAME}"),
-            description: DEFAULT_DESC.to_owned(),
-            url: format!("{}/", state.base_url),
-            image: format!("{}/og/default.png", state.base_url),
-            image_alt: SITE_NAME.to_owned(),
-            og_type: "website",
-        };
-        return html_bytes_response(
-            StatusCode::NOT_FOUND,
-            inject_html(&state.index_html, &meta, &[]),
-            HTML_NOT_FOUND_CACHE,
-        );
+        return not_found_html_response(&state);
     }
     let cache_key = format!("html:paper:{pmcid}");
     if let Some(hit) = state.cache.entities.get(&cache_key) {
@@ -588,42 +1219,115 @@ pub async fn paper_page(State(state): State<AppState>, Path(pmcid): Path<String>
                     initial.push(("stats.overview", b));
                 }
                 let paper_key = format!("papers.get:{pmcid_owned}");
+                let page_url = format!("{}/paper/{pmcid_owned}", st.base_url);
                 let mut meta = Meta {
                     title: format!("{pmcid_owned} — {SITE_NAME}"),
                     description: DEFAULT_DESC.to_owned(),
-                    url: format!("{}/paper/{pmcid_owned}", st.base_url),
+                    url: page_url.clone(),
                     image: format!("{}/og/paper/{pmcid_owned}.png", st.base_url),
                     image_alt: format!("Audit Science dossier for {pmcid_owned}"),
                     og_type: "article",
+                    robots: None,
+                    json_ld: None,
+                    ssr_body: None,
                 };
                 initial.push((&paper_key, &dos_bytes));
                 if let Ok(v) = serde_json::from_slice::<Value>(&dos_bytes) {
                     let p = &v["paper"];
-                    let title = p["title"].as_str().unwrap_or(&pmcid_owned);
+                    let title = strip_html_tags(p["title"].as_str().unwrap_or(&pmcid_owned));
+                    let doi_opt = p["doi"].as_str().and_then(clean_doi);
                     let journal = p["journal_canonical"].as_str().unwrap_or("");
-                    let year = p["year"]
-                        .as_i64()
-                        .map(|y| y.to_string())
-                        .unwrap_or_default();
+                    let year_num = p["year"].as_i64();
+                    let year = year_num.map(|y| y.to_string()).unwrap_or_default();
                     let cites = p["citations"].as_i64().unwrap_or(0);
-                    let headline_n = v["headline_findings"]
+                    let authors = doi::extract_author_names(&p["authors"]);
+                    let headline_arr = v["headline_findings"]
                         .as_array()
-                        .map(|a| a.len())
-                        .unwrap_or(0);
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let headline_n = headline_arr.len();
                     let noun = if headline_n == 1 {
                         "finding"
                     } else {
                         "findings"
                     };
-                    meta.title = format!("{} — {SITE_NAME}", truncate(title, 76));
+                    meta.title = match doi_opt.as_deref() {
+                        Some(d) => format!("{} ({d}) — {SITE_NAME}", truncate(&title, 72)),
+                        None => format!("{} — {SITE_NAME}", truncate(&title, 82)),
+                    };
+
+                    let first_summary = headline_arr.first().and_then(|f| {
+                        f["lay_title"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| f["title"].as_str())
+                    });
+                    let mut meta_parts: Vec<String> = Vec::new();
+                    if let Some(ref d) = doi_opt {
+                        meta_parts.push(format!("DOI: {d}"));
+                    }
+                    if !journal.is_empty() {
+                        if !year.is_empty() {
+                            meta_parts.push(format!("{journal} {year}"));
+                        } else {
+                            meta_parts.push(journal.to_owned());
+                        }
+                    } else if !year.is_empty() {
+                        meta_parts.push(year.clone());
+                    }
+                    if cites > 0 {
+                        meta_parts.push(format!("{} citations", format_number(cites)));
+                    }
+                    let tail = first_summary
+                        .map(|s| format!(": {}", strip_html_tags(s)))
+                        .unwrap_or_default();
                     meta.description = truncate(
                         &format!(
-                            "{journal} ({year}, {} citations) · {headline_n} {noun} audited on Audit Science.",
-                            format_number(cites)
+                            "Audit of \"{}\" ({}) — {headline_n} confirmed {noun} on Audit Science{tail}",
+                            truncate(&title, 84),
+                            meta_parts.join(", "),
                         ),
-                        210,
+                        240,
                     );
-                    meta.image_alt = truncate(title, 120);
+                    meta.image_alt = truncate(&title, 120);
+
+                    let review_summaries: Vec<String> = headline_arr
+                        .iter()
+                        .take(5)
+                        .filter_map(|f| {
+                            f["lay_summary"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| f["lay_title"].as_str())
+                                .or_else(|| f["title"].as_str())
+                                .map(strip_html_tags)
+                        })
+                        .collect();
+                    let review_body = if review_summaries.is_empty() {
+                        format!("{headline_n} confirmed audit {noun} documented on Audit Science.")
+                    } else {
+                        review_summaries.join(" ")
+                    };
+                    let article_ld = build_scholarly_article_ld(
+                        &title,
+                        doi_opt.as_deref(),
+                        journal,
+                        year_num,
+                        &authors,
+                    );
+                    meta.json_ld = Some(build_review_ld(
+                        &st.base_url,
+                        &page_url,
+                        &format!("Post-publication audit of {title}"),
+                        &review_body,
+                        headline_arr
+                            .iter()
+                            .filter_map(|f| f["created_at"].as_str())
+                            .min(),
+                        p["updated_at"].as_str(),
+                        article_ld,
+                    ));
+                    meta.ssr_body = Some(render_paper_ssr_html(&v, &pmcid_owned));
                 }
                 Ok::<Bytes, ApiError>(inject_html(&st.index_html, &meta, &initial))
             },
@@ -640,6 +1344,9 @@ pub async fn paper_page(State(state): State<AppState>, Path(pmcid): Path<String>
                 image: format!("{}/og/default.png", state.base_url),
                 image_alt: format!("Audit Science dossier for {pmcid}"),
                 og_type: "article",
+                robots: Some("noindex, follow"),
+                json_ld: None,
+                ssr_body: None,
             };
             html_bytes_response(
                 StatusCode::NOT_FOUND,
@@ -655,6 +1362,9 @@ pub async fn paper_page(State(state): State<AppState>, Path(pmcid): Path<String>
                 image: format!("{}/og/default.png", state.base_url),
                 image_alt: format!("Audit Science dossier for {pmcid}"),
                 og_type: "article",
+                robots: None,
+                json_ld: None,
+                ssr_body: None,
             };
             html_bytes_response(
                 StatusCode::OK,
@@ -1451,6 +2161,9 @@ mod tests {
             image: "https://audit.science/og/finding/1.png".into(),
             image_alt: "Alt".into(),
             og_type: "article",
+            robots: None,
+            json_ld: None,
+            ssr_body: None,
         };
         let html = inject_html("<head><title>Audit Science</title></head>", &meta, &[]);
         let html = std::str::from_utf8(&html).unwrap();

@@ -1,0 +1,41 @@
+{
+  "name": "audit-science-mcp",
+  "version": "0.1.0",
+  "description": "MCP server for Audit Science — look up scientific paper DOIs, batch-check bibliographies, and inspect reproducible post-publication audit findings.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "audit-science-mcp": "./bin/audit-science-mcp.js"
+  },
+  "exports": {
+    ".": "./src/server.js",
+    "./client": "./src/client.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md"
+  ],
+  "scripts": {
+    "start": "node ./bin/audit-science-mcp.js",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "science",
+    "doi",
+    "peer-review",
+    "research-integrity",
+    "audit-science"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/marcusbuffett/science-audit.git",
+    "directory": "mcp"
+  },
+  "homepage": "https://audit.science"
+}
