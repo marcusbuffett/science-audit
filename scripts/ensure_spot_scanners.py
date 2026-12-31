@@ -51,7 +51,7 @@ ZONES = tuple(
 )
 VM_PREFIX = "science-audit-spot-oa-"
 DEFAULT_CORPUS_BUCKET = os.getenv("GCS_CORPUS_BUCKET", "mbuffett-science-audit-corpus")
-DEFAULT_PANEL_INDEX_GCS = f"gs://{DEFAULT_CORPUS_BUCKET}/panel_index/shards_sscd"
+DEFAULT_PANEL_INDEX_GCS = f"gs://{DEFAULT_CORPUS_BUCKET}/panel_index/shards_sscd_v2"
 DEFAULT_NUMERIC_INDEX_GCS = f"gs://{DEFAULT_CORPUS_BUCKET}/numeric_index/shards"
 HIGH_PRIORITY_OA_SOURCES = (
     ("pmc_oa", "pmc_oa_pending"),

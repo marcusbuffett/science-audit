@@ -1,6 +1,6 @@
 namespace blood_scanner.sscd
 
-pub const SSCD_EMBEDDER_VERSION: str = "sscd_disc_mixup_fp32_v1"
+pub const SSCD_EMBEDDER_VERSION: str = "sscd_forensic_v2_fp32"
 
 priv struct Tensor {
     dims: Vec<u64>,

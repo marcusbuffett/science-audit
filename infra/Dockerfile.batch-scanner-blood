@@ -44,14 +44,14 @@ RUN apt-get update \
 COPY --from=rust-builder /build/target/release/science-audit-batch-worker /usr/local/bin/science-audit-batch-worker
 COPY --from=blood-builder /build/blood_scanner_bin /usr/local/bin/blood_scanner
 COPY gencode.v47.transcripts.fa.gz gencode.vM36.transcripts.fa.gz ./
-COPY sscd_disc_mixup_fp32.onnx /app/models/sscd_disc_mixup_fp32.onnx
+COPY forensic_sscd_rn50_v2_fp32.onnx /app/models/forensic_sscd_rn50_v2_fp32.onnx
 ENV GENCODE=/app/gencode.v47.transcripts.fa.gz \
     GENCODE_MOUSE=/app/gencode.vM36.transcripts.fa.gz \
-    SSCD_ONNX_PATH=/app/models/sscd_disc_mixup_fp32.onnx \
+    SSCD_ONNX_PATH=/app/models/forensic_sscd_rn50_v2_fp32.onnx \
     BLOOD_SCANNER_BIN=/usr/local/bin/blood_scanner
 RUN echo "cffa0e4c05569bc7741f8c2f9cf3147ae4962151173ab5ee45abc07c52659060  $GENCODE" | sha256sum -c - \
  && echo "ff41fcc246732018ad6b28245175905c2b88c3f561642141b35e26301a08c401  $GENCODE_MOUSE" | sha256sum -c - \
- && echo "84e9ca3564c4805db02072fb47611f5503cfa8e51be9117990e08a6686f51437  $SSCD_ONNX_PATH" | sha256sum -c -
+ && echo "e3f73ed433cba3f5c5353e602ff224c91090245a674277ce1c0646a3f3979d69  $SSCD_ONNX_PATH" | sha256sum -c -
 USER 65532:65532
 RUN /usr/local/bin/science-audit-batch-worker smoke --blood-bin /usr/local/bin/blood_scanner \
  && /usr/local/bin/blood_scanner check-sscd "$SSCD_ONNX_PATH"

@@ -877,7 +877,7 @@ def main():
     ap = argparse.ArgumentParser(description="Sync GCS panel shards and detect cross-paper image reuse")
     ap.add_argument("--work-dir", type=Path, default=ROOT / "data_tmp" / "panel_index_sweep")
     ap.add_argument("--shards-dir", type=Path)
-    ap.add_argument("--gcs-uri", default=f"gs://{bucket}/panel_index/shards_sscd")
+    ap.add_argument("--gcs-uri", default=f"gs://{bucket}/panel_index/shards_sscd_v2")
     ap.add_argument("--no-sync", action="store_true")
     ap.add_argument("--embedder-version", help="Exact version or prefix ending in an underscore, e.g. sscd_")
     ap.add_argument("--modes", default="auto", help="auto or comma-separated hashes,blots,sscd")

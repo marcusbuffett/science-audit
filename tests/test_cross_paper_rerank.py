@@ -549,7 +549,7 @@ def test_spot_keeper_default_index_emission_and_opt_out(monkeypatch: pytest.Monk
         min_priority=10000.0,
     )
     env_default = captured_envs[-1]
-    assert env_default["BATCH_EMIT_PANEL_INDEX_GCS"] == "gs://mbuffett-science-audit-corpus/panel_index/shards_sscd"
+    assert env_default["BATCH_EMIT_PANEL_INDEX_GCS"] == "gs://mbuffett-science-audit-corpus/panel_index/shards_sscd_v2"
     assert env_default["BATCH_EMIT_NUMERIC_INDEX_GCS"] == "gs://mbuffett-science-audit-corpus/numeric_index/shards"
     assert "BATCH_NO_EMIT_INDEXES" not in env_default
 
@@ -639,7 +639,7 @@ done
     res = subprocess.run(["bash", str(LAUNCH_SCRIPT)], env=base_env, capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
     startup = (capture_dir / "startup.sh").read_text()
-    assert "BATCH_EMIT_PANEL_INDEX_GCS=%s\\n' \"gs://mbuffett-science-audit-corpus/panel_index/shards_sscd\"" in startup
+    assert "BATCH_EMIT_PANEL_INDEX_GCS=%s\\n' \"gs://mbuffett-science-audit-corpus/panel_index/shards_sscd_v2\"" in startup
     assert "BATCH_EMIT_NUMERIC_INDEX_GCS=%s\\n' \"gs://mbuffett-science-audit-corpus/numeric_index/shards\"" in startup
 
     # 2. BATCH_NO_EMIT_INDEXES=1 disables both index env vars

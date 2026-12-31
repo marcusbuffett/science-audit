@@ -24,7 +24,7 @@ VM_TAG="${SPOT_VM_TAG:-science-audit-spot}"
 CORPUS_BUCKET="${GCS_CORPUS_BUCKET:-mbuffett-science-audit-corpus}"
 NO_EMIT_INDEXES="${BATCH_NO_EMIT_INDEXES:-0}"
 DEFAULT_NUMERIC_INDEX_GCS="gs://${CORPUS_BUCKET}/numeric_index/shards"
-DEFAULT_PANEL_INDEX_GCS="gs://${CORPUS_BUCKET}/panel_index/shards_sscd"
+DEFAULT_PANEL_INDEX_GCS="gs://${CORPUS_BUCKET}/panel_index/shards_sscd_v2"
 case "${SCAN_MODE}" in
   panel_index_backfill|images_only)
     DEFAULT_NUMERIC_INDEX_GCS=""

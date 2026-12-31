@@ -55,7 +55,7 @@ cp -r blood_scanner/src "$stage/blood_scanner/src"
 cat >"$stage/build.yaml" <<'YAML'
 steps:
 - name: gcr.io/cloud-builders/gsutil
-  args: [cp, 'gs://${_CORPUS_BUCKET}/reference/gencode.v47.transcripts.fa.gz', 'gs://${_CORPUS_BUCKET}/reference/gencode.vM36.transcripts.fa.gz', 'gs://${_CORPUS_BUCKET}/models/sscd_disc_mixup_fp32.onnx', .]
+  args: [cp, 'gs://${_CORPUS_BUCKET}/reference/gencode.v47.transcripts.fa.gz', 'gs://${_CORPUS_BUCKET}/reference/gencode.vM36.transcripts.fa.gz', 'gs://${_CORPUS_BUCKET}/models/forensic_embed_v2/forensic_sscd_rn50_v2_fp32.onnx', .]
 - name: gcr.io/cloud-builders/docker
   args: [build, '--build-arg', 'BLOOD_CPU=${_BLOOD_CPU}', -t, '${_IMAGE}', .]
 images: ['${_IMAGE}']
