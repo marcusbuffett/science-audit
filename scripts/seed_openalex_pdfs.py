@@ -1628,6 +1628,8 @@ def upsert_candidates(
     written_candidates: list[PdfCandidate] = []
 
     for batch in chunks(staged_only, batch_size):
+        if conn.info.transaction_status != 0:
+            conn.commit()
         with conn.transaction():
             conn.execute("SELECT pg_advisory_xact_lock(%s)", (ADVISORY_LOCK_ID,))
             batch_dois = [c.doi for c in batch if c.doi]
