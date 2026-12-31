@@ -4,7 +4,6 @@ import { useRef, useState } from 'react'
 import { ForesightLink } from './components/ForesightLink'
 import { Tag } from './components/Tag'
 import { ListScene } from './components/featured/ListScene'
-import { ImpactPreview } from './components/ImpactBadge'
 import type { Item, Proof } from './api'
 
 const SUB_MAP: Record<string, string> = {
@@ -145,7 +144,6 @@ export function Card({ item: f }: { item: Item }) {
             {title(f)} <ArrowUpRight size={20} />
           </ForesightLink>
         </h3>
-        <ImpactPreview paper={f} />
         <div className="meta">
           <ForesightLink to={'/paper/' + f.paper_id}>{f.journal_canonical || f.paper_id}</ForesightLink>
           {f.year && <span>{f.year}</span>}

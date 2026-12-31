@@ -870,7 +870,7 @@ pub async fn explore_page(State(state): State<AppState>) -> Response {
             }
             let meta = Meta {
                 title: "Where Bad Science Concentrates — Audit Science".to_owned(),
-                description: "Explore how verified scientific discrepancies concentrate across journals, fields, influence grades, and discrepancy types.".to_owned(),
+                description: "Explore how verified scientific discrepancies concentrate across journals, fields, and discrepancy types.".to_owned(),
                 url: format!("{}/explore", st.base_url),
                 image: format!("{}/og/default.png", st.base_url),
                 image_alt: "Audit Science concentration explorer".to_owned(),

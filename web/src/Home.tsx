@@ -109,7 +109,6 @@ function Feed({ overview }: { overview?: Overview }) {
     sort === 'featured' ||
     sort === 'newest' ||
     sort === 'citations' ||
-    sort === 'real_world_impact' ||
     sort === 'impact'
       ? sort
       : sort === 'relevance' || qParam
@@ -121,7 +120,6 @@ function Feed({ overview }: { overview?: Overview }) {
     q: qParam,
     sort: effectiveSort,
     exclude_legacy_cell_lines: true,
-    impact_grades: on('impact') ? ['S', 'A'] : undefined,
     only_with_visuals: on('visuals'),
     only_outcome_changing: on('outcome'),
     venue_tiers: on('flagship') ? ['flagship'] : undefined,
@@ -149,7 +147,6 @@ function Feed({ overview }: { overview?: Overview }) {
   if (get('journal')) activeFilters.push({ key: 'journal', text: `Journal: ${get('journal')}` })
   if (issue) activeFilters.push({ key: 'issue', text: label(issue) })
   if (on('outcome')) activeFilters.push({ key: 'outcome', text: 'Outcome-changing' })
-  if (on('impact')) activeFilters.push({ key: 'impact', text: 'Grade S or A' })
   if (on('visuals')) activeFilters.push({ key: 'visuals', text: 'Has proof image' })
   if (on('flagship')) activeFilters.push({ key: 'flagship', text: 'Flagship venues' })
   if (on('cited')) activeFilters.push({ key: 'cited', text: '≥200 citations' })
@@ -218,7 +215,6 @@ function Feed({ overview }: { overview?: Overview }) {
               <option value="impact">Most significant</option>
               <option value="newest">Newest</option>
               <option value="citations">Most cited</option>
-              <option value="real_world_impact">Paper influence</option>
             </select>
             <ChevronDown size={15} />
           </label>

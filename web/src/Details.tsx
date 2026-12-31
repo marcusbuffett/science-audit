@@ -1,4 +1,3 @@
-import { ImpactBadge, ImpactCard } from './components/ImpactBadge'
 import { AnnotatedText } from './components/AnnotatedText'
 import { CodeDiff } from './components/CodeDiff'
 import { StructuredVisual } from './components/StructuredVisual'
@@ -368,9 +367,7 @@ export function FindingDetail() {
         </h1>
 
         <div className={'fd-issue-strip fd-issue-' + severityTone}>
-          <Badges item={f}>
-            <ImpactBadge grade={paper.impact_grade} />
-          </Badges>
+          <Badges item={f} />
           <div className="fd-issue-headline">{title(f)}</div>
         </div>
 
@@ -566,19 +563,11 @@ export function FindingDetail() {
         )}
       </section>
 
-      {/* 4. PAPER REACH: How influential this paper is */}
-      <ImpactCard
-        paper={paper}
-        extraRefs={brief?.key_references}
-        axisNotes={brief?.influence_notes}
-        kicker={hasStudySection ? '4 · Paper reach' : '3 · Paper reach'}
-      />
-
-      {/* 5. SOURCE PAPER (separate-issue correction notices live neatly inside here) */}
+      {/* 4. SOURCE PAPER (separate-issue correction notices live neatly inside here) */}
       <PaperContext
         paper={paper}
         brief={brief}
-        kicker={hasStudySection ? '5 · Source paper' : '4 · Source paper'}
+        kicker={hasStudySection ? '4 · Source paper' : '3 · Source paper'}
       />
 
       {linkedStudies.length > 0 && (
@@ -697,7 +686,6 @@ export function PaperDetail() {
         </div>
       </div>
       <PaperContext paper={data.paper} dossier />
-      <ImpactCard paper={data.paper} />
       <h2 className="mt-12">Findings</h2>
       <Related
         headline={data.headline_findings}
@@ -761,14 +749,6 @@ export function Methodology() {
           re-estimated.
         </dd>
       </dl>
-      <h2>How to read paper influence grades</h2>
-      <p>
-        Grades run from S (highest) through A, B, C and D. They measure how influential and widely
-        used the audited paper is—not the severity of the discrepancy—across clinical care, trials
-        and industry R&amp;D, academic citations, and public visibility. Each area is scored out of 10
-        based on verifiable references. Newly published findings may appear before their source paper
-        has been graded.
-      </p>
       <h2>What the numbers mean</h2>
       <p>
         <strong>Papers audited</strong> counts papers screened by our automated scanners across

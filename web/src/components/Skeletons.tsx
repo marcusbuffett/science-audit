@@ -87,19 +87,6 @@ export function PaperDetailSkeleton() {
           <span className="skel skel-line-sm" style={{ width: '94px' }} />
         </div>
       </section>
-      <section className="fd-card influence-card mt-6">
-        <div className="skel skel-line-sm mb-2" style={{ width: '148px' }} />
-        <div className="skel skel-title" style={{ width: '44%' }} />
-        <div className="skel skel-line" style={{ width: '88%' }} />
-        <div className="skel-meters">
-          {Array.from({ length: 4 }, (_, i) => (
-            <div key={i} className="skel-meter-row">
-              <span className="skel skel-line-sm" style={{ width: '110px' }} />
-              <span className="skel skel-line-sm flex-1" />
-            </div>
-          ))}
-        </div>
-      </section>
       <div className="mt-8">
         <FeedSkeleton count={2} />
       </div>

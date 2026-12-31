@@ -1,8 +1,6 @@
-import type { AxisNotes } from './components/ImpactBadge'
 import type { StructuredVisualData } from './components/StructuredVisual'
 import type { CodeDiffData } from './components/CodeDiff'
 import type { ImageCompareData } from './components/ImageComparator'
-import type { RichRef } from './components/impactEvidence'
 
 interface ExperimentStep {
   step: string
@@ -54,8 +52,6 @@ export interface ReaderBrief {
   correction_url?: string
   author_response?: AuthorResponse
   glossary?: Record<string, string>
-  influence_notes?: AxisNotes
-  key_references?: RichRef[]
 }
 
 function normalizeTable(
