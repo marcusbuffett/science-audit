@@ -469,6 +469,30 @@ fn check_hash(data: &[u8], expected: &str) -> Result<()> {
     Ok(())
 }
 
+fn stage_openalex_pdf(
+    stage: &mut Stage,
+    data: &[u8],
+    expected_sha256: Option<&str>,
+    mode: Mode,
+) -> Result<()> {
+    ensure!(data.starts_with(b"%PDF-"), "invalid openalex PDF header");
+    if let Some(hash) = expected_sha256.filter(|s| !s.is_empty()) {
+        check_hash(data, hash)?;
+    }
+    stage.store("article.pdf", data, mode, None)
+}
+
+async fn openalex_pdf(uri: &str, p: &Paper, stage: &mut Stage, mode: Mode) -> Result<()> {
+    let gcs = Gcs::new().await?;
+    let data = gcs.get(uri, None, LIMIT).await?;
+    stage_openalex_pdf(
+        stage,
+        &data,
+        p.impact_signals["openalex_pdf_sha256"].as_str(),
+        mode,
+    )
+}
+
 async fn mirror(p: &Paper, stage: &mut Stage, mode: Mode) -> Result<()> {
     let gcs = Gcs::new().await?;
     for part in ["core", "supp"] {
@@ -706,14 +730,19 @@ async fn dataset(
 }
 
 async fn publisher(http: &mut Http, p: &Paper, stage: &mut Stage, direct: bool) -> Result<()> {
-    let mut text = p
-        .source_urls
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut text = match &p.source_urls {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
+        Value::Object(map) => map
+            .values()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    };
     let mut books = BTreeSet::new();
     for entry in fs::read_dir(&stage.path)? {
         let entry = entry?;
@@ -851,6 +880,11 @@ pub async fn fetch(http: &mut Http, p: &Paper, mode: Mode) -> Result<Stage> {
     {
         staged(p, &mut stage).await?;
         return Ok(stage);
+    } else if let Some(uri) = p.impact_signals["openalex_pdf_gcs_uri"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        openalex_pdf(uri, p, &mut stage, mode).await?;
     } else if !p.id.starts_with("PMC")
         || matches!(
             p.corpus_source.as_str(),
@@ -960,6 +994,66 @@ mod tests {
         assert_eq!(fs::read(&path)?, b"ok");
         drop(stage);
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn openalex_pdf_validation_and_checksum() -> Result<()> {
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+        let good_sha = hex::encode(Sha256::digest(pdf));
+
+        let mut stage = Stage::new("DOI_10.1056_nejmoa2400001")?;
+        for bad in [&b""[..], &b"<html>Not Found</html>"[..], &b"%PDF"[..]] {
+            let err = stage_openalex_pdf(&mut stage, bad, None, Mode::All).unwrap_err();
+            assert_eq!(err.to_string(), "invalid openalex PDF header");
+            assert_eq!(stage.pdf, 0);
+            assert_eq!(stage.files, 0);
+            assert!(!stage.path.join("article.pdf").exists());
+        }
+
+        let err =
+            stage_openalex_pdf(&mut stage, pdf, Some("0000deadbeef"), Mode::All).unwrap_err();
+        assert_eq!(err.to_string(), "staged checksum mismatch");
+        assert_eq!(stage.pdf, 0);
+        assert_eq!(stage.files, 0);
+        assert!(!stage.path.join("article.pdf").exists());
+
+        stage_openalex_pdf(&mut stage, pdf, Some(&good_sha), Mode::All)?;
+        assert_eq!(stage.pdf, 1);
+        assert_eq!(stage.files, 1);
+        assert_eq!(fs::read(stage.path.join("article.pdf"))?, pdf);
+
+        let mut stage_no_hash = Stage::new("DOI_10.1126_science.abc1234")?;
+        stage_openalex_pdf(&mut stage_no_hash, pdf, None, Mode::All)?;
+        assert_eq!(stage_no_hash.pdf, 1);
+        assert_eq!(stage_no_hash.files, 1);
+
+        let mut stage_empty_hash = Stage::new("DOI_10.1016_j.cell.2024.01.001")?;
+        stage_openalex_pdf(&mut stage_empty_hash, pdf, Some(""), Mode::All)?;
+        assert_eq!(stage_empty_hash.pdf, 1);
+        assert_eq!(stage_empty_hash.files, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publisher_tolerates_pdf_only_stage_without_xml() -> Result<()> {
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+        let mut stage = Stage::new("DOI_10.1056_nejmoa2400001")?;
+        stage_openalex_pdf(&mut stage, pdf, None, Mode::All)?;
+        let paper = Paper::test_fixture(
+            "DOI_10.1056_nejmoa2400001",
+            Some("10.1056/nejmoa2400001"),
+            "openalex_pdf",
+            serde_json::json!({
+                "openalex_pdf_gcs_uri": "gs://test-bucket/openalex_pdfs/W123456.pdf"
+            }),
+            serde_json::json!([]),
+        );
+        let mut http = Http::new()?;
+        publisher(&mut http, &paper, &mut stage, false).await?;
+        assert_eq!(stage.pdf, 1);
+        assert_eq!(stage.files, 1);
+        assert_eq!(fs::read(stage.path.join("article.pdf"))?, pdf);
         Ok(())
     }
 }
