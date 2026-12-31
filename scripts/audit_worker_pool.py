@@ -348,6 +348,11 @@ def build_s1_prompt(worker_id: str, model: str, hit: dict[str, Any], scratch_dir
         sibling_note = (
             "\n- Sibling escalation: paper already has finding(s) in `claimed_hit.json`. Verify this anomaly is on a distinct figure/sheet/workbook (else dismiss `already_covered_by_existing_finding`), and set `\"allow_second_finding_on_paper\": true` if promoting.\n"
         )
+    if hit.get("is_breaking_flagship"):
+        pub_d = hit.get("breaking_published_date") or "recent"
+        sibling_note += (
+            f"\n- Breaking flagship release (published {pub_d}): fast-tracked from the 48h flagship watcher. Staged primary Source Data/figures/PDF are available via `fetch_paper_source.py`.\n"
+        )
     return f"""You are **{worker_id}** (Stage-1 Forensic Auditor, model `{model}`).
 Audit ONE claimed `scanner_hit` (`id={hit_id}`) from primary sources and resolve it via `{QUEUE_CLI}` (`promote-s1` OR `dismiss-s1`). No raw SQL. No repo edits. Never print `.env.local` secrets.
 
@@ -882,6 +887,7 @@ class WorkerPoolSupervisor:
         if (
             cfg.get("s1_prescreen_enabled")
             and codex_ok_for_prescreen
+            and not hit.get("is_breaking_flagship")
             and hit.get("scanner_name") not in skip_rules
             and str(hit.get("paper_id") or "").startswith("PMC")
         ):

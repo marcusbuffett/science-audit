@@ -1,0 +1,12 @@
+[Unit]
+Description=Run Audit Science 48-Hour Breaking Flagship Papers Watcher every 2 hours
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=2h
+RandomizedDelaySec=5min
+Persistent=true
+Unit=science-audit-breaking-flagships.service
+
+[Install]
+WantedBy=timers.target

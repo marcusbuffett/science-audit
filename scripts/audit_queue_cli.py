@@ -290,9 +290,29 @@ PRESTIGIOUS_JOURNALS: tuple[str, ...] = (
     "Cell Stem Cell",
     "Cell Death & Disease",
     "Cell Death Dis",
+    "Cancer Cell",
+    "Immunity",
+    "Neuron",
     "Science",
+    "Science Translational Medicine",
+    "Sci Transl Med",
+    "Science Immunology",
+    "Sci Immunol",
     "Science Advances",
     "Sci Adv",
+    "New England Journal of Medicine",
+    "The New England Journal of Medicine",
+    "N Engl J Med",
+    "NEJM",
+    "The Lancet",
+    "Lancet",
+    "The Lancet Oncology",
+    "Lancet Oncol",
+    "The Lancet Neurology",
+    "Lancet Neurol",
+    "The Lancet Infectious Diseases",
+    "Lancet Infect Dis",
+    "JAMA",
     "eLife",
     "PLOS Biology",
     "PLoS Biol",
@@ -351,6 +371,11 @@ FETCHABLE_SOURCE_SQL = r"""(
     OR (g.impact_signals ? 'staged_gcs_prefix'
         AND COALESCE((g.impact_signals->>'staged_files')::int, 0) > 0)
     OR COALESCE(g.source_urls::text, '') ~* 'zenodo\.org|osf\.io|figshare\.com|github\.com|dryad|storage\.googleapis\.com'
+)"""
+
+BREAKING_FLAGSHIP_HIT_SQL = """(
+    COALESCE((sh.source_metadata->>'breaking_flagship')::boolean, FALSE)
+    OR COALESCE((sh.evidence_json->>'breaking_flagship')::boolean, FALSE)
 )"""
 
 EXCLUDED_TABULAR_JOURNAL_SUBSTRINGS: tuple[str, ...] = (
@@ -1167,12 +1192,17 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 where_clauses.append("NOT sh.is_private")
 
             if manual_rule:
-                rules_filter = [manual_rule]
-            if rules_filter:
                 where_clauses.append("sh.scanner_name = ANY(%s)")
+                params.append([manual_rule])
+            elif rules_filter:
+                where_clauses.append(
+                    f"(sh.scanner_name = ANY(%s) OR {BREAKING_FLAGSHIP_HIT_SQL})"
+                )
                 params.append(rules_filter)
             elif not private_scope:
-                where_clauses.append("sh.scanner_name = ANY(%s)")
+                where_clauses.append(
+                    f"(sh.scanner_name = ANY(%s) OR {BREAKING_FLAGSHIP_HIT_SQL})"
+                )
                 params.append([*GOLD_RULES, *MID_RULES])
 
             if args.min_cites > 0:
@@ -1194,6 +1224,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                            sh.scanner_name,
                            sh.score,
                            sh.expected_impact,
+                           {BREAKING_FLAGSHIP_HIT_SQL} AS is_breaking_flagship,
                            COALESCE(NULLIF(g.journal, ''), p.journal_canonical, '') AS journal,
                            COALESCE(g.citations, p.citations, 0) AS cites,
                            CASE
@@ -1214,7 +1245,8 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                     LEFT JOIN grade_s_candidates g ON g.pmcid = sh.paper_id
                     LEFT JOIN papers p ON p.pmcid = sh.paper_id
                     WHERE {' AND '.join(where_clauses)}
-                    ORDER BY (sh.expected_impact IS NOT NULL) DESC,
+                    ORDER BY is_breaking_flagship DESC,
+                             (sh.expected_impact IS NOT NULL) DESC,
                              sh.expected_impact DESC NULLS LAST,
                              rule_tier ASC, venue_tier ASC, cites DESC, sh.score DESC, sh.id DESC
                     LIMIT %s
@@ -1223,6 +1255,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                     SELECT DISTINCT ON (paper_id) *
                     FROM raw_ranked
                     ORDER BY paper_id,
+                             is_breaking_flagship DESC,
                              (expected_impact IS NOT NULL) DESC,
                              expected_impact DESC NULLS LAST,
                              rule_tier ASC, venue_tier ASC, cites DESC, score DESC, id DESC
@@ -1232,7 +1265,8 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                     FROM scanner_hits sh
                     JOIN ranked r ON r.id = sh.id
                     WHERE sh.status = 'new'
-                    ORDER BY (r.expected_impact IS NOT NULL) DESC,
+                    ORDER BY r.is_breaking_flagship DESC,
+                             (r.expected_impact IS NOT NULL) DESC,
                              r.expected_impact DESC NULLS LAST,
                              r.rule_tier ASC, r.venue_tier ASC, r.cites DESC, sh.score DESC, sh.id DESC
                     FOR UPDATE OF sh SKIP LOCKED
@@ -1251,7 +1285,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 FROM assigned
                 LEFT JOIN workers ON workers.ord = assigned.rn
                 WHERE sh.id = assigned.id
-                RETURNING sh.id, sh.paper_id, sh.scanner_name, sh.score, sh.summary, sh.evidence_json, sh.claimed_by
+                RETURNING sh.id, sh.paper_id, sh.scanner_name, sh.score, sh.summary, sh.evidence_json, sh.source_metadata, sh.claimed_by
             """
             full_params = (
                 [list(GOLD_RULES), list(MID_RULES), PRESTIGIOUS_KEYS]
@@ -1286,6 +1320,15 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 meta = cur.fetchone()
                 item["paper_meta"] = dict(meta) if meta else {}
                 item["is_prestigious_venue"] = journal_key(item["paper_meta"].get("journal")) in PRESTIGIOUS_KEYS
+                smeta = item.get("source_metadata") if isinstance(item.get("source_metadata"), dict) else {}
+                evj = item.get("evidence_json") if isinstance(item.get("evidence_json"), dict) else {}
+                item["is_breaking_flagship"] = bool(
+                    smeta.get("breaking_flagship") or evj.get("breaking_flagship")
+                )
+                if item["is_breaking_flagship"]:
+                    item["breaking_published_date"] = (
+                        smeta.get("breaking_published_date") or evj.get("published_date")
+                    )
                 if private_scope:
                     cur.execute(
                         """
@@ -1506,10 +1549,24 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
 
             # Fall back to grade_s_candidates for any missing paper metadata so papers rows never land blank
             cur.execute(
-                "SELECT doi, pmid, title, journal, year, citations FROM grade_s_candidates WHERE pmcid = %s",
+                "SELECT doi, pmid, title, journal, year, citations, impact_signals FROM grade_s_candidates WHERE pmcid = %s",
                 (paper_id,),
             )
             gsc_row = cur.fetchone() or {}
+            gsc_signals = gsc_row.get("impact_signals") if isinstance(gsc_row.get("impact_signals"), dict) else {}
+            hit_breaking = False
+            hit_pub_date = gsc_signals.get("breaking_published_date")
+            if args.hit_id:
+                cur.execute(
+                    "SELECT source_metadata, evidence_json FROM scanner_hits WHERE id = %s",
+                    (args.hit_id,),
+                )
+                hmeta_row = cur.fetchone() or {}
+                hm = hmeta_row.get("source_metadata") if isinstance(hmeta_row.get("source_metadata"), dict) else {}
+                he = hmeta_row.get("evidence_json") if isinstance(hmeta_row.get("evidence_json"), dict) else {}
+                hit_breaking = bool(hm.get("breaking_flagship") or he.get("breaking_flagship"))
+                hit_pub_date = hm.get("breaking_published_date") or he.get("published_date") or hit_pub_date
+            is_breaking_finding = bool(hit_breaking or gsc_signals.get("breaking_flagship"))
             paper = dict(paper)
             if not (paper.get("title") or "").strip() and gsc_row.get("title"):
                 paper["title"] = gsc_row["title"]
@@ -1640,6 +1697,10 @@ def cmd_promote_s1(args: argparse.Namespace) -> int:
                         ]
 
             s1_meta: dict[str, Any] = {"stage1_model": args.model, "stage1_family": model_family(args.model)}
+            if is_breaking_finding:
+                s1_meta["breaking_flagship"] = True
+                if hit_pub_date:
+                    s1_meta["breaking_published_date"] = str(hit_pub_date)
             if gap_info is not None:
                 s1_meta["explainer_template_gap"] = gap_info
             # Omit generated columns has_visual_proof and search_tsv
@@ -1789,6 +1850,7 @@ def cmd_claim_s2(args: argparse.Namespace) -> int:
                           OR (f.source_metadata->'s2_lease'->>'claimed_at')::timestamptz < NOW() - (%s * INTERVAL '1 minute')
                       )
                     ORDER BY
+                        COALESCE((f.source_metadata->>'breaking_flagship')::boolean, FALSE) DESC,
                         CASE
                             WHEN f.issue_type IN ('unexplained_image_duplication', 'image_duplication')
                                  OR f.has_image_compare
@@ -2865,6 +2927,7 @@ def cmd_status(_args: argparse.Namespace) -> int:
                        COUNT(*) FILTER (WHERE status = 'new' AND NOT is_private AND scanner_name = ANY(%s)) AS mid_new,
                        COUNT(*) FILTER (WHERE status = 'new' AND NOT is_private AND scanner_name = ANY(%s)) AS zero_tp_new,
                        COUNT(*) FILTER (WHERE status = 'new' AND is_private AND NOT (scanner_name = ANY(%s))) AS private_new,
+                       COUNT(*) FILTER (WHERE status = 'new' AND NOT is_private AND (COALESCE((source_metadata->>'breaking_flagship')::boolean, FALSE) OR COALESCE((evidence_json->>'breaking_flagship')::boolean, FALSE))) AS breaking_flagship_new,
                        COUNT(*) FILTER (WHERE status = 'under_review' AND claimed_by LIKE 'pool-s1-%%') AS active_s1_leases
                 FROM scanner_hits
                 """,

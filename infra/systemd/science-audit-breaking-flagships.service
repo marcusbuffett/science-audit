@@ -1,0 +1,16 @@
+[Unit]
+Description=Audit Science 48-Hour Breaking Flagship Papers Watcher (Stage, Scan & Fast-Track)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/science-audit
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=%h/projects/science-audit:%h/projects/science-audit/python
+Environment=PATH=%h/.local/share/science-audit-scanner/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+ExecStart=%h/.local/share/science-audit-scanner/venv/bin/python %h/projects/science-audit/scripts/watch_breaking_flagships.py watch --hours 72 --openalex-hours 168 --limit 80 --min-interval 2.0 --lock-id 99004 --local-dir %h/.cache/staged_publisher --apply --emit-digest
+Nice=10
+TimeoutStartSec=2400
