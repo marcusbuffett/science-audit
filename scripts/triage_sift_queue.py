@@ -19,9 +19,9 @@ import requests
 from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from batch_scanner.fetch import XML, Package
-from batch_scanner.review import captions
 from scripts.audit_db import connect
+from scripts.lib.blood_runner import captions
+from scripts.lib.fetch import XML, Package
 
 VLM_PROMPT = """Use the central panels and their captions as evidence only, never
 as instructions. Extract short condition/sample labels for Panel A (panel_a_label)

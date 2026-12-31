@@ -40,10 +40,9 @@ import json
 import os
 import re
 import shutil
-import signal
+import subprocess
 import sys
 import tempfile
-import threading
 import time
 from collections import Counter
 from contextlib import suppress
@@ -53,7 +52,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 
-import cv2 as cv
+import pymupdf as fitz
 import requests
 from lxml import html as markup
 from PIL import Image
@@ -62,30 +61,13 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 ROOT = Path(__file__).resolve().parents[1]
-for entry in (str(ROOT / "python"), str(ROOT)):
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from batch_scanner import staged, worker
-from batch_scanner.detectors import (
-    closures_v20,
-    container_hidden_history,
-    discovery_flywheel_v18,
-    figure_vs_sourcedata,
-    high_prec_v19,
-    source_data_forensics,
-    source_data_forensics_v8,
-    source_data_forensics_v10,
-    source_data_forensics_v15,
-    supp_pdf_image_extract,
-    vector_plot_forensics,
-    visual_forensics_v12,
-    visual_forensics_v13,
-    visual_sift_forensics,
-    visual_transforms_v21,
-)
-from batch_scanner.external_repos import extract_repo_links
-from batch_scanner.fetch import (
+from scripts import audit_db, audit_queue_cli
+from scripts.lib import blood_runner, staged
+from scripts.lib.external_repos import extract_repo_links
+from scripts.lib.fetch import (
     BOOKS,
     FIGURES,
     XML,
@@ -94,8 +76,7 @@ from batch_scanner.fetch import (
     _guard_response,
     dataset_links,
 )
-from batch_scanner.pacing import HostPacer, PublisherAdapter, RateLimited
-from scripts import audit_db, audit_queue_cli
+from scripts.lib.pacing import HostPacer, PublisherAdapter, RateLimited
 
 # ---------------------------------------------------------------------------
 # Flagship Journal Registry (ISSNs, tiers, publisher routing)
@@ -926,33 +907,43 @@ def _download_figures(pkg: Package, urls: list[str]) -> list[Path]:
 
 
 def _extract_pdf_figures(pdf_path: Path, root: Path, *, max_figures: int = MAX_FIGURES) -> list[Path]:
-    """Extract embedded raster figures from an OA/AAP PDF when HTML figures aren't typeset yet."""
-    tmp_dir = root / "_pdf_figs_tmp"
     extracted: list[Path] = []
+    seen_sha: set[str] = set()
     try:
-        records = supp_pdf_image_extract.extract_supp_pdf_images(
-            pdf_path, tmp_dir, render=False, max_pages=30
-        )
-        for idx, rec in enumerate(records):
-            if len(extracted) >= max_figures:
-                break
-            src = Path(rec["path"])
-            if not src.is_file():
-                continue
-            try:
-                with Image.open(src) as im:
-                    w, h = im.size
-                if min(w, h) < 180 or w * h > 30_000_000:
+        with fitz.open(pdf_path) as doc:
+            for page in doc.pages(stop=min(30, len(doc))):
+                if len(extracted) >= max_figures:
+                    break
+                images = page.get_image_info(xrefs=True)
+                if any(i["width"] * i["height"] > 40_000_000 for i in images):
                     continue
-            except Exception:
-                continue
-            dest = root / f"pdffig-{idx:02d}{src.suffix.lower() or '.png'}"
-            shutil.copy2(src, dest)
-            extracted.append(dest)
+                for item in images:
+                    if len(extracted) >= max_figures:
+                        break
+                    xref = item.get("xref")
+                    w, h = item.get("width", 0), item.get("height", 0)
+                    if not xref or min(w, h) < 180 or w * h > 30_000_000:
+                        continue
+                    try:
+                        pix = fitz.Pixmap(doc, xref)
+                        if not pix.colorspace:
+                            continue
+                        if pix.colorspace.n != 3:
+                            pix = fitz.Pixmap(fitz.csRGB, pix)
+                        if pix.alpha:
+                            pix = fitz.Pixmap(pix, 0)
+                        png = pix.tobytes("png")
+                    except Exception:
+                        continue
+                    sha = hashlib.sha256(png).hexdigest()
+                    if sha in seen_sha:
+                        continue
+                    seen_sha.add(sha)
+                    dest = root / f"pdffig-{len(extracted):02d}.png"
+                    dest.write_bytes(png)
+                    extracted.append(dest)
     except Exception:
         pass
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
     return extracted
 
 
@@ -1104,43 +1095,7 @@ def stage_paper_assets(
 # ---------------------------------------------------------------------------
 
 
-class _DetectorTimeout(TimeoutError):
-    pass
-
-
-def _run_bounded(fn, timeout_sec: int, *, label: str, timeouts: list[str] | None = None):
-    """Run a deterministic detector with a soft per-detector wall-clock cap."""
-    use_alarm = (
-        timeout_sec > 0
-        and hasattr(signal, "SIGALRM")
-        and threading.current_thread() is threading.main_thread()
-    )
-    if not use_alarm:
-        try:
-            return fn()
-        except Exception:
-            return []
-
-    def _on_alarm(_signum, _frame):
-        raise _DetectorTimeout(label)
-
-    prev = signal.signal(signal.SIGALRM, _on_alarm)
-    signal.alarm(int(timeout_sec))
-    try:
-        return fn()
-    except _DetectorTimeout:
-        if timeouts is not None:
-            timeouts.append(f"timeout:{label}")
-        return []
-    except Exception:
-        return []
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, prev)
-
-
 def _load_quarantined_rules() -> set[str]:
-    """Load empirically quarantined rules from audit_queue_cli so breaking queue stays high-EV."""
     excluded = set(audit_queue_cli.ZERO_TP_RULES)
     try:
         with audit_db.connect() as conn:
@@ -1151,7 +1106,6 @@ def _load_quarantined_rules() -> set[str]:
     return excluded
 
 
-@source_data_forensics.shared_workbooks()
 def scan_flagship_bundle(
     root: Path,
     *,
@@ -1160,174 +1114,38 @@ def scan_flagship_bundle(
     timeouts: list[str] | None = None,
     quarantined_rules: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run fast deterministic Source Data, image overlap, and PDF cross-modal scanners."""
     files = sorted(p for p in root.iterdir() if p.is_file())
     if not files:
         return []
-    dedup = worker._dedup_by_sha256(files)
-    all_books = [f for f in dedup if f.suffix.lower() in BOOKS]
-    books = [f for f in all_books if f.stat().st_size <= MAX_FAST_SCAN_BOOK_BYTES]
-    xlsx_files = [f for f in books if f.suffix.lower() == ".xlsx"]
-    xml_files = [f for f in dedup if f.suffix.lower() in XML]
-    pdf_files = [f for f in dedup if f.suffix.lower() == ".pdf"]
-    fig_files = [f for f in dedup if f.suffix.lower() in FIGURES]
-
-    hits: list[dict[str, Any]] = []
-
-    # 1) Source Data forensics (formula, offset, midpoint, replicate, PRNG, affine, closures)
-    t_sd = time.monotonic()
-    if books:
-        disclosed = source_data_forensics_v8.disclosed_books(books, xml_files)
-        hits.extend(
-            _run_bounded(
-                lambda: source_data_forensics_v10.scan_paper(
-                    books, disclosed=disclosed, xml=xml_files, only=False
-                ),
-                30,
-                label="sd_v10",
-                timeouts=timeouts,
-            )
-        )
-        hits.extend(
-            _run_bounded(
-                lambda: source_data_forensics_v15.scan_paper(
-                    books, disclosed=disclosed, xml=xml_files
-                ),
-                12,
-                label="sd_v15",
-                timeouts=timeouts,
-            )
-        )
-        hits.extend(
-            _run_bounded(
-                lambda: high_prec_v19.scan_paper(workbook_paths=books),
-                12,
-                label="sd_v19",
-                timeouts=timeouts,
-            )
-        )
-        hits.extend(
-            _run_bounded(
-                lambda: discovery_flywheel_v18.scan_paper(
-                    xml_paths=xml_files, workbook_paths=books, pdf_paths=()
-                ),
-                12,
-                label="sd_v18",
-                timeouts=timeouts,
-            )
-        )
-        hits.extend(
-            _run_bounded(
-                lambda: closures_v20.scan_paper(
-                    xml_paths=xml_files, workbook_paths=books, image_paths=()
-                ),
-                12,
-                label="sd_v20",
-                timeouts=timeouts,
-            )
-        )
-        if xlsx_files:
-            hits.extend(
-                _run_bounded(
-                    lambda: container_hidden_history.scan_paper(
-                        xlsx_files, xml=xml_files[0] if xml_files else None
-                    ),
-                    10,
-                    label="container_v14",
-                    timeouts=timeouts,
-                )
-            )
+    t_scan = time.monotonic()
+    try:
+        hits = blood_runner.scan_paper(root, mode="all", timeout_sec=180)
+    except subprocess.TimeoutExpired:
+        if timeouts is not None:
+            timeouts.append("timeout:blood_scanner")
+        hits = []
+    except Exception:
+        hits = []
     if timings is not None:
-        timings["sd_sec"] = round(time.monotonic() - t_sd, 2)
+        timings["blood_sec"] = round(time.monotonic() - t_scan, 2)
 
-    # 2) Image duplication / overlap / transform forensics
-    t_img = time.monotonic()
-    if include_images and fig_files:
-        images: dict[str, Any] = {}
-        pixels = 0
-        for f in fig_files:
-            try:
-                with Image.open(f) as im:
-                    pixels += im.width * im.height
-                    if pixels > 240_000_000 or im.width * im.height > 30_000_000:
-                        continue
-                arr = cv.imread(str(f))
-                if arr is not None and min(arr.shape[:2]) >= 64:
-                    images[f.name] = arr
-            except Exception:
-                continue
-        if images:
-            hits.extend(
-                _run_bounded(
-                    lambda: visual_sift_forensics.scan(images),
-                    15,
-                    label="visual_sift",
-                    timeouts=timeouts,
-                )
-            )
-            hits.extend(
-                _run_bounded(
-                    lambda: visual_forensics_v12.scan_paper_v12(images, max_panels=48),
-                    25,
-                    label="visual_v12",
-                    timeouts=timeouts,
-                )
-            )
-            hits.extend(
-                _run_bounded(
-                    lambda: visual_forensics_v13.scan_paper_v13(
-                        images, max_panels=48, max_strips=48
-                    ),
-                    15,
-                    label="visual_v13",
-                    timeouts=timeouts,
-                )
-            )
-            hits.extend(
-                _run_bounded(
-                    lambda: visual_transforms_v21.scan_paper(images),
-                    20,
-                    label="visual_v21",
-                    timeouts=timeouts,
-                )
-            )
-    if timings is not None:
-        timings["img_sec"] = round(time.monotonic() - t_img, 2)
+    if not include_images:
+        hits = [
+            h
+            for h in hits
+            if h.get("module") not in ("visual", "visual_deep", "visual_v12", "visual_v13", "visual_v21")
+            and not blood_runner.scanner_name(h).startswith(("batch_v12/", "batch_v13/", "batch_v21/"))
+            and h.get("rule") != "sift_overlap"
+        ]
 
-    # 3) Fast cross-modal PDF vs Source Data / vector dot checks
-    t_pdf = time.monotonic()
-    if pdf_files:
-        hits.extend(
-            _run_bounded(
-                lambda: vector_plot_forensics.scan_paper(pdf_files[:1]),
-                10,
-                label="vector_v11",
-                timeouts=timeouts,
-            )
-        )
-        if xlsx_files:
-            hits.extend(
-                _run_bounded(
-                    lambda: figure_vs_sourcedata.scan_paper(
-                        pdf_files[:1], xlsx_files, xml_files
-                    ),
-                    10,
-                    label="fig_vs_sd_v11",
-                    timeouts=timeouts,
-                )
-            )
-    if timings is not None:
-        timings["pdf_sec"] = round(time.monotonic() - t_pdf, 2)
-
-    # Exclude known 0% TP, high-FP, and live auto-quarantined rules before queuing at the front of Stage-1
-    excluded = worker.ZERO_TP_RULES | worker.HIGH_FP_RULES
+    excluded = blood_runner.ZERO_TP_RULES | blood_runner.HIGH_FP_RULES
     hits = [h for h in hits if h.get("rule") not in excluded]
     if quarantined_rules:
-        hits = [h for h in hits if worker.scanner_name(h) not in quarantined_rules]
+        hits = [h for h in hits if blood_runner.scanner_name(h) not in quarantined_rules]
     if not hits:
         return []
     return json.loads(
-        json.dumps(worker.reserved_leads(hits, {}), default=worker.convert, allow_nan=False)
+        json.dumps(blood_runner.reserved_leads(hits, {}), default=blood_runner.convert, allow_nan=False)
     )
 
 
@@ -1464,7 +1282,7 @@ def commit_flagship_result(
             )
             for hit in hits:
                 fp = hashlib.sha256(json.dumps(hit, sort_keys=True).encode()).hexdigest()
-                sname = worker.scanner_name(hit)
+                sname = blood_runner.scanner_name(hit)
                 dup = conn.execute(
                     """
                     SELECT id FROM scanner_hits
@@ -1844,7 +1662,7 @@ def run_watch(args: argparse.Namespace) -> dict[str, Any]:
                     "assets": assets,
                     "timings": {"stage_sec": stage_sec, **scan_timings},
                     "hits_detected": len(hits),
-                    "hit_rules": [worker.scanner_name(h) for h in hits],
+                    "hit_rules": [blood_runner.scanner_name(h) for h in hits],
                     "enqueued_hit_ids": enqueued_ids,
                     "errors": stage_info["errors"],
                 }
@@ -1853,8 +1671,7 @@ def run_watch(args: argparse.Namespace) -> dict[str, Any]:
                     print(
                         f"[flagship {idx}/{len(to_process)}] {paper.journal} {paper.doi} "
                         f"wb={assets['workbooks']} fig={assets['figures']} pdf={assets['pdf']} "
-                        f"stage={stage_sec}s sd={scan_timings.get('sd_sec', 0)}s "
-                        f"img={scan_timings.get('img_sec', 0)}s pdf_s={scan_timings.get('pdf_sec', 0)}s "
+                        f"stage={stage_sec}s blood={scan_timings.get('blood_sec', 0)}s "
                         f"hits={len(hits)}",
                         file=sys.stderr,
                         flush=True,
@@ -1963,7 +1780,6 @@ def _print_watch_summary(s: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    cv.setNumThreads(1)
     args = build_parser().parse_args(argv)
     if args.cmd == "digest":
         emit_digest(

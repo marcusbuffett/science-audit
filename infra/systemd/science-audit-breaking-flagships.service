@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=oneshot
 WorkingDirectory=%h/projects/science-audit
 Environment=PYTHONUNBUFFERED=1
-Environment=PYTHONPATH=%h/projects/science-audit:%h/projects/science-audit/python
+Environment=PYTHONPATH=%h/projects/science-audit
 Environment=PATH=%h/.local/share/science-audit-scanner/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=OPENBLAS_NUM_THREADS=1
 Environment=OMP_NUM_THREADS=1

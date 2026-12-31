@@ -10,9 +10,9 @@ import psycopg
 import pytest
 from psycopg.rows import dict_row
 
-from batch_scanner import staged
 from scripts import audit_queue_cli as qcli
 from scripts import watch_breaking_flagships as watcher
+from scripts.lib import staged
 
 
 def test_research_article_filter_and_issn_matching() -> None:

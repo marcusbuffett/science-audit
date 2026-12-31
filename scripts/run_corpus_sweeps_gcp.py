@@ -60,7 +60,7 @@ git clone --depth 1 --branch main https://github.com/marcusbuffett/science-audit
 cd /opt/science-audit
 git rev-parse HEAD
 python3 -m venv .venv
-.venv/bin/pip install -q -r batch_scanner/requirements.txt -r scripts/requirements.txt 'usearch>=2.15,<3' {extras}
+.venv/bin/pip install -q -r scripts/requirements.txt 'usearch>=2.15,<3' {extras}
 mkdir -p "$WORK_DIR"
 """
     if not args.only_panel_index:

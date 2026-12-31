@@ -14,8 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from batch_scanner import worker  # noqa: E402
 from scripts import check_db_invariants, seed_big_pharma_corpus as seeder  # noqa: E402
+from scripts.lib import blood_runner as worker  # noqa: E402
 
 
 def _make_inst(

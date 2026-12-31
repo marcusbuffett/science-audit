@@ -2,6 +2,7 @@ import csv
 import json
 import math
 import re
+import sys
 from collections import Counter, defaultdict
 from decimal import Decimal
 from itertools import groupby, islice, pairwise
@@ -13,7 +14,12 @@ import openpyxl
 from lxml import etree as et
 from openpyxl.utils import column_index_from_string
 from scipy.stats import chi2, false_discovery_control, ttest_ind_from_stats
-from shadow_validate_detector import parallel
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.lib.sweep_helpers import parallel
 
 BENCH = Path(__file__).resolve().parents[1] / "data_tmp/shadow_bench_500"
 ORIGINS = Path("/tmp/wave2b_origins")

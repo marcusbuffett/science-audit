@@ -47,7 +47,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from batch_scanner.detectors.clinical_omics_registry import (  # noqa: E402
+from scripts.lib.sweep_helpers import (  # noqa: E402
     COUNT_RX,
     CTGOV_BACKGROUND_NCT_RX,
     CTGOV_EXCLUDE_ABSTRACT_RX,

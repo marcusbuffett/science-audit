@@ -13,7 +13,7 @@ from pathlib import Path
 import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from batch_scanner.fetch import EU, dataset_links
+from scripts.lib.fetch import EU, dataset_links
 from scripts import audit_db
 from scripts.ingest_springer_nature_corpus import (
     OPENALEX,

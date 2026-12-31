@@ -61,8 +61,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from batch_scanner.detectors import source_data_forensics_v10 as v10
-from batch_scanner.numeric_index import (
+from scripts.lib import sweep_helpers as v10
+from scripts.lib.sweep_helpers import (
     BOOK_EXTENSIONS,
     CURVE_VEC_DIM,
     EXTRACTOR_VERSION,

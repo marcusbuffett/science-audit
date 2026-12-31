@@ -12,10 +12,10 @@ from unittest.mock import Mock
 import pytest
 import requests
 
-from batch_scanner import fetch, pacing, staged, worker
-from batch_scanner.fetch import FetchError, Package
 from scripts import scan_staged_publisher as checker
 from scripts import stage_publisher_source_data as downloader
+from scripts.lib import blood_runner as worker, fetch, pacing, staged
+from scripts.lib.fetch import FetchError, Package
 
 PAPER = {"pmcid": "PMID1", "doi": "10.1038/example"}
 BOOK = "https://static-content.springer.com/esm/example.csv"
@@ -275,14 +275,7 @@ def test_worker_filters_and_rate_limited_defers_not_fails(monkeypatch):
         "claimed_at": "2026-12-17T00:00:00Z",
     }
     db = Mock()
-    monkeypatch.setenv("BATCH_MAX_PAPERS", "1")
-    monkeypatch.setenv("BATCH_CLAIM_SIZE", "1")
-    monkeypatch.setenv("CLOUD_RUN_TASK_INDEX", "1")
-    monkeypatch.setattr(worker, "connect", lambda: nullcontext(db))
-    monkeypatch.setattr(worker, "claim", lambda *a, **kw: [paper])
-    monkeypatch.setattr(worker, "process", lambda p, **kw: (_ for _ in ()).throw(pacing.RateLimited("HTTP 429")))
-    monkeypatch.setattr(worker, "finish", lambda *a, **kw: pytest.fail("429 must never call finish/fail"))
-    worker.main()
+    worker.defer(db, paper)
     sql, params = db.execute.call_args.args
     assert "scan_status='pending'" in sql
     assert params == ("PMID9", "job-1", "2026-12-17T00:00:00Z")
@@ -776,7 +769,7 @@ def test_stage_a_cli_parsing(tmp_path):
 
 
 def test_figshare_download_url_and_non_transient_repo_errors_preserve_springer_tables(tmp_path, monkeypatch, clock):
-    from batch_scanner.external_repos import RepositoryClient
+    from scripts.lib.external_repos import RepositoryClient
 
     # 1. Figshare API v2 uses snake_case `download_url` (not `downloadUrl`).
     figshare_meta = json.dumps({

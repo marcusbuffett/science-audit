@@ -46,11 +46,11 @@ if str(REPO_ROOT) not in sys.path:
 if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from batch_scanner.detectors import source_data_forensics_v10 as v10
-from batch_scanner.detectors import source_data_forensics_v15 as v15
-from batch_scanner.fetch import BOOKS, Package
 from scripts.audit_db import connect
 from scripts.audit_queue_cli import ZERO_TP_RULES
+from scripts.lib import blood_runner
+from scripts.lib.fetch import BOOKS, Package
+from scripts.lib.staged import load_bundle
 
 SKIP_RULES: set[str] = {
     "row_stratified_keyboard_mashing",
@@ -150,13 +150,17 @@ def extract_existing_coverage(findings: list[dict[str, Any]]) -> dict[str, Any]:
 
 def extract_hit_sheets(hit: dict[str, Any]) -> list[str]:
     out: list[str] = []
-    for key in ("a", "b"):
-        val = hit.get(key)
-        if isinstance(val, (list, tuple)) and val and isinstance(val[0], str):
-            out.append(val[0])
-    if isinstance(hit.get("sheet"), str):
-        out.append(hit["sheet"])
-    # Preserve order, deduplicate
+    sources = [hit]
+    if isinstance(hit.get("evidence"), dict):
+        sources.append(hit["evidence"])
+    for src in sources:
+        for key in ("a", "b"):
+            val = src.get(key)
+            if isinstance(val, (list, tuple)) and val and isinstance(val[0], str):
+                out.append(val[0])
+        for key in ("sheet", "sheet_a", "sheet_b", "sheet_name"):
+            if isinstance(src.get(key), str):
+                out.append(src[key])
     seen: set[str] = set()
     uniq: list[str] = []
     for s in out:
@@ -273,11 +277,8 @@ def fetch_paper_workbooks(paper: dict[str, Any], root: Path) -> tuple[list[Path]
         except json.JSONDecodeError:
             impact = {}
 
-    # 1) Fast GCS staged bundle if available
     if impact.get("staged_gcs_prefix"):
         try:
-            from batch_scanner.staged import load_bundle
-
             load_bundle({**paper, "impact_signals": impact}, root, local=False)
             source_used = "gcs_staged"
         except Exception:
@@ -355,15 +356,11 @@ def scan_one_paper(
 
         raw_hits: list[tuple[str, dict[str, Any]]] = []
         try:
-            for h in v15.scan_paper(books):
+            for h in blood_runner.scan_paper(root, mode="workbook"):
                 if h.get("rule") not in SKIP_RULES:
-                    raw_hits.append(("batch_v15", h))
-        except Exception:
-            pass
-        try:
-            for h in v10.scan_paper(books):
-                if h.get("rule") not in SKIP_RULES:
-                    raw_hits.append(("batch_v10", h))
+                    sname = blood_runner.scanner_name(h)
+                    prefix = sname.split("/", 1)[0] if "/" in sname else "batch_v15"
+                    raw_hits.append((prefix, h))
         except Exception:
             pass
 
