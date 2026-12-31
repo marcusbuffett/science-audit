@@ -329,7 +329,7 @@ priv fn collect_files_recursive(
             if (try std.sys.Fs.read(full)).ok() is .Some(bytes) {
                 xmls.push(NamedBlob { name: move label, data: move bytes })
             }
-        } else if cfg.want_pdf && is_pdf_name(name) {
+        } else if (cfg.want_pdf || cfg.want_visual) && is_pdf_name(name) {
             if (try std.sys.Fs.read(full)).ok() is .Some(bytes) {
                 pdfs.push(NamedBlob { name: move label, data: move bytes })
             }
@@ -452,7 +452,7 @@ priv fn scan_paper_input(
             names.push(move fname)
             blobs.push(input.figures[i].data.clone())
         }
-        if cfg.want_pdf {
+        if cfg.want_pdf || (cfg.want_visual && input.figures.len() == 0u64) {
             let max_pdf_imgs: u64 = if input.figures.len() == 0u64 { 48u64 } else { 12u64 }
             for i in 0u64..input.pdfs.len() {
                 let pname = input.pdfs[i].name
