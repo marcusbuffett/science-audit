@@ -246,6 +246,12 @@ priv fn parse(data: [u8]) -> Article fails { xml.Error } {
                         if cell { content.push(" ") }
                         if block > 0 { prose.push(" ") }
                     }
+                    "sup" => {
+                        if cell && !content.is_empty() && !content.ends_with(" ") &&
+                           !content.ends_with("10") && !content.ends_with("e") && !content.ends_with("E") {
+                            content.push(" ")
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -309,7 +315,13 @@ priv fn printed(token: str) -> Printed {
     let dot = s.find(".") ?? s.len()
     let decimals = if dot < s.len() { s.len() - dot - 1 } else { 0u64 }
     let v = std.num.parse_f64(s) ?? std.f64.NAN
-    Printed { v, eps: 0.5 * std.f64.pow(10.0, -decimals.to_f64()) }
+    let eps = 0.5 * std.f64.pow(10.0, -decimals.to_f64())
+    if v.is_finite() && v.abs() >= 10.0 && decimals > 0 && s.ends_with("0") {
+        let mag = v.abs().log10().floor()
+        let sf_eps = 0.5 * std.f64.pow(10.0, mag - 2.0)
+        if sf_eps > eps { eps = sf_eps }
+    }
+    Printed { v, eps }
 }
 
 priv fn hit(mut out: Vec<blood_scanner.Hit>, asset: str, rule: str, summary: str, detail: str) {
@@ -472,6 +484,7 @@ priv struct Cell {
     priv point: Printed
     priv bounds: Option<(Printed, Printed)> = .None
     priv percent: bool = false
+    priv raw_percent: bool = false
 }
 
 priv fn parse_cell(rx: Patterns, raw: str, header: str) -> Option<Cell> {
@@ -479,7 +492,8 @@ priv fn parse_cell(rx: Patterns, raw: str, header: str) -> Option<Cell> {
     let .Some(m) = rx.estimate.captures(text) else { return .None }
     let point = printed(m.text(text, 1) ?? "")
     if !point.v.is_finite() { return .None }
-    let result = Cell { point, percent: text.contains("%") || strip_level(header).contains("%") }
+    let raw_pct = text.contains("%")
+    let result = Cell { point, percent: raw_pct || strip_level(header).contains("%"), raw_percent: raw_pct }
     if m.text(text, 2) is .Some(open) {
         if (open == "(") != ((m.text(text, 5) ?? "") == ")") { return .None }
         let low = printed(m.text(text, 3) ?? "")
@@ -786,7 +800,7 @@ priv fn diagnostic(mut out: Vec<blood_scanner.Hit>, row: Row, ctx: str, size: f6
     if !n.is_finite() { n = size }
     for key in ["sens", "spec", "ppv", "npv", "acc"] {
         let .Some(cell) = row.cells.lookup(key) else { continue }
-        if cell.percent && cell.point.lo() > 100.5 {
+        if cell.percent && cell.point.lo() > 100.5 && !row.raw[0].is_empty() && (cell.raw_percent || cell.point.v <= 200.0) {
             report(mut out, row, "fraction_pct_mismatch", "$key exceeds 100 percent")
         }
         let v = rate(row.cells, key)
@@ -864,12 +878,23 @@ priv fn moments(mut out: Vec<blood_scanner.Hit>, row: Row, ctx: str, n: f64, mea
     }
 }
 
-priv fn mean_sd(rx: Patterns, raw: str, ctx: str) -> Option<(Printed, Printed)> {
+priv fn mean_sd(rx: Patterns, raw: str, ctx: str, row_label: str, col_header: str, arm_n: f64) -> Option<(Printed, Printed)> {
     let .Some(m) = rx.pair.captures(raw) else { return .None }
-    if m.get(3).is_some() && !any(ctx, ["mean", "sd", "standard deviation"]) { return .None }
-    let a = printed(m.text(raw, 1) ?? "")
-    let b = printed(m.text(raw, 2) ?? m.text(raw, 3) ?? "")
+    let a_str = m.text(raw, 1) ?? ""
+    let b_str = m.text(raw, 2) ?? m.text(raw, 3) ?? ""
+    let a = printed(a_str)
+    let b = printed(b_str)
     if !a.v.is_finite() || !b.v.is_finite() { return .None }
+    if m.get(3).is_some() {
+        if raw.contains("%") || !any(ctx, ["mean", "sd", "standard deviation"]) { return .None }
+        if any(row_label, ["n (%)", "n(%)", "no. (%)", "%", "percent", "count", "proportion", "frequency", "male", "female", "sex", "gender", "smoker", "smoking", "diabetes", "hypertension", "history"]) { return .None }
+        if any(ctx, ["n (%)", "n(%)", "no. (%)", "count (%)"]) && !any(row_label, ["mean", "sd", "standard deviation"]) && !any(col_header, ["mean", "sd", "standard deviation"]) {
+            return .None
+        }
+        if !a_str.contains(".") && arm_n >= 5.0 && a.v >= 0.0 && a.v <= arm_n && (b.v - 100.0 * a.v / arm_n).abs() <= b.eps + 0.55 {
+            return .None
+        }
+    }
     .Some((a, b))
 }
 
@@ -891,9 +916,10 @@ priv fn pooled(mut out: Vec<blood_scanner.Hit>, row: Row, headers: Vec<str>, rx:
     let na = context_n(rx, headers[groups[0]])
     let nb = context_n(rx, headers[groups[1]])
     if nt.is_finite() && na.is_finite() && nb.is_finite() && (nt != na + nb || na < 2.0 || nb < 2.0) { return }
-    let .Some((t, st)) = mean_sd(rx, row.raw[total], ctx) else { return }
-    let .Some((a, sa)) = mean_sd(rx, row.raw[groups[0]], ctx) else { return }
-    let .Some((b, sb)) = mean_sd(rx, row.raw[groups[1]], ctx) else { return }
+    let label = std.text.ascii_lower_str(row.raw[0])
+    let .Some((t, st)) = mean_sd(rx, row.raw[total], ctx, label, headers[total], nt) else { return }
+    let .Some((a, sa)) = mean_sd(rx, row.raw[groups[0]], ctx, label, headers[groups[0]], na) else { return }
+    let .Some((b, sb)) = mean_sd(rx, row.raw[groups[1]], ctx, label, headers[groups[1]], nb) else { return }
     let gap = (a.lo().min(b.lo()) - t.hi()).max(t.lo() - a.hi().max(b.hi()))
     if gap > 0.5 + 0.02 * (a.v - b.v).abs() {
         report(mut out, row, "pooled_outside_subgroups", "Total mean lies outside both subgroup means", ",\"kind\":\"mean_outside\"")
@@ -905,18 +931,33 @@ priv fn pooled(mut out: Vec<blood_scanner.Hit>, row: Row, headers: Vec<str>, rx:
 priv fn fraction(mut out: Vec<blood_scanner.Hit>, row: Row, rx: Patterns, j: u64, header: str, ctx: str) {
     let text = row.raw[j]
     if !text.contains("/") || (!text.contains("%") && !header.contains("%") && !row.raw[0].contains("%")) ||
-       any(ctx, ["weight", "imput", "adjusted", "row percent", "male/female", "male / female", "high/low"]) { return }
+       any(ctx, ["weight", "imput", "adjusted", "row percent", "male/female", "male / female", "female/male", "female / male",
+           "m/f", "f/m", "yes/no", "no/yes", "+/-", "-/+", "pos/neg", "positive/negative", "carrier/noncarrier",
+           "present/absent", "women/men", "men/women", "high/low", "low/high", "left/right", "case/control", "ratio",
+           "titer", "titre", "dilution", "visual acuity", "snellen", "cross-valid", "cross valid", "fold", "average", "mean"]) { return }
     let .Some(m) = rx.fraction.captures(text) else { return }
     let k = printed(m.text(text, 1) ?? m.text(text, 5) ?? "").v
     let n = printed(m.text(text, 2) ?? m.text(text, 6) ?? "").v
     let p = printed(m.text(text, 3) ?? m.text(text, 4) ?? "")
-    if !(k <= n && n >= 5.0 && n.is_finite() && p.v.is_finite()) { return }
+    if !(k <= n && n >= 10.0 && n.is_finite() && p.v.is_finite()) { return }
+    if m.text(text, 4).is_some() && !text.contains("%") && k == 1.0 && n >= 10.0 { return }
+    if k > 0.0 && ((p.v - 100.0 * k / (k + n)).abs() <= p.eps + 0.25 || (p.v - 100.0 * n / (k + n)).abs() <= p.eps + 0.25) { return }
+    if n >= 100.0 && n.fract() == 0.0 {
+        let n_trim = (n / 10.0).floor()
+        if k <= n_trim && n_trim >= 5.0 && (p.v - 100.0 * k / n_trim).abs() <= p.eps + 0.2 { return }
+    }
     let arm = context_n(rx, header)
     if arm > 0.0 && (p.v - 100.0 * k / arm).abs() <= p.eps + 0.05 { return }
     let exact = 100.0 * k / n
-    if (exact - p.v).abs() - p.eps >= 1.5 {
-        report(mut out, row, "fraction_pct_mismatch", "$text implies $exact percent", ",\"exact_pct\":$exact")
+    if (exact - p.v).abs() - p.eps < 5.0 { return }
+    if (k - p.v * n / 100.0).abs() < 2.0 { return }
+    if p.v > 0.0 {
+        for dm in [-2.0f64, -1.0, 1.0, 2.0] {
+            let m_den = n + dm
+            if m_den >= k && m_den >= 1.0 && (p.v - 100.0 * k / m_den).abs() <= p.eps + 0.25 { return }
+        }
     }
+    report(mut out, row, "fraction_pct_mismatch", "$text implies $exact percent", ",\"exact_pct\":$exact")
 }
 
 priv fn with_bounds(row: Vec<str>, headers: Vec<str>, j: u64) -> str {
@@ -1043,8 +1084,9 @@ priv fn scan_table(mut out: Vec<blood_scanner.Hit>, asset: str, table: u64, t: T
                 if !duplicate.contains(key) { row.cells.insert(key.clone(), c) }
             }
             if headers[j].contains("n=") || headers[j].contains("n =") {
-                if mean_sd(rx, raw[j], ctx) is .Some((m, sd)) {
-                    moments(mut out, row, ctx, context_n(rx, headers[j]), m, sd)
+                let arm_n = context_n(rx, headers[j])
+                if mean_sd(rx, raw[j], ctx, label, headers[j], arm_n) is .Some((m, sd)) {
+                    moments(mut out, row, ctx, arm_n, m, sd)
                 }
             }
         }
@@ -1231,4 +1273,24 @@ test "xml_stats_interval_and_text_controls" {
     let clean = "<article><p>F(3, 35) = 6.28, p = 0.08</p><p>F(3, 35) = 6.28, p = 0.09</p><ref-list><p>t(42) = 0.12, p = 0.001</p></ref-list></article>"
     assert scan_jats_xml_bytes("separate.xml", clean).is_empty()
     assert scan_jats_xml_bytes("broken.xml", "<article><p>t(42) = 0.12, p = 0.001</p>").is_empty()
+}
+
+test "xml_stats_fp_precision_guards" {
+    let fp_xml = "<article>"
+    fp_xml.push("<table><tr><th>Group</th><th>Survival (%)</th></tr><tr><td>Ctrl</td><td>20/21<sup>2</sup> (95.2%)</td></tr></table>")
+    fp_xml.push(grid(["Label|Val", "Sex, No. M/F (% F)|74/149 (67%)", "PIB+/PIB- (%PIB+)|36/95 (27%)", "Women|11/47 (25.6%)", "Awareness|12/21 (52%)", "Small|3/5 (75%)", "Hemorrhage|47 (8/19)", "Active (%)|44 (1/40)"]))
+    fp_xml.push(grid(["Col1|Col2|Label|Accuracy (%)", "||Drusen detection specificity|5398"]))
+    fp_xml.push("<table-wrap><caption>Baseline characteristics (mean (SD) or n (%))</caption>")
+    fp_xml.push(grid(["Variable|Total (n=100)|Arm A (n=50)|Arm B (n=50)", "Hypertension, n (%)|40 (40.0)|18 (36.0)|22 (44.0)", "Smoker|30 (30.0)|12 (24.0)|18 (36.0)"]))
+    fp_xml.push("</table-wrap>")
+    fp_xml.push(grid(["N|Integer mean|SD|min|max", "15|12.30|2.00|8|18"]))
+    fp_xml.push("</article>")
+    let fp_hits = scan_jats_xml_bytes("fp.xml", fp_xml)
+    if !fp_hits.is_empty() { let _ = dbg(fp_hits.clone()) }
+    assert fp_hits.is_empty()
+    let tp_xml = "<article>"
+    tp_xml.push(grid(["Outcome|Rate (%)", "Response|12/40 (65%)"]))
+    tp_xml.push("</article>")
+    let tp_hits = scan_jats_xml_bytes("tp.xml", tp_xml)
+    assert tp_hits.len() == 1 && tp_hits[0].rule == "fraction_pct_mismatch"
 }

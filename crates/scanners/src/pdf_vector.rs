@@ -40,6 +40,95 @@ fn bounds(p: &[Point]) -> Rect {
 fn inside([a, b, c, d]: Rect, (x, y): Point) -> bool {
     x >= a - 0.8 && x <= c + 0.8 && y >= b - 0.8 && y <= d + 0.8
 }
+fn rect_inside(frame: Rect, inner: Rect, pad: f64) -> bool {
+    inner[0] >= frame[0] - pad
+        && inner[2] <= frame[2] + pad
+        && inner[1] >= frame[1] - pad
+        && inner[3] <= frame[3] + pad
+}
+fn overlap_ratio(a: Rect, b: Rect) -> f64 {
+    let ix = a[2].min(b[2]) - a[0].max(b[0]);
+    let iy = a[3].min(b[3]) - a[1].max(b[1]);
+    if ix <= 0. || iy <= 0. {
+        return 0.;
+    }
+    let min_area = area(a).min(area(b));
+    if min_area <= 0. {
+        0.
+    } else {
+        (ix * iy) / min_area
+    }
+}
+fn rects_near(a: Rect, b: Rect, tol: f64) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
+}
+fn page_media_box(doc: &Document, page_id: ObjectId) -> Rect {
+    let mut cur = page_id;
+    for _ in 0..5 {
+        let Ok(dict) = doc.get_dictionary(cur) else {
+            break;
+        };
+        for key in [b"CropBox".as_slice(), b"MediaBox".as_slice()] {
+            if let Ok(arr) = dict.get_deref(key, doc).and_then(Object::as_array)
+                && arr.len() == 4
+            {
+                let (x0, y0, x1, y1) = (
+                    number(arr, 0),
+                    number(arr, 1),
+                    number(arr, 2),
+                    number(arr, 3),
+                );
+                let r = [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
+                if r[2] - r[0] >= 50. && r[3] - r[1] >= 50. {
+                    return r;
+                }
+            }
+        }
+        let Ok(parent) = dict.get(b"Parent").and_then(Object::as_reference) else {
+            break;
+        };
+        cur = parent;
+    }
+    [0., 0., 612., 792.]
+}
+fn is_furniture_rect(r: Rect, pb: Rect) -> bool {
+    let (w, h) = (r[2] - r[0], r[3] - r[1]);
+    let (pw, ph) = (pb[2] - pb[0], pb[3] - pb[1]);
+    if w < 50. || h < 40. || w * h < 2500. || w / h > 5. || h / w > 5. {
+        return true;
+    }
+    if pw > 0. && ph > 0. {
+        if w >= 0.85 * pw && h >= 0.85 * ph {
+            return true;
+        }
+        if r[1] >= pb[1] + 0.85 * ph || (r[3] >= pb[1] + 0.90 * ph && h < 0.16 * ph) {
+            return true;
+        }
+        if r[3] <= pb[1] + 0.15 * ph || (r[1] <= pb[1] + 0.10 * ph && h < 0.16 * ph) {
+            return true;
+        }
+        if (r[2] <= pb[0] + 0.10 * pw || r[0] >= pb[0] + 0.90 * pw) && w < 0.14 * pw {
+            return true;
+        }
+    }
+    false
+}
+fn curvature_sign_flips(pts: &[Point]) -> usize {
+    let mut flips = 0usize;
+    let mut last_sign = 0i8;
+    for q in pts.windows(3) {
+        let [(x, y), (u, v), (l, t)] = [q[0], q[1], q[2]];
+        let cross = (u - x) * (t - v) - (v - y) * (l - u);
+        if cross.abs() > 1e-6 {
+            let sign = if cross > 0. { 1 } else { -1 };
+            if last_sign != 0 && sign != last_sign {
+                flips += 1;
+            }
+            last_sign = sign;
+        }
+    }
+    flips
+}
 fn normalize(ps: &[Point]) -> Vec<Point> {
     let [a, b, c, d] = bounds(ps);
     ps.iter()
@@ -61,6 +150,7 @@ pub struct Features {
 }
 #[derive(Default)]
 struct Page {
+    media_box: Rect,
     frames: Vec<Rect>,
     rects: Vec<Rect>,
     h: Vec<Rect>,
@@ -114,7 +204,9 @@ impl Page {
             && p.len() >= 10
             && w >= 12.
             && h >= 2.
-            && p.windows(2).all(|q| q[0].0 <= q[1].0 + 0.001)
+            && (p[0].0 - p[p.len() - 1].0).hypot(p[0].1 - p[p.len() - 1].1) >= 1.5
+            && (p.windows(2).all(|q| q[0].0 <= q[1].0 + 0.001)
+                || p.windows(2).all(|q| q[0].0 >= q[1].0 - 0.001))
         {
             let n = normalize(&p);
             let changes = n
@@ -124,7 +216,7 @@ impl Page {
                     ((u - x) * (t - v) - (v - y) * (l - u)).abs() > 0.00001
                 })
                 .count();
-            if changes >= 4 {
+            if changes >= 4 && curvature_sign_flips(&n) >= 3 {
                 self.lines.push(p);
                 return;
             }
@@ -310,17 +402,21 @@ impl Page {
                 }
             }
         }
+        let (pw, ph) = (
+            self.media_box[2] - self.media_box[0],
+            self.media_box[3] - self.media_box[1],
+        );
+        self.frames.retain(|r| {
+            let (fw, fh) = (r[2] - r[0], r[3] - r[1]);
+            (0.25..6.).contains(&(fw / fh)) && !(pw > 0. && ph > 0. && fw >= 0.88 * pw && fh >= 0.82 * ph)
+        });
         self.frames.sort_by(|a, b| area(*a).total_cmp(&area(*b)));
         let mut accepted: Vec<Rect> = vec![];
         for ps in self.dots.values_mut() {
             ps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         }
         self.rects.sort_by(|a, b| a[0].total_cmp(&b[0]));
-        let frames = self
-            .frames
-            .iter()
-            .filter(|r| (0.25..6.).contains(&((r[2] - r[0]) / (r[3] - r[1]))));
-        for &r in frames.take(512) {
+        for &r in self.frames.iter().take(512) {
             let [a, b, c, d] = r;
             if accepted
                 .iter()
@@ -334,10 +430,13 @@ impl Page {
                 if !(8..=8000).contains(&ps.len()) {
                     continue;
                 }
+                let mut xs: Vec<_> = ps.iter().map(|p| (p.0 * 20.).round() as i64).collect();
+                xs.sort_unstable();
+                xs.dedup();
                 let mut ys: Vec<_> = ps.iter().map(|p| (p.1 * 20.).round() as i64).collect();
                 ys.sort_unstable();
                 ys.dedup();
-                if ys.len() >= 6 {
+                if xs.len() >= 6 && ys.len() >= 6 && xs.len() * ys.len() > ps.len() * 2 {
                     out.series.push(Series {
                         kind: "dots".into(),
                         page,
@@ -404,13 +503,19 @@ impl Page {
                 ))
             }
         }
-        out.series
-            .extend(self.lines.into_iter().map(|points| Series {
+        let frames_snapshot = self.frames;
+        out.series.extend(self.lines.into_iter().filter_map(|points| {
+            let b = bounds(&points);
+            if !frames_snapshot.iter().any(|&f| rect_inside(f, b, 6.)) {
+                return None;
+            }
+            Some(Series {
                 page,
-                bounds: bounds(&points),
+                bounds: b,
                 kind: "trace".into(),
                 points,
-            }));
+            })
+        }));
         Ok(())
     }
 }
@@ -421,12 +526,18 @@ fn area([a, b, c, d]: Rect) -> f64 {
 pub fn extract(bytes: &[u8]) -> Result<Features> {
     let doc = Document::load_mem(bytes)?;
     let mut out = Features::default();
-    let mut forms: BTreeMap<ObjectId, Vec<(u32, Rect)>> = BTreeMap::new();
-    for (page, id) in doc.get_pages() {
+    let mut forms: BTreeMap<ObjectId, Vec<(u32, Rect, Rect)>> = BTreeMap::new();
+    let pages = doc.get_pages();
+    let page_count = pages.len();
+    for (page, id) in pages {
         let (dict, ids) = doc.get_page_resources(id)?;
         let mut resources: Vec<_> = dict.into_iter().collect();
         resources.extend(ids.into_iter().filter_map(|id| doc.get_dictionary(id).ok()));
-        let mut p = Page::default();
+        let mb = page_media_box(&doc, id);
+        let mut p = Page {
+            media_box: mb,
+            ..Default::default()
+        };
         p.interpret(
             &doc,
             &resources,
@@ -438,19 +549,42 @@ pub fn extract(bytes: &[u8]) -> Result<Features> {
             let uses = forms.entry(id).or_default();
             if !uses
                 .iter()
-                .any(|(n, b)| *n == page && inside(*b, ((r[0] + r[2]) / 2., (r[1] + r[3]) / 2.)))
+                .any(|(n, b, _)| *n == page && inside(*b, ((r[0] + r[2]) / 2., (r[1] + r[3]) / 2.)))
             {
-                uses.push((page, r))
+                uses.push((page, r, mb))
             }
         }
         p.finish(page, &mut out)?;
     }
     for (id, uses) in forms {
-        if (2..=8).contains(&uses.len()) {
+        let mut distinct_pages: Vec<u32> = uses.iter().map(|(p, _, _)| *p).collect();
+        distinct_pages.sort_unstable();
+        distinct_pages.dedup();
+        if distinct_pages.len() > 3 || !(2..=4).contains(&uses.len()) {
+            continue;
+        }
+        let body: Vec<(u32, Rect)> = uses
+            .into_iter()
+            .filter(|(_, r, mb)| !is_furniture_rect(*r, *mb))
+            .map(|(p, r, _)| (p, r))
+            .collect();
+        if body.len() < 2 {
+            continue;
+        }
+        let has_valid_pair = body.iter().enumerate().any(|(i, &(p1, r1))| {
+            body[i + 1..].iter().any(|&(p2, r2)| {
+                if p1 == p2 {
+                    !(page_count >= 2 && p1 == 1) && overlap_ratio(r1, r2) <= 0.15
+                } else {
+                    !rects_near(r1, r2, 4.0)
+                }
+            })
+        });
+        if has_valid_pair {
             out.findings.push(Finding::new(
                 "shared_form",
                 Tier::High,
-                json!({"object":id,"placements":uses}),
+                json!({"object":id,"placements":body}),
             ))
         }
     }
@@ -508,8 +642,16 @@ impl Index {
                     continue;
                 };
                 for (other, prev) in group {
-                    if other == asset && prev.page == series.page && prev.bounds == series.bounds {
-                        continue;
+                    if other == asset {
+                        if prev.page == series.page
+                            && (prev.bounds == series.bounds
+                                || overlap_ratio(prev.bounds, series.bounds) > 0.15)
+                        {
+                            continue;
+                        }
+                        if prev.page != series.page && rects_near(prev.bounds, series.bounds, 4.0) {
+                            continue;
+                        }
                     }
                     if let Some(delta) = residual(&series.kind, &prev.points, &series.points) {
                         hits.push(Finding::new(
@@ -646,5 +788,24 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{failed:?}");
+    }
+    #[test]
+    fn rejects_frameless_smooth_and_table_vectors() {
+        // Frameless trace (schematic) produces no trace series
+        let raw_trace = "0 0 m 2 25 l 4 30 l 7 50 l 10 52 l 20 70 l 30 74 l 55 83 l 65 92 l 98 99 l 100 100 l S";
+        assert!(extract(&pdf(raw_trace)).unwrap().series.is_empty());
+        // Smooth convex parabola inside frame (analytical reference curve) is rejected
+        let mut parabola = String::from("0 0 120 120 re S 5 5 m ");
+        for i in 1..20 {
+            parabola.push_str(&format!("{} {} l ", 5 + i * 5, 5 + i * i / 4));
+        }
+        parabola.push('S');
+        assert!(extract(&pdf(&parabola)).unwrap().series.is_empty());
+        // Narrow 2-column table dots inside frame are rejected (xs < 6)
+        let mut col = String::from("0 0 60 160 re S ");
+        for i in 0..16 {
+            col.push_str(&format!("{} {} 3 3 re f ", 10 + (i % 2) * 15, 10 + i * 9));
+        }
+        assert!(extract(&pdf(&col)).unwrap().series.is_empty());
     }
 }

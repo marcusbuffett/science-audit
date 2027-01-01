@@ -215,7 +215,12 @@ priv fn category(s: str, n: f64) -> f64 {
 
 priv fn baseline(mut out: Vec<blood_scanner.Hit>, asset: str, t: Table, index: u64, rx: regex.Matcher) {
     if t.merged || t.rows.is_empty() || !any(t.caption, ["baseline", "pre-treatment", "pretreatment"]) ||
-        any(t.caption, ["standard error", " sem", "± se", "matched", "follow-up", "change from"]) { return }
+        any(t.caption, ["standard error", " sem", "± se", "matched", "follow-up", "change from",
+            "adverse", "teae", "safety", "toxicity", "outcome", "efficacy", "endpoint", "mortality",
+            "survival", "death", "subgroup", "stratif", "by severity", "by age", "by sex", "by gender",
+            "by disease", "phenotype", "cluster", "quartile", "tertile", "median split", "responder",
+            "non-responder", "survivor", "non-survivor", "pooled", "post-treatment", "after treatment",
+            "z-score", "z score", "standardized", "standardised"]) { return }
     let arms: Vec<u64> = []
     let sizes: Vec<f64> = []
     let head = 0u64
@@ -233,6 +238,13 @@ priv fn baseline(mut out: Vec<blood_scanner.Hit>, asset: str, t: Table, index: u
         }
     }
     if arms.len() != 2 || sizes[0] < 15.0 || sizes[1] < 15.0 { return }
+    if sizes[0].max(sizes[1]) > 2.2 * sizes[0].min(sizes[1]) { return }
+    for arm_col in arms {
+        let ah = " ${t.rows[head][arm_col]} "
+        if any(ah, ["mild", "moderate", "severe", "quartile", "tertile", "cluster", "phenotype",
+            "survivor", "responder", "male", "female", " men ", " women ", "case", "stage ",
+            "grade ", "younger", "older", "< ", "> ", "≤", "≥"]) { return }
+    }
     let seen: Set<str> = Set.new()
     let pairs: Set<str> = Set.new()
     let labels: Vec<str> = []
@@ -257,10 +269,12 @@ priv fn baseline(mut out: Vec<blood_scanner.Hit>, asset: str, t: Table, index: u
         if key.is_empty() || seen.contains(key) || pairs.contains(pair) { continue }
         if measure(a) is .Some(x) {
             let .Some(y) = measure(b) else { continue }
-            let ratio = 2.0 * (x.sd.ln() - y.sd.ln())
-            min_ratio = min_ratio.min(ratio)
-            max_ratio = max_ratio.max(ratio)
-            variances.push(label.clone())
+            if !(x.sd == 1.0 && y.sd == 1.0 && x.mean.abs() < 0.5 && y.mean.abs() < 0.5) {
+                let ratio = 2.0 * (x.sd.ln() - y.sd.ln())
+                min_ratio = min_ratio.min(ratio)
+                max_ratio = max_ratio.max(ratio)
+                variances.push(label.clone())
+            }
             let p = welch(x, y, sizes[0], sizes[1])
             if p >= 0.0 && p <= 1.0 {
                 labels.push(label.clone())
@@ -302,9 +316,19 @@ priv fn baseline(mut out: Vec<blood_scanner.Hit>, asset: str, t: Table, index: u
 priv fn scan_article(asset: str, doc: Paper) -> Vec<blood_scanner.Hit> fails { regex.Refused } {
     let out: Vec<blood_scanner.Hit> = []
     phrases(mut out, asset, doc.text)
-    if !any(doc.text, ["randomized", "randomised", "randomly assigned", "randomly allocated", "randomization", "randomisation"]) ||
-        any(doc.text, ["nonrandom", "non-random", "not randomized", "not randomised", "cluster random", "cluster-random",
-            "stratifi", "minimization", "minimisation", "covariate-adaptive", "matched pair", "propensity", "crossover", "cross-over", "meta-analysis"]) { return out }
+    let padded = " ${doc.text} "
+    if !any(padded, ["randomized controlled", "randomised controlled", "randomized clinical", "randomised clinical",
+            "randomized trial", "randomised trial", "randomly assigned", "randomly allocated",
+            "randomization", "randomisation", "randomized to", "randomised to",
+            "all randomized", "all randomised", "randomized patients", "randomised patients",
+            "randomized population", "randomised population", " rct ", "(rct)", "rct,"]) ||
+        any(padded, ["nonrandom", "non-random", "not randomized", "not randomised", "non-randomized", "non-randomised",
+            "observational study", "case-control", "case control", "cross-sectional", "cross sectional",
+            "retrospective study", "retrospective cohort", "prospective cohort", "quasi-experimental",
+            "before-and-after", "single-arm", "single arm", "open-label extension", "pooled analysis",
+            "secondary analysis", "post hoc", "post-hoc", "systematic review",
+            "cluster random", "cluster-random", "stratifi", "minimization", "minimisation",
+            "covariate-adaptive", "matched pair", "propensity", "crossover", "cross-over", "meta-analysis"]) { return out }
     let rx = regex.Matcher.compile(r"\bn\s*[:=]\s*(\d{1,7})\b", .{})?
     enrollment(mut out, asset, doc.tables, rx)
     for i in 0u64..doc.tables.len() { baseline(mut out, asset, doc.tables[i], i + 1, rx) }
@@ -1151,4 +1175,19 @@ test "domain_forensics_ten_percent_and_sparse_data" {
     let deg = csv_hits("deg.csv", g)
     assert deg.len() == 1 && deg[0].rule == "deg_stat_p_mismatch"
     assert deg[0].detail_json.contains("[2,3,5,6,7]")
+}
+
+test "domain_forensics_rct_precision_guards" {
+    let rows = ""
+    for i in 3u64..11 {
+        rows.push("<tr><td>Index $i</td><td>$i.00 ± 5.00</td><td>$i.70 ± 5.00</td></tr>")
+    }
+    let obs = "<article><p>In this retrospective cohort observational study, unlike prior randomized trials, we compared patients.</p><table-wrap><caption>Baseline</caption><table><tr><th>Measure</th><th>A (n=50)</th><th>B (n=50)</th></tr>$rows</table></table-wrap></article>"
+    assert scan_xml_domain("obs", obs).is_empty()
+    let sev = "<article><p>Randomized trial</p><table-wrap><caption>Baseline</caption><table><tr><th>Measure</th><th>Moderate (n=50)</th><th>Severe (n=50)</th></tr>$rows</table></table-wrap></article>"
+    assert scan_xml_domain("sev", sev).is_empty()
+    let unbal = "<article><p>Randomized trial</p><table-wrap><caption>Baseline</caption><table><tr><th>Measure</th><th>A (n=120)</th><th>B (n=30)</th></tr>$rows</table></table-wrap></article>"
+    assert scan_xml_domain("unbal", unbal).is_empty()
+    let ae = "<article><p>Randomized trial</p><table-wrap><caption>Baseline safety adverse events</caption><table><tr><th>Measure</th><th>A (n=50)</th><th>B (n=50)</th></tr>$rows</table></table-wrap></article>"
+    assert scan_xml_domain("ae", ae).is_empty()
 }
