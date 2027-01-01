@@ -163,6 +163,73 @@ priv fn normalize(s: str) -> str {
     t
 }
 
+priv fn is_footnote_token(tok: str) -> bool {
+    let stripped = tok.clone()
+    for ch in ["*", "†", "‡", "§", "¶", "#", "◊", "♦", "‖", "°"] {
+        if stripped.contains(ch) { stripped = stripped.replace(ch, "") }
+    }
+    if stripped.is_empty() { return true }
+    if tok.len() == 1 && "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(tok) { return true }
+    if tok.len() <= 2 && !tok.starts_with("0") && !tok.contains(".") && !tok.contains("-") && !tok.contains("+") {
+        let v = std.num.parse_f64(tok) ?? -1.0
+        if v >= 1.0 && v <= 99.0 && v.fract() == 0.0 { return true }
+    }
+    false
+}
+
+priv fn is_sci_or_unit_base(prev: str, sup: str) -> bool {
+    let digits = !sup.is_empty() && !sup.contains(".") && !sup.contains("-") && !sup.contains("+") &&
+                 (std.num.parse_f64(sup) ?? -1.0).fract() == 0.0 && (std.num.parse_f64(sup) ?? -1.0) >= 0.0
+    if !digits { return false }
+    if prev == "10" || prev.ends_with(" 10") || prev.ends_with("×10") || prev.ends_with("x10") ||
+       prev.ends_with("·10") || prev.ends_with("*10") || prev.ends_with("(10") {
+        return true
+    }
+    if (prev.ends_with("e") || prev.ends_with("E")) && prev.len() >= 2 {
+        let before = prev[0..prev.len() - 1]
+        for d in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+            if before.ends_with(d) { return true }
+        }
+    }
+    if sup == "2" || sup == "3" {
+        for base in ["χ", "η", "ω", "cm", "mm", "km", "dm", "μm", "nm"] {
+            if prev.ends_with(base) { return true }
+        }
+        for unit in ["m", "M", "I", "i", "R", "r", "X", "x", "L", "l", "s", "g", "d"] {
+            if prev.ends_with(unit) {
+                let prefix = prev[0..prev.len() - 1]
+                if prefix.is_empty() || prefix.ends_with("/") || prefix.ends_with(" ") || prefix.ends_with("(") ||
+                   prefix.ends_with("[") || prefix.ends_with("-") || prefix.ends_with("·") || prefix.ends_with("×") {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_footnote_sup(content: str, raw_sup: str) -> bool {
+    let s = normalize(raw_sup)
+    if s.is_empty() { return true }
+    if s.len() > 12 || s.starts_with("-") { return false }
+    let prev = normalize(content)
+    if prev.is_empty() {
+        let stripped = s.clone()
+        for ch in ["*", "†", "‡", "§", "¶", "#", "◊", "♦", "‖", "°"] {
+            if stripped.contains(ch) { stripped = stripped.replace(ch, "") }
+        }
+        return stripped.is_empty()
+    }
+    if is_sci_or_unit_base(prev, s) { return false }
+    let cleaned = s.replace(",", " ").replace("-", " ").replace(";", " ")
+    let parts = cleaned.split_whitespace()
+    if parts.is_empty() { return true }
+    for tok in parts {
+        if !is_footnote_token(tok) { return false }
+    }
+    true
+}
+
 priv fn parse(data: [u8]) -> Article fails { xml.Error } {
     let scanner = xml.Scanner.new()
     let pos = 0u64
@@ -173,6 +240,11 @@ priv fn parse(data: [u8]) -> Article fails { xml.Error } {
     let inside = false
     let header = false
     let cell = false
+    let row_has_colspan = false
+    let row_cell_count = 0u64
+    let sup_depth = 0u64
+    let sup_text = ""
+    let fn_depth = 0u64
     let line: Vec<str> = []
     let content = ""
     let caption = ""
@@ -197,7 +269,11 @@ priv fn parse(data: [u8]) -> Article fails { xml.Error } {
             if skip == 0 && (cell || in_caption || block > 0) {
                 let raw = token.content(buf)
                 let text = if token.kind is .Cdata { std.text.from_utf8_lossy(raw) } else { xml.decode(raw) }
-                if cell { content.push(text) }
+                if cell {
+                    if fn_depth == 0 {
+                        if sup_depth > 0 { sup_text.push(text) } else { content.push(text) }
+                    }
+                }
                 if in_caption { caption.push(text) }
                 if block > 0 && !inside { prose.push(text) }
             }
@@ -223,14 +299,25 @@ priv fn parse(data: [u8]) -> Article fails { xml.Error } {
                         table = Table { caption: normalize(caption) }
                     }
                     "thead" => header = true
-                    "tr" => line.clear()
+                    "tr" => {
+                        line.clear()
+                        row_has_colspan = false
+                        row_cell_count = 0
+                    }
                     "th" | "td" => {
                         if inside {
                             cell = true
                             content = ""
-                            for attr in ["rowspan", "colspan"] {
-                                if token.attr(buf, attr) is .Some(a) {
-                                    if a.value(buf) != "1" { table.merged = true }
+                            row_cell_count += 1
+                            sup_depth = 0
+                            sup_text = ""
+                            fn_depth = 0
+                            if token.attr(buf, "rowspan") is .Some(a) {
+                                if a.value(buf) != "1" { table.merged = true }
+                            }
+                            if token.attr(buf, "colspan") is .Some(a) {
+                                if a.value(buf) != "1" {
+                                    if header { table.merged = true } else { row_has_colspan = true }
                                 }
                             }
                         }
@@ -239,17 +326,28 @@ priv fn parse(data: [u8]) -> Article fails { xml.Error } {
                         if !inside && block == 0 {
                             block = stack.len()
                             prose = ""
-                        } else if cell { content.push(" ") }
+                        } else if cell && fn_depth == 0 && sup_depth == 0 { content.push(" ") }
                         if in_caption { caption.push(" ") }
                     }
                     "break" => {
-                        if cell { content.push(" ") }
+                        if cell && fn_depth == 0 && sup_depth == 0 { content.push(" ") }
                         if block > 0 { prose.push(" ") }
                     }
+                    "xref" => {
+                        if cell && fn_depth == 0 {
+                            if token.attr(buf, "ref-type") is .Some(a) {
+                                let rt = a.value(buf)
+                                if rt == "table-fn" || rt == "fn" { fn_depth = stack.len() }
+                            }
+                        }
+                    }
+                    "fn" => {
+                        if cell && fn_depth == 0 { fn_depth = stack.len() }
+                    }
                     "sup" => {
-                        if cell && !content.is_empty() && !content.ends_with(" ") &&
-                           !content.ends_with("10") && !content.ends_with("e") && !content.ends_with("E") {
-                            content.push(" ")
+                        if cell && fn_depth == 0 && sup_depth == 0 {
+                            sup_depth = stack.len()
+                            sup_text = ""
                         }
                     }
                     _ => {}
@@ -263,6 +361,16 @@ priv fn parse(data: [u8]) -> Article fails { xml.Error } {
                     if !prose.is_empty() { doc.blocks.push(normalize(prose)) }
                     block = 0
                 }
+                if cell && sup_depth > 0 && stack.len() == sup_depth {
+                    if !is_footnote_sup(content, sup_text) {
+                        content.push(sup_text)
+                    }
+                    sup_depth = 0
+                    sup_text = ""
+                }
+                if fn_depth > 0 && stack.len() == fn_depth {
+                    fn_depth = 0
+                }
                 match name {
                     "table-wrap" | "fig" => caption = ""
                     "caption" => {
@@ -273,9 +381,20 @@ priv fn parse(data: [u8]) -> Article fails { xml.Error } {
                     "td" | "th" => {
                         if cell { line.push(normalize(content)) }
                         cell = false
+                        sup_depth = 0
+                        sup_text = ""
+                        fn_depth = 0
                     }
                     "tr" => {
                         if inside && !line.is_empty() {
+                            if row_has_colspan {
+                                if row_cell_count == 1 && !table.rows.is_empty() {
+                                    let target_w = table.rows[0].len()
+                                    while line.len() < target_w { line.push("") }
+                                } else {
+                                    table.merged = true
+                                }
+                            }
                             table.rows.push(std.mem.take(mut line))
                             if header { table.head = table.rows.len() }
                         }
@@ -327,9 +446,9 @@ priv fn printed(token: str) -> Printed {
 priv fn hit(mut out: Vec<blood_scanner.Hit>, asset: str, rule: str, summary: str, detail: str) {
     let version = match rule {
         "repeated_stat_collision" | "regression_reciprocal_hr" => "5"
-        "fraction_pct_mismatch" | "tp_fp_tn_fn_rate_mismatch" | "lr_inconsistent" |
+        "arm_sum_mismatch" | "fraction_pct_mismatch" | "tp_fp_tn_fn_rate_mismatch" | "lr_inconsistent" |
         "youden_mismatch" | "pooled_outside_subgroups" => "7"
-        "effect_outside_ci" | "reversed_ci" | "diagnostic_ci_full_n" | "accuracy_outside_sens_spec" => "3"
+        "effect_outside_ci" | "reversed_ci" | "diagnostic_ci_full_n" | "accuracy_outside_sens_spec" | "prevalence" => "3"
         _ => "4"
     }
     out.push(blood_scanner.make_hit(rule, "xml_v$version", "batch_v$version/$rule", "medium", 0.95, asset, summary, detail))
@@ -417,6 +536,20 @@ priv struct Patterns {
     priv size: regex.Matcher
     priv fraction: regex.Matcher
     priv pair: regex.Matcher
+    priv count_pct: regex.Matcher
+    priv bare_int: regex.Matcher
+    priv ci_only: regex.Matcher
+    priv reg_ratio: regex.Matcher
+    priv reg_beta: regex.Matcher
+    priv beta_val: regex.Matcher
+    priv reg_prefix: regex.Matcher
+    priv age_bin: regex.Matcher
+    priv dec_comma: regex.Matcher
+    priv arm_exclude: regex.Matcher
+    priv missing_lbl: regex.Matcher
+    priv arm_row_skip: regex.Matcher
+    priv other_est: regex.Matcher
+    priv cv_fold: regex.Matcher
 }
 
 priv fn patterns() -> Patterns fails { regex.Refused } {
@@ -427,12 +560,31 @@ priv fn patterns() -> Patterns fails { regex.Refused } {
     estimate.push(r"\s*%?\s*(?:-|,|to)\s*")
     estimate.push(number)
     estimate.push(r"\s*%?\s*([)\]]))?$")
+    let ci_only = r"^[(\[]?\s*"
+    ci_only.push(number)
+    ci_only.push(r"\s*(?:-|,\s+|;\s*|to)\s*")
+    ci_only.push(number)
+    ci_only.push(r"\s*[)\]]?$")
     Patterns {
         estimate: regex.Matcher.compile(estimate, .{})?,
         effect: regex.Matcher.compile(r"\b(?:a?hr|a?or|a?rr|hazard ratio|odds ratio|risk ratio|relative risk)\b", .{})?,
         size: regex.Matcher.compile(r"\b(?:n|total|sample size)\s*[=:]\s*([0-9,]+)", .{})?,
         fraction: regex.Matcher.compile(r"^(?:([\d,]+)\s*/\s*([\d,]+)\s*\(\s*(\d+(?:\.\d+)?)\s*%?\s*\)|(\d+(?:\.\d+)?)\s*%?\s*\(\s*([\d,]+)\s*/\s*([\d,]+)\s*\))$", .{})?,
         pair: regex.Matcher.compile(r"^([-+]?\d+(?:\.\d+)?)\s*(?:(?:±|\+/-|\+-)\s*(\d+(?:\.\d+)?)|\(\s*(\d+(?:\.\d+)?)\s*\))$", .{})?,
+        count_pct: regex.Matcher.compile(r"^([\d,]+)\s*\(\s*(\d+(?:\.\d+)?)\s*(%?)\s*\)$", .{})?,
+        bare_int: regex.Matcher.compile(r"^([\d,]+)$", .{})?,
+        ci_only: regex.Matcher.compile(ci_only, .{})?,
+        reg_ratio: regex.Matcher.compile(r"\b(?:a?hr|a?or|a?rr|irr|hazard ratio|odds ratio|risk ratio|relative risk)\b|exp\s*\(\s*[bβ]\s*\)", .{})?,
+        reg_beta: regex.Matcher.compile(r"^(?:b|β|beta|coef|coeff|coefficient|regression coefficient|log\s*\(?\s*(?:or|hr|rr)\s*\)?|ln\s*\(?\s*(?:or|hr|rr)\s*\)?)(?:\s*\((?:se|s\.e\.|std\.?\s*error)\)|\s*±\s*se)?$", .{})?,
+        beta_val: regex.Matcher.compile(r"^([-+]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s*(?:\(\s*\d+(?:\.\d+)?\s*\)|±\s*\d+(?:\.\d+)?))?$", .{})?,
+        reg_prefix: regex.Matcher.compile(r"^(.*?\b(?:univariable|multivariable|univariate|multivariate|adjusted|unadjusted|crude|model\s*[0-9a-z]+|step\s*\d+|final model|full model)(?:\s+(?:analysis|model|regression))?)\s+(.+)$", .{})?,
+        age_bin: regex.Matcher.compile(r"(?:^|\b)(?:(?:<|<=|≤)\s*(\d+(?:\.\d+)?)|(?:>|>=|≥)\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:-|to)\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*\+)", .{})?,
+        dec_comma: regex.Matcher.compile(r"(?:^|[\s(\[])[-+]?\d+,\d{1,2}(?:$|[\s)\]])", .{})?,
+        arm_exclude: regex.Matcher.compile(r"\b(?:p|p[- ]?values?|smd|statistic|t[- ]?test|chi[- ]?square|χ2?|difference|diff|95%\s*ci|ci|confidence|a?or|a?hr|a?rr|effect|missing|excluded|unknown|change|ratio|combined|subtotal|total|overall|pooled|z|f)\b", .{})?,
+        missing_lbl: regex.Matcher.compile(r"\b(?:missing|unknown|not reported|not available|unreported|na|n/a|not applicable|indeterminate|undetermined|unspecified|unclassified|excluded|pending|borderline|equivocal|not assessed|not done|not tested|no data|declined|refused|prefer not|others?)\b", .{})?,
+        arm_row_skip: regex.Matcher.compile(r"\b(?:p|p[- ]?values?|95%|ci|confidence|sd|se|sem|iqr|range|mean|median|average|difference|change|threshold|cut[- ]?off|cutoff|heterogeneity|i2|i²|teaes?|adverse events?|episodes?|events?|number of|hospital days|length of stay|duration|score|rate|ratio|bmi|weight|height|dose|mg|ml|mmhg|mmol)\b|age[,\s(]+year|male\s*/\s*female|female\s*/\s*male|\bm/f\b|\bf/m\b|yes/no|pos/neg", .{})?,
+        other_est: regex.Matcher.compile(r"\b(?:median|mean|survival|auc|roc|rate|diff|difference|change|time|months|days|years|sens|sensitivity|spec|specificity|ppv|npv|score|slope|correlation)\b", .{})?,
+        cv_fold: regex.Matcher.compile(r"(?:^|[^0-9.])(?:3|4|5|10|k)[- ]fold\b", .{})?,
     }
 }
 
@@ -455,6 +607,7 @@ priv fn key_for(header: str) -> str {
         "accuracy" | "overall accuracy" | "diagnostic accuracy" | "acc" => "acc"
         "positive predictive value" | "positive predictive value ppv" => "ppv"
         "negative predictive value" | "negative predictive value npv" => "npv"
+        "prev" | "disease prevalence" | "prevalence rate" => "prevalence"
         "lr+" | "lr +" | "+lr" | "plr" | "positive likelihood ratio" | "lr positive" => "lr+"
         "lr-" | "lr -" | "-lr" | "nlr" | "negative likelihood ratio" | "lr negative" => "lr-"
         "j" | "j index" | "j-index" | "j statistic" => "youden"
@@ -489,6 +642,7 @@ priv struct Cell {
 
 priv fn parse_cell(rx: Patterns, raw: str, header: str) -> Option<Cell> {
     let text = strip_level(raw).replace("·", ".")
+    if regex.find(rx.dec_comma, text).is_some() { return .None }
     let .Some(m) = rx.estimate.captures(text) else { return .None }
     let point = printed(m.text(text, 1) ?? "")
     if !point.v.is_finite() { return .None }
@@ -779,7 +933,125 @@ priv fn check_matrix(mut out: Vec<blood_scanner.Hit>, records: Vec<MatrixRecord>
     out.append_move(move failures)
 }
 
-priv fn diagnostic(mut out: Vec<blood_scanner.Hit>, row: Row, ctx: str, size: f64, mut candidates: Vec<str>, mut records: Vec<MatrixRecord>) {
+priv fn prev_from_ppv(se: f64, sp: f64, ppv: f64) -> f64 {
+    let num = ppv * (1.0 - sp)
+    let den = num + se * (1.0 - ppv)
+    if den <= 1e-15 { -1.0 } else { num / den }
+}
+
+priv fn prev_from_npv(se: f64, sp: f64, npv: f64) -> f64 {
+    let num = sp * (1.0 - npv)
+    let den = num + (1.0 - se) * npv
+    if den <= 1e-15 { -1.0 } else { num / den }
+}
+
+priv fn ppv_from_prev(se: f64, sp: f64, prev: f64, fallback: f64) -> f64 {
+    let num = se * prev
+    let den = num + (1.0 - sp) * (1.0 - prev)
+    if den <= 1e-15 { fallback } else { num / den }
+}
+
+priv fn npv_from_prev(se: f64, sp: f64, prev: f64, fallback: f64) -> f64 {
+    let num = sp * (1.0 - prev)
+    let den = num + (1.0 - se) * prev
+    if den <= 1e-15 { fallback } else { num / den }
+}
+
+priv fn check_prevalence(mut out: Vec<blood_scanner.Hit>, row: Row, ctx: str, n: f64, rx: Patterns) {
+    if n.is_finite() && n < 20.0 { return }
+    let row_lbl = std.text.ascii_lower_str(row.raw[0])
+    if any(row_lbl, ["average", "mean", "median", "pooled", "summary", "macro", "weighted"]) { return }
+    if regex.find(rx.cv_fold, ctx).is_some() ||
+       any(ctx, ["macro", "weighted", "pooled", "meta-analy", "meta analy", "metaanaly", "bivariate",
+                 "random effect", "random-effect", "hsroc", "systematic review", "heterogeneity",
+                 "i2 (%)", "i²", "cross-valid", "cross valid", "fold cv", "fold cross", "bootstrap",
+                 "time-dependent", "time dependent", "kaplan", "ipcw", "adjusted", "standardized",
+                 "standardised"]) { return }
+    let s = rate(row.cells, "sens")
+    let c = rate(row.cells, "spec")
+    if !s.v.is_finite() || !c.v.is_finite() { return }
+    let p = rate(row.cells, "ppv")
+    let q = rate(row.cells, "npv")
+    for k in ["sens", "spec", "ppv", "npv", "prevalence"] {
+        if row.cells.lookup(k) is .Some(cell) {
+            if cell.percent && !cell.raw_percent && cell.point.v > 0.0 && cell.point.v < 1.0 { return }
+        }
+    }
+    let s_lo = s.lo().clamp(0.0, 1.0)
+    let s_hi = s.hi().clamp(0.0, 1.0)
+    let c_lo = c.lo().clamp(0.0, 1.0)
+    let c_hi = c.hi().clamp(0.0, 1.0)
+    if p.v.is_finite() && q.v.is_finite() {
+        let p_lo = p.lo().clamp(0.0, 1.0)
+        let p_hi = p.hi().clamp(0.0, 1.0)
+        let q_lo = q.lo().clamp(0.0, 1.0)
+        let q_hi = q.hi().clamp(0.0, 1.0)
+        let lhs_lo = s_lo * c_lo * (1.0 - p_hi) * (1.0 - q_hi)
+        let lhs_hi = s_hi * c_hi * (1.0 - p_lo) * (1.0 - q_lo)
+        let rhs_lo = (1.0 - s_hi) * (1.0 - c_hi) * p_lo * q_lo
+        let rhs_hi = (1.0 - s_lo) * (1.0 - c_lo) * p_hi * q_hi
+        if lhs_lo > rhs_hi + 1e-10 || rhs_lo > lhs_hi + 1e-10 {
+            let ppv_lo = prev_from_ppv(s_hi, c_hi, p_lo)
+            let ppv_hi = prev_from_ppv(s_lo, c_lo, p_hi)
+            let npv_lo = prev_from_npv(s_lo, c_lo, q_hi)
+            let npv_hi = prev_from_npv(s_hi, c_hi, q_lo)
+            let plo = if ppv_lo < 0.0 { 0.0 } else { ppv_lo }
+            let phi = if ppv_hi < 0.0 { 1.0 } else { ppv_hi }
+            let nlo = if npv_lo < 0.0 { 0.0 } else { npv_lo }
+            let nhi = if npv_hi < 0.0 { 1.0 } else { npv_hi }
+            let prev_gap = (plo - nhi).max(nlo - phi)
+            if prev_gap >= 0.025 {
+                let sv = s.v
+                let cv = c.v
+                let pv = p.v
+                let qv = q.v
+                report(mut out, row, "prevalence", "Sensitivity, specificity, PPV, and NPV imply incompatible prevalences", ",\"sensitivity\":$sv,\"specificity\":$cv,\"ppv\":$pv,\"npv\":$qv,\"prev_ppv\":[$plo,$phi],\"prev_npv\":[$nlo,$nhi],\"prev_gap\":$prev_gap")
+                return
+            }
+        }
+    }
+    if any(ctx, ["hypothetical", "assumed", "projected", "simulated", "illustrative", "fixed prevalence", "pretest"]) { return }
+    let prev = rate(row.cells, "prevalence")
+    if !prev.v.is_finite() && n.is_finite() && n >= 20.0 {
+        let cases = count(row.cells, "cases")
+        if !cases.is_finite() && count(row.cells, "controls").is_finite() {
+            cases = n - count(row.cells, "controls")
+        }
+        if cases.is_finite() && cases > 0.0 && cases < n {
+            prev = Printed { v: cases / n, eps: 0.0 }
+        }
+    }
+    if !prev.v.is_finite() || prev.v <= 0.0 || prev.v >= 1.0 { return }
+    let pi_lo = prev.lo().clamp(0.0, 1.0)
+    let pi_hi = prev.hi().clamp(0.0, 1.0)
+    if p.v.is_finite() {
+        let exp_lo = ppv_from_prev(s_lo, c_lo, pi_lo, 0.0)
+        let exp_hi = ppv_from_prev(s_hi, c_hi, pi_hi, 1.0)
+        let gap = (exp_lo - p.hi().min(1.0)).max(p.lo().max(0.0) - exp_hi)
+        if gap >= 0.025 {
+            let sv = s.v
+            let cv = c.v
+            let pv = p.v
+            let piv = prev.v
+            report(mut out, row, "prevalence", "Reported PPV disagrees with sensitivity, specificity, and prevalence", ",\"sensitivity\":$sv,\"specificity\":$cv,\"ppv\":$pv,\"prevalence\":$piv,\"expected_ppv\":[$exp_lo,$exp_hi],\"gap\":$gap")
+            return
+        }
+    }
+    if q.v.is_finite() {
+        let exp_lo = npv_from_prev(s_lo, c_lo, pi_hi, 0.0)
+        let exp_hi = npv_from_prev(s_hi, c_hi, pi_lo, 1.0)
+        let gap = (exp_lo - q.hi().min(1.0)).max(q.lo().max(0.0) - exp_hi)
+        if gap >= 0.025 {
+            let sv = s.v
+            let cv = c.v
+            let qv = q.v
+            let piv = prev.v
+            report(mut out, row, "prevalence", "Reported NPV disagrees with sensitivity, specificity, and prevalence", ",\"sensitivity\":$sv,\"specificity\":$cv,\"npv\":$qv,\"prevalence\":$piv,\"expected_npv\":[$exp_lo,$exp_hi],\"gap\":$gap")
+        }
+    }
+}
+
+priv fn diagnostic(mut out: Vec<blood_scanner.Hit>, row: Row, ctx: str, size: f64, rx: Patterns, mut candidates: Vec<str>, mut records: Vec<MatrixRecord>) {
     let matrix = Counts { tp: count(row.cells, "tp"), fp: count(row.cells, "fp"), tn: count(row.cells, "tn"), missed: count(row.cells, "fn") }
     let (_, total) = matrix.pair("acc")
     if total.is_finite() && !any(ctx, ["pooled", "summary", "heterogeneity"]) {
@@ -798,6 +1070,7 @@ priv fn diagnostic(mut out: Vec<blood_scanner.Hit>, row: Row, ctx: str, size: f6
         }
     }
     if !n.is_finite() { n = size }
+    check_prevalence(mut out, row, ctx, n, rx)
     for key in ["sens", "spec", "ppv", "npv", "acc"] {
         let .Some(cell) = row.cells.lookup(key) else { continue }
         if cell.percent && cell.point.lo() > 100.5 && !row.raw[0].is_empty() && (cell.raw_percent || cell.point.v <= 200.0) {
@@ -960,11 +1233,14 @@ priv fn fraction(mut out: Vec<blood_scanner.Hit>, row: Row, rx: Patterns, j: u64
     report(mut out, row, "fraction_pct_mismatch", "$text implies $exact percent", ",\"exact_pct\":$exact")
 }
 
-priv fn with_bounds(row: Vec<str>, headers: Vec<str>, j: u64) -> str {
+priv fn with_bounds(rx: Patterns, row: Vec<str>, headers: Vec<str>, j: u64, is_effect: bool) -> str {
     let raw = row[j]
     if j + 1 < row.len() && !raw.contains("(") && !raw.contains("[") {
         let h = headers[j + 1]
         let next = row[j + 1]
+        if is_effect && is_other_estimate_header(rx, h) && regex.find(rx.reg_ratio, h).is_none() {
+            return raw.clone()
+        }
         if any(h, ["lower", "lci"]) && j + 2 < row.len() && any(headers[j + 2], ["upper", "uci"]) {
             let upper = row[j + 2]
             return "$raw ($next, $upper)"
@@ -1017,6 +1293,801 @@ priv fn transpose_if_needed(mut t: Table) {
     t.rows = move columns
 }
 
+priv fn strip_trailing_marks(s: str) -> str {
+    let t = s.trim()
+    for ch in ["*", "†", "‡", "§", "¶", "#", ":"] {
+        while t.ends_with(ch) {
+            t = t[0..t.len() - ch.len()].trim()
+        }
+    }
+    t
+}
+
+priv fn parse_count_cell(rx: Patterns, raw: str, header: str, label: str, allow_bare: bool) -> Option<(u64, Option<Printed>)> {
+    let s = strip_trailing_marks(raw)
+    if s.is_empty() || s.contains("±") || s.contains("+/-") || s.contains("+-") { return .None }
+    if rx.fraction.captures(s) is .Some(m) {
+        let k = printed(m.text(s, 1) ?? m.text(s, 5) ?? "").v
+        let d = printed(m.text(s, 2) ?? m.text(s, 6) ?? "").v
+        let p = printed(m.text(s, 3) ?? m.text(s, 4) ?? "")
+        if k >= 0.0 && k <= d && d >= 1.0 && k.fract() == 0.0 && p.v.is_finite() {
+            return .Some((k.to_u64(), .Some(p)))
+        }
+        return .None
+    }
+    if rx.count_pct.captures(s) is .Some(m) {
+        let k_str = m.text(s, 1) ?? ""
+        let p_str = m.text(s, 2) ?? ""
+        let has_pct = !(m.text(s, 3) ?? "").is_empty()
+        if k_str.contains(".") { return .None }
+        let k = printed(k_str).v
+        let p = printed(p_str)
+        if !k.is_finite() || k < 0.0 || k > 999999999.0 || k.fract() != 0.0 || !p.v.is_finite() || p.v > 100.5 { return .None }
+        if !has_pct {
+            if !header.contains("%") && !label.contains("%") &&
+               !any(label, ["n (%)", "n(%)", "no. (%)", "count (%)"]) &&
+               !any(header, ["n (%)", "n(%)", "no. (%)", "count (%)"]) {
+                return .None
+            }
+            if regex.find(rx.arm_row_skip, label).is_some() {
+                return .None
+            }
+        }
+        return .Some((k.to_u64(), .Some(p)))
+    }
+    if allow_bare && !s.contains(".") && !s.contains("%") && !s.contains("-") {
+        if rx.bare_int.captures(s) is .Some(m) {
+            let k = printed(m.text(s, 1) ?? "").v
+            if k.is_finite() && k >= 0.0 && k <= 999999999.0 && k.fract() == 0.0 {
+                return .Some((k.to_u64(), .None))
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_total_header(rx: Patterns, h: str) -> bool {
+    let clean = strip_trailing_marks(h)
+    if any(clean, ["when on", "extension", "crossover", "cross-over", "open-label", "open label",
+                   "period", "phase", "placebo", "treatment", "control", "missing", "unknown",
+                   "excluded", "p-value", "p value", "difference", "smd", "statistic", "95% ci", "95%ci",
+                   "confidence"]) || regex.find(rx.effect, clean).is_some() { return false }
+    clean == "all" || clean == "total" || clean == "overall" || clean == "combined" ||
+    clean.starts_with("total ") || clean.starts_with("total(") || clean.starts_with("total,") ||
+    clean.starts_with("overall ") || clean.starts_with("overall(") || clean.starts_with("overall,") ||
+    clean.starts_with("all ") || clean.starts_with("all(") || clean.starts_with("all,") ||
+    clean.starts_with("entire ") || clean.starts_with("whole ") || clean.starts_with("full cohort")
+}
+
+priv fn is_arm_exclude_header(rx: Patterns, h: str) -> bool {
+    let clean = strip_trailing_marks(h)
+    clean.is_empty() || regex.find(rx.arm_exclude, clean).is_some()
+}
+
+priv fn is_missing_label(rx: Patterns, lbl: str) -> bool {
+    regex.find(rx.missing_lbl, lbl).is_some()
+}
+
+priv fn clean_cat_label(raw: str) -> str {
+    let s = strip_trailing_marks(std.text.ascii_lower_str(raw))
+    for suffix in [", n (%)", " n (%)", ", n(%)", " n(%)", ", no. (%)", " no. (%)", ", no (%)", " no (%)",
+                   " (%)", "(%)", ", n", " (n)"] {
+        if s.ends_with(suffix) { s = s[0..s.len() - suffix.len()].trim() }
+    }
+    for prefix in ["sex:", "sex -", "gender:", "gender -"] {
+        if s.starts_with(prefix) { s = s[prefix.len()..s.len()].trim() }
+    }
+    strip_trailing_marks(s)
+}
+
+priv fn is_binary_pair(a: str, b: str) -> bool {
+    (a == "male" && b == "female") || (a == "female" && b == "male") ||
+    (a == "males" && b == "females") || (a == "females" && b == "males") ||
+    (a == "men" && b == "women") || (a == "women" && b == "men") ||
+    (a == "man" && b == "woman") || (a == "woman" && b == "man") ||
+    (a == "boys" && b == "girls") || (a == "girls" && b == "boys") ||
+    (a == "boy" && b == "girl") || (a == "girl" && b == "boy") ||
+    (a == "alive" && b == "dead") || (a == "dead" && b == "alive") ||
+    (a == "survived" && b == "died") || (a == "died" && b == "survived") ||
+    (a == "living" && b == "deceased") || (a == "deceased" && b == "living") ||
+    (a == "survivor" && b == "non-survivor") || (a == "non-survivor" && b == "survivor") ||
+    (a == "survivors" && b == "non-survivors") || (a == "non-survivors" && b == "survivors")
+}
+
+priv fn is_stage_label(rx: Patterns, s: str, section: str) -> bool {
+    if s.starts_with("stage ") || s.starts_with("nyha ") || s.starts_with("asa ") || s.starts_with("ecog ") ||
+       s.starts_with("child ") || s.starts_with("child-pugh ") {
+        return !is_missing_label(rx, s)
+    }
+    if any(section, ["stage", "tnm", "nyha", "asa", "ecog", "child-pugh", "child pugh", "killip", "clavien"]) {
+        return match s {
+            "0" | "1" | "2" | "3" | "4" | "i" | "ii" | "iii" | "iv" | "ia" | "ib" | "iia" | "iib" |
+            "iiia" | "iiib" | "iva" | "ivb" | "i-ii" | "iii-iv" | "i/ii" | "iii/iv" | "1-2" | "3-4" |
+            "0-1" | "2-3" | "2-4" | "≥2" | ">=2" | "≥3" | ">=3" |
+            "t0" | "t1" | "t2" | "t3" | "t4" | "n0" | "n1" | "n2" | "n3" | "m0" | "m1" |
+            "a" | "b" | "c" | "class i" | "class ii" | "class iii" | "class iv" => true
+            _ => false
+        }
+    }
+    false
+}
+
+priv fn is_grade_label(rx: Patterns, s: str, section: str) -> bool {
+    if s.starts_with("grade ") { return !is_missing_label(rx, s) }
+    if any(section, ["grade", "differentiation", "histolog"]) {
+        return match s {
+            "1" | "2" | "3" | "4" | "i" | "ii" | "iii" | "iv" | "g1" | "g2" | "g3" | "g4" |
+            "low" | "intermediate" | "high" | "well" | "moderate" | "poor" |
+            "well differentiated" | "moderately differentiated" | "poorly differentiated" => true
+            _ => false
+        }
+    }
+    false
+}
+
+priv fn is_smoking_label(s: str) -> bool {
+    match s {
+        "never" | "never smoker" | "never smoked" | "non-smoker" | "nonsmoker" | "non smoker" |
+        "former" | "former smoker" | "ex-smoker" | "past" | "past smoker" |
+        "current" | "current smoker" | "active smoker" | "smoker" | "ever" | "ever smoker" => true
+        _ => false
+    }
+}
+
+priv fn is_bmi_label(s: str) -> bool {
+    match s {
+        "underweight" | "normal" | "normal weight" | "overweight" | "obese" | "obesity" => true
+        _ => false
+    }
+}
+
+priv fn is_severity_label(s: str) -> bool {
+    s == "mild" || s == "moderate" || s == "severe" || s == "low" || s == "intermediate" || s == "medium" || s == "high"
+}
+
+priv fn is_age_bin_label(rx: Patterns, s: str, section: str) -> bool {
+    if is_missing_label(rx, s) { return false }
+    if !any(section, ["age"]) && !any(s, ["year", "yr", "age"]) { return false }
+    if any(s, ["mean", "median", "sd", "iqr", "range"]) { return false }
+    regex.find(rx.age_bin, s).is_some()
+}
+
+priv fn is_section_header(raw: Vec<str>) -> bool {
+    if raw.is_empty() || raw[0].trim().is_empty() { return false }
+    for j in 1u64..raw.len() {
+        let c = raw[j].trim()
+        if !c.is_empty() && c != "-" && c != "—" && c != "–" { return false }
+    }
+    true
+}
+
+priv fn check_arm_sums(mut out: Vec<blood_scanner.Hit>, asset: str, table: u64, t: Table, head: u64, headers: Vec<str>, rx: Patterns, context: str) {
+    let width = headers.len()
+    if width < 2 { return }
+    if any(context, ["weighted", "imput", "adjusted", "estimated", "row total", "row percent",
+                     "percentage of row", "percentages of row", "crossover", "cross-over",
+                     "open-label extension", "open label extension", "person-year", "person year",
+                     "patient-year", "patient year", "multiple response", "multiple choice",
+                     "select all", "not mutually exclusive", "more than one", "overlapping",
+                     "meta-analy", "meta analy", "pooled analysis"]) { return }
+
+    let total_cols: Vec<u64> = []
+    for j in 1u64..width {
+        if is_total_header(rx, headers[j]) { total_cols.push(j) }
+    }
+    if total_cols.len() == 1 {
+        let total_col = total_cols[0]
+        let arm_cols: Vec<u64> = []
+        let has_subtotal = false
+        for j in 1u64..width {
+            if j == total_col { continue }
+            if any(headers[j], ["combined", "subtotal", "pooled"]) { has_subtotal = true }
+            if !is_arm_exclude_header(rx, headers[j]) { arm_cols.push(j) }
+        }
+        if arm_cols.len() >= 2 {
+            let total_n = context_n(rx, headers[total_col])
+            let arm_n_sum = 0.0
+            let all_sizes = total_n.is_finite() && total_n >= 5.0
+            for j in arm_cols {
+                let an = context_n(rx, headers[j])
+                if !an.is_finite() || an < 1.0 {
+                    all_sizes = false
+                    break
+                }
+                arm_n_sum += an
+            }
+            let partition = all_sizes && (total_n - arm_n_sum).abs() < 0.5
+            if !has_subtotal || partition {
+                for i in head..t.rows.len() {
+                    let raw = t.rows[i]
+                    if raw.len() != width { continue }
+                    let label = std.text.ascii_lower_str(raw[0])
+                    if label.is_empty() || is_missing_label(rx, label) ||
+                       regex.find(rx.arm_row_skip, label).is_some() { continue }
+                    let all_frac = true
+                    let frac_tot_k = 0u64
+                    let frac_tot_d = 0u64
+                    let frac_arm_k = 0u64
+                    let frac_arm_d = 0u64
+                    let arm_counts: Vec<u64> = []
+                    if rx.fraction.captures(strip_trailing_marks(raw[total_col])) is .Some(tm) {
+                        let tk = printed(tm.text(strip_trailing_marks(raw[total_col]), 1) ?? tm.text(strip_trailing_marks(raw[total_col]), 5) ?? "").v
+                        let td = printed(tm.text(strip_trailing_marks(raw[total_col]), 2) ?? tm.text(strip_trailing_marks(raw[total_col]), 6) ?? "").v
+                        if tk >= 0.0 && tk <= td && td >= 1.0 && tk.fract() == 0.0 && td.fract() == 0.0 {
+                            frac_tot_k = tk.to_u64()
+                            frac_tot_d = td.to_u64()
+                        } else { all_frac = false }
+                    } else { all_frac = false }
+                    if all_frac {
+                        for j in arm_cols {
+                            let s = strip_trailing_marks(raw[j])
+                            if rx.fraction.captures(s) is .Some(am) {
+                                let ak = printed(am.text(s, 1) ?? am.text(s, 5) ?? "").v
+                                let ad = printed(am.text(s, 2) ?? am.text(s, 6) ?? "").v
+                                if ak >= 0.0 && ak <= ad && ad >= 1.0 && ak.fract() == 0.0 && ad.fract() == 0.0 {
+                                    frac_arm_k += ak.to_u64()
+                                    frac_arm_d += ad.to_u64()
+                                    arm_counts.push(ak.to_u64())
+                                } else { all_frac = false; break }
+                            } else { all_frac = false; break }
+                        }
+                    }
+                    let got_counts = false
+                    let tot_k = 0u64
+                    let sum_k = 0u64
+                    if all_frac && frac_tot_d == frac_arm_d {
+                        got_counts = true
+                        tot_k = frac_tot_k
+                        sum_k = frac_arm_k
+                    } else if partition {
+                        let explicit_bare = !label.contains("%") && !any(label, ["percent", "proportion"]) &&
+                            any(label, ["randomized", "randomised", "allocated", "completed", "discontinued",
+                                        "withdrawn", "enrolled", "male", "female", "men", "women", "death",
+                                        "mortality", "died", "alive", "survived", "stage", "grade",
+                                        "left-sided", "right-sided", "patients", "participants", "count", "no."])
+                        arm_counts.clear()
+                        if parse_count_cell(rx, raw[total_col], headers[total_col], label, explicit_bare) is .Some((tk, tp)) {
+                            let ok = true
+                            let need_pct = tp.is_some()
+                            let acc = 0u64
+                            for j in arm_cols {
+                                if parse_count_cell(rx, raw[j], headers[j], label, !need_pct && explicit_bare) is .Some((ak, ap)) {
+                                    if need_pct != ap.is_some() { ok = false; break }
+                                    acc += ak
+                                    arm_counts.push(ak)
+                                } else { ok = false; break }
+                            }
+                            if ok && tk.to_f64() <= total_n * 2.0 && acc.to_f64() <= total_n * 2.0 {
+                                got_counts = true
+                                tot_k = tk
+                                sum_k = acc
+                            }
+                        }
+                    }
+                    if !got_counts { continue }
+                    let gap = if sum_k >= tot_k { sum_k - tot_k } else { tot_k - sum_k }
+                    let denom = std.num.max(tot_k, sum_k)
+                    if gap >= 3 && gap.to_f64() >= 0.05 * denom.to_f64() {
+                        let row = Row { asset: asset.clone(), table, number: i + 1, raw: raw.clone() }
+                        let arms_json = std.json.encode(arm_counts)
+                        report(mut out, row, "arm_sum_mismatch", "Arm counts sum to $sum_k vs reported total $tot_k (gap $gap)", ",\"kind\":\"arm_row_sum\",\"total\":$tot_k,\"arm_sum\":$sum_k,\"arms\":$arms_json,\"gap\":$gap")
+                    }
+                }
+            }
+        }
+    }
+
+    if any(context, ["missing", "unknown", "not reported", "available case", "available data", "incomplete", "subset", "subgroup"]) { return }
+    let arm_col_ns: Vec<(u64, u64)> = []
+    for j in 1u64..width {
+        if any(headers[j], ["missing", "unknown", "excluded", "p-value", "p value", "95% ci", "95%ci", "confidence"]) ||
+           regex.find(rx.effect, headers[j]).is_some() { continue }
+        let an = context_n(rx, headers[j])
+        if an.is_finite() && an >= 10.0 && an <= 10000000.0 && an.fract() == 0.0 {
+            arm_col_ns.push((j, an.to_u64()))
+        }
+    }
+    if arm_col_ns.is_empty() { return }
+
+    let n_rows = t.rows.len()
+    let sections: Vec<str> = []
+    let cleaned: Vec<str> = []
+    let is_hdr: Vec<bool> = []
+    let cur_sec = ""
+    for i in 0u64..n_rows {
+        if i < head || t.rows[i].len() != width {
+            sections.push("")
+            cleaned.push("")
+            is_hdr.push(true)
+            continue
+        }
+        let sec_row = is_section_header(t.rows[i])
+        if sec_row {
+            cur_sec = std.text.ascii_lower_str(t.rows[i][0])
+        }
+        sections.push(cur_sec.clone())
+        cleaned.push(clean_cat_label(t.rows[i][0]))
+        is_hdr.push(sec_row)
+    }
+
+    let blocks: Vec<(u64, u64, str)> = []
+    let i = head
+    while i < n_rows {
+        if is_hdr[i] || cleaned[i].is_empty() || is_missing_label(rx, cleaned[i]) {
+            i += 1
+            continue
+        }
+        let sec = sections[i]
+        if i + 1 < n_rows && !is_hdr[i + 1] && sections[i + 1] == sec && is_binary_pair(cleaned[i], cleaned[i + 1]) {
+            let has_adj_miss = (i + 2 < n_rows && !is_hdr[i + 2] && sections[i + 2] == sec && is_missing_label(rx, cleaned[i + 2])) ||
+                               (i > head && !is_hdr[i - 1] && sections[i - 1] == sec && is_missing_label(rx, cleaned[i - 1]))
+            if !has_adj_miss {
+                blocks.push((i, i + 1, "binary"))
+            }
+            i += 2
+            continue
+        }
+        let fam = ""
+        if is_stage_label(rx, cleaned[i], sec) { fam = "stage" }
+        else if is_grade_label(rx, cleaned[i], sec) { fam = "grade" }
+        else if is_age_bin_label(rx, cleaned[i], sec) { fam = "age_bins" }
+        else if is_smoking_label(cleaned[i]) { fam = "smoking" }
+        else if is_bmi_label(cleaned[i]) { fam = "bmi" }
+        else if is_severity_label(cleaned[i]) && any(sec, ["sever", "risk", "grade", "class", "score"]) { fam = "severity" }
+        if !fam.is_empty() {
+            let end = i
+            while end + 1 < n_rows && !is_hdr[end + 1] && sections[end + 1] == sec {
+                let nxt = cleaned[end + 1]
+                let ok = match fam {
+                    "stage" => is_stage_label(rx, nxt, sec)
+                    "grade" => is_grade_label(rx, nxt, sec)
+                    "age_bins" => is_age_bin_label(rx, nxt, sec)
+                    "smoking" => is_smoking_label(nxt)
+                    "bmi" => is_bmi_label(nxt)
+                    _ => is_severity_label(nxt)
+                }
+                if !ok { break }
+                end += 1
+            }
+            let len = end - i + 1
+            let has_adj_miss = (end + 1 < n_rows && !is_hdr[end + 1] && sections[end + 1] == sec && is_missing_label(rx, cleaned[end + 1])) ||
+                               (i > head && !is_hdr[i - 1] && sections[i - 1] == sec && is_missing_label(rx, cleaned[i - 1]))
+            let valid_len = if fam == "bmi" || fam == "severity" { len >= 3 } else { len >= 2 }
+            if valid_len && !has_adj_miss {
+                if fam == "smoking" {
+                    let has_never = false
+                    let has_curr = false
+                    for r in i..=end {
+                        let s = cleaned[r]
+                        if s.contains("never") || s.contains("non") { has_never = true }
+                        if s.contains("current") || s == "smoker" || s.contains("ever") || s.contains("active") { has_curr = true }
+                    }
+                    if has_never && has_curr { blocks.push((i, end, fam)) }
+                } else {
+                    blocks.push((i, end, fam))
+                }
+            }
+            i = end + 1
+            continue
+        }
+        i += 1
+    }
+
+    for blk in blocks {
+        let (start_r, end_r, fam) = blk
+        let sec = sections[start_r]
+        let sec_n = context_n(rx, sec)
+        for entry in arm_col_ns {
+            let (col_j, arm_n) = entry
+            let allow_bare = !headers[col_j].contains("%") || any(headers[col_j], ["n", "no"])
+            let counts: Vec<u64> = []
+            let pcts: Vec<Option<Printed>> = []
+            let all_ok = true
+            let all_have_pct = true
+            let all_bare = true
+            let sum_k = 0u64
+            for r in start_r..=end_r {
+                let lbl = std.text.ascii_lower_str(t.rows[r][0])
+                if parse_count_cell(rx, t.rows[r][col_j], headers[col_j], lbl, allow_bare) is .Some((k, mp)) {
+                    counts.push(k)
+                    if mp.is_some() { all_bare = false } else { all_have_pct = false }
+                    pcts.push(mp)
+                    sum_k += k
+                } else {
+                    all_ok = false
+                    break
+                }
+            }
+            if !all_ok { continue }
+            if sec_n.is_finite() && (sum_k.to_f64() - sec_n).abs() < 0.5 { continue }
+            if all_bare && sum_k >= 98 && sum_k <= 102 && arm_n != 100 { continue }
+            let gap = if sum_k >= arm_n { sum_k - arm_n } else { arm_n - sum_k }
+            let exceeds = sum_k > arm_n + 2
+            let meaningful = gap >= 3 && gap.to_f64() >= 0.05 * arm_n.to_f64()
+            if !exceeds && !meaningful { continue }
+            if sum_k < arm_n && sum_k > 0 && all_have_pct {
+                let avail_match = true
+                for idx in 0u64..counts.len() {
+                    if pcts[idx] is .Some(p) {
+                        let exp_p = 100.0 * counts[idx].to_f64() / sum_k.to_f64()
+                        if (p.v - exp_p).abs() > p.eps + 0.55 {
+                            avail_match = false
+                            break
+                        }
+                    }
+                }
+                if avail_match { continue }
+            }
+            let row = Row { asset: asset.clone(), table, number: start_r + 1, raw: t.rows[start_r].clone() }
+            let col_hdr = std.json.encode(headers[col_j])
+            let counts_json = std.json.encode(counts)
+            report(mut out, row, "arm_sum_mismatch", "Mutually exclusive $fam counts sum to $sum_k vs arm N=$arm_n (gap $gap)", ",\"kind\":\"partition_sum\",\"family\":\"$fam\",\"column\":$col_hdr,\"arm_n\":$arm_n,\"sum\":$sum_k,\"counts\":$counts_json,\"gap\":$gap")
+        }
+    }
+}
+
+priv struct RegGroup {
+    priv prefix: str
+    priv beta_col: Option<u64> = .None
+    priv beta_ambig: bool = false
+    priv ratio_col: Option<u64> = .None
+    priv ratio_ambig: bool = false
+    priv inline_ci: bool = false
+    priv ci_col: Option<u64> = .None
+    priv ci_ambig: bool = false
+    priv lo_col: Option<u64> = .None
+    priv lo_ambig: bool = false
+    priv hi_col: Option<u64> = .None
+    priv hi_ambig: bool = false
+}
+
+priv fn is_ci_bound_header(s: str) -> bool {
+    s == "ci" || s.starts_with("95%") || s.starts_with("95 %") || s.starts_with("ci ") || s.starts_with("ci(") ||
+    s.starts_with("confidence") || s.starts_with("lower") || s.starts_with("upper") ||
+    s.starts_with("lci") || s.starts_with("uci") || s.starts_with("lcl") || s.starts_with("ucl") ||
+    s == "ll" || s == "ul" || s.starts_with("ll ") || s.starts_with("ul ")
+}
+
+priv fn is_other_estimate_header(rx: Patterns, h: str) -> bool {
+    regex.find(rx.other_est, h).is_some()
+}
+
+priv fn is_internal_subheader_cell(raw: str) -> bool {
+    let s = strip_trailing_marks(std.text.ascii_lower_str(raw))
+    match s {
+        "estimate" | "sem" | "se" | "s.e." | "sd" | "std. error" | "standard error" |
+        "odds ratio" | "hazard ratio" | "risk ratio" | "or" | "hr" | "rr" | "aor" | "ahr" |
+        "95% ci" | "95%ci" | "ci" | "confidence interval" | "random effect" | "fixed effect" |
+        "variance" | "beta" | "β" | "b" | "coefficient" => true
+        _ => false
+    }
+}
+
+priv fn parse_beta_cell(rx: Patterns, raw: str) -> Option<Printed> {
+    let s = strip_trailing_marks(raw).replace("·", ".")
+    if s.is_empty() || s.contains("%") || regex.find(rx.dec_comma, s).is_some() { return .None }
+    let .Some(m) = rx.beta_val.captures(s) else { return .None }
+    let p = printed(m.text(s, 1) ?? "")
+    if p.v.is_finite() { .Some(p) } else { .None }
+}
+
+priv fn parse_ci_pair(rx: Patterns, raw: str) -> Option<(Printed, Printed)> {
+    let s = strip_level(strip_trailing_marks(raw)).replace("·", ".")
+    if s.is_empty() || regex.find(rx.dec_comma, s).is_some() { return .None }
+    let .Some(m) = rx.ci_only.captures(s) else { return .None }
+    let lo = printed(m.text(s, 1) ?? "")
+    let hi = printed(m.text(s, 2) ?? "")
+    if lo.v.is_finite() && hi.v.is_finite() { .Some((lo, hi)) } else { .None }
+}
+
+priv fn parse_plain_num(rx: Patterns, raw: str) -> Option<Printed> {
+    let s = strip_trailing_marks(raw).replace("·", ".")
+    if s.is_empty() || s.contains("%") || regex.find(rx.dec_comma, s).is_some() { return .None }
+    let .Some(m) = rx.estimate.captures(s) else { return .None }
+    if m.text(s, 2).is_some() { return .None }
+    let p = printed(m.text(s, 1) ?? "")
+    if p.v.is_finite() { .Some(p) } else { .None }
+}
+
+priv fn interval_matches_transform(b: Printed, r: Printed, mult: f64, base_ln: f64) -> bool {
+    let a = b.lo() * mult * base_ln
+    let c = b.hi() * mult * base_ln
+    let x_lo = a.min(c)
+    let x_hi = a.max(c)
+    if x_hi > 60.0 || x_lo < -60.0 { return false }
+    let t_lo = std.f64.exp(x_lo)
+    let t_hi = std.f64.exp(x_hi)
+    t_lo <= r.hi() * 1.05 + 1e-10 && t_hi >= r.lo() / 1.05 - 1e-10
+}
+
+priv struct RegRow {
+    priv row_idx: u64
+    priv beta: Option<Printed>
+    priv ratio: Option<Printed>
+    priv ci: Option<(Printed, Printed)>
+}
+
+priv fn check_regression_table(mut out: Vec<blood_scanner.Hit>, asset: str, table: u64, t: Table, head: u64, headers: Vec<str>, rx: Patterns, context: str) {
+    let width = headers.len()
+    if width < 2 { return }
+    let groups: Vec<RegGroup> = []
+    let group_idx: Map<str, u64> = Map.new()
+    for j in 0u64..width {
+        let raw_h = strip_trailing_marks(headers[j].replace("c.i.", "ci").replace("95 %", "95%"))
+        let prefix = ""
+        let rem = raw_h.clone()
+        if rx.reg_prefix.captures(raw_h) is .Some(pm) {
+            prefix = (pm.text(raw_h, 1) ?? "").trim()
+            rem = strip_trailing_marks(pm.text(raw_h, 2) ?? "")
+        }
+        let role = ""
+        let is_inline = false
+        if is_ci_bound_header(rem) || ((rem.contains("95% ci") || rem.contains("95%ci") || rem.contains("confidence interval")) && regex.find(rx.reg_ratio, rem).is_none()) {
+            if any(rem, ["lower", "lci", "lcl"]) || rem == "ll" || rem.starts_with("ll ") { role = "lo" }
+            else if any(rem, ["upper", "uci", "ucl"]) || rem == "ul" || rem.starts_with("ul ") { role = "hi" }
+            else { role = "ci" }
+        } else if regex.find(rx.reg_ratio, rem).is_some() &&
+                  !any(rem, ["log or", "log(or)", "ln(or)", "ln or", "log hr", "log(hr)", "ln(hr)", "ln hr",
+                             "log rr", "log(rr)", "ln(rr)", "ln rr", "likelihood ratio", "p-value", "p value"]) {
+            role = "ratio"
+            if any(rem, ["95%", "ci", "confidence"]) { is_inline = true }
+        } else if regex.find(rx.reg_beta, rem).is_some() && rem != "estimate" &&
+                  !any(raw_h, ["standardized", "standardised", "std.", "std ", "log10", "log 10", "log2", "log 2",
+                               "per sd", "per 10", "per 5", "per 100", "weight", "score", "z-score", "z score"]) {
+            role = "beta"
+        }
+        if role.is_empty() { continue }
+        let idx = group_idx.get(prefix) ?? groups.len()
+        if idx == groups.len() {
+            group_idx.insert(prefix.clone(), idx)
+            groups.push(RegGroup { prefix: prefix.clone() })
+        }
+        match role {
+            "beta" => {
+                if groups[idx].beta_col.is_some() { groups[idx].beta_ambig = true }
+                else { groups[idx].beta_col = .Some(j) }
+            }
+            "ratio" => {
+                if groups[idx].ratio_col.is_some() { groups[idx].ratio_ambig = true }
+                else {
+                    groups[idx].ratio_col = .Some(j)
+                    groups[idx].inline_ci = is_inline
+                }
+            }
+            "ci" => {
+                if groups[idx].ci_col.is_some() { groups[idx].ci_ambig = true }
+                else { groups[idx].ci_col = .Some(j) }
+            }
+            "lo" => {
+                if groups[idx].lo_col.is_some() { groups[idx].lo_ambig = true }
+                else { groups[idx].lo_col = .Some(j) }
+            }
+            "hi" => {
+                if groups[idx].hi_col.is_some() { groups[idx].hi_ambig = true }
+                else { groups[idx].hi_col = .Some(j) }
+            }
+            _ => {}
+        }
+    }
+
+    for g in groups {
+        if g.ratio_ambig { continue }
+        let .Some(rj) = g.ratio_col else { continue }
+        let bj_opt: Option<u64> = if g.beta_ambig { .None } else { g.beta_col }
+        let use_ci_col: Option<u64> = .None
+        let use_lo_col: Option<u64> = .None
+        let use_hi_col: Option<u64> = .None
+        if !g.inline_ci {
+            if !g.ci_ambig && g.ci_col is .Some(cj) {
+                let valid = (cj > rj || (!g.prefix.is_empty() && cj != rj)) &&
+                            !(is_other_estimate_header(rx, headers[cj]) && regex.find(rx.reg_ratio, headers[cj]).is_none())
+                if valid && cj > rj {
+                    for k in (rj + 1)..cj {
+                        if is_other_estimate_header(rx, headers[k]) || regex.find(rx.reg_ratio, headers[k]).is_some() {
+                            valid = false
+                            break
+                        }
+                    }
+                    if valid && cj > rj + 1 && is_other_estimate_header(rx, headers[cj - 1]) { valid = false }
+                }
+                if valid { use_ci_col = .Some(cj) }
+            } else if !g.lo_ambig && !g.hi_ambig && g.lo_col is .Some(lj) && g.hi_col is .Some(hj) {
+                let valid = lj > rj && hj > lj &&
+                            !(is_other_estimate_header(rx, headers[lj]) && regex.find(rx.reg_ratio, headers[lj]).is_none()) &&
+                            !(is_other_estimate_header(rx, headers[hj]) && regex.find(rx.reg_ratio, headers[hj]).is_none())
+                if valid {
+                    for k in (rj + 1)..lj {
+                        if is_other_estimate_header(rx, headers[k]) || regex.find(rx.reg_ratio, headers[k]).is_some() {
+                            valid = false
+                            break
+                        }
+                    }
+                }
+                if valid {
+                    use_lo_col = .Some(lj)
+                    use_hi_col = .Some(hj)
+                }
+            }
+        }
+
+        let reg_rows: Vec<RegRow> = []
+        let has_negative_ratio = false
+        for i in head..t.rows.len() {
+            let raw = t.rows[i]
+            if raw.len() != width { continue }
+            if is_internal_subheader_cell(raw[rj]) { break }
+            if bj_opt is .Some(bj) {
+                if is_internal_subheader_cell(raw[bj]) { break }
+            }
+            if use_ci_col is .Some(cj) {
+                if is_internal_subheader_cell(raw[cj]) { break }
+            }
+            let r_cell = parse_cell(rx, raw[rj], headers[rj])
+            let ratio_opt: Option<Printed> = .None
+            let ci_opt: Option<(Printed, Printed)> = .None
+            if r_cell is .Some(c) {
+                if c.point.v < 0.0 { has_negative_ratio = true }
+                if c.point.v > 0.0 {
+                    ratio_opt = .Some(c.point)
+                    if c.bounds is .Some(bnds) { ci_opt = .Some(bnds) }
+                }
+            }
+            if ci_opt.is_none() {
+                if use_ci_col is .Some(cj) {
+                    ci_opt = parse_ci_pair(rx, raw[cj])
+                } else if use_lo_col is .Some(lj) && use_hi_col is .Some(hj) {
+                    if parse_plain_num(rx, raw[lj]) is .Some(lp) && parse_plain_num(rx, raw[hj]) is .Some(hp) {
+                        ci_opt = .Some((lp, hp))
+                    }
+                }
+            }
+            let beta_opt: Option<Printed> = if bj_opt is .Some(bj) { parse_beta_cell(rx, raw[bj]) } else { .None }
+            if ratio_opt.is_some() {
+                reg_rows.push(RegRow { row_idx: i, beta: beta_opt, ratio: ratio_opt, ci: ci_opt })
+            }
+        }
+        if has_negative_ratio || reg_rows.is_empty() { continue }
+
+        let group_ctx = "$context ${headers[rj]}"
+        if bj_opt is .Some(bj) {
+            group_ctx.push(" ")
+            group_ctx.push(headers[bj])
+        }
+
+        if bj_opt is .Some(_) && !any(group_ctx, [
+            "standardized", "standardised", "std. beta", "std beta", "std. β", "std β", "βstd",
+            "per sd", "per 1-sd", "per 1 sd", "per standard deviation", "per 10", "per 5", "per 100",
+            "per 1000", "per iqr", "per doubling", "per unit", "unit increase", "rescal", "scaled",
+            "log10", "log 10", "log2", "log 2", "base 10", "base 2", "lasso", "ridge", "elastic net",
+            "penalized", "penalised", "shrinkage", "risk score", "nomogram", "effect coding",
+            "linear regression", "gamma regression", "ols regression", "ordinary least squares",
+            "partial correlation", "spearman", "pearson", "weighted", "meta-analy", "pooled", "bivariate"
+        ]) {
+            let siblings = 0u64
+            let nonzero = 0u64
+            let alt_counts: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            let alt_mults: Vec<f64> = [-1.0, 2.0, -2.0, 1.0, 1.0, 10.0, 5.0, 100.0, 0.1, 0.01]
+            let alt_bases: Vec<f64> = [1.0, 1.0, 1.0, std.f64.ln(10.0), std.f64.ln(2.0), 1.0, 1.0, 1.0, 1.0, 1.0]
+            for rr in reg_rows {
+                let .Some(b) = rr.beta else { continue }
+                let .Some(r) = rr.ratio else { continue }
+                if b.v.abs() >= 50.0 || r.v <= 0.0 { continue }
+                let low = std.f64.exp(b.lo())
+                let high = std.f64.exp(b.hi())
+                if low <= r.hi() + 1e-10 && high >= r.lo() - 1e-10 {
+                    siblings += 1
+                }
+                if b.v.abs() >= 0.05 {
+                    nonzero += 1
+                    for a in 0u64..alt_counts.len() {
+                        if interval_matches_transform(b, r, alt_mults[a], alt_bases[a]) {
+                            alt_counts[a] += 1
+                        }
+                    }
+                }
+            }
+            let alt_table = false
+            if siblings == 0 && nonzero >= 2 {
+                for cnt in alt_counts {
+                    if cnt >= 2 && cnt.to_f64() >= 0.6 * nonzero.to_f64() {
+                        alt_table = true
+                        break
+                    }
+                }
+            }
+            if !alt_table {
+                for rr in reg_rows {
+                    let .Some(b) = rr.beta else { continue }
+                    let .Some(r) = rr.ratio else { continue }
+                    if b.v.abs() >= 50.0 || r.v <= 0.0 { continue }
+                    let lbl = std.text.ascii_lower_str(t.rows[rr.row_idx][0])
+                    if any(lbl, ["per sd", "per 10", "per 5", "per 100", "per 1000", "per iqr",
+                                 "per doubling", "standardized", "standardised", "log10", "log2", "scaled"]) { continue }
+                    let low = std.f64.exp(b.lo())
+                    let high = std.f64.exp(b.hi())
+                    if low <= r.hi() + 1e-10 && high >= r.lo() - 1e-10 { continue }
+                    let sep = low.max(r.lo()) > high.min(r.hi()) * 1.05
+                    if !sep { continue }
+                    let row = Row { asset: asset.clone(), table, number: rr.row_idx + 1, raw: t.rows[rr.row_idx].clone() }
+                    if siblings >= 2 && b.v.abs() >= 0.05 && !any(headers[rj], ["rr", "risk"]) &&
+                       r.hi() >= 1.0 / high && r.lo() <= 1.0 / low {
+                        report(mut out, row, "regression_reciprocal_hr", "Ratio matches exp(-beta) while $siblings rows match exp(beta)", ",\"sibling_consistent_rows\":$siblings")
+                    } else {
+                        let bv = b.v
+                        let rv = r.v
+                        let meas = std.json.encode(headers[rj])
+                        report(mut out, row, "regression_exp_beta", "exp(beta) in [$low, $high] contradicts reported ratio $rv", ",\"measure\":$meas,\"beta\":$bv,\"ratio\":$rv,\"exp_beta\":[$low,$high]")
+                    }
+                }
+            }
+        }
+
+        let valid_ci = 0u64
+        let desc_ci = 0u64
+        for rr in reg_rows {
+            let .Some(r) = rr.ratio else { continue }
+            let .Some((l, u)) = rr.ci else { continue }
+            if r.v <= 0.0 || l.v <= 0.0 || u.v <= 0.0 { continue }
+            valid_ci += 1
+            if l.lo() > u.hi() + 1e-10 && !outside_ci(r, u, l) { desc_ci += 1 }
+        }
+        if desc_ci >= 2 && desc_ci == valid_ci { continue }
+
+        let non_wald = any(group_ctx, [
+            "profile likelihood", "profile-likelihood", "firth", "exact ci", "exact confidence",
+            "exact logistic", "exact regression", "exact method", "exact binomial", "clopper",
+            "bootstrap", "bayesian", "credible", "posterior", "penalized", "penalised",
+            "asymmetric", "non-parametric", "nonparametric", "monte carlo", "simulation",
+            "pooled", "meta-analy", "random-effect", "random effect"
+        ])
+        let adj_v3_ci = use_ci_col is .Some(cj) && cj == rj + 1 &&
+                        (headers[cj] == "ci" || headers[cj].starts_with("95%") || headers[cj].starts_with("confidence"))
+        let adj_v3_bounds = use_lo_col is .Some(lj) && use_hi_col is .Some(hj) && lj == rj + 1 && hj == rj + 2 &&
+                            any(headers[lj], ["lower", "lci"]) && any(headers[hj], ["upper", "uci"])
+        let bare_bounds = use_lo_col is .Some(lj) && !any(headers[lj], ["95%", "ci", "confidence"])
+        let has_separate_ci = use_ci_col.is_some() || (use_lo_col.is_some() && !bare_bounds)
+        let allow_range_hit = has_separate_ci || bj_opt.is_some()
+        let v3_handles_reversed = g.inline_ci || adj_v3_ci || adj_v3_bounds
+
+        for rr in reg_rows {
+            let .Some(r) = rr.ratio else { continue }
+            let .Some((l, u)) = rr.ci else { continue }
+            if r.v <= 0.0 || l.v <= 0.0 || u.v <= 0.0 { continue }
+            let row = Row { asset: asset.clone(), table, number: rr.row_idx + 1, raw: t.rows[rr.row_idx].clone() }
+            let rv = r.v
+            let lv = l.v
+            let uv = u.v
+            let meas = std.json.encode(headers[rj])
+            if l.lo() > u.hi() + 1e-10 {
+                if !v3_handles_reversed {
+                    report(mut out, row, "regression_ratio_ci", "Reversed regression CI [$lv, $uv] for ratio $rv", ",\"kind\":\"reversed_ci\",\"measure\":$meas,\"ratio\":$rv,\"ci\":[$lv,$uv]")
+                }
+                continue
+            }
+            if outside_ci(r, l, u) {
+                if allow_range_hit {
+                    report(mut out, row, "regression_ratio_ci", "Regression ratio $rv falls outside 95% CI [$lv, $uv]", ",\"kind\":\"outside_ci\",\"measure\":$meas,\"ratio\":$rv,\"ci\":[$lv,$uv]")
+                }
+                continue
+            }
+            let lbl = std.text.ascii_lower_str(t.rows[rr.row_idx][0])
+            if non_wald || any(lbl, ["exact", "bootstrap", "profile", "firth", "bayesian"]) { continue }
+            if l.lo() > 0.05 && l.hi() < r.lo() && r.hi() < u.lo() && u.lo() / l.hi() >= 1.15 {
+                let left_lo = std.f64.ln(r.lo() / l.hi())
+                let left_hi = std.f64.ln(r.hi() / l.lo())
+                let right_lo = std.f64.ln(u.lo() / r.hi())
+                let right_hi = std.f64.ln(u.hi() / r.lo())
+                if left_lo > 0.0 && right_lo > 0.0 &&
+                   (left_lo > 2.5 * right_hi || right_lo > 2.5 * left_hi) &&
+                   (left_lo - right_hi).max(right_lo - left_hi) >= 0.15 {
+                    let gmid = (lv * uv).sqrt()
+                    report(mut out, row, "regression_ratio_ci", "Regression ratio $rv violates log-symmetry of 95% CI [$lv, $uv] (geometric midpoint $gmid)", ",\"kind\":\"log_asymmetry\",\"measure\":$meas,\"ratio\":$rv,\"ci\":[$lv,$uv],\"geometric_center\":$gmid,\"left_log\":[$left_lo,$left_hi],\"right_log\":[$right_lo,$right_hi]")
+                }
+            }
+        }
+    }
+}
+
 priv fn scan_table(mut out: Vec<blood_scanner.Hit>, asset: str, table: u64, t: Table, rx: Patterns) {
     if t.merged || t.rows.len() < 2 { return }
     let head = std.num.max(1u64, t.head)
@@ -1051,8 +2122,6 @@ priv fn scan_table(mut out: Vec<blood_scanner.Hit>, asset: str, table: u64, t: T
     let candidates: Vec<str> = []
     let records: Vec<MatrixRecord> = []
     let distinct: Set<str> = Set.new()
-    let siblings = 0u64
-    let reciprocals: Vec<u64> = []
     for i in head..t.rows.len() {
         let raw = t.rows[i]
         if raw.len() != width || width == 0 { continue }
@@ -1078,7 +2147,7 @@ priv fn scan_table(mut out: Vec<blood_scanner.Hit>, asset: str, table: u64, t: T
             let key = keys[j]
             fraction(mut out, row, rx, j, headers[j], ctx)
             let effect = effects.contains(j)
-            let text = if effect || metrics[j] { with_bounds(raw, headers, j) } else { raw[j].clone() }
+            let text = if effect || metrics[j] { with_bounds(rx, raw, headers, j, effect) } else { raw[j].clone() }
             if parse_cell(rx, text, headers[j]) is .Some(c) {
                 if effect { ratio_check(mut out, row, j, c) }
                 if !duplicate.contains(key) { row.cells.insert(key.clone(), c) }
@@ -1090,24 +2159,9 @@ priv fn scan_table(mut out: Vec<blood_scanner.Hit>, asset: str, table: u64, t: T
                 }
             }
         }
-        if effects.len() == 1 && !any(ctx, ["standardized", "per sd", "standardised"]) {
-            let j = effects[0]
-            let b = value(row.cells, "beta")
-            let ratio = value(row.cells, keys[j])
-            if b.v.abs() >= 0.05 && b.v.abs() < 50.0 && ratio.v > 0.0 && !any(headers[j], ["rr", "risk"]) {
-                let low = std.f64.exp(b.lo())
-                let high = std.f64.exp(b.hi())
-                if low <= ratio.hi() && high >= ratio.lo() {
-                    siblings += 1
-                } else if ratio.hi() >= 1.0 / high && ratio.lo() <= 1.0 / low &&
-                          low.max(ratio.lo()) > high.min(ratio.hi()) * 1.05 {
-                    reciprocals.push(i)
-                }
-            }
-        }
         rates(mut out, row, ctx)
         let before = candidates.len()
-        diagnostic(mut out, row, ctx, size, mut candidates, mut records)
+        diagnostic(mut out, row, ctx, size, rx, mut candidates, mut records)
         if candidates.len() > before && !distinct.insert(std.json.encode(raw)) {
             candidates.truncate(before)
         }
@@ -1121,12 +2175,8 @@ priv fn scan_table(mut out: Vec<blood_scanner.Hit>, asset: str, table: u64, t: T
             hit(mut out, asset, "diagnostic_ci_full_n", "Table $table interval matches the full cohort size", "{\"table\":$table,$fields")
         }
     }
-    if siblings >= 2 {
-        for i in reciprocals {
-            let row = Row { asset: asset.clone(), table, number: i + 1, raw: t.rows[i].clone() }
-            report(mut out, row, "regression_reciprocal_hr", "Ratio matches exp(-beta) while $siblings rows match exp(beta)", ",\"sibling_consistent_rows\":$siblings")
-        }
-    }
+    check_arm_sums(mut out, asset, table, t, head, headers, rx, context)
+    check_regression_table(mut out, asset, table, t, head, headers, rx, context)
 }
 
 pub fn scan_jats_xml_bytes(asset: str, data: [u8]) -> Vec<blood_scanner.Hit> {
@@ -1293,4 +2343,27 @@ test "xml_stats_fp_precision_guards" {
     tp_xml.push("</article>")
     let tp_hits = scan_jats_xml_bytes("tp.xml", tp_xml)
     assert tp_hits.len() == 1 && tp_hits[0].rule == "fraction_pct_mismatch"
+}
+
+test "xml_stats_ported_four_rules" {
+    let tp = "<article>"
+    tp.push("<table><tr><th>Characteristic</th><th>Drug (n = 100)</th></tr><tr><td>Male<sup>a</sup></td><td>60<sup>1</sup> (60.0%)</td></tr><tr><td>Female</td><td>55 (55.0%)</td></tr></table>")
+    tp.push(grid(["Test|N|Sensitivity (%)|Specificity (%)|PPV (%)|NPV (%)", "Model A|200|80.0|90.0|30.0|82.0"]))
+    tp.push(grid(["Variable|β|aOR|95% CI", "Smoking|-0.58|0.94|0.90-0.98", "Age|0.10|1.11|1.05-1.17"]))
+    tp.push(grid(["Predictor|OR|P value|95% CI", "Risk A|1.71|0.01|1.80-3.13", "Risk B|5.00|0.001|1.00-9.00"]))
+    tp.push("</article>")
+    let hits = scan_jats_xml_bytes("ported_tp.xml", tp)
+    for rule in ["arm_sum_mismatch", "prevalence", "regression_exp_beta", "regression_ratio_ci"] {
+        if !has(hits, rule) { let _ = dbg(rule.clone()) }
+        assert has(hits, rule)
+    }
+    let fp = "<article>"
+    fp.push(grid(["Comorbidity|Drug (n = 100)", "Diabetes|60 (60.0%)", "Hypertension|70 (70.0%)", "Asthma|40 (40.0%)"]))
+    fp.push(grid(["Test|N|Sensitivity (%)|Specificity (%)|PPV (%)|NPV (%)", "Small|15|80.0|90.0|30.0|82.0", "Clean|200|80.0|90.0|88.9|81.8"]))
+    fp.push(grid(["Variable|β (per SD)|OR|95% CI", "Age|0.50|2.50|1.50-4.17"]))
+    fp.push(grid(["Predictor|Median survival|95% CI|HR", "Group A|62.7|52.9-72.5|1.00"]))
+    fp.push("</article>")
+    let fp_hits = scan_jats_xml_bytes("ported_fp.xml", fp)
+    if !fp_hits.is_empty() { let _ = dbg(fp_hits.clone()) }
+    assert fp_hits.is_empty()
 }
