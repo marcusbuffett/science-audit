@@ -499,6 +499,8 @@ priv fn scan_paper_input(
             hits.append_move(move ehits)
             let dom_hits = blood_scanner.domain_forensics.scan_workbook_domain(wb)
             hits.append_move(move dom_hits)
+            let prng_hits = blood_scanner.prng_deep.scan_workbook_prng_deep(wb, disclosed_sim)
+            hits.append_move(move prng_hits)
             if ends_with_ci(wname, ".xlsx") || ends_with_ci(wname, ".xlsm") {
                 let chits = blood_scanner.workbook_ext.scan_container_hidden_history(wname, wbytes)
                 hits.append_move(move chits)
@@ -1085,8 +1087,10 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdi
             let (wb, wh) = blood_scanner.workbook.parse_and_scan_workbook(b.name, b.data)
             let eh = blood_scanner.workbook_ext.scan_workbook_extended(wb, false)
             let dh = blood_scanner.domain_forensics.scan_workbook_domain(wb)
+            let ph = blood_scanner.prng_deep.scan_workbook_prng_deep(wb, false)
             wh.append_move(move eh)
             wh.append_move(move dh)
+            wh.append_move(move ph)
             if ends_with_ci(b.name, ".xlsx") || ends_with_ci(b.name, ".xlsm") {
                 let ch = blood_scanner.workbook_ext.scan_container_hidden_history(b.name, b.data)
                 wh.append_move(move ch)
