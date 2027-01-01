@@ -1,0 +1,2462 @@
+namespace blood_scanner.prng_deep
+
+priv const BLOOM_WORDS: u64 = 256
+priv const BLOOM_MASK: u64 = 16383
+priv const WIN_LONG: u64 = 14
+priv const WIN_SHORT: u64 = 8
+priv const CANON_FLIP_14: u64 = 0x00DDDDDDDDDDDDDDu64
+priv const CANON_FLIP_8: u64 = 0x0000000000FFFFFFu64
+priv const MAX_CHAIN_GROUPS: u64 = 512
+priv const MAX_CHAIN_GAP: u64 = 64
+
+@derive(Copy, Eq)
+priv enum GenKind {
+    MatlabNormal,
+    MatlabUniform,
+    NumpyMtNormal,
+    NumpyMtUniform,
+    NumpyPcg64Normal,
+    NumpyPcg64Uniform,
+    RNormal,
+    RUniform,
+    PythonGauss,
+    PythonUniform,
+    PythonNormalvariate,
+}
+
+priv fn gen_name(k: GenKind) -> str {
+    match k {
+        .MatlabNormal => "matlab_normal"
+        .MatlabUniform => "matlab_uniform"
+        .NumpyMtNormal => "numpy_mt_normal"
+        .NumpyMtUniform => "numpy_mt_uniform"
+        .NumpyPcg64Normal => "numpy_pcg64_normal"
+        .NumpyPcg64Uniform => "numpy_pcg64_uniform"
+        .RNormal => "r_normal"
+        .RUniform => "r_uniform"
+        .PythonGauss => "python_gauss"
+        .PythonUniform => "python_uniform"
+        .PythonNormalvariate => "python_normalvariate"
+    }
+}
+
+priv fn gen_is_uniform(k: GenKind) -> bool {
+    match k {
+        .MatlabUniform => true
+        .NumpyMtUniform => true
+        .NumpyPcg64Uniform => true
+        .RUniform => true
+        .PythonUniform => true
+        _ => false
+    }
+}
+
+priv fn col_letter(col: u32) -> str {
+    let n = col
+    let name = ""
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    while n > 0 {
+        n -= 1
+        let ch = (n % 26).to_u64()
+        name = "${alphabet[ch..ch + 1]}$name"
+        n /= 26
+    }
+    name
+}
+
+// ============================================================================
+// Core Bit-Exact PRNG Engines
+// ============================================================================
+
+priv struct Mt19937 {
+    mt: Vec<u32>
+    idx: u64
+}
+
+@overflow(wrap)
+priv fn mt_from_genrand(seed: u32) -> Mt19937 {
+    let mt = Vec.filled<u32>(624, 0)
+    mt[0] = seed
+    for i in 1u64..624 {
+        let prev = mt[i - 1]
+        mt[i] = 1812433253u32 * (prev ^ (prev >> 30)) + i.to_u32()
+    }
+    Mt19937 { mt, idx: 624 }
+}
+
+@overflow(wrap)
+priv fn mt_from_python_seed(seed: u32) -> Mt19937 {
+    let s = mt_from_genrand(19650218u32)
+    let i = 1u64
+    for step in 0u64..1247 {
+        let prev = s.mt[i - 1]
+        let x = prev ^ (prev >> 30)
+        if step < 624 {
+            s.mt[i] = (s.mt[i] ^ (x * 1664525u32)) + seed
+        } else {
+            s.mt[i] = (s.mt[i] ^ (x * 1566083941u32)) - i.to_u32()
+        }
+        i += 1
+        if i >= 624 {
+            s.mt[0] = s.mt[623]
+            i = 1
+        }
+    }
+    s.mt[0] = 0x80000000u32
+    s.idx = 624
+    s
+}
+
+@overflow(wrap)
+priv fn mt_from_r_seed(seed: u32) -> Mt19937 {
+    let s = seed
+    for _ in 0u64..51 {
+        s = s * 69069u32 + 1u32
+    }
+    let mt = Vec.filled<u32>(624, 0)
+    for i in 0u64..624 {
+        s = s * 69069u32 + 1u32
+        mt[i] = s
+    }
+    Mt19937 { mt, idx: 624 }
+}
+
+priv fn mt_twist(mut m: Mt19937) {
+    let matrix_a = 0x9908b0dfu32
+    let upper = 0x80000000u32
+    let lower = 0x7fffffffu32
+    for kk in 0u64..227 {
+        let y = (m.mt[kk] & upper) | (m.mt[kk + 1] & lower)
+        m.mt[kk] = m.mt[kk + 397] ^ (y >> 1) ^ (if (y & 1u32) != 0u32 { matrix_a } else { 0u32 })
+    }
+    for kk in 227u64..623 {
+        let y = (m.mt[kk] & upper) | (m.mt[kk + 1] & lower)
+        m.mt[kk] = m.mt[kk - 227] ^ (y >> 1) ^ (if (y & 1u32) != 0u32 { matrix_a } else { 0u32 })
+    }
+    let y = (m.mt[623] & upper) | (m.mt[0] & lower)
+    m.mt[623] = m.mt[396] ^ (y >> 1) ^ (if (y & 1u32) != 0u32 { matrix_a } else { 0u32 })
+    m.idx = 0
+}
+
+priv fn mt_next_u32(mut m: Mt19937) -> u32 {
+    if m.idx >= 624 { mt_twist(mut m) }
+    let y = m.mt[m.idx]
+    m.idx += 1
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 0x9d2c5680u32)
+    y = y ^ ((y << 15) & 0xefc60000u32)
+    y ^ (y >> 18)
+}
+
+priv fn mt_next_f64_53(mut m: Mt19937) -> f64 {
+    let a = (mt_next_u32(mut m) >> 5).to_f64()
+    let b = (mt_next_u32(mut m) >> 6).to_f64()
+    (a * 67108864.0 + b) * (1.0 / 9007199254740992.0)
+}
+
+@derive(Copy)
+priv struct Pcg64 {
+    hi: u64
+    lo: u64
+    inc_hi: u64
+    inc_lo: u64
+}
+
+@overflow(wrap)
+priv fn pcg_next_u64(mut g: Pcg64) -> u64 {
+    let mul_lo = 0x4385df649fccf645u64
+    let mul_hi = 0x2360ed051fc65da4u64
+    let wide = g.lo.mul_wide(mul_lo)
+    let next = wide.lo + g.inc_lo
+    g.hi = wide.hi + g.hi * mul_lo + g.lo * mul_hi + g.inc_hi + (if next < wide.lo { 1u64 } else { 0u64 })
+    g.lo = next
+    (g.hi ^ g.lo).rotate_right(g.hi >> 58)
+}
+
+@overflow(wrap)
+priv fn pcg_mix(value: u32, mut hash: u32, mult: u32) -> u32 {
+    let v = value ^ hash
+    hash *= mult
+    v *= hash
+    v ^ (v >> 16)
+}
+
+@overflow(wrap)
+priv fn pcg_from_seed(seed: u32) -> Pcg64 {
+    let pool = Vec.filled<u32>(4, 0)
+    let hash = 0x43b0d7e5u32
+    for i in 0u64..4 {
+        pool[i] = pcg_mix(if i == 0 { seed } else { 0u32 }, mut hash, 0x931e8875u32)
+    }
+    for i in 0u64..4 {
+        for j in 0u64..4 {
+            if i == j { continue }
+            let v = 0xca01f9ddu32 * pool[j] - 0x4973f715u32 * pcg_mix(pool[i], mut hash, 0x931e8875u32)
+            pool[j] = v ^ (v >> 16)
+        }
+    }
+    hash = 0x8b51f9ddu32
+    let words = Vec.filled<u64>(4, 0)
+    for i in 0u64..8 {
+        let v = pcg_mix(pool[i % 4], mut hash, 0x58f38dedu32)
+        words[i / 2] |= v.to_u64() << (32 * (i % 2))
+    }
+    let g = Pcg64 {
+        hi: 0,
+        lo: 0,
+        inc_hi: (words[2] << 1) | (words[3] >> 63),
+        inc_lo: (words[3] << 1) | 1u64,
+    }
+    let _ = pcg_next_u64(mut g)
+    g.lo += words[1]
+    g.hi += words[0] + (if g.lo < words[1] { 1u64 } else { 0u64 })
+    let _ = pcg_next_u64(mut g)
+    g
+}
+
+priv fn pcg_next_f64(mut g: Pcg64) -> f64 {
+    (pcg_next_u64(mut g) >> 11).to_f64() * (1.0 / 9007199254740992.0)
+}
+
+priv fn normal_density(x: f64) -> f64 {
+    (-0.5 * x * x).exp()
+}
+
+priv struct ZigTables {
+    matlab_x: Vec<f64>
+    matlab_d: Vec<f64>
+    pcg_w: Vec<f64>
+}
+
+priv fn build_zig_tables() -> ZigTables {
+    let mx = Vec.filled<f64>(257, 0.0)
+    mx[255] = 3.654152885361009
+    mx[256] = 3.91075795952492
+    for step in 0u64..254 {
+        let i = 254 - step
+        let a = mx[i + 1]
+        mx[i] = (-2.0 * (0.004928673233974655 / a + (-a * a * 0.5).exp()).ln()).sqrt()
+    }
+    let md = Vec.with_capacity<f64>(257)
+    for i in 0u64..257 {
+        md.push(normal_density(mx[i]))
+    }
+
+    let pw = Vec.filled<f64>(256, 0.0)
+    let area = 0.004928673233974655f64
+    pw[255] = 3.654152885361009
+    pw[0] = area / normal_density(pw[255])
+    for step in 1u64..255 {
+        let j = 255 - step
+        let prev = pw[j + 1]
+        pw[j] = (-2.0 * (area / prev + normal_density(prev)).ln()).sqrt()
+    }
+    ZigTables { matlab_x: mx, matlab_d: md, pcg_w: pw }
+}
+
+priv fn pcg_next_normal(mut g: Pcg64, widths: [f64]) -> f64 {
+    loop {
+        let r = pcg_next_u64(mut g)
+        let i = r & 255u64
+        let bits = (r >> 9) & 0xfffffffffffffu64
+        let x = bits.to_f64() * widths[i] * (1.0 / 4503599627370496.0)
+        if i == 0 {
+            if x >= widths[255] {
+                loop {
+                    let tail = -(-pcg_next_f64(mut g)).log1p() / widths[255]
+                    if -2.0 * (-pcg_next_f64(mut g)).log1p() > tail * tail {
+                        let v = widths[255] + tail
+                        return if (bits & 256u64) != 0u64 { -v } else { v }
+                    }
+                }
+            }
+        } else {
+            let left = if i == 1 { 0.0 } else { widths[i - 1] }
+            if x >= left {
+                let low = normal_density(widths[i])
+                if low + pcg_next_f64(mut g) * (normal_density(left) - low) >= normal_density(x) {
+                    continue
+                }
+            }
+        }
+        return if (r & 256u64) != 0u64 { -x } else { x }
+    }
+}
+
+priv fn matlab_next_normal(mut m: Mt19937, mx: [f64], md: [f64]) -> f64 {
+    loop {
+        let a = mt_next_u32(mut m)
+        let b = mt_next_u32(mut m)
+        let i = ((b >> 24) + 1u32).to_u64()
+        let raw = (((a >> 3).to_u64() << 24) + (b & 0x00ffffffu32).to_u64()).to_f64()
+        let v = (raw * (1.0 / 4503599627370496.0) - 1.0) * mx[i]
+        if v.abs() < mx[i - 1] {
+            return v
+        }
+        if i == 256 {
+            loop {
+                let u1 = mt_next_f64_53(mut m)
+                let u2 = mt_next_f64_53(mut m)
+                let t = -(if u1 > 1e-300 { u1 } else { 1e-300 }).ln() / mx[255]
+                if -2.0 * (if u2 > 1e-300 { u2 } else { 1e-300 }).ln() >= t * t {
+                    let mag = mx[255] + t
+                    return if v < 0.0 { -mag } else { mag }
+                }
+            }
+        } else if md[i] + mt_next_f64_53(mut m) * (md[i - 1] - md[i]) < normal_density(v) {
+            return v
+        }
+    }
+}
+
+priv fn qnorm_as241(p: f64) -> f64 {
+    let q = p - 0.5
+    if q.abs() <= 0.425 {
+        let r = 0.180625 - q * q
+        return q * (((((((2.5090809287301226727e3 * r + 3.3430575583588128105e4) * r
+            + 6.7265770927008700853e4) * r
+            + 4.5921953931549871457e4) * r
+            + 1.3731693765509461125e4) * r
+            + 1.9715909503065514427e3) * r
+            + 1.3314166789178437745e2) * r
+            + 3.3871328727963666080e0)
+            / (((((((5.2264952788528545610e3 * r + 2.8729085735721942674e4) * r
+            + 3.9307895800092710610e4) * r
+            + 2.1213794301586595867e4) * r
+            + 5.3941960214247511077e3) * r
+            + 6.8718700749205790830e2) * r
+            + 4.2313330701600911252e1) * r
+            + 1.0)
+    }
+    let rr = if q < 0.0 { p } else { 1.0 - p }
+    let r0 = (-(if rr > 1e-300 { rr } else { 1e-300 }).ln()).sqrt()
+    let val = if r0 <= 5.0 {
+        let r = r0 - 1.6
+        (((((((7.74545014278341407640e-4 * r + 2.27238449892691845833e-2) * r
+            + 2.41780725177450611770e-1) * r
+            + 1.27045825245236838258e0) * r
+            + 3.64784832476320460504e0) * r
+            + 5.76949722146069140550e0) * r
+            + 4.63033784615654529590e0) * r
+            + 1.42343711074968357734e0)
+            / (((((((1.05075007164441684324e-9 * r + 5.47593808499534494600e-4) * r
+            + 1.51986665636164571966e-2) * r
+            + 1.48103976427480074590e-1) * r
+            + 6.89767334985100004550e-1) * r
+            + 1.67638483018380384940e0) * r
+            + 2.05319162663775882187e0) * r
+            + 1.0)
+    } else {
+        let r = r0 - 5.0
+        (((((((2.01033439929228813265e-7 * r + 2.71155556874348757815e-5) * r
+            + 1.24266094738807843860e-3) * r
+            + 2.65321895265761230930e-2) * r
+            + 2.96560571828504891230e-1) * r
+            + 1.78482653991729133580e0) * r
+            + 5.46378491116411436990e0) * r
+            + 6.65790464350110377720e0)
+            / (((((((2.04426310338993978564e-15 * r + 1.42151175831644588870e-7) * r
+            + 1.84631831751005468180e-5) * r
+            + 7.86869131145613259100e-4) * r
+            + 1.48753612908506148525e-2) * r
+            + 1.36929880922735805310e-1) * r
+            + 5.99832206555887937690e-1) * r
+            + 1.0)
+    }
+    if q < 0.0 { -val } else { val }
+}
+
+priv fn r_next_uniform(mut m: Mt19937) -> f64 {
+    let u = mt_next_u32(mut m).to_f64() * (1.0 / 4294967296.0)
+    if u == 0.0 { 0.5 / 4294967295.0 } else { u }
+}
+
+priv fn r_next_normal(mut m: Mt19937) -> f64 {
+    let u1 = r_next_uniform(mut m)
+    let u2 = r_next_uniform(mut m)
+    let p = ((134217728.0 * u1).floor() + u2) * (1.0 / 134217728.0)
+    qnorm_as241(p)
+}
+
+priv fn generate_stream(kind: GenKind, seed: u32, n: u64, zig: ZigTables) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    match kind {
+        .MatlabNormal => {
+            let s = if seed == 0u32 { 5489u32 } else { seed }
+            let m = mt_from_genrand(s)
+            for _ in 0u64..n { out.push(matlab_next_normal(mut m, zig.matlab_x, zig.matlab_d)) }
+        }
+        .MatlabUniform => {
+            let s = if seed == 0u32 { 5489u32 } else { seed }
+            let m = mt_from_genrand(s)
+            for _ in 0u64..n { out.push(mt_next_f64_53(mut m)) }
+        }
+        .NumpyMtUniform => {
+            let m = mt_from_genrand(seed)
+            for _ in 0u64..n { out.push(mt_next_f64_53(mut m)) }
+        }
+        .NumpyMtNormal => {
+            let m = mt_from_genrand(seed)
+            let has_spare = false
+            let spare = 0.0f64
+            for _ in 0u64..n {
+                if has_spare {
+                    has_spare = false
+                    out.push(spare)
+                } else {
+                    loop {
+                        let x1 = 2.0 * mt_next_f64_53(mut m) - 1.0
+                        let x2 = 2.0 * mt_next_f64_53(mut m) - 1.0
+                        let r2 = x1 * x1 + x2 * x2
+                        if r2 < 1.0 && r2 > 0.0 {
+                            let f = (-2.0 * r2.ln() / r2).sqrt()
+                            spare = f * x1
+                            has_spare = true
+                            out.push(f * x2)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        .NumpyPcg64Uniform => {
+            let g = pcg_from_seed(seed)
+            for _ in 0u64..n { out.push(pcg_next_f64(mut g)) }
+        }
+        .NumpyPcg64Normal => {
+            let g = pcg_from_seed(seed)
+            for _ in 0u64..n { out.push(pcg_next_normal(mut g, zig.pcg_w)) }
+        }
+        .RUniform => {
+            let m = mt_from_r_seed(seed)
+            for _ in 0u64..n { out.push(r_next_uniform(mut m)) }
+        }
+        .RNormal => {
+            let m = mt_from_r_seed(seed)
+            for _ in 0u64..n { out.push(r_next_normal(mut m)) }
+        }
+        .PythonUniform => {
+            let m = mt_from_python_seed(seed)
+            for _ in 0u64..n { out.push(mt_next_f64_53(mut m)) }
+        }
+        .PythonGauss => {
+            let m = mt_from_python_seed(seed)
+            let has_spare = false
+            let spare = 0.0f64
+            for _ in 0u64..n {
+                if has_spare {
+                    has_spare = false
+                    out.push(spare)
+                } else {
+                    let x2pi = mt_next_f64_53(mut m) * (2.0 * std.f64.PI)
+                    let u2 = 1.0 - mt_next_f64_53(mut m)
+                    let g2rad = (-2.0 * (if u2 > 1e-300 { u2 } else { 1e-300 }).ln()).sqrt()
+                    let z = x2pi.cos() * g2rad
+                    spare = x2pi.sin() * g2rad
+                    has_spare = true
+                    out.push(z)
+                }
+            }
+        }
+        .PythonNormalvariate => {
+            let m = mt_from_python_seed(seed)
+            let magic = 1.7155277699214135f64
+            for _ in 0u64..n {
+                loop {
+                    let u1 = mt_next_f64_53(mut m)
+                    let u2 = 1.0 - mt_next_f64_53(mut m)
+                    if u2 <= 1e-300 { continue }
+                    let z = magic * (u1 - 0.5) / u2
+                    if z * z * 0.25 <= -u2.ln() {
+                        out.push(z)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Shared Numeric, Header, & Precision Guards
+// ============================================================================
+
+priv fn sort_f64(mut x: Vec<f64>) {
+    x.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+}
+
+priv fn is_variable(x: [f64]) -> bool {
+    let up = false
+    let down = false
+    for i in 1u64..x.len() {
+        let d = x[i] - x[i - 1]
+        if d > 1e-12 { up = true }
+        if d < -1e-12 { down = true }
+        if up && down { return true }
+    }
+    false
+}
+
+priv fn turning_points(x: [f64]) -> u64 {
+    if x.len() < 3 { return 0 }
+    let cnt = 0u64
+    let prev = 0i32
+    for i in 1u64..x.len() {
+        let d = x[i] - x[i - 1]
+        let s = if d > 1e-12 { 1i32 } else if d < -1e-12 { -1i32 } else { 0i32 }
+        if s != 0 {
+            if prev != 0 && s != prev { cnt += 1 }
+            prev = s
+        }
+    }
+    cnt
+}
+
+priv fn distinct_approx(x: [f64]) -> u64 {
+    if x.is_empty() { return 0 }
+    let s = Vec.with_capacity<f64>(x.len())
+    for v in x { s.push(v) }
+    sort_f64(mut s)
+    let cnt = 1u64
+    for i in 1u64..s.len() {
+        let scale = s[i].abs().max(1.0)
+        if (s[i] - s[i - 1]).abs() > 1e-7 * scale { cnt += 1 }
+    }
+    cnt
+}
+
+priv fn estimate_precision(x: [f64]) -> f64 {
+    if x.is_empty() { return 1.0 }
+    let max_abs = 1.0f64
+    for v in x {
+        let av = v.abs()
+        if av > max_abs { max_abs = av }
+    }
+    let floor = 1e-13 * max_abs
+    let thresh = ((0.95 * x.len().to_f64()).ceil()).to_u64()
+    let pow10 = 1.0f64
+    for _ in 0u64..10 {
+        let close = 0u64
+        for v in x {
+            let r = (v * pow10).round_ties_even() / pow10
+            if (r - v).abs() <= floor { close += 1 }
+        }
+        if close >= thresh {
+            let step = 1.0 / pow10
+            return if step > floor { step } else { floor }
+        }
+        pow10 *= 10.0
+    }
+    if floor > 1e-10 { floor } else { 1e-10 }
+}
+
+priv fn robust_sigma(x: [f64]) -> f64 {
+    if x.is_empty() { return 0.0 }
+    let s = Vec.with_capacity<f64>(x.len())
+    for v in x { s.push(v) }
+    sort_f64(mut s)
+    let med = s[s.len() / 2]
+    let dev = Vec.with_capacity<f64>(s.len())
+    for v in s { dev.push((v - med).abs()) }
+    sort_f64(mut dev)
+    1.4826 * dev[dev.len() / 2]
+}
+
+priv fn count_ge_dp(x: [f64], mult: f64, limit: u64) -> u64 {
+    let n = std.num.min(x.len(), limit)
+    let cnt = 0u64
+    for i in 0u64..n {
+        let v = x[i]
+        if v.abs() > 1e-12 {
+            let r = (v * mult).round_ties_even() / mult
+            if (v - r).abs() > 1e-7 * v.abs().max(1.0) {
+                cnt += 1
+            }
+        }
+    }
+    cnt
+}
+
+priv fn has_4dp_precision(x: [f64]) -> bool {
+    let check_n = std.num.min(x.len(), 64)
+    let req = std.num.max(check_n / 2, std.num.min(check_n, 4))
+    count_ge_dp(x, 1000.0, 64) >= req
+}
+
+priv fn is_disclosed_text(raw: str) -> bool {
+    let t = blood_scanner.workbook.split_header_tokens(raw)
+    if t.is_empty() { return false }
+    let p = " $t "
+    for tok in [
+        " simulated ", " simulation ", " simulations ", " synthetic ", " monte carlo ",
+        " bootstrap ", " permutation ", " in silico ", " jitter ", " helper ",
+    ] {
+        if p.contains(tok) { return true }
+    }
+    false
+}
+
+priv fn is_arithmetic_or_geometric_grid(x: [f64]) -> bool {
+    if x.len() < 4 { return true }
+    let lo = x[0]
+    let hi = x[0]
+    for v in x {
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    let span = hi - lo
+    if !(span > 0.0 && span.is_finite()) { return true }
+    let dlo = x[1] - x[0]
+    let dhi = dlo
+    for i in 2u64..x.len() {
+        let d = x[i] - x[i - 1]
+        if d < dlo { dlo = d }
+        if d > dhi { dhi = d }
+    }
+    if dhi - dlo <= 1e-10 * span { return true }
+    let all_pos = true
+    let all_neg = true
+    for v in x {
+        if v <= 0.0 { all_pos = false }
+        if v >= 0.0 { all_neg = false }
+    }
+    if all_pos || all_neg {
+        let l0 = x[0].abs().ln()
+        let lmin = l0
+        let lmax = l0
+        let prev = l0
+        let l1 = x[1].abs().ln()
+        let ldlo = l1 - l0
+        let ldhi = ldlo
+        if l1 < lmin { lmin = l1 }
+        if l1 > lmax { lmax = l1 }
+        prev = l1
+        for i in 2u64..x.len() {
+            let cur = x[i].abs().ln()
+            if cur < lmin { lmin = cur }
+            if cur > lmax { lmax = cur }
+            let ld = cur - prev
+            if ld < ldlo { ldlo = ld }
+            if ld > ldhi { ldhi = ld }
+            prev = cur
+        }
+        let lspan = lmax - lmin
+        if lspan > 0.0 && ldhi - ldlo <= 1e-10 * lspan { return true }
+    }
+    false
+}
+
+priv fn is_sedivy_norm_or_stat_header(raw: str) -> bool {
+    if blood_scanner.workbook.is_axis_or_coord_header(raw) ||
+        blood_scanner.workbook.is_summary_header(raw) ||
+        blood_scanner.workbook.is_transform_or_derived_header(raw) ||
+        blood_scanner.workbook.is_pval_header(raw) {
+        return true
+    }
+    let t = blood_scanner.workbook.split_header_tokens(raw)
+    if t.is_empty() { return false }
+    let p = " $t "
+    for tok in [
+        " uncert ", " uncertain ", " uncertainty ", " error ", " err ", " ci95 ", " nor ",
+        " raw data ", " relative data ", " cohend ", " cohen d ", " tvalue ", " t value ",
+        " statistic ", " benjamini ", " slope ", " kob ", " se amp ", " sd amp ",
+        " zscore ", " z score ", " fold change ", " fdr ", " qvalue ", " padj ", " p adjust ",
+    ] {
+        if p.contains(tok) { return true }
+    }
+    false
+}
+
+priv fn is_unit_small_ratio_or_sqrt(k: f64) -> bool {
+    let ak = k.abs()
+    if ak <= 1e-12 || !ak.is_finite() { return true }
+    if blood_scanner.workbook.is_unit_factor(ak) { return true }
+    // Small integer ratios p/q for 1 <= p <= 24, 1 <= q <= 12
+    for q in 1u64..13 {
+        let qf = q.to_f64()
+        let p = (ak * qf).round_ties_even()
+        if p >= 1.0 && p <= 24.0 && (ak - p / qf).abs() <= 1e-4 * ak {
+            return true
+        }
+    }
+    // sqrt(n) or 1/sqrt(n) for n in 2..=64 (SD <-> SEM conversions)
+    for n in 2u64..65 {
+        let s = n.to_f64().sqrt()
+        if (ak - s).abs() <= 1e-4 * s || (ak - 1.0 / s).abs() <= 1e-4 / s {
+            return true
+        }
+    }
+    // sqrt(p / q) for 1 <= p, q <= 12
+    for p in 1u64..13 {
+        for q in 1u64..13 {
+            if p == q { continue }
+            let r = (p.to_f64() / q.to_f64()).sqrt()
+            if (ak - r).abs() <= 1e-4 * r { return true }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Compact L1-Resident Bloom + Sorted Anchor Index
+// ============================================================================
+
+@derive(Copy)
+priv struct AnchorEntry {
+    key: u64
+    col_idx: u32
+    col_off: u32
+}
+
+priv struct AnchorIndex {
+    bloom: Vec<u64>
+    entries: Vec<AnchorEntry>
+}
+
+@overflow(wrap)
+priv fn hash1(k: u64) -> u64 {
+    let x = k * 0x9e3779b97f4a7c15u64
+    (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u64
+}
+
+@overflow(wrap)
+priv fn hash2(k: u64) -> u64 {
+    let x = k * 0x94d049bb133111ebu64
+    (x ^ (x >> 27)) * 0xd6e8feb86659fd93u64
+}
+
+priv fn build_anchor_index(move entries: Vec<AnchorEntry>) -> AnchorIndex {
+    entries.sort_by { a, b =>
+        if a.key < b.key { .Less }
+        else if a.key > b.key { .Greater }
+        else if a.col_idx < b.col_idx { .Less }
+        else if a.col_idx > b.col_idx { .Greater }
+        else { .Equal }
+    }
+    let bloom = Vec.filled<u64>(BLOOM_WORDS, 0u64)
+    for e in entries {
+        let b1 = hash1(e.key) & BLOOM_MASK
+        let b2 = hash2(e.key) & BLOOM_MASK
+        bloom[b1 >> 6] |= 1u64 << (b1 & 63u64)
+        bloom[b2 >> 6] |= 1u64 << (b2 & 63u64)
+    }
+    AnchorIndex { bloom, entries: move entries }
+}
+
+priv fn index_maybe_contains(idx: AnchorIndex, key: u64) -> bool {
+    let b1 = hash1(key) & BLOOM_MASK
+    if (idx.bloom[b1 >> 6] & (1u64 << (b1 & 63u64))) == 0u64 { return false }
+    let b2 = hash2(key) & BLOOM_MASK
+    (idx.bloom[b2 >> 6] & (1u64 << (b2 & 63u64))) != 0u64
+}
+
+priv fn index_lower_bound(entries: [AnchorEntry], key: u64) -> u64 {
+    let lo = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if entries[mid].key < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// 14-element canonical ordinal key (sign-invariant under affine a + b*z)
+priv fn ordinal_key_14(w: [f64], off: u64) -> Option<u64> {
+    let key = 0u64
+    for i in 0u64..WIN_LONG {
+        let xi = w[off + i]
+        let r = 0u64
+        for j in 0u64..WIN_LONG {
+            if i != j {
+                let xj = w[off + j]
+                let tol = 1e-12 * xi.abs().max(xj.abs()).max(1.0)
+                if (xi - xj).abs() <= tol { return .None }
+                if xj < xi { r += 1 }
+            }
+        }
+        key |= r << (i * 4)
+    }
+    if (key & 15u64) >= 7u64 {
+        key = CANON_FLIP_14 - key
+    }
+    .Some(key)
+}
+
+// 8-element canonical ordinal key + 2 quantized shape bins (fuzzy on column side)
+priv fn clamp_bin16(f: f64) -> u64 {
+    let v = f.floor()
+    if v < 0.0 { 0u64 } else if v > 15.0 { 15u64 } else { v.to_u64() }
+}
+
+priv fn short_keys_8_col(w: [f64], off: u64, mut out_keys: Vec<u64>) {
+    let rk = Vec.filled<u64>(WIN_SHORT, 0)
+    let by_rank = Vec.filled<f64>(WIN_SHORT, 0.0)
+    for i in 0u64..WIN_SHORT {
+        let xi = w[off + i]
+        let r = 0u64
+        for j in 0u64..WIN_SHORT {
+            if i != j {
+                let xj = w[off + j]
+                let tol = 1e-12 * xi.abs().max(xj.abs()).max(1.0)
+                if (xi - xj).abs() <= tol { return }
+                if xj < xi { r += 1 }
+            }
+        }
+        rk[i] = r
+        by_rank[r] = xi
+    }
+    let span = by_rank[7] - by_rank[0]
+    if !(span > 0.0 && span.is_finite()) { return }
+    let ord = 0u64
+    for i in 0u64..WIN_SHORT {
+        ord |= rk[i] << (i * 3)
+    }
+    let flipped = (ord & 7u64) >= 4u64
+    if flipped { ord = CANON_FLIP_8 - ord }
+    let t2 = if !flipped { (by_rank[2] - by_rank[0]) / span } else { (by_rank[7] - by_rank[5]) / span }
+    let t5 = if !flipped { (by_rank[5] - by_rank[0]) / span } else { (by_rank[7] - by_rank[2]) / span }
+    let b2_lo = clamp_bin16(t2 * 16.0 - 0.25)
+    let b2_hi = clamp_bin16(t2 * 16.0 + 0.25)
+    let b5_lo = clamp_bin16(t5 * 16.0 - 0.25)
+    let b5_hi = clamp_bin16(t5 * 16.0 + 0.25)
+    let b2 = b2_lo
+    while b2 <= b2_hi {
+        let b5 = b5_lo
+        while b5 <= b5_hi {
+            out_keys.push(ord | (b2 << 24) | (b5 << 28))
+            b5 += 1
+        }
+        b2 += 1
+    }
+}
+
+priv fn short_key_8_stream(w: [f64], off: u64) -> Option<u64> {
+    let rk = Vec.filled<u64>(WIN_SHORT, 0)
+    let by_rank = Vec.filled<f64>(WIN_SHORT, 0.0)
+    for i in 0u64..WIN_SHORT {
+        let xi = w[off + i]
+        let r = 0u64
+        for j in 0u64..WIN_SHORT {
+            if i != j {
+                let xj = w[off + j]
+                if xi == xj { return .None }
+                if xj < xi { r += 1 }
+            }
+        }
+        rk[i] = r
+        by_rank[r] = xi
+    }
+    let span = by_rank[7] - by_rank[0]
+    if !(span > 0.0 && span.is_finite()) { return .None }
+    let ord = 0u64
+    for i in 0u64..WIN_SHORT {
+        ord |= rk[i] << (i * 3)
+    }
+    let flipped = (ord & 7u64) >= 4u64
+    if flipped { ord = CANON_FLIP_8 - ord }
+    let t2 = if !flipped { (by_rank[2] - by_rank[0]) / span } else { (by_rank[7] - by_rank[5]) / span }
+    let t5 = if !flipped { (by_rank[5] - by_rank[0]) / span } else { (by_rank[7] - by_rank[2]) / span }
+    let b2 = clamp_bin16(t2 * 16.0)
+    let b5 = clamp_bin16(t5 * 16.0)
+    .Some(ord | (b2 << 24) | (b5 << 28))
+}
+
+// 4-element affine-invariant shape key for short-group PRNG chaining
+priv fn clamp_bin32(f: f64) -> u64 {
+    let v = f.floor()
+    if v < 0.0 { 0u64 } else if v > 31.0 { 31u64 } else { v.to_u64() }
+}
+
+priv fn shape4_stream_key(w: [f64], off: u64) -> Option<u64> {
+    let x0 = w[off]
+    let x1 = w[off + 1]
+    let x2 = w[off + 2]
+    let x3 = w[off + 3]
+    if x0 == x1 || x0 == x2 || x0 == x3 || x1 == x2 || x1 == x3 || x2 == x3 { return .None }
+    let r0 = (if x1 < x0 { 1u64 } else { 0u64 }) + (if x2 < x0 { 1u64 } else { 0u64 }) + (if x3 < x0 { 1u64 } else { 0u64 })
+    let r1 = (if x0 < x1 { 1u64 } else { 0u64 }) + (if x2 < x1 { 1u64 } else { 0u64 }) + (if x3 < x1 { 1u64 } else { 0u64 })
+    let r2 = (if x0 < x2 { 1u64 } else { 0u64 }) + (if x1 < x2 { 1u64 } else { 0u64 }) + (if x3 < x2 { 1u64 } else { 0u64 })
+    let r3 = 6u64 - r0 - r1 - r2
+    let lo = x0.min(x1).min(x2).min(x3)
+    let hi = x0.max(x1).max(x2).max(x3)
+    let span = hi - lo
+    if !(span > 0.0 && span.is_finite()) { return .None }
+    let m1 = if r0 == 1 { x0 } else if r1 == 1 { x1 } else if r2 == 1 { x2 } else { x3 }
+    let m2 = if r0 == 2 { x0 } else if r1 == 2 { x1 } else if r2 == 2 { x2 } else { x3 }
+    let flip = r0 >= 2u64
+    let perm = if flip {
+        (3u64 - r0) | ((3u64 - r1) << 2) | ((3u64 - r2) << 4) | ((3u64 - r3) << 6)
+    } else {
+        r0 | (r1 << 2) | (r2 << 4) | (r3 << 6)
+    }
+    let t1 = if flip { (hi - m2) / span } else { (m1 - lo) / span }
+    let t2 = if flip { (hi - m1) / span } else { (m2 - lo) / span }
+    let b1 = clamp_bin32(t1 * 32.0)
+    let b2 = clamp_bin32(t2 * 32.0)
+    .Some(perm | (b1 << 8) | (b2 << 13))
+}
+
+priv fn shape4_col_keys(w: [f64], off: u64, mut out_keys: Vec<u64>) {
+    let x0 = w[off]
+    let x1 = w[off + 1]
+    let x2 = w[off + 2]
+    let x3 = w[off + 3]
+    let scale = x0.abs().max(x1.abs()).max(x2.abs()).max(x3.abs()).max(1.0)
+    let eps = 1e-12 * scale
+    if (x0 - x1).abs() <= eps || (x0 - x2).abs() <= eps || (x0 - x3).abs() <= eps ||
+        (x1 - x2).abs() <= eps || (x1 - x3).abs() <= eps || (x2 - x3).abs() <= eps {
+        return
+    }
+    let r0 = (if x1 < x0 { 1u64 } else { 0u64 }) + (if x2 < x0 { 1u64 } else { 0u64 }) + (if x3 < x0 { 1u64 } else { 0u64 })
+    let r1 = (if x0 < x1 { 1u64 } else { 0u64 }) + (if x2 < x1 { 1u64 } else { 0u64 }) + (if x3 < x1 { 1u64 } else { 0u64 })
+    let r2 = (if x0 < x2 { 1u64 } else { 0u64 }) + (if x1 < x2 { 1u64 } else { 0u64 }) + (if x3 < x2 { 1u64 } else { 0u64 })
+    let r3 = 6u64 - r0 - r1 - r2
+    let lo = x0.min(x1).min(x2).min(x3)
+    let hi = x0.max(x1).max(x2).max(x3)
+    let span = hi - lo
+    if !(span > 0.0 && span.is_finite()) { return }
+    let m1 = if r0 == 1 { x0 } else if r1 == 1 { x1 } else if r2 == 1 { x2 } else { x3 }
+    let m2 = if r0 == 2 { x0 } else if r1 == 2 { x1 } else if r2 == 2 { x2 } else { x3 }
+    let flip = r0 >= 2u64
+    let perm = if flip {
+        (3u64 - r0) | ((3u64 - r1) << 2) | ((3u64 - r2) << 4) | ((3u64 - r3) << 6)
+    } else {
+        r0 | (r1 << 2) | (r2 << 4) | (r3 << 6)
+    }
+    let t1 = if flip { (hi - m2) / span } else { (m1 - lo) / span }
+    let t2 = if flip { (hi - m1) / span } else { (m2 - lo) / span }
+    let b1_lo = clamp_bin32(t1 * 32.0 - 0.25)
+    let b1_hi = clamp_bin32(t1 * 32.0 + 0.25)
+    let b2_lo = clamp_bin32(t2 * 32.0 - 0.25)
+    let b2_hi = clamp_bin32(t2 * 32.0 + 0.25)
+    let b1 = b1_lo
+    while b1 <= b1_hi {
+        let b2 = b2_lo
+        while b2 <= b2_hi {
+            out_keys.push(perm | (b1 << 8) | (b2 << 13))
+            b2 += 1
+        }
+        b1 += 1
+    }
+}
+
+// ============================================================================
+// Exact f64 Affine Fit & Verification (OLS + IRLS + Interval Intersection)
+// ============================================================================
+
+@derive(Copy)
+priv struct AffineFit {
+    matched: u64
+    outliers: u64
+    loc: f64
+    scale: f64
+    r: f64
+    max_resid: f64
+    bits_raw: f64
+}
+
+priv fn ols_masked(x: [f64], z: [f64], mask: [bool]) -> Option<(f64, f64)> {
+    let n = x.len()
+    let cnt = 0.0f64
+    let sz = 0.0f64
+    let sx = 0.0f64
+    for i in 0u64..n {
+        if mask[i] {
+            cnt += 1.0
+            sz += z[i]
+            sx += x[i]
+        }
+    }
+    if cnt < 4.0 { return .None }
+    let mz = sz / cnt
+    let mx = sx / cnt
+    let sxx = 0.0f64
+    let sxy = 0.0f64
+    for i in 0u64..n {
+        if mask[i] {
+            let dz = z[i] - mz
+            sxx += dz * dz
+            sxy += dz * (x[i] - mx)
+        }
+    }
+    if sxx <= 1e-24 { return .None }
+    let b = sxy / sxx
+    let a = mx - b * mz
+    if !a.is_finite() || !b.is_finite() || b == 0.0 { return .None }
+    .Some((a, b))
+}
+
+priv fn fit_affine_verified(
+    x: [f64],
+    z: [f64],
+    q: f64,
+    min_bits: f64,
+    min_len: u64,
+    allow_outliers: bool,
+) -> Option<AffineFit> {
+    let n = x.len()
+    if n < min_len || z.len() < n { return .None }
+    let max_abs_x = 1.0f64
+    for v in x {
+        let av = v.abs()
+        if av > max_abs_x { max_abs_x = av }
+    }
+    let tol = (0.55 * q).max(1e-11 * max_abs_x)
+    let max_out = if !allow_outliers {
+        0u64
+    } else if n >= 40 {
+        std.num.max(n / 25, 2)
+    } else if n >= 16 {
+        1u64
+    } else {
+        0u64
+    }
+
+    let mask = Vec.filled<bool>(n, true)
+    let .Some((a0, b0)) = ols_masked(x, z, mask) else { return .None }
+    let a = a0
+    let b = b0
+
+    let bad_cnt = 0u64
+    for i in 0u64..n {
+        if (x[i] - (a + b * z[i])).abs() > tol { bad_cnt += 1 }
+    }
+
+    if bad_cnt > 0 && max_out > 0 {
+        let order = Vec.with_capacity<u64>(n)
+        for i in 0u64..n { order.push(i) }
+        for _ in 0u64..2 {
+            order.sort_by { i, j =>
+                let ri = (x[i] - (a + b * z[i])).abs()
+                let rj = (x[j] - (a + b * z[j])).abs()
+                if rj < ri { .Less } else if rj > ri { .Greater } else { .Equal }
+            }
+            for i in 0u64..n { mask[i] = true }
+            let k_lim = std.num.min(max_out, n)
+            for k in 0u64..k_lim {
+                let idx = order[k]
+                if (x[idx] - (a + b * z[idx])).abs() > tol { mask[idx] = false }
+            }
+            if ols_masked(x, z, mask) is .Some((na, nb)) {
+                a = na
+                b = nb
+            }
+        }
+        bad_cnt = 0
+        for i in 0u64..n {
+            if (x[i] - (a + b * z[i])).abs() > tol { bad_cnt += 1 }
+        }
+    }
+
+    // Interval intersection refinement for rounded values
+    if bad_cnt > 0 && bad_cnt <= max_out + 4 && n <= 128 {
+        let inliers: Vec<u64> = []
+        for i in 0u64..n {
+            if mask[i] { inliers.push(i) }
+        }
+        if inliers.len() >= min_len {
+            let lo = -1e300
+            let hi = 1e300
+            for ii in 0u64..inliers.len() {
+                let i = inliers[ii]
+                for jj in (ii + 1)..inliers.len() {
+                    let j = inliers[jj]
+                    let dz = z[i] - z[j]
+                    if dz.abs() < 1e-12 { continue }
+                    let slope = (x[i] - x[j]) / dz
+                    let eps = (2.0 * tol) / dz.abs()
+                    let slo = slope - eps
+                    let shi = slope + eps
+                    if slo > lo { lo = slo }
+                    if shi < hi { hi = shi }
+                }
+            }
+            if lo <= hi && lo > -1e299 && hi < 1e299 {
+                let nb = 0.5 * (lo + hi)
+                let rmin = 1e300
+                let rmax = -1e300
+                for idx in inliers {
+                    let rv = x[idx] - nb * z[idx]
+                    if rv < rmin { rmin = rv }
+                    if rv > rmax { rmax = rv }
+                }
+                if rmax - rmin <= 2.02 * tol {
+                    b = nb
+                    a = 0.5 * (rmin + rmax)
+                }
+            }
+        }
+    }
+
+    let inlier_x = Vec.with_capacity<f64>(n)
+    let inlier_z = Vec.with_capacity<f64>(n)
+    let max_inlier_resid = 0.0f64
+    let outliers = 0u64
+    for i in 0u64..n {
+        let res = (x[i] - (a + b * z[i])).abs()
+        if res <= tol {
+            if res > max_inlier_resid { max_inlier_resid = res }
+            inlier_x.push(x[i])
+            inlier_z.push(z[i])
+        } else {
+            outliers += 1
+        }
+    }
+    let matched = inlier_x.len()
+    if matched < min_len || outliers > max_out { return .None }
+
+    let sx = 0.0f64
+    let sz = 0.0f64
+    for i in 0u64..matched {
+        sx += inlier_x[i]
+        sz += inlier_z[i]
+    }
+    let mx = sx / matched.to_f64()
+    let mz = sz / matched.to_f64()
+    let vx = 0.0f64
+    let vz = 0.0f64
+    let cov = 0.0f64
+    for i in 0u64..matched {
+        let dx = inlier_x[i] - mx
+        let dz = inlier_z[i] - mz
+        vx += dx * dx
+        vz += dz * dz
+        cov += dx * dz
+    }
+    if vx <= 1e-24 || vz <= 1e-24 { return .None }
+    let r = cov / (vx * vz).sqrt()
+    if r.abs() < 0.9999 { return .None }
+
+    // Precision-aware strict residual & correlation check
+    if q <= 1e-9 {
+        if max_inlier_resid > 1e-10 * max_abs_x { return .None }
+    } else if q <= 1e-6 {
+        if max_inlier_resid > (1e-6 * max_abs_x).max(0.55 * q) || r.abs() < 0.999999 { return .None }
+    } else {
+        if r.abs() < 0.99995 { return .None }
+    }
+
+    let xmin = inlier_x[0]
+    let xmax = inlier_x[0]
+    for v in inlier_x {
+        if v < xmin { xmin = v }
+        if v > xmax { xmax = v }
+    }
+    let sig_w = robust_sigma(inlier_x) * (2.0 * std.f64.PI).sqrt() / 1.1
+    let span = xmax - xmin
+    let width = if sig_w < span && sig_w > 0.0 { sig_w } else { span }
+    if width <= 0.0 { return .None }
+    let ratio = width / q
+    let bits_raw = if matched > 2 && ratio > 1.0 {
+        (matched - 2).to_f64() * ratio.log2()
+    } else {
+        0.0
+    }
+    if bits_raw < min_bits { return .None }
+    .Some(AffineFit { matched, outliers, loc: a, scale: b, r, max_resid: max_inlier_resid, bits_raw })
+}
+
+// ============================================================================
+// Rule 1: Deep PRNG Stream Recovery (batch_v16/prng_deep_stream)
+// ============================================================================
+
+priv struct DeepCol {
+    sheet_idx: u64
+    col_pos: u64
+    q: f64
+}
+
+priv struct DeepHit {
+    col_id: u64
+    gen: GenKind
+    seed: u32
+    stream_offset: u64
+    col_start: u64
+    n: u64
+    fit: AffineFit
+    transform: str
+}
+
+priv fn anchor_corr(x: [f64], x_off: u64, z: [f64], z_off: u64, len: u64) -> f64 {
+    let sx = 0.0f64
+    let sz = 0.0f64
+    for i in 0u64..len {
+        sx += x[x_off + i]
+        sz += z[z_off + i]
+    }
+    let mx = sx / len.to_f64()
+    let mz = sz / len.to_f64()
+    let vx = 0.0f64
+    let vz = 0.0f64
+    let cov = 0.0f64
+    for i in 0u64..len {
+        let dx = x[x_off + i] - mx
+        let dz = z[z_off + i] - mz
+        vx += dx * dx
+        vz += dz * dz
+        cov += dx * dz
+    }
+    if vx > 0.0 && vz > 0.0 { (cov / (vx * vz).sqrt()).abs() } else { 0.0 }
+}
+
+priv fn verify_deep_candidate(
+    wb: blood_scanner.WorkbookData,
+    dc: DeepCol,
+    col_id: u64,
+    col_off: u64,
+    gen: GenKind,
+    seed: u32,
+    stream_pos: u64,
+    stream: [f64],
+    zig: ZigTables,
+    win_len: u64,
+) -> Option<DeepHit> {
+    let col = wb.sheets[dc.sheet_idx].columns[dc.col_pos]
+    let x_full = col.values.view_of()
+    let col_start = if stream_pos >= col_off { 0u64 } else { col_off - stream_pos }
+    let stream_start = if stream_pos >= col_off { stream_pos - col_off } else { 0u64 }
+    let avail_col = x_full.len() - col_start
+    if avail_col < win_len { return .None }
+
+    // Fast anchor correlation check before full verification
+    let rel_off = col_off - col_start
+    if stream_start + rel_off + win_len <= stream.len() {
+        let r_a = anchor_corr(x_full, col_off, stream, stream_pos, win_len)
+        if r_a < 0.92 {
+            let all_pos = true
+            for i in 0u64..win_len {
+                if x_full[col_off + i] <= 0.0 { all_pos = false; break }
+            }
+            if !all_pos { return .None }
+            let lx = Vec.with_capacity<f64>(win_len)
+            for i in 0u64..win_len { lx.push(x_full[col_off + i].ln()) }
+            if anchor_corr(lx, 0, stream, stream_pos, win_len) < 0.96 { return .None }
+        }
+    }
+
+    let avail_stream = if stream.len() > stream_start { stream.len() - stream_start } else { 0u64 }
+    let z_buf: Vec<f64> = []
+    let use_buf = avail_col > avail_stream && avail_col <= 4096
+    let cmp_len = if use_buf {
+        z_buf = generate_stream(gen, seed, stream_start + avail_col, zig)
+        avail_col
+    } else {
+        std.num.min(avail_col, avail_stream)
+    }
+    if cmp_len < win_len { return .None }
+
+    let x_slice = x_full[col_start..col_start + cmp_len]
+    let z_slice = if use_buf { z_buf[stream_start..stream_start + cmp_len] } else { stream[stream_start..stream_start + cmp_len] }
+    let min_bits = if cmp_len < 10 { 105.0 } else { 95.0 }
+    let min_len = if cmp_len < 10 { cmp_len } else { std.num.max(win_len, 10u64) }
+
+    if fit_affine_verified(x_slice, z_slice, dc.q, min_bits, min_len, cmp_len >= 16) is .Some(fit) {
+        return .Some(DeepHit {
+            col_id, gen, seed, stream_offset: stream_start, col_start, n: cmp_len, fit, transform: "identity",
+        })
+    }
+
+    // Check log-normal: exp(a + b*z)
+    let all_pos = true
+    let min_x = 1e300
+    for v in x_slice {
+        if v <= 0.0 { all_pos = false; break }
+        if v < min_x { min_x = v }
+    }
+    if all_pos {
+        let lx = Vec.with_capacity<f64>(cmp_len)
+        for v in x_slice { lx.push(v.ln()) }
+        let q_log = (dc.q / min_x.max(1e-12)).max(1e-12)
+        if fit_affine_verified(lx, z_slice, q_log, min_bits + 15.0, min_len, cmp_len >= 16) is .Some(fit) {
+            return .Some(DeepHit {
+                col_id, gen, seed, stream_offset: stream_start, col_start, n: cmp_len, fit, transform: "log",
+            })
+        }
+    }
+    .None
+}
+
+priv fn sweep_one_stream_deep(
+    wb: blood_scanner.WorkbookData,
+    cols: [DeepCol],
+    long_idx: AnchorIndex,
+    short_idx: AnchorIndex,
+    has_long: bool,
+    has_short: bool,
+    gen: GenKind,
+    seed: u32,
+    depth: u64,
+    zig: ZigTables,
+    mut matched_col: Vec<bool>,
+    mut matched_cnt: u64,
+    mut out_hits: Vec<DeepHit>,
+) {
+    if depth < WIN_SHORT { return }
+    let stream = generate_stream(gen, seed, depth, zig)
+
+    if has_long && depth >= WIN_LONG {
+        let win = Vec.filled<f64>(WIN_LONG, 0.0)
+        let rk = Vec.filled<u64>(WIN_LONG, 0)
+        let ties = false
+        for i in 0u64..WIN_LONG { win[i] = stream[i] }
+        for i in 0u64..WIN_LONG {
+            let r = 0u64
+            for j in 0u64..WIN_LONG {
+                if i != j {
+                    if win[i] == win[j] { ties = true }
+                    if win[j] < win[i] { r += 1 }
+                }
+            }
+            rk[i] = r
+        }
+        if !ties {
+            let key = 0u64
+            for i in 0u64..WIN_LONG { key |= rk[i] << (i * 4) }
+            if (key & 15u64) >= 7u64 { key = CANON_FLIP_14 - key }
+            if index_maybe_contains(long_idx, key) {
+                let p = index_lower_bound(long_idx.entries, key)
+                while p < long_idx.entries.len() && long_idx.entries[p].key == key {
+                    let e = long_idx.entries[p]
+                    let cid = e.col_idx.to_u64()
+                    if !matched_col[cid] {
+                        if verify_deep_candidate(wb, cols[cid], cid, e.col_off.to_u64(), gen, seed, 0, stream, zig, WIN_LONG) is .Some(h) {
+                            matched_col[cid] = true
+                            matched_cnt += 1
+                            out_hits.push(move h)
+                        }
+                    }
+                    p += 1
+                }
+            }
+        }
+        let slot = 0u64
+        for t in WIN_LONG..depth {
+            let z_new = stream[t]
+            let r_old = rk[slot]
+            let r_new = 0u64
+            let has_tie = false
+            for k in 0u64..WIN_LONG {
+                if k != slot {
+                    let r = rk[k]
+                    if r > r_old { r -= 1 }
+                    let wk = win[k]
+                    if wk == z_new { has_tie = true }
+                    if wk < z_new { r_new += 1 } else { r += 1 }
+                    rk[k] = r
+                }
+            }
+            win[slot] = z_new
+            rk[slot] = r_new
+            slot += 1
+            if slot == WIN_LONG { slot = 0 }
+            if has_tie { continue }
+            let key = 0u64
+            for i in 0u64..WIN_LONG {
+                let idx_k = if slot + i < WIN_LONG { slot + i } else { slot + i - WIN_LONG }
+                key |= rk[idx_k] << (i * 4)
+            }
+            if (key & 15u64) >= 7u64 { key = CANON_FLIP_14 - key }
+            if index_maybe_contains(long_idx, key) {
+                let pos = t + 1 - WIN_LONG
+                let p = index_lower_bound(long_idx.entries, key)
+                while p < long_idx.entries.len() && long_idx.entries[p].key == key {
+                    let e = long_idx.entries[p]
+                    let cid = e.col_idx.to_u64()
+                    if !matched_col[cid] {
+                        if verify_deep_candidate(wb, cols[cid], cid, e.col_off.to_u64(), gen, seed, pos, stream, zig, WIN_LONG) is .Some(h) {
+                            matched_col[cid] = true
+                            matched_cnt += 1
+                            out_hits.push(move h)
+                        }
+                    }
+                    p += 1
+                }
+            }
+        }
+    }
+
+    if has_short && depth >= WIN_SHORT {
+        let lim = depth + 1 - WIN_SHORT
+        for pos in 0u64..lim {
+            let .Some(key) = short_key_8_stream(stream, pos) else { continue }
+            if !index_maybe_contains(short_idx, key) { continue }
+            let p = index_lower_bound(short_idx.entries, key)
+            while p < short_idx.entries.len() && short_idx.entries[p].key == key {
+                let e = short_idx.entries[p]
+                let cid = e.col_idx.to_u64()
+                if !matched_col[cid] {
+                    if verify_deep_candidate(wb, cols[cid], cid, e.col_off.to_u64(), gen, seed, pos, stream, zig, WIN_SHORT) is .Some(h) {
+                        matched_col[cid] = true
+                        matched_cnt += 1
+                        out_hits.push(move h)
+                    }
+                }
+                p += 1
+            }
+        }
+    }
+}
+
+priv fn scan_prng_deep_stream(wb: blood_scanner.WorkbookData, disclosed: bool, zig: ZigTables, mut hits: Vec<blood_scanner.Hit>) {
+    if disclosed { return }
+    let cols: Vec<DeepCol> = []
+    let long_entries: Vec<AnchorEntry> = []
+    let short_entries: Vec<AnchorEntry> = []
+
+    for si in 0u64..wb.sheets.len() {
+        let sheet = wb.sheets[si]
+        if is_disclosed_text(sheet.name) || blood_scanner.workbook.is_derived_or_template_sheet(sheet.name) {
+            continue
+        }
+        for ci in 0u64..sheet.columns.len() {
+            let c = sheet.columns[ci]
+            let n = c.values.len()
+            if n < WIN_SHORT { continue }
+            if c.formula_count.to_u64() * 2 > c.rows.len() { continue }
+            if is_disclosed_text(c.header) ||
+                blood_scanner.workbook.is_axis_or_coord_header(c.header) ||
+                blood_scanner.workbook.is_summary_header(c.header) {
+                continue
+            }
+            let x = c.values.view_of()
+            if !is_variable(x) ||
+                blood_scanner.workbook.is_date_serials(x) ||
+                blood_scanner.workbook.is_uniform_step_grid(x, 0.8) ||
+                blood_scanner.workbook.is_low_entropy_binary_pct(x) {
+                continue
+            }
+            // Fast >=4dp precision check before heavier estimate_precision
+            if !has_4dp_precision(x) { continue }
+            let q = estimate_precision(x)
+            if q > 1e-4 { continue }
+            if n < 10 {
+                // Short 8..9 element columns require >= 6 decimal places to avoid rounding FPs
+                if q > 1e-6 || count_ge_dp(x, 100000.0, 16) + 1 < n { continue }
+            }
+            if distinct_approx(x) < std.num.min(n, 8) { continue }
+
+            let cid = cols.len()
+            cols.push(DeepCol { sheet_idx: si, col_pos: ci, q })
+            if n >= WIN_LONG {
+                let max_off = n - WIN_LONG
+                let targets: Vec<u64> = if max_off == 0 {
+                    [0]
+                } else if max_off < 14 {
+                    [0, max_off]
+                } else if max_off < 30 {
+                    [0, max_off / 2, max_off]
+                } else {
+                    [0, max_off / 3, (2 * max_off) / 3, max_off]
+                }
+                let last_picked = std.u64.MAX
+                for t in targets {
+                    let end_s = std.num.min(t + 8, max_off)
+                    let off = t
+                    while off <= end_s {
+                        if off != last_picked {
+                            if ordinal_key_14(x, off) is .Some(key) {
+                                long_entries.push(AnchorEntry { key, col_idx: cid.to_u32(), col_off: off.to_u32() })
+                                last_picked = off
+                                break
+                            }
+                        }
+                        off += 1
+                    }
+                }
+                // For 16..27-row columns, [0..14] and [n-14..n] overlap in the middle;
+                // also add disjoint [0..8] and [n-8..n] anchors so a single middle-cell edit
+                // still leaves an intact anchor window.
+                if n >= 16 && n < 28 {
+                    let end_off = n - WIN_SHORT
+                    for off in [0u64, end_off] {
+                        let skeys: Vec<u64> = []
+                        short_keys_8_col(x, off, mut skeys)
+                        for key in skeys {
+                            short_entries.push(AnchorEntry { key, col_idx: cid.to_u32(), col_off: off.to_u32() })
+                        }
+                    }
+                }
+            } else {
+                let max_off = n - WIN_SHORT
+                let offs: Vec<u64> = if max_off >= 2 { [0, max_off] } else { [0] }
+                for off in offs {
+                    let skeys: Vec<u64> = []
+                    short_keys_8_col(x, off, mut skeys)
+                    for key in skeys {
+                        short_entries.push(AnchorEntry { key, col_idx: cid.to_u32(), col_off: off.to_u32() })
+                    }
+                }
+            }
+            if cols.len() >= 1024 { break }
+        }
+        if cols.len() >= 1024 { break }
+    }
+
+    if cols.is_empty() { return }
+    let has_long = !long_entries.is_empty()
+    let has_short = !short_entries.is_empty()
+    let long_idx = build_anchor_index(move long_entries)
+    let short_idx = build_anchor_index(move short_entries)
+    let matched_col = Vec.filled<bool>(cols.len(), false)
+    let matched_cnt = 0u64
+    let deep_hits: Vec<DeepHit> = []
+
+    let gens_all: Vec<GenKind> = [
+        .MatlabNormal, .MatlabUniform, .NumpyMtNormal, .NumpyMtUniform,
+        .NumpyPcg64Normal, .NumpyPcg64Uniform, .RNormal, .RUniform,
+        .PythonGauss, .PythonUniform, .PythonNormalvariate,
+    ]
+    let gens_nonzero: Vec<GenKind> = [
+        .MatlabNormal, .NumpyMtNormal, .NumpyMtUniform,
+        .NumpyPcg64Normal, .NumpyPcg64Uniform, .RNormal, .RUniform,
+        .PythonGauss, .PythonUniform, .PythonNormalvariate,
+    ]
+
+    // Tier 1: Ultra-hot seed 0 (deep offset up to 12,000)
+    for g in gens_all {
+        if matched_cnt >= cols.len() { break }
+        sweep_one_stream_deep(wb, cols, long_idx, short_idx, has_long, has_short, g, 0u32, 12000, zig, mut matched_col, mut matched_cnt, mut deep_hits)
+    }
+
+    // Tier 2: Hot seeds (deep offset up to 6,000)
+    let hot_seeds: Vec<u32> = [42, 1, 123, 1234, 100, 7, 2, 3, 200, 321, 5489, 12345]
+    for seed in hot_seeds {
+        if matched_cnt >= cols.len() { break }
+        for g in gens_nonzero {
+            if matched_cnt >= cols.len() { break }
+            sweep_one_stream_deep(wb, cols, long_idx, short_idx, has_long, has_short, g, seed, 6000, zig, mut matched_col, mut matched_cnt, mut deep_hits)
+        }
+    }
+
+    // Tier 3: Common seeds (shallow-medium offset up to 512)
+    let seen_seeds: Set<u32> = Set.new()
+    let _ = seen_seeds.insert(0u32)
+    for s in hot_seeds { let _ = seen_seeds.insert(s) }
+    let common_seeds: Vec<u32> = [
+        10, 12, 13, 20, 21, 25, 30, 50, 64, 99, 128, 256, 500, 512, 1000, 1024, 1337,
+        2000, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027,
+        2048, 3141, 4096, 4242, 5000, 8080, 9999, 10000, 31415, 42069, 65535, 99999, 100000, 123456, 314159,
+    ]
+    for s in 4u32..51u32 {
+        if seen_seeds.insert(s) {
+            if matched_cnt >= cols.len() { break }
+            for g in gens_nonzero {
+                if matched_cnt >= cols.len() { break }
+                sweep_one_stream_deep(wb, cols, long_idx, short_idx, has_long, has_short, g, s, 512, zig, mut matched_col, mut matched_cnt, mut deep_hits)
+            }
+        }
+    }
+    for s in common_seeds {
+        if seen_seeds.insert(s) {
+            if matched_cnt >= cols.len() { break }
+            for g in gens_nonzero {
+                if matched_cnt >= cols.len() { break }
+                sweep_one_stream_deep(wb, cols, long_idx, short_idx, has_long, has_short, g, s, 512, zig, mut matched_col, mut matched_cnt, mut deep_hits)
+            }
+        }
+    }
+
+    for dh in deep_hits {
+        let dc = cols[dh.col_id]
+        let c = wb.sheets[dc.sheet_idx].columns[dc.col_pos]
+        let gname = gen_name(dh.gen)
+        let col_name = col_letter(c.col_idx)
+        let sheet_esc = blood_scanner.json_escape(c.sheet)
+        let hdr_esc = blood_scanner.json_escape(c.header)
+        let score = (0.95 + dh.fit.bits_raw.min(5000.0) / 100000.0).min(0.999)
+        let summary = "Deep PRNG match ($gname seed=${dh.seed} offset=${dh.stream_offset}, n=${dh.n}, r=${dh.fit.r}, transform=${dh.transform}) in ${c.sheet} $col_name${c.start_row}:$col_name${c.end_row}"
+        let detail = "{\"sheet\":\"$sheet_esc\",\"column\":\"$col_name\",\"col_idx\":${c.col_idx},\"header\":\"$hdr_esc\",\"start_row\":${c.start_row},\"end_row\":${c.end_row},\"generator\":\"$gname\",\"seed\":${dh.seed},\"stream_offset\":${dh.stream_offset},\"col_start\":${dh.col_start},\"n\":${dh.n},\"matched\":${dh.fit.matched},\"outliers\":${dh.fit.outliers},\"loc\":${dh.fit.loc},\"scale\":${dh.fit.scale},\"r\":${dh.fit.r},\"max_resid\":${dh.fit.max_resid},\"q\":${dc.q},\"bits_raw\":${dh.fit.bits_raw},\"transform\":\"${dh.transform}\"}"
+        hits.push(blood_scanner.make_hit(
+            "prng_deep_stream",
+            "prng_deep",
+            "batch_v16/prng_deep_stream",
+            "high",
+            score,
+            wb.asset,
+            summary,
+            detail,
+        ))
+    }
+}
+
+// ============================================================================
+// Rule 2: Sedivy Noisy Rescaled Copy (batch_v16/noisy_rescaled_copy)
+// ============================================================================
+
+priv struct SedivyCol {
+    sheet_idx: u64
+    col_pos: u64
+    len: u64
+}
+
+@derive(Copy)
+priv struct RatioIdx {
+    ratio: f64
+    idx: u64
+}
+
+priv struct SedivyMatch {
+    mode: str
+    n: u64
+    matched: u64
+    edited: u64
+    ratio_k: f64
+    intercept_a: f64
+    r_sq: f64
+    max_inlier_rel_err: f64
+    median_edit_rel_err: f64
+    distinct_matched: u64
+    bits_est: f64
+}
+
+priv fn check_sedivy_ratio_pair(x: [f64], y: [f64], rel_tol: f64, min_bits: f64) -> Option<SedivyMatch> {
+    let n = x.len()
+    let ratios: Vec<RatioIdx> = []
+    for i in 0u64..n {
+        if x[i].abs() > 1e-12 && y[i].abs() > 1e-12 {
+            let r = y[i] / x[i]
+            if r.is_finite() { ratios.push(RatioIdx { ratio: r, idx: i }) }
+        }
+    }
+    if ratios.len() < 7 { return .None }
+    ratios.sort_by { a, b => if a.ratio < b.ratio { .Less } else if a.ratio > b.ratio { .Greater } else { .Equal } }
+
+    let best_lo = 0u64
+    let best_hi = 0u64
+    let left = 0u64
+    for right in 0u64..ratios.len() {
+        let rr = ratios[right].ratio
+        while left < right {
+            let rl = ratios[left].ratio
+            if (rr - rl).abs() <= 2.0 * rel_tol * rr.abs().max(rl.abs()) { break }
+            left += 1
+        }
+        if right - left > best_hi - best_lo {
+            best_lo = left
+            best_hi = right
+        }
+    }
+
+    let cluster_len = best_hi - best_lo + 1
+    let min_matched = if n <= 14 { 7u64 } else { std.num.max(8u64, ((0.55 * n.to_f64()).ceil()).to_u64()) }
+    if cluster_len < min_matched { return .None }
+
+    let k = ratios[(best_lo + best_hi) / 2].ratio
+    if !k.is_finite() || k.abs() < 1e-9 || k.abs() > 1e9 { return .None }
+    if (k - 1.0).abs() <= 1e-6 || (k + 1.0).abs() <= 1e-6 { return .None }
+    if is_unit_small_ratio_or_sqrt(k) { return .None }
+
+    let inliers_x: Vec<f64> = []
+    let max_inlier_err = 0.0f64
+    let edit_errs: Vec<f64> = []
+    let edited = 0u64
+    for i in 0u64..n {
+        let pred = k * x[i]
+        let denom = y[i].abs().max(pred.abs()).max(1e-12)
+        let rel = (y[i] - pred).abs() / denom
+        if rel <= rel_tol && x[i].abs() > 1e-12 && y[i].abs() > 1e-12 {
+            inliers_x.push(x[i])
+            if rel > max_inlier_err { max_inlier_err = rel }
+        } else {
+            edited += 1
+            if x[i].abs() > 1e-12 || y[i].abs() > 1e-12 {
+                edit_errs.push(rel)
+            }
+        }
+    }
+
+    let matched = inliers_x.len()
+    if matched < min_matched || edited == 0 || edited * 100 > n * 45 || edit_errs.is_empty() {
+        return .None
+    }
+    sort_f64(mut edit_errs)
+    let med_edit = edit_errs[edit_errs.len() / 2]
+    if med_edit < 0.01 { return .None }
+
+    if !is_variable(inliers_x) { return .None }
+    if !has_4dp_precision(inliers_x) { return .None }
+    let distinct = distinct_approx(inliers_x)
+    if distinct < 7 || distinct * 10 < matched * 7 { return .None }
+
+    let eff_err = max_inlier_err.max(1e-9)
+    let per_val_bits = (1.0 / eff_err).log2().min(28.0)
+    let bits_est = (distinct - 1).to_f64() * per_val_bits
+    if bits_est < min_bits { return .None }
+
+    .Some(SedivyMatch {
+        mode: "partial_rescaled",
+        n,
+        matched,
+        edited,
+        ratio_k: k,
+        intercept_a: 0.0,
+        r_sq: 1.0,
+        max_inlier_rel_err: max_inlier_err,
+        median_edit_rel_err: med_edit,
+        distinct_matched: distinct,
+        bits_est,
+    })
+}
+
+priv fn check_sedivy_shifted_partial(x: [f64], y: [f64], rel_tol: f64, min_bits: f64) -> Option<SedivyMatch> {
+    let n = x.len()
+    if n < 12 { return .None }
+    let ratios: Vec<RatioIdx> = []
+    for i in 1u64..n {
+        let dx = x[i] - x[i - 1]
+        let dy = y[i] - y[i - 1]
+        if dx.abs() > 1e-9 && dy.abs() > 1e-9 {
+            let r = dy / dx
+            if r.is_finite() { ratios.push(RatioIdx { ratio: r, idx: i }) }
+        }
+    }
+    if ratios.len() < 7 { return .None }
+    ratios.sort_by { a, b => if a.ratio < b.ratio { .Less } else if a.ratio > b.ratio { .Greater } else { .Equal } }
+
+    let best_lo = 0u64
+    let best_hi = 0u64
+    let left = 0u64
+    for right in 0u64..ratios.len() {
+        let rr = ratios[right].ratio
+        while left < right {
+            let rl = ratios[left].ratio
+            if (rr - rl).abs() <= 2.0 * rel_tol * rr.abs().max(rl.abs()) { break }
+            left += 1
+        }
+        if right - left > best_hi - best_lo {
+            best_lo = left
+            best_hi = right
+        }
+    }
+    if best_hi - best_lo + 1 < 6 { return .None }
+    let k = ratios[(best_lo + best_hi) / 2].ratio
+    if !k.is_finite() || k.abs() < 1e-9 || k.abs() > 1e9 { return .None }
+    if (k - 1.0).abs() <= 1e-6 || (k + 1.0).abs() <= 1e-6 || is_unit_small_ratio_or_sqrt(k) { return .None }
+
+    let intercepts: Vec<f64> = []
+    for i in 0u64..n { intercepts.push(y[i] - k * x[i]) }
+    sort_f64(mut intercepts)
+    let a = intercepts[intercepts.len() / 2]
+    let max_y = 1.0f64
+    for v in y { if v.abs() > max_y { max_y = v.abs() } }
+    if a.abs() <= 1e-6 * max_y { return .None }
+
+    let min_matched = std.num.max(8u64, ((0.60 * n.to_f64()).ceil()).to_u64())
+    let inliers_x: Vec<f64> = []
+    let max_inlier_err = 0.0f64
+    let edit_errs: Vec<f64> = []
+    let edited = 0u64
+    for i in 0u64..n {
+        let pred = a + k * x[i]
+        let denom = y[i].abs().max(pred.abs()).max(1e-12)
+        let rel = (y[i] - pred).abs() / denom
+        if rel <= rel_tol {
+            inliers_x.push(x[i])
+            if rel > max_inlier_err { max_inlier_err = rel }
+        } else {
+            edited += 1
+            edit_errs.push(rel)
+        }
+    }
+    let matched = inliers_x.len()
+    if matched < min_matched || edited == 0 || edited * 100 > n * 40 || edit_errs.is_empty() { return .None }
+    sort_f64(mut edit_errs)
+    let med_edit = edit_errs[edit_errs.len() / 2]
+    if med_edit < 0.01 { return .None }
+    if !is_variable(inliers_x) || !has_4dp_precision(inliers_x) { return .None }
+    let distinct = distinct_approx(inliers_x)
+    if distinct < 7 || distinct * 10 < matched * 7 { return .None }
+    let eff_err = max_inlier_err.max(1e-9)
+    let bits_est = (distinct - 1).to_f64() * (1.0 / eff_err).log2().min(28.0)
+    if bits_est < min_bits + 20.0 { return .None }
+
+    .Some(SedivyMatch {
+        mode: "partial_affine_rescaled",
+        n,
+        matched,
+        edited,
+        ratio_k: k,
+        intercept_a: a,
+        r_sq: 1.0,
+        max_inlier_rel_err: max_inlier_err,
+        median_edit_rel_err: med_edit,
+        distinct_matched: distinct,
+        bits_est,
+    })
+}
+
+priv fn check_sedivy_additive_jitter(x: [f64], y: [f64]) -> Option<SedivyMatch> {
+    let n = x.len()
+    if n < 16 { return .None }
+    // Require genuinely rough non-monotonic data (excludes smooth biological/physical curves)
+    let tp = turning_points(x)
+    if tp * 100 < (n - 2) * 35 { return .None }
+    if distinct_approx(x) < 12 { return .None }
+
+    let sx = 0.0f64
+    let sy = 0.0f64
+    for i in 0u64..n {
+        sx += x[i]
+        sy += y[i]
+    }
+    let mx = sx / n.to_f64()
+    let my = sy / n.to_f64()
+    let vx = 0.0f64
+    let vy = 0.0f64
+    let cov = 0.0f64
+    for i in 0u64..n {
+        let dx = x[i] - mx
+        let dy = y[i] - my
+        vx += dx * dx
+        vy += dy * dy
+        cov += dx * dy
+    }
+    if vx <= 1e-24 || vy <= 1e-24 { return .None }
+    let k = cov / vx
+    let a = my - k * mx
+    if !k.is_finite() || !a.is_finite() || k.abs() < 1e-9 || k.abs() > 1e9 { return .None }
+    if (k - 1.0).abs() <= 1e-4 || (k + 1.0).abs() <= 1e-4 || is_unit_small_ratio_or_sqrt(k) { return .None }
+
+    let r = cov / (vx * vy).sqrt()
+    let r_sq = r * r
+    if r_sq < 0.9998 { return .None }
+
+    let sd_y = (vy / n.to_f64()).sqrt()
+    let resids = Vec.with_capacity<f64>(n)
+    let ss_res = 0.0f64
+    let max_res = 0.0f64
+    let nonzero_res = 0u64
+    for i in 0u64..n {
+        let e = y[i] - (a + k * x[i])
+        resids.push(e)
+        ss_res += e * e
+        if e.abs() > max_res { max_res = e.abs() }
+        if e.abs() > 1e-10 * y[i].abs().max(1.0) { nonzero_res += 1 }
+    }
+    let rms = (ss_res / n.to_f64()).sqrt()
+    let rel_rms = rms / sd_y
+    // Must have real non-zero additive jitter (not an exact unperturbed formula copy)
+    if rel_rms < 1e-5 || rel_rms > 0.015 || max_res > 0.06 * sd_y { return .None }
+    if nonzero_res * 2 < n { return .None }
+
+    // Residual white-noise guard: reject smooth systematic non-linearity (high lag-1 autocorrelation)
+    let mr = 0.0f64
+    for e in resids { mr += e }
+    mr /= n.to_f64()
+    let num = 0.0f64
+    let den = 0.0f64
+    for i in 0u64..n {
+        let d = resids[i] - mr
+        den += d * d
+        if i + 1 < n {
+            num += d * (resids[i + 1] - mr)
+        }
+    }
+    if den > 1e-24 {
+        let lag1 = (num / den).abs()
+        if lag1 >= 0.45 { return .None }
+    }
+
+    let bits_est = (n - 2).to_f64() * (1.0 / rel_rms.max(1e-6)).log2()
+    if bits_est < 120.0 { return .None }
+
+    .Some(SedivyMatch {
+        mode: "additive_noise_rescaled",
+        n,
+        matched: n,
+        edited: nonzero_res,
+        ratio_k: k,
+        intercept_a: a,
+        r_sq,
+        max_inlier_rel_err: rel_rms,
+        median_edit_rel_err: rel_rms,
+        distinct_matched: distinct_approx(x),
+        bits_est,
+    })
+}
+
+priv fn scan_noisy_rescaled_copy(wb: blood_scanner.WorkbookData, mut hits: Vec<blood_scanner.Hit>) {
+    let all_cols: Vec<SedivyCol> = []
+
+    for si in 0u64..wb.sheets.len() {
+        let sheet = wb.sheets[si]
+        if blood_scanner.workbook.is_derived_or_template_sheet(sheet.name) ||
+            blood_scanner.workbook.is_inset_or_zoom_sheet(sheet.name) ||
+            is_disclosed_text(sheet.name) {
+            continue
+        }
+        for ci in 0u64..sheet.columns.len() {
+            let c = sheet.columns[ci]
+            let n = c.values.len()
+            if n < 10 || n > 2048 { continue }
+            if c.formula_count.to_u64() * 4 >= c.rows.len() { continue }
+            if is_sedivy_norm_or_stat_header(c.header) || is_disclosed_text(c.header) { continue }
+            let x = c.values.view_of()
+            if !is_variable(x) ||
+                blood_scanner.workbook.is_date_serials(x) ||
+                blood_scanner.workbook.is_uniform_step_grid(x, 0.8) ||
+                blood_scanner.workbook.is_low_entropy_binary_pct(x) ||
+                !has_4dp_precision(x) {
+                continue
+            }
+            all_cols.push(SedivyCol { sheet_idx: si, col_pos: ci, len: n })
+        }
+    }
+
+    if all_cols.len() < 2 { return }
+    all_cols.sort_by { a, b =>
+        if a.len < b.len { .Less }
+        else if a.len > b.len { .Greater }
+        else if a.sheet_idx < b.sheet_idx { .Less }
+        else if a.sheet_idx > b.sheet_idx { .Greater }
+        else if a.col_pos < b.col_pos { .Less }
+        else if a.col_pos > b.col_pos { .Greater }
+        else { .Equal }
+    }
+
+    let emitted = 0u64
+    let start = 0u64
+    while start < all_cols.len() && emitted < 12 {
+        let cur_len = all_cols[start].len
+        let end = start + 1
+        while end < all_cols.len() && all_cols[end].len == cur_len { end += 1 }
+        let bucket_sz = end - start
+        if bucket_sz >= 2 && bucket_sz <= 250 {
+            for ii in start..end {
+                if emitted >= 12 { break }
+                let ca = wb.sheets[all_cols[ii].sheet_idx].columns[all_cols[ii].col_pos]
+                let la = blood_scanner.workbook.split_header_tokens(ca.header)
+                for jj in (ii + 1)..end {
+                    if emitted >= 12 { break }
+                    let cb = wb.sheets[all_cols[jj].sheet_idx].columns[all_cols[jj].col_pos]
+                    let lb = blood_scanner.workbook.split_header_tokens(cb.header)
+                    let same_sheet = ca.sheet == cb.sheet
+                    if same_sheet && !la.is_empty() && la == lb { continue }
+                    if blood_scanner.workbook.is_benign_header_pair(ca.header, cb.header, ca.sheet, cb.sheet) { continue }
+                    if !same_sheet && !la.is_empty() && la == lb && blood_scanner.workbook.is_control_header(ca.header) { continue }
+
+                    let xa = ca.values.view_of()
+                    let xb = cb.values.view_of()
+                    let found = check_sedivy_ratio_pair(xa, xb, 1e-6, 120.0)
+                    if found.is_none() {
+                        found = check_sedivy_shifted_partial(xa, xb, 1e-6, 120.0)
+                    }
+                    if found.is_none() {
+                        found = check_sedivy_additive_jitter(xa, xb)
+                    }
+                    if found is .Some(m) {
+                        emitted += 1
+                        let col_a = col_letter(ca.col_idx)
+                        let col_b = col_letter(cb.col_idx)
+                        let sa_esc = blood_scanner.json_escape(ca.sheet)
+                        let sb_esc = blood_scanner.json_escape(cb.sheet)
+                        let ha_esc = blood_scanner.json_escape(ca.header)
+                        let hb_esc = blood_scanner.json_escape(cb.header)
+                        let score = (0.90 + m.bits_est.min(2000.0) / 25000.0).min(0.995)
+                        let summary = "Noisy rescaled copy (${m.mode}, ${m.matched}/${m.n} matched, ${m.edited} edited, k=${m.ratio_k}) between [${ca.sheet}:$col_a(${ca.header})] and [${cb.sheet}:$col_b(${cb.header})]"
+                        let detail = "{\"mode\":\"${m.mode}\",\"sheet_a\":\"$sa_esc\",\"column_a\":\"$col_a\",\"col_idx_a\":${ca.col_idx},\"header_a\":\"$ha_esc\",\"start_row_a\":${ca.start_row},\"end_row_a\":${ca.end_row},\"sheet_b\":\"$sb_esc\",\"column_b\":\"$col_b\",\"col_idx_b\":${cb.col_idx},\"header_b\":\"$hb_esc\",\"start_row_b\":${cb.start_row},\"end_row_b\":${cb.end_row},\"same_sheet\":$same_sheet,\"n\":${m.n},\"matched\":${m.matched},\"edited\":${m.edited},\"ratio_k\":${m.ratio_k},\"intercept_a\":${m.intercept_a},\"r_sq\":${m.r_sq},\"max_inlier_rel_err\":${m.max_inlier_rel_err},\"median_edit_rel_err\":${m.median_edit_rel_err},\"distinct_matched_vals\":${m.distinct_matched},\"bits_est\":${m.bits_est}}"
+                        hits.push(blood_scanner.make_hit(
+                            "noisy_rescaled_copy",
+                            "prng_deep",
+                            "batch_v16/noisy_rescaled_copy",
+                            "high",
+                            score,
+                            wb.asset,
+                            summary,
+                            detail,
+                        ))
+                    }
+                }
+            }
+        }
+        start = end
+    }
+}
+
+// ============================================================================
+// Rule 3: Chained Short-Group PRNG Streams (batch_v8/chained_short_group_prng)
+// ============================================================================
+
+priv struct ShortGroup {
+    sheet_idx: u64
+    col_pos: u64
+    n: u64
+    q: f64
+    non_mono: bool
+}
+
+priv struct MatchedGroup {
+    group_idx: u64
+    offset: u64
+    n: u64
+    loc: f64
+    scale: f64
+    bits: f64
+    max_resid: f64
+    non_mono: bool
+}
+
+priv struct ChainCandidate {
+    gen: GenKind
+    seed: u32
+    layout: str
+    stride: u64
+    total_bits: f64
+    total_draws: u64
+    groups: Vec<MatchedGroup>
+}
+
+priv fn fit_short_group(x: [f64], z: [f64], q: f64, is_uniform: bool) -> Option<AffineFit> {
+    let n = x.len()
+    if n < 4 || z.len() < n { return .None }
+    let .Some(fit) = fit_affine_verified(x, z, q, 0.0, n, false) else { return .None }
+    // Sanity check: fitted center must lie inside observed range
+    let xmin = x[0]
+    let xmax = x[0]
+    for v in x {
+        if v < xmin { xmin = v }
+        if v > xmax { xmax = v }
+    }
+    let center = fit.loc + (if is_uniform { 0.5 * fit.scale } else { 0.0 })
+    if center < xmin || center > xmax { return .None }
+    .Some(fit)
+}
+
+priv fn is_duplicate_shifted_group(wb: blood_scanner.WorkbookData, g: ShortGroup, prior: [MatchedGroup], groups: [ShortGroup]) -> bool {
+    let xc = wb.sheets[g.sheet_idx].columns[g.col_pos].values.view_of()
+    for pm in prior {
+        let pg = groups[pm.group_idx]
+        if pg.n != g.n { continue }
+        let xp = wb.sheets[pg.sheet_idx].columns[pg.col_pos].values.view_of()
+        let dmin = xc[0] - xp[0]
+        let dmax = dmin
+        for i in 1u64..g.n {
+            let d = xc[i] - xp[i]
+            if d < dmin { dmin = d }
+            if d > dmax { dmax = d }
+        }
+        if dmax - dmin <= 1.1 * g.q.max(pg.q) { return true }
+    }
+    false
+}
+
+priv fn extend_sequential_chain(
+    wb: blood_scanner.WorkbookData,
+    groups: [ShortGroup],
+    start_idx: u64,
+    first_off: u64,
+    first_fit: AffineFit,
+    gen: GenKind,
+    seed: u32,
+    stream: [f64],
+    zig: ZigTables,
+) -> Option<ChainCandidate> {
+    let is_u = gen_is_uniform(gen)
+    let g0 = groups[start_idx]
+    let chain: Vec<MatchedGroup> = [MatchedGroup {
+        group_idx: start_idx,
+        offset: first_off,
+        n: g0.n,
+        loc: first_fit.loc,
+        scale: first_fit.scale,
+        bits: first_fit.bits_raw,
+        max_resid: first_fit.max_resid,
+        non_mono: g0.non_mono,
+    }]
+    let cur_end = first_off + g0.n
+    let s_buf: Vec<f64> = []
+    let use_buf = false
+    let lim_g = std.num.min(groups.len(), start_idx + 32)
+
+    for gi in (start_idx + 1)..lim_g {
+        let g = groups[gi]
+        if is_duplicate_shifted_group(wb, g, chain, groups) { break }
+        let x = wb.sheets[g.sheet_idx].columns[g.col_pos].values.view_of()
+        let need = cur_end + g.n + MAX_CHAIN_GAP
+        let cur_len = if use_buf { s_buf.len() } else { stream.len() }
+        if need > cur_len {
+            s_buf = generate_stream(gen, seed, std.num.max(need, cur_len * 2), zig)
+            use_buf = true
+        }
+        let sref = if use_buf { s_buf.view_of() } else { stream }
+
+        // First try exact zero-gap contiguous offset
+        let best_fit: Option<AffineFit> = fit_short_group(x, sref[cur_end..cur_end + g.n], g.q, is_u)
+        let best_off = cur_end
+        if best_fit.is_none() {
+            // Scan small gaps 1..=MAX_CHAIN_GAP using fast anchor correlation precheck
+            let best_r = 0.0f64
+            let best_gap = 0u64
+            for gap in 1u64..(MAX_CHAIN_GAP + 1) {
+                let off = cur_end + gap
+                let r = anchor_corr(x, 0, sref, off, g.n)
+                if r > best_r {
+                    best_r = r
+                    best_gap = gap
+                }
+            }
+            if best_r >= 0.999 {
+                let off = cur_end + best_gap
+                best_fit = fit_short_group(x, sref[off..off + g.n], g.q, is_u)
+                best_off = off
+            }
+        }
+        if best_fit is .Some(f) {
+            chain.push(MatchedGroup {
+                group_idx: gi,
+                offset: best_off,
+                n: g.n,
+                loc: f.loc,
+                scale: f.scale,
+                bits: f.bits_raw,
+                max_resid: f.max_resid,
+                non_mono: g.non_mono,
+            })
+            cur_end = best_off + g.n
+        } else {
+            break
+        }
+    }
+
+    if chain.len() < 3 { return .None }
+    let total_draws = 0u64
+    let total_bits = 0.0f64
+    let non_mono_cnt = 0u64
+    for mg in chain {
+        total_draws += mg.n
+        total_bits += mg.bits
+        if mg.non_mono { non_mono_cnt += 1 }
+    }
+    if total_draws < 12 || non_mono_cnt < 2 || total_bits < 72.0 { return .None }
+    .Some(ChainCandidate {
+        gen,
+        seed,
+        layout: "sequential",
+        stride: 1,
+        total_bits,
+        total_draws,
+        groups: move chain,
+    })
+}
+
+priv fn try_row_major_chain(
+    wb: blood_scanner.WorkbookData,
+    groups: [ShortGroup],
+    start_idx: u64,
+    gen: GenKind,
+    seed: u32,
+    stream: [f64],
+) -> Option<ChainCandidate> {
+    let g0 = groups[start_idx]
+    if start_idx + 3 > groups.len() { return .None }
+    let sheet_idx = g0.sheet_idx
+    let n = g0.n
+    let is_u = gen_is_uniform(gen)
+    let x0 = wb.sheets[sheet_idx].columns[g0.col_pos].values.view_of()
+
+    let best: Option<ChainCandidate> = .None
+    for stride in 2u64..13 {
+        if n * stride > stream.len() { continue }
+        let z0 = Vec.with_capacity<f64>(n)
+        for k in 0u64..n { z0.push(stream[k * stride]) }
+        let .Some(f0) = fit_short_group(x0, z0, g0.q, is_u) else { continue }
+        let chain: Vec<MatchedGroup> = [MatchedGroup {
+            group_idx: start_idx, offset: 0, n, loc: f0.loc, scale: f0.scale, bits: f0.bits_raw, max_resid: f0.max_resid, non_mono: g0.non_mono,
+        }]
+        for step in 1u64..stride {
+            let gi = start_idx + step
+            if gi >= groups.len() { break }
+            let g = groups[gi]
+            if g.sheet_idx != sheet_idx || g.n != n { break }
+            if step + (n - 1) * stride >= stream.len() { break }
+            let zk = Vec.with_capacity<f64>(n)
+            for k in 0u64..n { zk.push(stream[step + k * stride]) }
+            let xk = wb.sheets[sheet_idx].columns[g.col_pos].values.view_of()
+            if fit_short_group(xk, zk, g.q, is_u) is .Some(fk) {
+                chain.push(MatchedGroup {
+                    group_idx: gi, offset: step, n, loc: fk.loc, scale: fk.scale, bits: fk.bits_raw, max_resid: fk.max_resid, non_mono: g.non_mono,
+                })
+            } else {
+                break
+            }
+        }
+        if chain.len() < 3 { continue }
+        let total_draws = 0u64
+        let total_bits = 0.0f64
+        let non_mono_cnt = 0u64
+        for mg in chain {
+            total_draws += mg.n
+            total_bits += mg.bits
+            if mg.non_mono { non_mono_cnt += 1 }
+        }
+        if total_draws >= 12 && non_mono_cnt >= 2 && total_bits >= 72.0 {
+            let better = if best is .Some(prev) { total_bits > prev.total_bits } else { true }
+            if better {
+                best = .Some(ChainCandidate {
+                    gen, seed, layout: "row_major", stride, total_bits, total_draws, groups: move chain,
+                })
+            }
+        }
+    }
+    best
+}
+
+priv fn scan_chained_short_groups(wb: blood_scanner.WorkbookData, disclosed: bool, zig: ZigTables, mut hits: Vec<blood_scanner.Hit>) {
+    if disclosed { return }
+    let groups: Vec<ShortGroup> = []
+    for si in 0u64..wb.sheets.len() {
+        let sheet = wb.sheets[si]
+        if is_disclosed_text(sheet.name) || blood_scanner.workbook.is_derived_or_template_sheet(sheet.name) {
+            continue
+        }
+        for ci in 0u64..sheet.columns.len() {
+            let c = sheet.columns[ci]
+            let n = c.values.len()
+            if n < 4 || n > 15 { continue }
+            if c.formula_count.to_u64() * 2 > c.rows.len() { continue }
+            if is_disclosed_text(c.header) ||
+                blood_scanner.workbook.is_axis_or_coord_header(c.header) ||
+                blood_scanner.workbook.is_summary_header(c.header) {
+                continue
+            }
+            let x = c.values.view_of()
+            if blood_scanner.workbook.is_date_serials(x) || is_arithmetic_or_geometric_grid(x) {
+                continue
+            }
+            // High-precision continuous float gate (>= 4 decimal places; blocks integer & 2dp FPs!)
+            let dp4 = count_ge_dp(x, 1000.0, 16)
+            if dp4 + 1 < n { continue }
+            let q = estimate_precision(x)
+            if q > 1e-4 { continue }
+            if distinct_approx(x) < std.num.min(n, 4) { continue }
+            let sig = robust_sigma(x)
+            if sig <= 0.0 || q > 0.01 * sig { continue }
+
+            groups.push(ShortGroup {
+                sheet_idx: si,
+                col_pos: ci,
+                n,
+                q,
+                non_mono: is_variable(x),
+            })
+            if groups.len() >= MAX_CHAIN_GROUPS { break }
+        }
+        if groups.len() >= MAX_CHAIN_GROUPS { break }
+    }
+    if groups.len() < 3 { return }
+
+    // Build 4-element affine-invariant shape anchor index over all short groups
+    let anchor_entries: Vec<AnchorEntry> = []
+    for gi in 0u64..groups.len() {
+        let g = groups[gi]
+        let x = wb.sheets[g.sheet_idx].columns[g.col_pos].values.view_of()
+        let keys: Vec<u64> = []
+        shape4_col_keys(x, 0, mut keys)
+        for key in keys {
+            anchor_entries.push(AnchorEntry { key, col_idx: gi.to_u32(), col_off: 0u32 })
+        }
+    }
+    if anchor_entries.is_empty() { return }
+    let idx = build_anchor_index(move anchor_entries)
+
+    let claimed = Vec.filled<bool>(groups.len(), false)
+    let chains: Vec<ChainCandidate> = []
+
+    let gens_all: Vec<GenKind> = [
+        .MatlabNormal, .MatlabUniform, .NumpyMtNormal, .NumpyMtUniform,
+        .NumpyPcg64Normal, .NumpyPcg64Uniform, .RNormal, .RUniform,
+        .PythonGauss, .PythonUniform,
+    ]
+    let gens_nz: Vec<GenKind> = [
+        .MatlabNormal, .NumpyMtNormal, .NumpyMtUniform,
+        .NumpyPcg64Normal, .NumpyPcg64Uniform, .RNormal, .RUniform,
+        .PythonGauss, .PythonUniform,
+    ]
+    let hot_seeds: Vec<u32> = [0, 42, 1, 123, 1234, 100, 7, 2, 3, 10, 12, 13, 200, 321, 1000, 2020, 2021, 2022, 2023, 2024, 2025, 2026, 5489, 12345]
+    let seen_seeds: Set<u32> = Set.new()
+    let seed_plan: Vec<(u32, u64)> = []
+    for s in hot_seeds {
+        if seen_seeds.insert(s) { seed_plan.push((s, 1024u64)) }
+    }
+    for s in 4u32..51u32 {
+        if seen_seeds.insert(s) { seed_plan.push((s, 256u64)) }
+    }
+
+    for entry in seed_plan {
+        let (seed, depth) = entry
+        let all_claimed = true
+        for c_flag in claimed {
+            if !c_flag { all_claimed = false; break }
+        }
+        if all_claimed { break }
+
+        let gens = if seed == 0u32 { gens_all.view_of() } else { gens_nz.view_of() }
+        for gen in gens {
+            let stream = generate_stream(gen, seed, depth, zig)
+            let is_u = gen_is_uniform(gen)
+            let lim = depth - 4
+            for pos in 0u64..lim {
+                let .Some(key) = shape4_stream_key(stream, pos) else { continue }
+                if !index_maybe_contains(idx, key) { continue }
+                let p = index_lower_bound(idx.entries, key)
+                while p < idx.entries.len() && idx.entries[p].key == key {
+                    let gi = idx.entries[p].col_idx.to_u64()
+                    if !claimed[gi] && gi + 2 < groups.len() {
+                        let g = groups[gi]
+                        if pos + g.n <= depth {
+                            let x = wb.sheets[g.sheet_idx].columns[g.col_pos].values.view_of()
+                            if fit_short_group(x, stream[pos..pos + g.n], g.q, is_u) is .Some(f0) {
+                                if extend_sequential_chain(wb, groups, gi, pos, f0, gen, seed, stream, zig) is .Some(ch) {
+                                    for mg in ch.groups { claimed[mg.group_idx] = true }
+                                    chains.push(move ch)
+                                }
+                            }
+                        }
+                    }
+                    p += 1
+                }
+            }
+            // Also check row-major 2D matrix draws starting at offset 0
+            for gi in 0u64..groups.len() {
+                if !claimed[gi] && gi + 2 < groups.len() {
+                    if try_row_major_chain(wb, groups, gi, gen, seed, stream) is .Some(ch) {
+                        for mg in ch.groups { claimed[mg.group_idx] = true }
+                        chains.push(move ch)
+                    }
+                }
+            }
+        }
+    }
+
+    for ch in chains {
+        let gname = gen_name(ch.gen)
+        let first_g = groups[ch.groups[0].group_idx]
+        let first_col = wb.sheets[first_g.sheet_idx].columns[first_g.col_pos]
+        let first_letter = col_letter(first_col.col_idx)
+        let sheet_esc = blood_scanner.json_escape(first_col.sheet)
+        let gjson = std.bytes.Bytes.with_capacity(512)
+        gjson.push_byte(91u8)
+        for i in 0u64..ch.groups.len() {
+            if i > 0 { gjson.push_byte(44u8) }
+            let mg = ch.groups[i]
+            let g = groups[mg.group_idx]
+            let c = wb.sheets[g.sheet_idx].columns[g.col_pos]
+            let sh = blood_scanner.json_escape(c.sheet)
+            let hd = blood_scanner.json_escape(c.header)
+            let cl = col_letter(c.col_idx)
+            gjson.push_str("{\"sheet\":\"$sh\",\"column\":\"$cl\",\"header\":\"$hd\",\"start_row\":${c.start_row},\"n\":${mg.n},\"offset\":${mg.offset},\"loc\":${mg.loc},\"scale\":${mg.scale},\"bits\":${mg.bits},\"max_resid\":${mg.max_resid}}")
+        }
+        gjson.push_byte(93u8)
+        let groups_str = gjson.to_str() ?? "[]"
+        let summary = "Chained short-group PRNG stream ($gname seed=${ch.seed}, ${ch.layout}, ${ch.groups.len()} groups / ${ch.total_draws} draws, ${ch.total_bits} bits) starting at ${first_col.sheet} $first_letter${first_col.start_row}"
+        let detail = "{\"sheet\":\"$sheet_esc\",\"method\":\"$gname\",\"generator\":\"$gname\",\"seed\":${ch.seed},\"layout\":\"${ch.layout}\",\"stride\":${ch.stride},\"group_count\":${ch.groups.len()},\"total_draws\":${ch.total_draws},\"B_raw\":${ch.total_bits},\"groups\":$groups_str}"
+        hits.push(blood_scanner.make_hit(
+            "chained_short_group_prng",
+            "source_data_v8",
+            "batch_v8/chained_short_group_prng",
+            "high",
+            0.98,
+            wb.asset,
+            summary,
+            detail,
+        ))
+    }
+}
+
+// ============================================================================
+// Public Entry Point
+// ============================================================================
+
+pub fn scan_workbook_prng_deep(wb: blood_scanner.WorkbookData, disclosed: bool) -> Vec<blood_scanner.Hit> {
+    let hits: Vec<blood_scanner.Hit> = []
+    if wb.sheets.is_empty() { return hits }
+    let zig = build_zig_tables()
+    scan_prng_deep_stream(wb, disclosed, zig, mut hits)
+    scan_noisy_rescaled_copy(wb, mut hits)
+    scan_chained_short_groups(wb, disclosed, zig, mut hits)
+    hits
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "prng_deep_generators_bit_exact" {
+    let zig = build_zig_tables()
+    let mn0 = generate_stream(.MatlabNormal, 0, 4, zig)
+    assert (mn0[0] - 0.537667139546100).abs() < 1e-12
+    assert (mn0[1] - 1.833885014595084).abs() < 1e-12
+    assert (mn0[2] + 2.258846861003651).abs() < 1e-12
+    assert (mn0[3] - 0.862173320368118).abs() < 1e-12
+
+    let mn5004 = generate_stream(.MatlabNormal, 0, 5004, zig)
+    assert (mn5004[5000] + 0.427742822713063).abs() < 1e-12
+    assert (mn5004[5001] + 0.579373140591606).abs() < 1e-12
+    assert (mn5004[5002] - 0.925968381578103).abs() < 1e-12
+    assert (mn5004[5003] - 0.005510408248927).abs() < 1e-12
+
+    let mu0 = generate_stream(.MatlabUniform, 0, 4, zig)
+    assert (mu0[0] - 0.814723686393179).abs() < 1e-12
+    assert (mu0[1] - 0.905791937075619).abs() < 1e-12
+
+    let nmn42 = generate_stream(.NumpyMtNormal, 42, 4, zig)
+    assert (nmn42[0] - 0.496714153011233).abs() < 1e-12
+    assert (nmn42[1] + 0.138264301171185).abs() < 1e-12
+
+    let pcgn42 = generate_stream(.NumpyPcg64Normal, 42, 4, zig)
+    assert (pcgn42[0] - 0.304717079754431).abs() < 1e-12
+    assert (pcgn42[1] + 1.039984106240496).abs() < 1e-12
+
+    let ru42 = generate_stream(.RUniform, 42, 4, zig)
+    assert (ru42[0] - 0.914806043496355).abs() < 1e-12
+    let rn42 = generate_stream(.RNormal, 42, 4, zig)
+    assert (rn42[0] - 1.370958447146668).abs() < 1e-12
+    assert (rn42[1] + 0.564698171396089).abs() < 1e-12
+
+    let pg42 = generate_stream(.PythonGauss, 42, 4, zig)
+    assert (pg42[0] + 0.144090329577928).abs() < 1e-12
+    let pu42 = generate_stream(.PythonUniform, 42, 4, zig)
+    assert (pu42[0] - 0.639426798457884).abs() < 1e-12
+    let pnv42 = generate_stream(.PythonNormalvariate, 42, 4, zig)
+    assert (pnv42[0] - 0.245326341707863).abs() < 1e-12
+}
+
+test "prng_deep_smoke_end_to_end" {
+    let zig = build_zig_tables()
+    let mn = generate_stream(.MatlabNormal, 0, 5050, zig)
+    let vals: Vec<f64> = []
+    let rows: Vec<u32> = []
+    let raws: Vec<str> = []
+    let forms: Vec<str> = []
+    for i in 0u64..20 {
+        let v = 12.5 + 3.2 * mn[5000 + i]
+        vals.push(v)
+        rows.push((i + 2).to_u32())
+        raws.push("$v")
+        forms.push("")
+    }
+    let col = blood_scanner.WorkbookColumn {
+        sheet: "Fig 2",
+        col_idx: 2u32,
+        header: "Treated",
+        start_row: 2u32,
+        end_row: 21u32,
+        rows,
+        values: vals,
+        raw_texts: raws,
+        formulas: forms,
+        formula_count: 0u32,
+    }
+    let wb = blood_scanner.WorkbookData {
+        asset: "test_deep.xlsx",
+        sheets: [blood_scanner.WorkbookSheet { name: "Fig 2", columns: [col], total_cells: 20 }],
+        volatile_formula_cells: 0,
+        total_formula_cells: 0,
+    }
+    let hits = scan_workbook_prng_deep(wb, false)
+    assert hits.len() >= 1
+    assert hits[0].rule == "prng_deep_stream"
+    assert hits[0].scanner_name == "batch_v16/prng_deep_stream"
+    assert blood_scanner.review.scanner_name(hits[0]) == "batch_v16/prng_deep_stream"
+}
