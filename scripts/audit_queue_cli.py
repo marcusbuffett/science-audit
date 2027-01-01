@@ -103,6 +103,7 @@ ZERO_TP_RULES: tuple[str, ...] = (
 
 RETIRED_RULES: tuple[str, ...] = (
     "batch_v1/trace_clone",
+    "batch_v3/panel_reuse",
     "batch_v15/row_stratified_keyboard_mashing",
     "batch_v15/piecewise_linear_spectral_patch",
     "batch_v14/xlsx_very_hidden_sheet",
