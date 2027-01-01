@@ -227,10 +227,15 @@ priv fn single(asset: str, c: blood_scanner.WorkbookColumn, bank: [Stream], mut 
         }
     }
     if x.len() < 20 { return }
+    if blood_scanner.workbook.is_axis_or_coord_header(c.header) ||
+        blood_scanner.workbook.is_summary_header(c.header) ||
+        blood_scanner.workbook.is_transform_or_derived_header(c.header) { return }
+    if blood_scanner.workbook.is_date_serials(x) || blood_scanner.workbook.is_uniform_step_grid(x, 0.8) { return }
     let regimes: Vec<i32> = []
     for v in x {
-        let fine = (v * 10000.0 - (v * 10000.0).round()).abs() > 1e-6
-        let coarse = (v * 10.0 - (v * 10.0).round()).abs() <= 1e-9
+        let trivial = v.abs() <= 1e-12 || (v - 1.0).abs() <= 1e-12 || (v + 1.0).abs() <= 1e-12
+        let fine = !trivial && (v * 10000.0 - (v * 10000.0).round()).abs() > 1e-6
+        let coarse = !trivial && (v * 10.0 - (v * 10.0).round()).abs() <= 1e-9
         regimes.push(if fine { 1 } else if coarse { -1 } else { 0 })
     }
     let left = 0i32
@@ -242,7 +247,26 @@ priv fn single(asset: str, c: blood_scanner.WorkbookColumn, bank: [Stream], mut 
             right -= regimes[i - 10]
         }
         if i >= 20 { left -= regimes[i - 20] }
-        if i >= 19 && ((left >= 9 && right == -10) || (right >= 9 && left == -10)) && variable(x[i - 19..i + 1]) {
+        if i >= 19 && ((left >= 9 && right == -10) || (right >= 9 && left == -10)) {
+            let lx = x[i - 19..i - 9]
+            let rx = x[i - 9..i + 1]
+            if !variable(lx) || !variable(rx) { continue }
+            let lu: Set<u64> = Set.new()
+            let ru: Set<u64> = Set.new()
+            let la = Vec.with_capacity<f64>(10)
+            let ra = Vec.with_capacity<f64>(10)
+            for v in lx {
+                let _ = lu.insert(v.to_bits())
+                la.push(v.abs())
+            }
+            for v in rx {
+                let _ = ru.insert(v.to_bits())
+                ra.push(v.abs())
+            }
+            if lu.len() < 5 || ru.len() < 5 { continue }
+            let ml = median_f64(mut la)
+            let mr = median_f64(mut ra)
+            if ml <= 1e-9 || mr <= 1e-9 || ml > 10.0 * mr || mr > 10.0 * ml { continue }
             let direction = if left > 0 { "falls" } else { "rises" }
             emit(mut hits, asset, "precision_cliff_splice", "Precision $direction at row ${c.rows[i - 9]}",
                 "{\"boundary\":${location(c, i - 9)},\"direction\":\"$direction\",\"window\":10}")
@@ -268,6 +292,9 @@ priv fn pair(asset: str, rule: str, a: blood_scanner.WorkbookColumn, i: u64,
 priv fn permutation(wb: blood_scanner.WorkbookData, p: Position, mut index: Map<u64, Position>, mut hits: Vec<blood_scanner.Hit>) {
     let b = wb.sheets[p.sheet].columns[p.column]
     if b.values.len() < 15 { return }
+    if blood_scanner.workbook.is_axis_or_coord_header(b.header) ||
+        blood_scanner.workbook.is_summary_header(b.header) { return }
+    if blood_scanner.workbook.is_date_serials(b.values) || blood_scanner.workbook.is_uniform_step_grid(b.values, 0.8) { return }
     let unique: Set<u64> = Set.new()
     let key = 0u64
     for v in b.values {
@@ -281,6 +308,14 @@ priv fn permutation(wb: blood_scanner.WorkbookData, p: Position, mut index: Map<
     }
     let a = wb.sheets[q.sheet].columns[q.column]
     if a.values.len() != b.values.len() || a.values == b.values { return }
+    if blood_scanner.workbook.is_benign_header_pair(a.header, b.header, a.sheet, b.sheet) { return }
+    if a.sheet != b.sheet {
+        if blood_scanner.workbook.is_derived_or_template_sheet(a.sheet) ||
+            blood_scanner.workbook.is_derived_or_template_sheet(b.sheet) { return }
+        let la = blood_scanner.workbook.split_header_tokens(a.header)
+        let lb = blood_scanner.workbook.split_header_tokens(b.header)
+        if !la.is_empty() && la == lb { return }
+    }
     let x = a.values.clone()
     let y = b.values.clone()
     x.sort_by { u, v => if u < v { .Less } else if u > v { .Greater } else { .Equal } }
@@ -295,9 +330,46 @@ priv fn matched(a: f64, b: f64, scale: f64, delta: f64, tails: bool) -> bool {
     (b - a * scale - delta).abs() <= 1e-10 + 1e-13 * b.abs()
 }
 
+priv fn is_all_integers(x: [f64]) -> bool {
+    for v in x {
+        if (v - v.round_ties_even()).abs() > 1e-8 { return false }
+    }
+    true
+}
+
+priv fn is_periodic_same_col(x: [f64], i: u64, j: u64, delta: f64) -> bool {
+    if j <= i { return false }
+    let period = j - i
+    if period < 10 { return false }
+    if j + period + 10 <= x.len() {
+        let ok = true
+        for k in 0u64..10 {
+            if (x[j + period + k] - x[j + k] - delta).abs() > 1e-9 + 1e-12 * x[j + k].abs() {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    if i >= period {
+        let prev = i - period
+        let ok = true
+        for k in 0u64..10 {
+            if (x[i + k] - x[prev + k] - delta).abs() > 1e-9 + 1e-12 * x[i + k].abs() {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
 priv fn compare(wb: blood_scanner.WorkbookData, p: Position, q: Position, tails: bool, mut hits: Vec<blood_scanner.Hit>) {
     let a = wb.sheets[p.sheet].columns[p.column]
     let b = wb.sheets[q.sheet].columns[q.column]
+    if blood_scanner.workbook.is_axis_or_coord_header(a.header) ||
+        blood_scanner.workbook.is_axis_or_coord_header(b.header) { return }
     let x = a.values.view_of()
     let y = b.values.view_of()
     let i = p.pos
@@ -322,11 +394,15 @@ priv fn compare(wb: blood_scanner.WorkbookData, p: Position, q: Position, tails:
     while i + n < x.len() && j + n < y.len() && (!same || i + n < j) && matched(x[i + n], y[j + n], scale, delta, tails) { n += 1 }
     if n < 10 { return }
     let span = x[i..i + n]
+    let yspan = y[j..j + n]
+    if !variable(span) || blood_scanner.workbook.is_uniform_step_grid(span, 0.75) || blood_scanner.workbook.is_date_serials(span) { return }
     if tails {
+        if blood_scanner.workbook.is_summary_header(a.header) || blood_scanner.workbook.is_summary_header(b.header) { return }
+        if is_low_denom_grid(span, 1e-4, 0.8) || on_quantized_grid(span) || blood_scanner.workbook.is_float32_quantized(span) { return }
         let distinct: Set<u64> = Set.new()
         let count = 0u64
         for k in 0..n {
-            if precise(span[k]) && precise(y[j + k]) && (span[k] - y[j + k]).abs() > 0.5 {
+            if precise(span[k]) && precise(yspan[k]) && (span[k] - yspan[k]).abs() > 0.5 {
                 count += 1
                 let _ = distinct.insert((fraction(span[k]) * 1e9).round().to_u64())
             }
@@ -336,21 +412,59 @@ priv fn compare(wb: blood_scanner.WorkbookData, p: Position, q: Position, tails:
         }
         return
     }
-    if !variable(span) || (delta.abs() - 273.15).abs() < 1e-8 { return }
+    if (delta.abs() - 273.15).abs() < 1e-8 || blood_scanner.workbook.is_low_entropy_binary_pct(span) { return }
     let unique: Set<u64> = Set.new()
     for v in span { let _ = unique.insert(v.to_bits()) }
     if unique.len() < 8 { return }
     if scale == 1.0 {
-        pair(wb.asset, "offset_clone_splice", a, i, b, j, n, ",\"delta\":$delta", mut hits)
+        let suppress_offset = false
+        if a.sheet != b.sheet && (blood_scanner.workbook.is_inset_or_zoom_sheet(a.sheet) ||
+            blood_scanner.workbook.is_inset_or_zoom_sheet(b.sheet)) {
+            suppress_offset = true
+        }
+        if !suppress_offset && (blood_scanner.workbook.is_summary_header(a.header) ||
+            blood_scanner.workbook.is_summary_header(b.header)) {
+            suppress_offset = true
+        }
+        if !suppress_offset && delta.abs() <= 1e-10 {
+            if blood_scanner.workbook.is_benign_header_pair(a.header, b.header, a.sheet, b.sheet) {
+                suppress_offset = true
+            }
+            if !suppress_offset && is_all_integers(span) && (n < 16 || unique.len() < 12) {
+                suppress_offset = true
+            }
+        }
+        if !suppress_offset && same && is_periodic_same_col(x, i, j, delta) {
+            suppress_offset = true
+        }
+        if !suppress_offset {
+            pair(wb.asset, "offset_clone_splice", a, i, b, j, n, ",\"delta\":$delta", mut hits)
+        }
     }
-    if !same && n >= 13 && (scale != 1.0 || delta.abs() > 1e-10) {
-        pair(wb.asset, "identical_difference_vectors", a, i, b, j, n, ",\"scale\":$scale,\"steps\":${n - 1}", mut hits)
+    if !same && n >= 13 && (scale - 1.0).abs() > 1e-4 && scale.abs() >= 1e-4 && scale.abs() <= 1e4 &&
+        !blood_scanner.workbook.is_unit_factor(scale) &&
+        !blood_scanner.workbook.is_summary_header(a.header) && !blood_scanner.workbook.is_summary_header(b.header) &&
+        !blood_scanner.workbook.is_transform_or_derived_header(a.header) && !blood_scanner.workbook.is_transform_or_derived_header(b.header) &&
+        !blood_scanner.workbook.is_benign_header_pair(a.header, b.header, a.sheet, b.sheet) {
+        let ptp_x = ptp_f64(span)
+        let ptp_y = ptp_f64(yspan)
+        if ptp_x > 1e-9 && ptp_y > 1e-9 {
+            let max_err = 0.0f64
+            for k in 0..n {
+                let err = (yspan[k] - (scale * span[k] + delta)).abs()
+                if err > max_err { max_err = err }
+            }
+            if max_err <= 1e-6 * ptp_y {
+                pair(wb.asset, "identical_difference_vectors", a, i, b, j, n, ",\"scale\":$scale,\"steps\":${n - 1}", mut hits)
+            }
+        }
     }
 }
 
 priv fn anchors(wb: blood_scanner.WorkbookData, p: Position, tails: bool, mut index: Map<u64, Position>, mut hits: Vec<blood_scanner.Hit>) {
-    let x = wb.sheets[p.sheet].columns[p.column].values.view_of()
-    if x.len() < 10 { return }
+    let c = wb.sheets[p.sheet].columns[p.column]
+    let x = c.values.view_of()
+    if x.len() < 10 || blood_scanner.workbook.is_axis_or_coord_header(c.header) || blood_scanner.workbook.is_date_serials(x) { return }
     for i in 0..x.len() - 9 {
         let denom = 1.0f64
         if !tails {
@@ -388,18 +502,26 @@ priv fn at(wb: blood_scanner.WorkbookData, block: Block, r: u64, j: u64) -> f64 
     c.values[row - c.start_row.to_u64()]
 }
 
+priv fn block_col_excluded(c: blood_scanner.WorkbookColumn) -> bool {
+    c.formula_count != 0 || c.values.len() < 6 || disclosure(c.header) ||
+        blood_scanner.workbook.is_axis_or_coord_header(c.header) ||
+        blood_scanner.workbook.is_summary_header(c.header) ||
+        blood_scanner.workbook.is_date_serials(c.values) ||
+        blood_scanner.workbook.is_uniform_step_grid(c.values, 0.8)
+}
+
 priv fn blocks(wb: blood_scanner.WorkbookData, s: u64, mut index: Map<u64, Block>, mut hits: Vec<blood_scanner.Hit>) {
     let sheet = wb.sheets[s]
     let columns: Map<u64, u64> = Map.new()
     for k in 0..sheet.columns.len() {
         let c = sheet.columns[k]
-        if c.formula_count != 0 || c.values.len() < 6 || disclosure(c.header) { continue }
+        if block_col_excluded(c) { continue }
         for i in 0..c.values.len() - 5 { columns.insert(coordinate(c.col_idx, c.rows[i]), k) }
     }
     let reported: Set<str> = Set.new()
     for k in 0..sheet.columns.len() {
         let c = sheet.columns[k]
-        if c.formula_count != 0 || c.values.len() < 6 || disclosure(c.header) { continue }
+        if block_col_excluded(c) { continue }
         for i in 0..c.values.len() - 5 {
             let .Some(second) = columns.lookup(coordinate(c.col_idx + 1, c.rows[i])) else { continue }
             let .Some(third) = columns.lookup(coordinate(c.col_idx + 2, c.rows[i])) else { continue }
@@ -428,6 +550,24 @@ priv fn blocks(wb: blood_scanner.WorkbookData, s: u64, mut index: Map<u64, Block
             }
             let p = old.first
             if p.sheet == s && p.column == k && p.pos + 6 > i { continue }
+            if p.sheet != s {
+                let a_sheet = wb.sheets[p.sheet].name
+                if blood_scanner.workbook.is_derived_or_template_sheet(a_sheet) ||
+                    blood_scanner.workbook.is_derived_or_template_sheet(sheet.name) { continue }
+                let a0 = wb.sheets[p.sheet].columns[p.column].header
+                let a1 = wb.sheets[p.sheet].columns[old.second].header
+                let a2 = wb.sheets[p.sheet].columns[old.third].header
+                let b0 = c.header
+                let b1 = sheet.columns[second].header
+                let b2 = sheet.columns[third].header
+                let same_hdrs = !a0.is_empty() &&
+                    blood_scanner.workbook.split_header_tokens(a0) == blood_scanner.workbook.split_header_tokens(b0) &&
+                    blood_scanner.workbook.split_header_tokens(a1) == blood_scanner.workbook.split_header_tokens(b1) &&
+                    blood_scanner.workbook.split_header_tokens(a2) == blood_scanner.workbook.split_header_tokens(b2)
+                if same_hdrs && (blood_scanner.workbook.is_control_header(a0) ||
+                    blood_scanner.workbook.is_control_header(a1) ||
+                    blood_scanner.workbook.is_control_header(a2)) { continue }
+            }
             let equal = true
             for j in 0u64..3 {
                 for r in 0u64..6 {
@@ -1297,13 +1437,32 @@ priv fn scan_v15_digit_edit(wb: blood_scanner.WorkbookData, mut hits: Vec<blood_
         let axis_cols: Set<u32> = Set.new()
         for col_idx in by_col.keys_view() {
             let .Some(col_vals) = by_col.get_view(col_idx) else { continue }
-            if col_vals.len() >= 5 && (is_axis(col_vals.view_of()) || is_low_denom_grid(col_vals.view_of(), 1e-4, 0.8)) {
-                let _ = axis_cols.insert(col_idx)
+            if col_vals.len() >= 5 {
+                let cv = col_vals.view_of()
+                if is_axis(cv) || is_low_denom_grid(cv, 1e-4, 0.8) ||
+                    on_quantized_grid(cv) || blood_scanner.workbook.is_float32_quantized(cv) ||
+                    blood_scanner.workbook.is_uniform_step_grid(cv, 0.75) {
+                    let _ = axis_cols.insert(col_idx)
+                    continue
+                }
+                if cv.len() <= 63 {
+                    let cdp = Vec.with_capacity<u8>(cv.len())
+                    for v in cv { cdp.push(decimals_single(v)) }
+                    if common_denominator_share(cv, cdp) >= 0.6 {
+                        let _ = axis_cols.insert(col_idx)
+                    }
+                }
             }
         }
         let items: Vec<DigitItem> = []
         for c in sheet.columns {
             if c.values.is_empty() || axis_cols.contains(c.col_idx) { continue }
+            if blood_scanner.workbook.is_axis_or_coord_header(c.header) ||
+                blood_scanner.workbook.is_summary_header(c.header) ||
+                blood_scanner.workbook.is_transform_or_derived_header(c.header) { continue }
+            let tok = " ${blood_scanner.workbook.split_header_tokens(c.header)} "
+            if tok.contains(" found ") || tok.contains(" measured ") || tok.contains(" calc ") ||
+                tok.contains(" mr ") || tok.contains(" mass ") || tok.contains(" mz ") { continue }
             for i in 0..c.values.len() {
                 if !c.formulas[i].is_empty() { continue }
                 let v = c.values[i]
@@ -1331,6 +1490,9 @@ priv fn scan_v15_digit_edit(wb: blood_scanner.WorkbookData, mut hits: Vec<blood_
                 for q in p + 1..idxs.len() {
                     let b = items[idxs[q]]
                     if (a.row == b.row && a.col == b.col) || a.digits == b.digits { continue }
+                    if (a.val > 0.0) != (b.val > 0.0) { continue }
+                    let ratio = a.val.abs() / b.val.abs()
+                    if ratio < 0.15 || ratio > 6.5 { continue }
                     if edit_dist_1_same_ends(a.digits, b.digits) {
                         let sk = if a.digits < b.digits { "${a.digits}|${b.digits}" } else { "${b.digits}|${a.digits}" }
                         if seen_strings.insert(move sk) {
@@ -1386,6 +1548,7 @@ priv fn tail_dp_and_suffix3(v: f64) -> (u8, str) {
 priv fn on_quantized_grid(x: [f64]) -> bool {
     let n = x.len()
     if n == 0 { return false }
+    if blood_scanner.workbook.is_float32_quantized(x) { return true }
     let f32_cnt = 0u64
     let dyadic_cnt = 0u64
     let small_cnt = 0u64
@@ -1583,7 +1746,10 @@ priv fn scan_v10_within_column_shifted_tails(wb: blood_scanner.WorkbookData, g: 
             let n = c.values.len()
             if n < 4 || n > 50 || formula_cols.contains(c.col_idx) || disclosure(c.header) { continue }
             let hdr_low = std.text.ascii_lower_str(c.header)
-            if regex.is_match(g.v10_da_exclude, hdr_low) { continue }
+            if regex.is_match(g.v10_da_exclude, hdr_low) ||
+                blood_scanner.workbook.is_axis_or_coord_header(c.header) ||
+                blood_scanner.workbook.is_summary_header(c.header) ||
+                blood_scanner.workbook.is_transform_or_derived_header(c.header) { continue }
             let x = c.values.view_of()
             let dp = Vec.with_capacity<u8>(n)
             let suffix_counts: Map<str, u64> = Map.new()
@@ -1658,10 +1824,14 @@ priv fn scan_v10_within_column_shifted_tails(wb: blood_scanner.WorkbookData, g: 
                 if all_small_int { continue }
             }
             let flagged = Vec.with_capacity<f64>(m * 2)
+            let flagged_dp = Vec.with_capacity<u8>(m * 2)
             for p in pairs {
                 flagged.push(x[p.i])
                 flagged.push(x[p.j])
+                flagged_dp.push(dp[p.i])
+                flagged_dp.push(dp[p.j])
             }
+            if repeating_third_share(flagged, flagged_dp) >= 0.5 { continue }
             if on_arithmetic_progression(x, 0.6, 1e-6) || on_arithmetic_progression(flagged, 0.6, 1e-6) { continue }
             let min_x = x[0]
             let max_x = x[0]
@@ -1740,7 +1910,7 @@ priv fn v9_residue(v: f64) -> u64 {
 priv fn v9_precise_count(x: [f64]) -> u64 {
     let c = 0u64
     for v in x {
-        if (v - (v * 100.0).round_ties_even() / 100.0).abs() > 1e-6 { c += 1 }
+        if (v - (v * 1000.0).round_ties_even() / 1000.0).abs() > 1e-6 { c += 1 }
     }
     c
 }
@@ -1780,11 +1950,18 @@ priv fn v9_validate_match(
     let x = a.values.view_of()[span.start..span.stop]
     let y = b.values.view_of()[bs..be]
     if v9_precise_count(x).to_f64() < 0.7 * n.to_f64() || v9_precise_count(y).to_f64() < 0.7 * n.to_f64() { return }
+    if is_axis(x) || is_axis(y) || uniform_step_ramp(x, 0.75) || uniform_step_ramp(y, 0.75) { return }
+    if is_low_denom_grid(x, 1e-4, 0.8) || is_low_denom_grid(y, 1e-4, 0.8) || on_quantized_grid(x) || on_quantized_grid(y) { return }
     let diff_cnt = 0u64
+    let distinct_off: Set<i64> = Set.new()
     for k in 0..n {
-        if x[k] != y[k] { diff_cnt += 1 }
+        if (y[k] - x[k]).abs() >= 0.5 {
+            diff_cnt += 1
+            let _ = distinct_off.insert((y[k] - x[k]).round_ties_even().to_i64())
+        }
     }
     if diff_cnt < 5 { return }
+    if distinct_off.len() < 2 && (n < 8 || !variable(x) || !variable(y)) { return }
     let dedup = if a.sheet_idx < b.sheet_idx {
         "${a.sheet_idx}/${a.orient}/${a.index}/${b.sheet_idx}/${b.index}"
     } else {
@@ -1810,18 +1987,24 @@ priv fn scan_v9_cross_sheet_fractional_tail(wb: blood_scanner.WorkbookData, g: E
     let max_sheets = std.num.min(wb.sheets.len(), 64)
     for s in 0..max_sheets {
         let sheet = wb.sheets[s]
+        if blood_scanner.workbook.is_inset_or_zoom_sheet(sheet.name) { continue }
         let valid_cols: Vec<u64> = []
         for k in 0..sheet.columns.len() {
             let c = sheet.columns[k]
             if c.formula_count > 0 || c.values.is_empty() || disclosure(c.header) { continue }
             let hdr_low = std.text.ascii_lower_str(c.header)
-            if regex.is_match(g.v9_exclude, hdr_low) { continue }
+            if regex.is_match(g.v9_exclude, hdr_low) ||
+                blood_scanner.workbook.is_axis_or_coord_header(c.header) ||
+                blood_scanner.workbook.is_summary_header(c.header) ||
+                blood_scanner.workbook.is_transform_or_derived_header(c.header) { continue }
             let lim = std.num.min(c.values.len(), 4000)
             if lim >= 5 {
+                let xv = c.values.view_of()[0..lim]
+                if is_axis(xv) || uniform_step_ramp(xv, 0.75) || date_serials(xv) || is_low_denom_grid(xv, 1e-4, 0.8) || on_quantized_grid(xv) { continue }
                 let res = Vec.with_capacity<u64>(lim)
                 for i in 0..lim { res.push(v9_residue(c.values[i])) }
                 if v9_dominant_share(res) >= 0.7 { continue }
-                if v9_precise_count(c.values.view_of()[0..lim]) >= 4 {
+                if v9_precise_count(xv) >= 4 {
                     let vals = Vec.with_capacity<f64>(lim)
                     for i in 0..lim { vals.push(c.values[i]) }
                     segs.push(V9Segment {
@@ -2184,6 +2367,7 @@ priv fn ft_has_stepping_tail(tx: [u64], same: [bool], scale: f64) -> bool {
 
 priv fn ft_is_float32_quantized(v: [f64]) -> bool {
     if v.is_empty() { return false }
+    if blood_scanner.workbook.is_float32_quantized(v) { return true }
     let ok = 0u64
     for x in v {
         let ax = x.abs()
@@ -2449,7 +2633,10 @@ priv fn scan_v10_fractional_tail_null_scored(wb: blood_scanner.WorkbookData, g: 
             if c.formula_count.to_u64() * 2 > lim { continue }
             let hdr_low = std.text.ascii_lower_str(c.header)
             let x = c.values.view_of()[0..lim]
-            if regex.is_match(g.v10_header, hdr_low) || is_axis(x) { continue }
+            if regex.is_match(g.v10_header, hdr_low) || is_axis(x) ||
+                blood_scanner.workbook.is_axis_or_coord_header(c.header) ||
+                blood_scanner.workbook.is_summary_header(c.header) ||
+                blood_scanner.workbook.is_derived_or_template_sheet(sheet.name) { continue }
             if is_low_denom_grid(x, 1e-4, 0.8) || date_serials(x) { continue }
             let uniq: Set<u64> = Set.new()
             for v in x { let _ = uniq.insert(if v == 0.0 { 0u64 } else { v.to_bits() }) }
@@ -2664,6 +2851,7 @@ priv fn scan_v10_fractional_tail_null_scored(wb: blood_scanner.WorkbookData, g: 
                 let bg_a = ft_bg_rate(a.sheet_idx, is_t01, cols, mut bg_cache)
                 let bg_b = ft_bg_rate(b.sheet_idx, is_t01, cols, mut bg_cache)
                 let p_null = pair_rate.max(bg_a).max(bg_b)
+                if p_null >= 0.15 { continue }
                 let p_value = binom_sf_ge(matched_cnt, hp_n, p_null.max(1e-3))
                 if p_value >= 1e-8 { continue }
                 if ft_is_derived_difference(wb, a, b) {
@@ -3038,7 +3226,10 @@ pub fn scan_container_hidden_history(asset: str, zip_bytes: [u8]) -> Vec<blood_s
     }
     for info in history.sheets {
         let count = counts.get(info.name) ?? 0
-        if info.state == "veryHidden" || (info.state == "hidden" && count >= 20) {
+        let sn = blood_scanner.workbook.split_header_tokens(info.name)
+        let is_template_sheet = sn == "hidden" || sn == "template" || sn == "batch" || sn == "lookup" ||
+            sn == "lists" || sn == "config" || sn == "settings" || sn == "macros" || sn == "calc"
+        if info.state == "veryHidden" && !is_template_sheet && count > 0 {
             emit(mut hits, asset, "xlsx_very_hidden_sheet", "Sheet ${info.name} is ${info.state} with $count numeric cells",
                 "{\"sheet\":${std.json.encode<str>(info.name)},\"state\":\"${info.state}\",\"numeric_cells\":$count}")
         }
@@ -3064,7 +3255,7 @@ test "workbook_ext_hidden_history" {
 
 test "workbook_ext_container_relationships_and_dates" {
     let z = zip.Archive.new()
-    assert (try z.put("xl/workbook.xml", r#"<workbook><sheets><sheet name="A" state="hidden" r:id="a"/><sheet name="B" state="hidden" r:id="b"/></sheets><externalReferences><externalReference r:id="c"/></externalReferences></workbook>"#, .Stored)).is_ok()
+    assert (try z.put("xl/workbook.xml", r#"<workbook><sheets><sheet name="A" state="veryHidden" r:id="a"/><sheet name="B" state="hidden" r:id="b"/></sheets><externalReferences><externalReference r:id="c"/></externalReferences></workbook>"#, .Stored)).is_ok()
     assert (try z.put("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="a" Target="worksheets/sheet2.xml"/><Relationship Id="b" Target="worksheets/sheet1.xml"/><Relationship Id="c" Target="externalLinks/externalLink1.xml"/></Relationships>"#, .Stored)).is_ok()
     let rows = "<worksheet>"
     for i in 1u64..=20 {
@@ -3242,4 +3433,39 @@ test "workbook_ext_v10_fractional_tail_null_scored" {
     let neg_ratio = "SII,NLR\n10.48371,12.48371\n14.91823,11.91823\n18.73924,23.73924\n11.29418,15.29418\n15.61847,14.61847\n13.84293,19.84293\n16.51729,12.51729\n19.12864,21.12864\n"
     let wb_ratio = blood_scanner.workbook.parse_csv_bytes("ftns_ratio.csv", neg_ratio, false)
     assert !has(scan_workbook_extended(wb_ratio, false), "fractional_tail_null_scored")
+}
+
+test "workbook_ext_precision_fp_filters" {
+    let time_csv = "Time (s)\n"
+    for i in 0u64..40 {
+        let t = 0.0002 + i.to_f64() * 0.1
+        time_csv.push("$t\n")
+    }
+    let wb_time = blood_scanner.workbook.parse_csv_bytes("time.csv", time_csv, false)
+    assert !has(scan_workbook_extended(wb_time, false), "fractional_tail_clone")
+
+    let zero_cliff = "RPM\n"
+    for i in 0u64..24 {
+        let v = if i < 12 { 0.0 } else { ((i * 17) % 29).to_f64() + 0.123456 }
+        zero_cliff.push("$v\n")
+    }
+    let wb_zc = blood_scanner.workbook.parse_csv_bytes("zc.csv", zero_cliff, false)
+    assert !has(scan_workbook_extended(wb_zc, false), "precision_cliff_splice")
+
+    let f32_csv = "Intensity\n17583.95703\n26355.95703\n39900.11328\n49582.11328\n15827.43066\n12777.43066\n21400.25195\n19200.75195\n"
+    let wb_f32 = blood_scanner.workbook.parse_csv_bytes("f32.csv", f32_csv, false)
+    assert !has(scan_workbook_extended(wb_f32, false), "within_column_shifted_tails")
+
+    let s1 = "SampleA\n10.48371\n14.91823\n18.73924\n11.29418\n15.61847\n13.84293\n"
+    let s2 = "SampleB\n10.483710000000002\n14.918230000000002\n18.739240000000002\n11.294180000000002\n15.618470000000002\n13.842930000000002\n"
+    let wb_x0 = blood_scanner.workbook.parse_csv_bytes("x0.csv", s1, false)
+    let wb_x0b = blood_scanner.workbook.parse_csv_bytes("x0b.csv", s2, false)
+    wb_x0b.sheets[0].name = "Sheet2"
+    wb_x0b.sheets[0].columns[0].sheet = "Sheet2"
+    wb_x0.sheets.push(wb_x0b.sheets[0].clone())
+    assert !has(scan_workbook_extended(wb_x0, false), "cross_sheet_fractional_tail")
+
+    let mz_csv = "Calculated m/z,Found m/z\n562.2661,562.2631\n512.2504,514.2504\n515.2409,515.2459\n616.3612,616.3682\n"
+    let wb_mz = blood_scanner.workbook.parse_csv_bytes("mz.csv", mz_csv, false)
+    assert !has(scan_workbook_extended(wb_mz, false), "digit_edit_replicate_clone")
 }

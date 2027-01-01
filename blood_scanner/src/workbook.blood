@@ -39,6 +39,7 @@ priv fn volatile_formula(expr: str) -> bool {
 priv struct Builder {
     sheet: blood_scanner.WorkbookSheet
     headers: Vec<str>
+    last_header_row: Vec<u32>
     active: Vec<u64>
     count: u64
     bytes: u64
@@ -47,8 +48,22 @@ priv struct Builder {
 priv fn builder(name: str) -> Builder {
     Builder {
         sheet: blood_scanner.WorkbookSheet { name: name.clone(), total_cells: 0, columns: [] },
-        headers: [], active: [], count: 0, bytes: 0,
+        headers: [], last_header_row: [], active: [], count: 0, bytes: 0,
     }
+}
+
+priv fn is_missing_token(raw: str) -> bool {
+    let s = std.text.ascii_lower_str(raw).trim()
+    if s.is_empty() { return true }
+    for tok in [
+        "na", "n/a", "nan", "#n/a", "#div/0!", "#value!", "#ref!", "#name?", "#num!", "#null!",
+        "null", "none", "nil", "nd", "n.d.", "n.d", "bdl", "blq", "lod", "<lod",
+        "-", "--", "---", ".", "*", "ns", "n.s.", "inf", "-inf", "infinity", "-infinity",
+        "missing", "empty", "unmeasured", "n.a.", "n.a", "not applicable", "not detected",
+    ] {
+        if s == tok { return true }
+    }
+    false
 }
 
 priv fn append_cell(mut c: blood_scanner.WorkbookColumn, row: u32, move raw: str, move formula: str, value: f64) {
@@ -67,13 +82,22 @@ priv fn record(mut b: Builder, row: u32, col: u32, move raw: str, move formula: 
     let j = col.to_u64()
     while b.headers.len() <= j {
         b.headers.push("")
+        b.last_header_row.push(0)
         b.active.push(0)
     }
     let num = if numeric { std.num.parse_f64(raw) ?? std.f64.NAN } else { std.f64.NAN }
     let value = if num.abs() <= 1e100 { num } else { std.f64.NAN }
     if !value.is_finite() && formula.is_empty() {
-        if !raw.is_empty() {
-            b.headers[j] = raw[0..raw.floor_char_boundary(std.num.min(raw.len(), 512))].clone()
+        if !raw.is_empty() && !is_missing_token(raw) {
+            let trimmed = raw[0..raw.floor_char_boundary(std.num.min(raw.len(), 512))].clone()
+            if b.last_header_row[j] > 0 && b.last_header_row[j] + 1 == row &&
+                !b.headers[j].is_empty() && b.headers[j].len() <= 48 && trimmed.len() <= 48 && b.headers[j] != trimmed {
+                let merged = "${b.headers[j]} $trimmed"
+                b.headers[j] = merged[0..merged.floor_char_boundary(std.num.min(merged.len(), 512))].clone()
+            } else {
+                b.headers[j] = move trimmed
+            }
+            b.last_header_row[j] = row
         }
         return true
     }
@@ -194,7 +218,7 @@ priv fn rewrite(expr: str, col: u32, row: u32, dc: i64, dr: i64, template: bool)
                     if i == 0 || expr.byte(i - 1) != '!' {
                         refs.push(r.col)
                         if y == 0 { siblings.push(x) }
-                        if y < 0 && x == 0 && !r.fixed_row { recursive = true }
+                        if y != 0 && x == 0 && !r.fixed_row { recursive = true }
                     }
                 } else {
                     let nx = r.col.to_i64() + (if r.fixed_col { 0 } else { dc })
@@ -645,6 +669,340 @@ test "workbook_mt19937" {
     assert (streams[34].values[0] - 0.4967141530112327).abs() < 1e-14
 }
 
+pub fn split_header_tokens(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let prev_space = true
+    let prev_kind = 0u8
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        let is_up = b >= 'A' && b <= 'Z'
+        let is_lo = b >= 'a' && b <= 'z'
+        let is_dg = b >= '0' && b <= '9'
+        if is_up || is_lo || is_dg {
+            let next_lo = i + 1 < n && s.byte(i + 1) >= 'a' && s.byte(i + 1) <= 'z'
+            let split = is_up && !prev_space && (prev_kind == 1 || prev_kind == 3 || (prev_kind == 2 && next_lo))
+            if split { out.push_byte(' ') }
+            out.push_byte(if is_up { b + 32 } else { b })
+            prev_space = false
+            prev_kind = if is_lo { 1u8 } else if is_up { 2u8 } else { 3u8 }
+        } else {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+            prev_kind = 0u8
+        }
+    }
+    let res = out.to_str() ?? ""
+    res.trim()
+}
+
+priv fn padded_tokens(raw: str) -> str {
+    let t = split_header_tokens(raw)
+    if t.is_empty() { "" } else { " $t " }
+}
+
+priv fn has_word_or_indexed(padded: str, stem: str) -> bool {
+    if padded.contains(" $stem ") { return true }
+    let needle = " $stem"
+    let pos = 0u64
+    while pos + needle.len() < padded.len() {
+        let sub = padded[pos..padded.len()]
+        let .Ok(off) = try sub.find(needle) else { return false }
+        let idx = pos + off + needle.len()
+        let j = idx
+        while j < padded.len() && std.text.is_ascii_digit(padded.byte(j)) { j += 1 }
+        if j > idx && j < padded.len() && padded.byte(j) == ' ' { return true }
+        pos = idx
+    }
+    false
+}
+
+pub fn has_abs_bars(raw: str) -> bool {
+    let .Ok(first) = try raw.find("|") else { return false }
+    let rest = raw[first + 1..raw.len()]
+    let .Ok(second) = try rest.find("|") else { return false }
+    !rest[0..second].trim().is_empty()
+}
+
+pub fn is_inset_or_zoom_sheet(name: str) -> bool {
+    let p = padded_tokens(name)
+    if p.is_empty() { return false }
+    p.contains(" inset ") || p.contains(" zoom ") || p.contains(" magnified ")
+}
+
+pub fn is_derived_or_template_sheet(name: str) -> bool {
+    let p = padded_tokens(name)
+    if p.is_empty() { return false }
+    for tok in [
+        " template ", " blank ", " normalized ", " normalised ", " re normalize ", " renormalize ",
+        " summary ", " pca ", " sorted ", " filtered ", " inset ", " zoom ", " plot curves ",
+    ] {
+        if p.contains(tok) { return true }
+    }
+    false
+}
+
+pub fn is_summary_header(raw: str) -> bool {
+    let t = split_header_tokens(raw)
+    if t.is_empty() { return false }
+    for exact in [
+        "n", "no", "spots", "bases", "id", "all",
+        "sample id", "patient id", "subject id", "gene id", "tumor id", "tumour id",
+        "specimen id", "participant id", "case id", "sample name", "gene name",
+    ] {
+        if t == exact { return true }
+    }
+    let p = " $t "
+    for stem in ["mean", "avg", "ave", "all"] {
+        if has_word_or_indexed(p, stem) { return true }
+    }
+    for tok in [
+        " means ", " avrg ", " av ", " average ", " averages ", " sd ", " sem ", " stdev ", " std ",
+        " se ", " stderr ", " median ", " sum ", " total ", " totals ", " overall ", " pooled ",
+        " aggregate ", " summary ", " combined ", " composite ", " score ", " scores ",
+        " cv ", " rsd ", " iqr ", " variance ", " mad ", " rmsd ", " rmsf ",
+        " percentile ", " percentiles ", " quantile ", " quantiles ", " quartile ", " quartiles ",
+        " cumprob ", " cdf ", " ecdf ", " balanced accuracy ", " confidence interval ",
+        " std dev ", " st dev ", " radiality ", " centrality ", " betweenness ", " closeness ",
+        " aic ", " aicc ", " bic ", " df ", " dof ",
+        " ci ", " lci ", " uci ", " lower ", " upper ", " lo ", " hi ",
+        " min ", " max ", " minimum ", " maximum ", " est ", " estimate ", " margin ", " bound ", " bounds ",
+        " number of subjects ", " sample size ", " sample count ", " read count ", " read counts ",
+        " forward read ", " reverse read ", " sequencing reads ", " total count ", " total n ",
+    ] {
+        if p.contains(tok) { return true }
+    }
+    false
+}
+
+pub fn is_axis_or_coord_header(raw: str) -> bool {
+    let t = split_header_tokens(raw)
+    if t.is_empty() { return false }
+    let p = " $t "
+    if p.contains(" frequency ") && !p.contains(" histogram ") { return true }
+    for tok in [
+        " chr ", " chrom ", " chromosome ", " start ", " end ", " stop ",
+        " pos ", " position ", " positions ", " bp ", " kb ", " mb ", " locus ",
+        " coord ", " coords ", " coordinate ", " coordinates ", " bin ", " bins ",
+        " window ", " interval ", " tss ", " tes ", " txstart ", " txend ",
+        " lat ", " lon ", " lng ", " latitude ", " longitude ", " elevation ", " altitude ", " depth ",
+        " x ", " y ", " z ", " axis ", " grid ", " index ", " idx ", " rank ", " order ",
+        " slice ", " frame ", " pixel ", " pixels ",
+        " time ", " timestamp ", " date ", " dt ", " day ", " days ",
+        " hour ", " hours ", " hr ", " hrs ", " minute ", " minutes ",
+        " sec ", " secs ", " second ", " seconds ", " year ", " years ", " age ",
+        " month ", " months ", " week ", " weeks ",
+        " wavelength ", " wavenumber ", " hz ", " khz ", " mhz ", " ghz ",
+        " theta ", " 2theta ", " angle ", " deg ", " degree ", " degrees ",
+        " voltage ", " potential ", " electric field ", " magnetic field ",
+        " temp ", " temperature ", " kelvin ", " celsius ", " fahrenheit ",
+        " conc ", " concentration ", " dose ", " dosage ", " dilution ",
+        " mol ", " molar ", " umol ", " nmol ", " mmol ", " pmol ", " kda ",
+        " mass ", " mz ", " m z ", " monoisotopic ", " retention time ", " rt ", " elution ",
+        " scan ", " sweep ", " step ", " price ", " usd ", " kwh ", " cost ", " setpoint ",
+        " pval ", " pvalue ", " padj ", " qval ", " qvalue ", " fdr ", " bonferroni ", " bh ",
+        " p val ", " p value ", " p adj ", " q val ", " q value ",
+        " r2 ", " r squared ", " calibration ", " standard ",
+        " vs rhe ", " vs she ", " vs sce ", " e ir ",
+    ] {
+        if p.contains(tok) { return true }
+    }
+    false
+}
+
+pub fn is_transform_or_derived_header(raw: str) -> bool {
+    if raw.contains("%") || has_abs_bars(raw) { return true }
+    let low = std.text.ascii_lower_str(raw).trim()
+    if low.contains("-blank") || low.contains("-diet") || low.contains("-bg") ||
+        low.ends_with("+1") || low.ends_with("-1") || low.ends_with("+ 1") || low.ends_with("- 1") {
+        return true
+    }
+    let p = padded_tokens(raw)
+    if p.is_empty() { return false }
+    for tok in [
+        " norm ", " normalized ", " normalised ", " normalization ", " normalisation ",
+        " rel ", " relative ", " fold ", " fc ", " lfc ", " logfc ", " log2fc ", " foldchange ",
+        " ratio ", " ratios ", " pct ", " percent ", " percentage ", " scaled ", " rescaled ",
+        " corrected ", " calibrated ", " adjusted ", " transformed ", " converted ",
+        " log ", " log2 ", " log10 ", " ln ", " exp ", " abs ", " absolute ",
+        " baseline ", " background ", " bg ", " bg sub ", " blank ", " nobg ", " net ", " offset ",
+        " diff ", " difference ", " subtracted ", " minus ", " centered ", " zscore ", " z score ",
+        " standardized ", " standardised ", " rpm ", " rpkm ", " fpkm ", " tpm ", " cpm ", " ppm ", " ppb ",
+        " prop ", " proportion ", " proportions ", " rate ", " rates ", " incidence ", " prevalence ",
+        " density ", " sensitivity ", " specificity ", " precision ", " recall ",
+        " enrichment ", " richfactor ", " fitted ", " fit ", " predicted ", " prediction ",
+        " theoretical ", " calculated ", " calc ", " simulated ", " simulation ",
+        " modeled ", " modelled ", " expected ", " prob ", " probability ", " probabilities ",
+        " fraction ", " fractions ", " frac ", " she ", " rhe ", " sce ", " e ir ",
+        " auc ", " roc ", " dpsi ", " psi ", " dct ", " ddct ", " ibaq ", " lfq ", " midpoint ",
+        " ppv ", " npv ", " cfi ", " tli ", " fpr ", " fnr ", " tpr ", " tnr ",
+        " delta ct ", " delta aic ", " delta psi ", " delta t ", " delta x ", " delta y ",
+        " delta f ", " delta e ", " delta g ", " delta h ", " delta m ", " delta p ", " delta v ", " delta od ",
+        " exp mr ", " calc mr ", " vs she ", " vs rhe ", " vs sce ",
+    ] {
+        if p.contains(tok) { return true }
+    }
+    false
+}
+
+pub fn is_control_header(raw: str) -> bool {
+    let p = padded_tokens(raw)
+    if p.is_empty() { return false }
+    for tok in [
+        " control ", " ctrl ", " wt ", " wild type ", " dmso ", " vehicle ", " veh ", " mock ",
+        " untreated ", " unstimulated ", " uninfected ", " baseline ", " blank ", " pbs ", " saline ",
+        " sham ", " buffer ", " media ", " medium ", " standard ", " ref ", " reference ",
+        " normal ", " healthy ", " empty ", " vector ", " ev ", " scramble ", " scrambled ", " scr ",
+        " shctrl ", " sictrl ", " sinc ", " shnc ", " nc ", " nt ", " non targeting ", " naive ",
+        " input ", " igg ", " isotype ", " gapdh ", " actin ", " tubulin ", " dapi ",
+        " neg ", " negative ", " pos ", " positive ",
+    ] {
+        if p.contains(tok) { return true }
+    }
+    false
+}
+
+pub fn is_pval_header(raw: str) -> bool {
+    let p = padded_tokens(raw)
+    if p.is_empty() { return false }
+    if p.contains(" pvalue") || p.contains(" qvalue") || p.contains(" padj") { return true }
+    for tok in [
+        " pval ", " pvalue ", " padj ", " qval ", " qvalue ", " fdr ", " bonferroni ", " bh ",
+        " p val ", " p value ", " p adj ", " q val ", " q value ",
+    ] {
+        if p.contains(tok) { return true }
+    }
+    false
+}
+
+pub fn is_date_serials(x: [f64]) -> bool {
+    if x.is_empty() { return false }
+    let c = 0u64
+    for v in x {
+        if v >= 30000.0 && v <= 60000.0 && (v - v.round_ties_even()).abs() <= 1e-6 { c += 1 }
+    }
+    c.to_f64() / x.len().to_f64() >= 0.8
+}
+
+pub fn is_uniform_step_grid(x: [f64], share: f64) -> bool {
+    let n = x.len()
+    if n < 5 { return false }
+    let diffs = Vec.with_capacity<f64>(n - 1)
+    for i in 1..n { diffs.push(x[i] - x[i - 1]) }
+    let med = median(mut diffs.clone())
+    if med == 0.0 || !med.is_finite() { return false }
+    let tol = 1e-3 * med.abs().max(1e-6)
+    let hit = 0u64
+    for d in diffs {
+        if (d - med).abs() <= tol { hit += 1 }
+    }
+    hit.to_f64() / diffs.len().to_f64() >= share
+}
+
+pub fn is_low_entropy_binary_pct(x: [f64]) -> bool {
+    let n = x.len()
+    if n < 8 { return false }
+    let trivial = 0u64
+    let distinct_other: Set<u64> = Set.new()
+    for v in x {
+        if (v - 0.0).abs() <= 1e-12 || (v - 1.0).abs() <= 1e-12 ||
+            (v + 1.0).abs() <= 1e-12 || (v - 100.0).abs() <= 1e-12 {
+            trivial += 1
+        } else if (v - v.round_ties_even()).abs() > 1e-8 {
+            let _ = distinct_other.insert(v.to_bits())
+        }
+    }
+    trivial.to_f64() / n.to_f64() >= 0.70 && distinct_other.len() < 10
+}
+
+pub fn is_unit_factor(k: f64) -> bool {
+    let f = k.abs()
+    if f <= 0.0 || !f.is_finite() { return true }
+    let p10 = std.f64.pow(10.0, f.log10().round_ties_even())
+    if (f - p10).abs() <= 1e-5 * f.max(p10) { return true }
+    let factors: Vec<f64> = [
+        2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 12.0, 16.0, 20.0, 24.0, 25.0, 30.0, 40.0, 50.0,
+        60.0, 200.0, 250.0, 400.0, 500.0, 1024.0, 1440.0, 3600.0, 86400.0,
+        365.0, 365.25, std.f64.PI, 2.0 * std.f64.PI, 180.0 / std.f64.PI,
+        1.8, 2.54, 0.3937, 3.6, 1239.84, 4.184, 1.60934, 0.453592, 2.20462, 1.33322, 760.0, 101.325, 1013.25,
+    ]
+    for v in factors {
+        if (f - v).abs() <= 1e-5 * v || (f * v - 1.0).abs() <= 1e-5 { return true }
+    }
+    false
+}
+
+priv fn decimal_places_f64(v: f64) -> u8 {
+    if !v.is_finite() { return 0u8 }
+    let ax = v.abs()
+    let factor = 1.0f64
+    for d in 0u8..17 {
+        let scaled = ax * factor
+        if (scaled - scaled.round_ties_even()).abs() <= scaled * 4.5e-16 + 1e-300 {
+            return d
+        }
+        factor *= 10.0
+    }
+    17u8
+}
+
+pub fn is_float32_quantized(x: [f64]) -> bool {
+    if x.len() < 4 { return false }
+    let qual = 0u64
+    let hit = 0u64
+    for v in x {
+        if !v.is_finite() || v == 0.0 || (v - v.round_ties_even()).abs() <= 1e-8 { continue }
+        let d = decimal_places_f64(v)
+        if d < 4 { continue }
+        qual += 1
+        let f32_v = v.to_f32().to_f64()
+        let diff = (v - f32_v).abs()
+        if diff <= 1e-12 * v.abs().max(1.0) {
+            hit += 1
+            continue
+        }
+        if v.abs() >= 64.0 && d <= 10 {
+            let f32_ulp = f32_v.abs() * 1.1920928955078125e-7
+            let h_ulp = 0.5001 * std.f64.pow(10.0, -(d.to_f64()))
+            if f32_ulp >= 4.0 * h_ulp && diff <= h_ulp {
+                hit += 1
+            }
+        }
+    }
+    qual >= 4 && hit.to_f64() / qual.to_f64() >= 0.75
+}
+
+priv fn stem_pair(la: str, lb: str, w1: str, w2: str) -> bool {
+    let pa = " $la "
+    let pb = " $lb "
+    if pa.contains(" $w1 ") && pb.contains(" $w2 ") {
+        if pa.replace(" $w1 ", " ") == pb.replace(" $w2 ", " ") { return true }
+    }
+    if pa.contains(" $w2 ") && pb.contains(" $w1 ") {
+        if pa.replace(" $w2 ", " ") == pb.replace(" $w1 ", " ") { return true }
+    }
+    false
+}
+
+pub fn is_benign_header_pair(a_hdr: str, b_hdr: str, a_sheet: str, b_sheet: str) -> bool {
+    let same_sheet = a_sheet == b_sheet
+    let la = split_header_tokens(a_hdr)
+    let lb = split_header_tokens(b_hdr)
+    if !same_sheet && (is_inset_or_zoom_sheet(a_sheet) || is_inset_or_zoom_sheet(b_sheet)) { return true }
+    if !same_sheet && !la.is_empty() && la == lb && is_control_header(a_hdr) { return true }
+    if stem_pair(la, lb, "forward", "reverse") || stem_pair(la, lb, "start", "end") || stem_pair(la, lb, "start", "stop") { return true }
+    let ra = std.text.ascii_lower_str(a_hdr).trim()
+    let rb = std.text.ascii_lower_str(b_hdr).trim()
+    if (ra.starts_with("neg|") && rb.starts_with("pos|") && ra[4..ra.len()] == rb[4..rb.len()]) ||
+        (ra.starts_with("pos|") && rb.starts_with("neg|") && ra[4..ra.len()] == rb[4..rb.len()]) { return true }
+    if (ra == "avgp" && rb == "topoavgp") || (ra == "topoavgp" && rb == "avgp") { return true }
+    if r_join_pair(ra, rb) { return true }
+    if !la.is_empty() && !lb.is_empty() && is_pval_header(a_hdr) && is_pval_header(b_hdr) { return true }
+    false
+}
+
 priv struct Guards {
     summary: regex.Matcher
     sd_header: regex.Matcher
@@ -682,12 +1040,29 @@ priv struct Profile {
     external: bool
 }
 
+priv fn is_rep_header(raw: str, g: Guards) -> bool {
+    if raw.len() > 60 { return false }
+    let s = std.text.ascii_lower_str(raw).replace("_", " ").trim()
+    if !regex.is_match(g.rep, s) { return false }
+    let p = padded_tokens(raw)
+    if p.contains(" adj r2 ") || p.contains(" adjusted r2 ") || p.contains(" r2 ") ||
+        p.contains(" r squared ") || p.contains(" reads ") || p.contains(" read ") ||
+        p.contains(" sequencing ") || p.contains(" fastq ") || p.contains(" aligned ") ||
+        p.contains(" volume ") || p.contains(" table ") || p.contains(" points ") {
+        return false
+    }
+    true
+}
+
 priv fn profile(c: blood_scanner.WorkbookColumn, g: Guards) -> Profile {
     let s = std.text.ascii_lower_str(c.header).replace("_", " ").trim()
+    let tok = split_header_tokens(c.header)
     Profile {
-        rep: regex.is_match(g.rep, s),
-        excluded: regex.is_match(g.summary, s) || regex.is_match(g.interval, s) || regex.is_match(g.id_header, s),
-        transform: regex.is_match(g.transform_header, s), average: false, linked: Set.new(), external: false,
+        rep: is_rep_header(c.header, g),
+        excluded: is_summary_header(c.header) || regex.is_match(g.summary, s) || regex.is_match(g.summary, tok) ||
+            regex.is_match(g.interval, s) || regex.is_match(g.interval, tok) || regex.is_match(g.id_header, s),
+        transform: is_transform_or_derived_header(c.header) || regex.is_match(g.transform_header, s) || regex.is_match(g.transform_header, tok),
+        average: false, linked: Set.new(), external: false,
     }
 }
 
@@ -732,12 +1107,266 @@ priv fn valid_inputs(sheet: blood_scanner.WorkbookSheet, p: Pattern, j: u32, row
     false
 }
 
+priv fn cell_key(col: u32, row: u32) -> u64 {
+    (col.to_u64() << 32) | row.to_u64()
+}
+
+priv fn sheet_cell_map(sheet: blood_scanner.WorkbookSheet) -> Map<u64, f64> {
+    let cells: Map<u64, f64> = Map.new()
+    for col in sheet.columns {
+        if col.values.is_empty() { continue }
+        let n = std.num.min(col.rows.len(), col.values.len())
+        for i in 0..n {
+            cells.insert(cell_key(col.col_idx, col.rows[i]), col.values[i])
+        }
+    }
+    cells
+}
+
+priv struct EvalParser {
+    src: str
+    pos: u64
+    depth: u32
+}
+
+priv fn skip_ws(mut p: EvalParser) {
+    while p.pos < p.src.len() && std.text.is_ascii_space(p.src.byte(p.pos)) { p.pos += 1 }
+}
+
+priv fn eval_arg_values(mut p: EvalParser, cells: Map<u64, f64>) -> Option<Vec<f64>> {
+    let vals: Vec<f64> = []
+    skip_ws(mut p)
+    if p.pos < p.src.len() && p.src.byte(p.pos) == ')' {
+        p.pos += 1
+        return .Some(vals)
+    }
+    loop {
+        skip_ws(mut p)
+        let saved = p.pos
+        let range_ok = false
+        if reference(p.src, p.pos) is .Some(r1) {
+            let after1 = r1.end
+            while after1 < p.src.len() && std.text.is_ascii_space(p.src.byte(after1)) { after1 += 1 }
+            if after1 < p.src.len() && p.src.byte(after1) == ':' {
+                let start2 = after1 + 1
+                while start2 < p.src.len() && std.text.is_ascii_space(p.src.byte(start2)) { start2 += 1 }
+                if reference(p.src, start2) is .Some(r2) {
+                    if r1.row > r2.row || r1.col > r2.col { return .None }
+                    let area = (r2.row - r1.row + 1).to_u64() * (r2.col - r1.col + 1).to_u64()
+                    if area > 4096 { return .None }
+                    for r in r1.row..=r2.row {
+                        for c in r1.col..=r2.col {
+                            if cells.lookup(cell_key(c, r)) is .Some(v) { vals.push(v) }
+                        }
+                    }
+                    p.pos = r2.end
+                    range_ok = true
+                }
+            }
+        }
+        if !range_ok {
+            p.pos = saved
+            let .Some(v) = eval_expr(mut p, cells) else { return .None }
+            vals.push(v)
+        }
+        skip_ws(mut p)
+        if p.pos >= p.src.len() { return .None }
+        if p.src.byte(p.pos) == ',' {
+            p.pos += 1
+            continue
+        }
+        if p.src.byte(p.pos) == ')' {
+            p.pos += 1
+            return .Some(vals)
+        }
+        return .None
+    }
+}
+
+priv fn eval_primary(mut p: EvalParser, cells: Map<u64, f64>) -> Option<f64> {
+    if p.depth > 32 { return .None }
+    skip_ws(mut p)
+    if p.pos >= p.src.len() { return .None }
+    let b = p.src.byte(p.pos)
+    if b == '(' {
+        p.pos += 1
+        p.depth += 1
+        let v = eval_expr(mut p, cells)
+        p.depth -= 1
+        let .Some(val) = v else { return .None }
+        skip_ws(mut p)
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != ')' { return .None }
+        p.pos += 1
+        return .Some(val)
+    }
+    if std.text.is_ascii_digit(b) || b == '.' {
+        let start = p.pos
+        while p.pos < p.src.len() && (std.text.is_ascii_digit(p.src.byte(p.pos)) || p.src.byte(p.pos) == '.') { p.pos += 1 }
+        if p.pos < p.src.len() && (p.src.byte(p.pos) == 'E' || p.src.byte(p.pos) == 'e') {
+            let epos = p.pos
+            p.pos += 1
+            if p.pos < p.src.len() && (p.src.byte(p.pos) == '+' || p.src.byte(p.pos) == '-') { p.pos += 1 }
+            let dstart = p.pos
+            while p.pos < p.src.len() && std.text.is_ascii_digit(p.src.byte(p.pos)) { p.pos += 1 }
+            if p.pos == dstart { p.pos = epos }
+        }
+        let .Ok(v) = try std.num.parse_f64(p.src[start..p.pos]) else { return .None }
+        return .Some(v)
+    }
+    if reference(p.src, p.pos) is .Some(r) {
+        p.pos = r.end
+        return cells.lookup(cell_key(r.col, r.row))
+    }
+    if std.text.is_ascii_alpha(b) || b == '_' {
+        let start = p.pos
+        while p.pos < p.src.len() && (is_word(p.src.byte(p.pos)) || p.src.byte(p.pos) == '.') { p.pos += 1 }
+        let name = std.text.ascii_upper_str(p.src[start..p.pos].clone())
+        skip_ws(mut p)
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != '(' { return .None }
+        p.pos += 1
+        p.depth += 1
+        let args_opt = eval_arg_values(mut p, cells)
+        p.depth -= 1
+        let .Some(vals) = args_opt else { return .None }
+        if name == "SUM" {
+            let total = 0.0f64
+            for v in vals { total += v }
+            return .Some(total)
+        }
+        if name == "AVERAGE" || name == "MEAN" {
+            if vals.is_empty() { return .None }
+            return .Some(mean(vals))
+        }
+        if name == "MEDIAN" {
+            if vals.is_empty() { return .None }
+            return .Some(median(mut vals))
+        }
+        if name == "MIN" {
+            if vals.is_empty() { return .None }
+            let lo = vals[0]
+            for v in vals { if v < lo { lo = v } }
+            return .Some(lo)
+        }
+        if name == "MAX" {
+            if vals.is_empty() { return .None }
+            let hi = vals[0]
+            for v in vals { if v > hi { hi = v } }
+            return .Some(hi)
+        }
+        if name == "COUNT" { return .Some(vals.len().to_f64()) }
+        if name == "PRODUCT" {
+            if vals.is_empty() { return .None }
+            let prod = 1.0f64
+            for v in vals { prod *= v }
+            return .Some(prod)
+        }
+        if name == "ABS" && vals.len() == 1 { return .Some(vals[0].abs()) }
+        if name == "SQRT" && vals.len() == 1 && vals[0] >= 0.0 { return .Some(vals[0].sqrt()) }
+        if name == "LN" && vals.len() == 1 && vals[0] > 0.0 { return .Some(vals[0].ln()) }
+        if name == "LOG10" && vals.len() == 1 && vals[0] > 0.0 { return .Some(vals[0].log10()) }
+        if name == "LOG" && vals.len() >= 1 && vals[0] > 0.0 {
+            if vals.len() == 1 { return .Some(vals[0].log10()) }
+            if vals.len() == 2 && vals[1] > 0.0 && vals[1] != 1.0 { return .Some(vals[0].ln() / vals[1].ln()) }
+            return .None
+        }
+        if name == "EXP" && vals.len() == 1 { return .Some(vals[0].exp()) }
+        if name == "POWER" && vals.len() == 2 { return .Some(std.f64.pow(vals[0], vals[1])) }
+        if name == "ROUND" && vals.len() == 2 {
+            let f = std.f64.pow(10.0, vals[1].round_ties_even())
+            if !f.is_finite() || f == 0.0 { return .None }
+            return .Some((vals[0] * f).round_ties_even() / f)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn eval_unary(mut p: EvalParser, cells: Map<u64, f64>) -> Option<f64> {
+    skip_ws(mut p)
+    if p.pos < p.src.len() && p.src.byte(p.pos) == '+' {
+        p.pos += 1
+        return eval_unary(mut p, cells)
+    }
+    if p.pos < p.src.len() && p.src.byte(p.pos) == '-' {
+        p.pos += 1
+        let .Some(v) = eval_unary(mut p, cells) else { return .None }
+        return .Some(-v)
+    }
+    eval_primary(mut p, cells)
+}
+
+priv fn eval_pow(mut p: EvalParser, cells: Map<u64, f64>) -> Option<f64> {
+    let .Some(base) = eval_unary(mut p, cells) else { return .None }
+    skip_ws(mut p)
+    if p.pos < p.src.len() && p.src.byte(p.pos) == '^' {
+        p.pos += 1
+        let .Some(exp) = eval_pow(mut p, cells) else { return .None }
+        return .Some(std.f64.pow(base, exp))
+    }
+    .Some(base)
+}
+
+priv fn eval_term(mut p: EvalParser, cells: Map<u64, f64>) -> Option<f64> {
+    let .Some(acc) = eval_pow(mut p, cells) else { return .None }
+    loop {
+        skip_ws(mut p)
+        if p.pos >= p.src.len() { break }
+        let op = p.src.byte(p.pos)
+        if op != '*' && op != '/' { break }
+        p.pos += 1
+        let .Some(rhs) = eval_pow(mut p, cells) else { return .None }
+        if op == '*' { acc *= rhs }
+        else {
+            if rhs == 0.0 { return .None }
+            acc /= rhs
+        }
+    }
+    .Some(acc)
+}
+
+priv fn eval_expr(mut p: EvalParser, cells: Map<u64, f64>) -> Option<f64> {
+    let .Some(acc) = eval_term(mut p, cells) else { return .None }
+    loop {
+        skip_ws(mut p)
+        if p.pos >= p.src.len() { break }
+        let op = p.src.byte(p.pos)
+        if op != '+' && op != '-' { break }
+        p.pos += 1
+        let .Some(rhs) = eval_term(mut p, cells) else { return .None }
+        if op == '+' { acc += rhs } else { acc -= rhs }
+    }
+    .Some(acc)
+}
+
+priv fn eval_formula(expr: str, cells: Map<u64, f64>) -> Option<f64> {
+    if expr.len() > 512 || !expr.starts_with("=") || expr.contains("!") { return .None }
+    let body = expr[1..expr.len()].clone()
+    let p = EvalParser { src: move body, pos: 0, depth: 0 }
+    let .Some(v) = eval_expr(mut p, cells) else { return .None }
+    skip_ws(mut p)
+    if p.pos != p.src.len() || !v.is_finite() { return .None }
+    .Some(v)
+}
+
+priv fn referenced_by_sibling(sheet: blood_scanner.WorkbookSheet, col_idx: u32, row: u32) -> bool {
+    for other in sheet.columns {
+        if other.col_idx == col_idx || other.formula_count == 0 || row < other.start_row || row > other.end_row { continue }
+        let idx = (row - other.start_row).to_u64()
+        if idx >= other.formulas.len() { continue }
+        let f = other.formulas[idx]
+        if f.is_empty() { continue }
+        let p = rewrite(f, other.col_idx, row, 0, 0, true)
+        if p.refs.contains(col_idx) { return true }
+    }
+    false
+}
+
 priv fn overrides(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookData, sheet: blood_scanner.WorkbookSheet,
-    c: blood_scanner.WorkbookColumn, patterns: [Pattern]) {
+    c: blood_scanner.WorkbookColumn, patterns: [Pattern], cells: Map<u64, f64>) {
     if c.formula_count < 6 || c.values.len() < 7 { return }
     let found: Vec<str> = []
     for i in 1..c.values.len() - 1 {
-        if !c.formulas[i].is_empty() || patterns[i - 1].recursive { continue }
+        if !c.formulas[i].is_empty() || patterns[i - 1].recursive || patterns[i + 1].recursive { continue }
         let t = patterns[i - 1].text
         if t.is_empty() || patterns[i + 1].text != t { continue }
         let a = i
@@ -757,6 +1386,15 @@ priv fn overrides(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookDa
         let value = c.values[i]
         if med < 1e-12 || (value >= lo - margin && value <= hi + margin) { continue }
         if !valid_inputs(sheet, patterns[i - 1], c.col_idx, c.rows[i]) { continue }
+        if referenced_by_sibling(sheet, c.col_idx, c.rows[i]) { continue }
+        let dr = c.rows[i].to_i64() - c.rows[i - 1].to_i64()
+        let expected_formula = rewrite(c.formulas[i - 1], c.col_idx, c.rows[i - 1], 0, dr, false).text
+        if eval_formula(expected_formula, cells) is .Some(expected) {
+            let tol = (1e-5 * expected.abs().max(value.abs()).max(1e-12)).max(2.0 * half_ulp(value, c.raw_texts[i]))
+            if (value - expected).abs() <= tol { continue }
+            if decimal_places_f64(value) <= 2 && expected.abs() > 1e-9 && (value - expected).abs() <= 0.005 * expected.abs() { continue }
+            if ((value - 1.0).abs() <= 1e-9 && expected > 1.0) || (value.abs() <= 1e-9 && expected < 0.0) { continue }
+        }
         found.push("{\"row\":${c.rows[i]},\"literal\":$value,\"template\":\"${blood_scanner.json_escape(t)}\",\"run\":${b - a},\"neighbors\":${std.json.encode(neighbors)}}")
     }
     if !found.is_empty() && found.len() <= std.num.max(3u64, c.formula_count.to_u64() / 20) {
@@ -771,12 +1409,30 @@ priv struct Group {
     distinct: Set<u64>
 }
 
+priv fn is_benign_replicate_formula(compact: str, p: Pattern, g: Guards) -> bool {
+    if p.refs.is_empty() { return true }
+    if regex.is_match(g.normalizing_formula, compact) { return true }
+    for prefix in [
+        "=SUM(", "=AVERAGE(", "=MEAN(", "=MEDIAN(", "=MIN(", "=MAX(",
+        "=STDEV(", "=STDEV.S(", "=STDEV.P(", "=VAR(", "=COUNT(", "=COUNTA(",
+        "=QUARTILE(", "=PERCENTILE(", "=LOG(", "=LOG10(", "=LN(", "=EXP(",
+        "=POWER(", "=SQRT(", "=ABS(", "=2^", "=10^", "=IF(ISBLANK(", "=IF(LEN(", "=IFERROR(",
+    ] {
+        if compact.starts_with(prefix) { return true }
+    }
+    false
+}
+
 priv fn formulas(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookData, sheet: blood_scanner.WorkbookSheet,
-    c: blood_scanner.WorkbookColumn, mut info: Profile, g: Guards) {
+    c: blood_scanner.WorkbookColumn, mut info: Profile, g: Guards, cells: Map<u64, f64>) {
     if c.formula_count == 0 { return }
     let patterns: Vec<Pattern> = []
     let groups: Map<str, Group> = Map.new()
     let rows: Vec<u32> = []
+    let suspicious_count = 0u64
+    let has_sibling_synth = false
+    let benign_sheet = is_derived_or_template_sheet(sheet.name)
+    let axis_hdr = is_axis_or_coord_header(c.header)
     for i in 0..c.formulas.len() {
         let f = c.formulas[i]
         let p = rewrite(f, c.col_idx, c.rows[i], 0, 0, true)
@@ -787,8 +1443,12 @@ priv fn formulas(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookDat
             if compact.contains("!") { info.external = true }
             if regex.is_match(g.normalizing_formula, compact) { info.transform = true }
             for j in p.refs { let _ = info.linked.insert(j) }
-            if !info.excluded && c.formula_count >= 10 {
-                let kind = synthetic(p, info.rep)
+            let kind = synthetic(p, info.rep)
+            if !kind.is_empty() { has_sibling_synth = true }
+            if !is_benign_replicate_formula(compact, p, g) || !kind.is_empty() {
+                suspicious_count += 1
+            }
+            if !info.excluded && !info.transform && !axis_hdr && !benign_sheet && c.formula_count >= 10 {
                 if !kind.is_empty() {
                     let group = groups.remove(p.text) ?? Group { kind, rows: [], distinct: Set.new() }
                     group.rows.push(c.rows[i])
@@ -799,7 +1459,8 @@ priv fn formulas(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookDat
         }
         patterns.push(move p)
     }
-    if info.rep && !info.excluded {
+    if info.rep && !info.excluded && !info.transform && !axis_hdr && !benign_sheet &&
+        (suspicious_count >= 3 || (suspicious_count >= 1 && has_sibling_synth)) {
         emit(mut hits, wb, "raw_replicate_formula", c, "\"count\":${c.formula_count},\"rows\":${std.json.encode(rows)}")
     }
     for key in groups.keys_view() {
@@ -809,7 +1470,7 @@ priv fn formulas(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookDat
             emit(mut hits, wb, "affine_replicate_formula", c, "\"kind\":\"${group.kind}\",\"pattern\":\"$key\",\"count\":${group.rows.len()},\"rows\":$sample")
         }
     }
-    overrides(mut hits, wb, sheet, c, patterns)
+    overrides(mut hits, wb, sheet, c, patterns, cells)
 }
 
 priv fn volatile_hits(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookData, sheet: blood_scanner.WorkbookSheet) {
@@ -846,7 +1507,8 @@ test "workbook_formula_guards" {
     let p = profile(sheet.columns[1], g)
     assert p.rep
     let hits: Vec<blood_scanner.Hit> = []
-    formulas(mut hits, wb, sheet, sheet.columns[1], mut p, g)
+    let cells = sheet_cell_map(sheet)
+    formulas(mut hits, wb, sheet, sheet.columns[1], mut p, g, cells)
     assert hits.len() == 1
     assert !volatile_formula("=IF(A2,\"RAND()\",MYRAND())")
     assert volatile_formula("=_xlfn.RandArray (2)")
@@ -921,12 +1583,15 @@ priv fn midpoint(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookDat
     let y = b.values.view_of()[ib..ib + n]
     let z = c.values.view_of()[ic..ic + n]
     if !variable(x) || !variable(y) || !variable(z) { return false }
+    if is_uniform_step_grid(x, 0.85) || is_uniform_step_grid(y, 0.85) || is_uniform_step_grid(z, 0.85) { return false }
+    let sums = Vec.with_capacity<f64>(n)
     let diffs = Vec.with_capacity<f64>(n)
     let res = Vec.with_capacity<f64>(n)
     let above = false
     let below = false
     let exact = true
     for i in 0..n {
+        sums.push(x[i] + y[i])
         let d = x[i] - y[i]
         let mag = x[i].abs().max(y[i].abs())
         if d.abs() <= 1e-12 * mag.max(z[i].abs()).max(1e-300) { return false }
@@ -941,17 +1606,19 @@ priv fn midpoint(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookDat
         diffs.push(d)
         res.push(delta)
     }
+    if spread(sums) <= 1e-4 * scale(x).max(scale(y)) { return false }
     if !rep && !(above && below) { return false }
     if !distinct(diffs, if exact { 4 } else { 8 }) { return false }
     let details = "\"a\":\"${letter(a.col_idx)}\",\"b\":\"${letter(b.col_idx)}\",\"first_row\":$start,\"n\":$n"
     if !exact {
         let offset = median(mut res)
-        let floor = 1e-5 * scale(z)
+        let sz = scale(z)
+        let floor = 1e-5 * sz
         if offset.abs() <= floor { return false }
         let left = Vec.with_capacity<f64>(n)
         let right = Vec.with_capacity<f64>(n)
         for i in 0..n {
-            let tol = (1e-10 * z[i].abs().max(offset.abs()).max(1.0)).max(
+            let tol = (1e-7 * z[i].abs().max(offset.abs()).max(1e-12 * sz)).max(
                 (2.05 * half_ulp(z[i], c.raw_texts[ic + i])).min(1e-3 * diffs[i].abs()))
             if (z[i] - (x[i] + y[i]) * 0.5 - offset).abs() > tol { return false }
             left.push(z[i] - x[i])
@@ -967,13 +1634,7 @@ priv fn midpoint(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookDat
 }
 
 priv fn unit(k: f64) -> bool {
-    let f = k.abs()
-    let factors: Vec<f64> = [2.0, 10.0, 100.0, 1000.0, 1e4, 1e5, 1e6, 60.0, 3600.0, 24.0,
-        1024.0, 365.0, 365.25, 7.0, 12.0, std.f64.PI, 180.0 / std.f64.PI, 1.8, 2.54, 3.6]
-    for v in factors {
-        if (f - v).abs() <= 1e-5 * v || (f * v - 1.0).abs() <= 1e-5 { return true }
-    }
-    false
+    is_unit_factor(k)
 }
 
 priv fn decimals(x: [f64]) -> u64 {
@@ -1012,20 +1673,82 @@ priv fn pair_details(a: blood_scanner.WorkbookColumn, b: blood_scanner.WorkbookC
 priv fn fit(x: [f64], y: [f64], k: f64, d: f64, b: blood_scanner.WorkbookColumn, offset: u64) -> Option<str> {
     let matches = 0u64
     let worst = 0.0f64
+    let sy = scale(y)
+    let floor = 1e-12 * sy
     for i in 0..x.len() {
         let err = (y[i] - (k * x[i] + d)).abs()
-        let tol = 1e-8 * x[i].abs().max(y[i].abs()).max(1.0)
+        let tol = 1e-8 * x[i].abs().max(y[i].abs()).max(floor)
         if err <= tol || err <= 1.5 * half_ulp(y[i], b.raw_texts[i + offset]) { matches += 1 }
         else if x.len() < 25 || (i + 1 - matches) * 50 > x.len() { return .None }
         worst = worst.max(err)
     }
-    if k != 1.0 && d != 0.0 && worst > 1e-4 * scale(y) { return .None }
+    if k != 1.0 && d != 0.0 && worst > 1e-4 * sy { return .None }
     let frac = matches.to_f64() / x.len().to_f64()
     .Some("\"factor\":$k,\"delta\":$d,\"match_frac\":$frac,\"max_residual\":$worst")
 }
 
+priv fn is_zscore_or_range_rescaled(x: [f64], y: [f64]) -> bool {
+    let my = mean(y)
+    let sy = spread(y)
+    if my.abs() < 0.05 && sy > 0.90 && sy < 1.10 {
+        let mx = mean(x)
+        let sx = spread(x)
+        if mx.abs() > 0.2 || sx < 0.7 || sx > 1.3 { return true }
+    }
+    let lo_y = y[0]
+    let hi_y = y[0]
+    let lo_x = x[0]
+    let hi_x = x[0]
+    for i in 1..x.len() {
+        if y[i] < lo_y { lo_y = y[i] }
+        if y[i] > hi_y { hi_y = y[i] }
+        if x[i] < lo_x { lo_x = x[i] }
+        if x[i] > hi_x { hi_x = x[i] }
+    }
+    let y_unit = (lo_y.abs() < 1e-3 && ((hi_y - 1.0).abs() < 1e-3 || (hi_y - 100.0).abs() < 1e-2)) ||
+        ((lo_y + 1.0).abs() < 1e-3 && (hi_y - 1.0).abs() < 1e-3)
+    let x_unit = (lo_x.abs() < 1e-3 && ((hi_x - 1.0).abs() < 1e-3 || (hi_x - 100.0).abs() < 1e-2)) ||
+        ((lo_x + 1.0).abs() < 1e-3 && (hi_x - 1.0).abs() < 1e-3)
+    y_unit != x_unit
+}
+
+priv fn is_anchor_normalized(x: [f64], y: [f64], k: f64, denoms: [f64]) -> bool {
+    if normalized(denoms, k) { return true }
+    let ax = false
+    let ay = false
+    let sum_x = 0.0f64
+    let max_x = 0.0f64
+    for i in 0..x.len() {
+        sum_x += x[i]
+        if x[i].abs() > max_x { max_x = x[i].abs() }
+        if (x[i] - 1.0).abs() < 1e-9 || (x[i] - 100.0).abs() < 1e-9 { ax = true }
+        if (y[i] - 1.0).abs() < 1e-9 || (y[i] - 100.0).abs() < 1e-9 { ay = true }
+    }
+    if ax != ay { return true }
+    let local: Vec<f64> = [sum_x, max_x, x[0]]
+    normalized(local, k)
+}
+
+priv fn is_baseline_shift(x: [f64], d: f64, denoms: [f64]) -> bool {
+    let ad = d.abs()
+    if ad <= 1e-12 { return true }
+    let lo_x = x[0]
+    for v in x { if v < lo_x { lo_x = v } }
+    let anchors: Vec<f64> = [mean(x), lo_x, x[0]]
+    for a in anchors {
+        if a.abs() > 1e-12 && (ad - a.abs()).abs() <= 1e-3 * a.abs() { return true }
+    }
+    for den in denoms {
+        if den.abs() > 1e-12 && (ad - den.abs()).abs() <= 1e-3 * den.abs() { return true }
+    }
+    false
+}
+
 priv fn partial(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookData,
-    a: blood_scanner.WorkbookColumn, b: blood_scanner.WorkbookColumn) {
+    a: blood_scanner.WorkbookColumn, b: blood_scanner.WorkbookColumn, denoms: [f64]) {
+    if a.formula_count.to_u64() * 2 >= a.values.len() || b.formula_count.to_u64() * 2 >= b.values.len() { return }
+    if is_axis_or_coord_header(a.header) || is_axis_or_coord_header(b.header) { return }
+    if is_transform_or_derived_header(a.header) || is_transform_or_derived_header(b.header) { return }
     let start = std.num.max(a.start_row, b.start_row)
     let end = std.num.min(a.end_row, b.end_row)
     if end < start + 11 { return }
@@ -1036,12 +1759,18 @@ priv fn partial(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookData
     let x = a.values.view_of()[ia..ia + n]
     let y = b.values.view_of()[ib..ib + n]
     if !usable(x) || !usable(y) { return }
+    if is_date_serials(x) || is_date_serials(y) || is_uniform_step_grid(x, 0.8) || is_uniform_step_grid(y, 0.8) { return }
+    let sx = scale(x)
+    let sy = scale(y)
+    let spx = spread(x)
+    let spy = spread(y)
+    if spx <= 1e-9 * sx || spy <= 1e-9 * sy { return }
     let dec = std.num.max(decimals(x), decimals(y))
     if n < 25 && dec * 2 < n { return }
     let details = "${pair_details(a, b, n)},\"first_row\":$start"
     if a.start_row != b.start_row || a.end_row != b.end_row {
         let k = ratio(x, y, 12)
-        if k.abs() > 1e-6 && (k.abs() - 1.0).abs() > 1e-4 && !unit(k) {
+        if k.abs() > 1e-6 && (k.abs() - 1.0).abs() > 1e-4 && !unit(k) && !is_anchor_normalized(x, y, k, denoms) {
             if fit(x, y, k, 0.0, b, ib) is .Some(info) {
                 emit(mut hits, wb, "partial_column_scale", b, "$details,$info")
                 return
@@ -1050,7 +1779,7 @@ priv fn partial(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookData
         let differences = Vec.with_capacity<f64>(n)
         for i in 0..n { differences.push(y[i] - x[i]) }
         let d = median(mut differences)
-        if d.abs() > 1e-5 * scale(x) && (d.abs() - 273.15).abs() > 0.05 {
+        if d.abs() > 1e-4 * spx && d.abs() > 1e-5 * sx && (d.abs() - 273.15).abs() > 0.05 && !is_baseline_shift(x, d, denoms) {
             if fit(x, y, 1.0, d, b, ib) is .Some(info) {
                 emit(mut hits, wb, "partial_column_shift", b, "$details,$info")
                 return
@@ -1058,6 +1787,7 @@ priv fn partial(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookData
         }
     }
     if n < 20 || dec * 10 < n * 7 { return }
+    if is_zscore_or_range_rescaled(x, y) || is_zscore_or_range_rescaled(y, x) { return }
     let mx = mean(x)
     let my = mean(y)
     let xx = 0.0f64
@@ -1074,8 +1804,9 @@ priv fn partial(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookData
     if r * r < 0.9999999 { return }
     let k = xy / xx
     let d = my - k * mx
-    if k.abs() <= 1e-5 || (k.abs() - 1.0).abs() <= 1e-3 || unit(k) || d.abs() <= 1e-3 * scale(y) { return }
+    if k.abs() <= 1e-5 || (k.abs() - 1.0).abs() <= 1e-3 || unit(k) || d.abs() <= 1e-3 * sy { return }
     if (k - 1.8).abs() < 1e-3 && (d - 32.0).abs() < 0.1 { return }
+    if (d - 1.0).abs() < 1e-3 || (d - 100.0).abs() < 1e-2 { return }
     if fit(x, y, k, d, b, ib) is .Some(info) {
         emit(mut hits, wb, "partial_column_affine", b, "$details,$info")
     }
@@ -1113,11 +1844,15 @@ priv struct Scaling {
 
 priv fn cross_scale(a: blood_scanner.WorkbookColumn, b: blood_scanner.WorkbookColumn,
     da: [f64], db: [f64]) -> Option<(f64, f64)> {
+    if is_axis_or_coord_header(a.header) || is_axis_or_coord_header(b.header) { return .None }
+    if is_transform_or_derived_header(a.header) || is_transform_or_derived_header(b.header) { return .None }
+    if is_inset_or_zoom_sheet(a.sheet) || is_inset_or_zoom_sheet(b.sheet) { return .None }
     let n = std.num.min(a.values.len(), b.values.len())
     let x = a.values.view_of()[0..n]
     let y = b.values.view_of()[0..n]
+    if is_date_serials(x) || is_date_serials(y) || is_uniform_step_grid(x, 0.8) || is_uniform_step_grid(y, 0.8) { return .None }
     let k = ratio(x, y, 20)
-    if k.abs() < 1e-6 || (k.abs() - 1.0).abs() <= 1e-4 || unit(k) { return .None }
+    if k.abs() < 1e-6 || (k.abs() - 1.0).abs() <= 0.01 || unit(k) { return .None }
     let worst = 0.0f64
     let mag = 1e-300f64
     let ax = false
@@ -1198,31 +1933,29 @@ priv fn r_join_pair(a: str, b: str) -> bool {
     (sa == ".x" && sb == ".y") || (sa == ".y" && sb == ".x") || (sa == "_x" && sb == "_y") || (sa == "_y" && sb == "_x")
 }
 
-priv fn benign_dup_pair(a_hdr: str, b_hdr: str, same_sheet: bool, g: Guards) -> bool {
+priv fn benign_dup_pair(a_hdr: str, b_hdr: str, a_sheet: str, b_sheet: str, g: Guards) -> bool {
+    let same_sheet = a_sheet == b_sheet
     let la = norm_header(a_hdr)
     let lb = norm_header(b_hdr)
     if same_sheet && (la.is_empty() || lb.is_empty() || la == lb) { return true }
+    if is_benign_header_pair(a_hdr, b_hdr, a_sheet, b_sheet) { return true }
     if !same_sheet && !la.is_empty() && la == lb && regex.is_match(g.control_header, la) { return true }
-    let ra = std.text.ascii_lower_str(a_hdr).trim()
-    let rb = std.text.ascii_lower_str(b_hdr).trim()
-    if (ra.starts_with("neg|") && rb.starts_with("pos|") && ra[4..ra.len()] == rb[4..rb.len()]) ||
-        (ra.starts_with("pos|") && rb.starts_with("neg|") && ra[4..ra.len()] == rb[4..rb.len()]) { return true }
-    if (ra == "avgp" && rb == "topoavgp") || (ra == "topoavgp" && rb == "avgp") { return true }
-    if r_join_pair(ra, rb) { return true }
     if !la.is_empty() && !lb.is_empty() && regex.is_match(g.pval_header, la) && regex.is_match(g.pval_header, lb) { return true }
     false
 }
 
 priv fn duplicates(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookData,
-    mut seen: Map<str, Vec<Location>>, loc: Location, g: Guards) {
+    mut seen: Map<str, Vec<Location>>, loc: Location, info: Profile, g: Guards) {
     let c = wb.sheets[loc.sheet].columns[loc.col]
     let x = c.values.view_of()
     let n = x.len()
     if n < 8 || !variable(x) || !distinct(x, 6) || is_monotonic(x) { return }
+    if info.external && c.formula_count.to_u64() * 2 >= n { return }
+    if is_date_serials(x) || is_uniform_step_grid(x, 0.8) || is_low_entropy_binary_pct(x) { return }
     let dec = decimals(x)
     if dec * 2 < n && (n < 20 || !distinct(x, 12)) { return }
     let hdr_low = std.text.ascii_lower_str(c.header).replace("_", " ").trim()
-    if !hdr_low.is_empty() && regex.is_match(g.stat_axis_header, hdr_low) { return }
+    if is_axis_or_coord_header(c.header) || is_pval_header(c.header) || (!hdr_low.is_empty() && regex.is_match(g.stat_axis_header, hdr_low)) { return }
     let key = "$n/${x[0]}/${x[n / 2]}/${x[n - 1]}"
     if seen.get_view(key) is .Some(prior) {
         for other in prior {
@@ -1230,7 +1963,7 @@ priv fn duplicates(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookD
             let i = 0u64
             while i < n && a.values[i] == x[i] { i += 1 }
             if i == n {
-                if benign_dup_pair(a.header, c.header, other.sheet == loc.sheet, g) { continue }
+                if benign_dup_pair(a.header, c.header, a.sheet, c.sheet, g) { continue }
                 emit(mut hits, wb, "duplicate_column", c, pair_details(a, c, n))
                 return
             }
@@ -1239,20 +1972,33 @@ priv fn duplicates(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookD
     seen.push_entry(move key, loc)
 }
 
+priv fn is_balanced_accuracy_triple(a_hdr: str, b_hdr: str, c_hdr: str) -> bool {
+    let tc = split_header_tokens(c_hdr)
+    if tc == "ba" || tc == "balanced accuracy" || tc == "bacc" { return true }
+    let pa = padded_tokens(a_hdr)
+    let pb = padded_tokens(b_hdr)
+    let a_sens = pa.contains(" sen ") || pa.contains(" sens ") || pa.contains(" sensitivity ") || pa.contains(" tpr ")
+    let b_spec = pb.contains(" spe ") || pb.contains(" spec ") || pb.contains(" specificity ") || pb.contains(" tnr ")
+    let b_sens = pb.contains(" sen ") || pb.contains(" sens ") || pb.contains(" sensitivity ") || pb.contains(" tpr ")
+    let a_spec = pa.contains(" spe ") || pa.contains(" spec ") || pa.contains(" specificity ") || pa.contains(" tnr ")
+    (a_sens && b_spec) || (b_sens && a_spec)
+}
+
 priv fn triples(mut hits: Vec<blood_scanner.Hit>, wb: blood_scanner.WorkbookData,
     sheet: blood_scanner.WorkbookSheet, info: [Profile], by_col: Map<u32, Vec<u64>>) {
     let cols = sheet.columns.view_of()
     for k in 0..cols.len() {
         let c = cols[k]
-        if c.col_idx < 3 || c.values.len() < 8 || info[k].excluded { continue }
+        if c.col_idx < 3 || c.values.len() < 8 || info[k].excluded || is_axis_or_coord_header(c.header) { continue }
         let .Some(left) = by_col.get_view(c.col_idx - 2) else { continue }
         let .Some(middle) = by_col.get_view(c.col_idx - 1) else { continue }
         for i in left {
             let a = cols[i]
-            if info[i].excluded || a.values.len() < 8 || a.end_row < c.start_row || a.start_row > c.end_row { continue }
+            if info[i].excluded || is_axis_or_coord_header(a.header) || a.values.len() < 8 || a.end_row < c.start_row || a.start_row > c.end_row { continue }
             for j in middle {
                 let b = cols[j]
-                if info[j].excluded || b.values.len() < 8 || b.end_row < c.start_row || b.start_row > c.end_row { continue }
+                if info[j].excluded || is_axis_or_coord_header(b.header) || b.values.len() < 8 || b.end_row < c.start_row || b.start_row > c.end_row { continue }
+                if is_balanced_accuracy_triple(a.header, b.header, c.header) { continue }
                 let rep = info[i].rep && info[j].rep && info[k].rep
                 if !rep && info[k].average { continue }
                 if midpoint(mut hits, wb, sheet, a, b, c, rep, true) { continue }
@@ -1278,16 +2024,22 @@ pub fn scan_workbook(wb: blood_scanner.WorkbookData) -> Vec<blood_scanner.Hit> {
         let by_col: Map<u32, Vec<u64>> = Map.new()
         let pairs: Vec<u64> = []
         let den: Vec<f64> = []
+        let has_formula_run = false
         volatile_hits(mut hits, wb, sheet)
         for i in 0..cols.len() {
             let c = cols[i]
             by_col.push_entry(c.col_idx, i)
+            if c.formula_count >= 6 { has_formula_run = true }
             if c.values.len() >= 2 {
                 den.push(mean(c.values))
                 let v = c.values.clone()
                 den.push(median(mut v))
+                let total = 0.0f64
+                for val in c.values { total += val }
+                den.push(total)
             }
         }
+        let cells = if has_formula_run { sheet_cell_map(sheet) } else { Map.new<u64, f64>() }
         let previous = count
         let candidates: Vec<Scaling> = []
         for i in 0..cols.len() {
@@ -1297,15 +2049,15 @@ pub fn scan_workbook(wb: blood_scanner.WorkbookData) -> Vec<blood_scanner.Hit> {
                 if by_col.get_view(c.col_idx + 1) is .Some(adjacent) {
                     for j in adjacent {
                         if cols[j].start_row <= c.end_row && cols[j].end_row >= c.start_row &&
-                            regex.is_match(g.sd_header, std.text.ascii_lower_str(cols[j].header)) { p.excluded = true }
+                            regex.is_match(g.sd_header, split_header_tokens(cols[j].header)) { p.excluded = true }
                     }
                 }
             }
-            formulas(mut hits, wb, sheet, c, mut p, g)
+            formulas(mut hits, wb, sheet, c, mut p, g, cells)
             seeded(mut hits, wb, c, streams)
             let loc = Location { sheet: s, col: i }
             if !p.excluded {
-                duplicates(mut hits, wb, mut seen, loc, g)
+                duplicates(mut hits, wb, mut seen, loc, p, g)
                 if !p.transform && usable(c.values) {
                     if pairs.len() < 40 { pairs.push(i) }
                     if !p.external && c.values.len() >= 20 && decimals(c.values) * 2 >= c.values.len() &&
@@ -1335,7 +2087,7 @@ pub fn scan_workbook(wb: blood_scanner.WorkbookData) -> Vec<blood_scanner.Hit> {
         for i in pairs {
             for j in pairs {
                 if cols[i].col_idx >= cols[j].col_idx || info[i].linked.contains(cols[j].col_idx) || info[j].linked.contains(cols[i].col_idx) { continue }
-                partial(mut hits, wb, cols[i], cols[j])
+                partial(mut hits, wb, cols[i], cols[j], denominators[s])
             }
         }
     }
@@ -1516,4 +2268,67 @@ test "workbook_invalid_parts" {
     let wb = parse_xlsx_bytes("good.xlsx", z.to_bytes())
     assert wb.sheets.len() == 1
     assert wb.sheets[0].columns[0].values[2399] == 2400.0
+}
+
+test "workbook_precision_fp_filters" {
+    let csv_nan = "WT-1,WT-2,WT-avg\n"
+    for i in 0u64..12 {
+        if i == 2 {
+            csv_nan.push("NaN,NaN,NaN\n")
+            continue
+        }
+        let a = ((i * 17) % 29).to_f64() + 1.134
+        let b = ((i * 7) % 31).to_f64() + 2.327
+        csv_nan.push("$a,$b,${(a + b) * 0.5}\n")
+    }
+    let (wb_nan, hits_nan) = parse_and_scan_workbook("nan_hdr.csv", csv_nan)
+    assert wb_nan.sheets[0].columns[wb_nan.sheets[0].columns.len() - 1].header == "WT-avg"
+    assert !has(hits_nan, "exact_midpoint")
+
+    let csv_summary = "A,B,SIL_MeanRecovery_pct,SEN,SPE,BA\n"
+    for i in 0u64..14 {
+        let a = ((i * 17) % 29).to_f64() + 1.134
+        let b = ((i * 7) % 31).to_f64() + 2.327
+        let s = ((i * 11) % 23).to_f64() + 50.25
+        let p = ((i * 13) % 19).to_f64() + 60.75
+        csv_summary.push("$a,$b,${(a + b) * 0.5},$s,$p,${(s + p) * 0.5}\n")
+    }
+    assert parse_and_scan_workbook("summary.csv", csv_summary).1.is_empty()
+
+    let csv_tiny = "A,B,C\n"
+    for i in 0u64..14 {
+        let a = (((i * 17) % 29).to_f64() + 1.134) * 1e-14
+        let b = (((i * 7) % 31).to_f64() + 2.327) * 1e-14
+        let c = ((a + b) * 0.5) * 1.25 + 1e-16
+        csv_tiny.push("$a,$b,$c\n")
+    }
+    assert !has(parse_and_scan_workbook("tiny.csv", csv_tiny).1, "constant_offset_midpoint")
+
+    let csv_rep_fp = "Adj R2 by DE status,Number of sequencing reads (R1+R2),Net Affy Expression Value,V vs SHE (V)\n"
+    for i in 2u64..16 {
+        let v = ((i * 17) % 29).to_f64() + 50.12
+        csv_rep_fp.push("=MEDIAN(A2:A15),=AVERAGE(B2:B15),=A$i-47.63,=B$i+0.242\n")
+    }
+    let (_, hits_rep_fp) = parse_and_scan_workbook("rep_fp.csv", csv_rep_fp)
+    assert !has(hits_rep_fp, "raw_replicate_formula")
+    assert !has(hits_rep_fp, "affine_replicate_formula")
+
+    let z = zip.Archive.new()
+    let x = "<worksheet><sheetData>"
+    for i in 0u64..14 {
+        let r = i + 2
+        let a = ((i * 17) % 29).to_f64() + 2.134
+        let v = if i == 6 { 9999.0 } else { a * 2.0 }
+        let a_val = if i == 6 { 4999.5 } else { a }
+        x.push("<row r=\"$r\"><c r=\"A$r\"><v>$a_val</v></c>")
+        if i == 6 { x.push("<c r=\"B$r\"><v>$v</v></c>") }
+        else { x.push("<c r=\"B$r\"><f>A$r*2</f><v>$v</v></c>") }
+        x.push("</row>")
+    }
+    x.push("</sheetData></worksheet>")
+    assert (try z.put("xl/worksheets/sheet1.xml", x, .Stored)).is_ok()
+    assert !has(parse_and_scan_workbook("lit_match.xlsx", z.to_bytes()).1, "workbook_formula_override")
+
+    assert is_float32_quantized([17583.95703, 26355.95703, 39900.11328, 49582.11328, 15827.43066, 12777.43066])
+    assert !is_float32_quantized([12.483712, 14.483712, 18.739247, 18.939247, 11.294183, 15.618471])
 }
