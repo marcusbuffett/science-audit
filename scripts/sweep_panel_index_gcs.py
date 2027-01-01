@@ -121,6 +121,7 @@ def _log(message):
 
 
 PDF_PAGE1_RE = re.compile(r"(?:^|-)p1-\d+\.(?:jpe?g|png)$", re.IGNORECASE)
+REPORTING_SUMMARY_PDF_RE = re.compile(r"moesm[12]_esm\.pdf-p[12]-\d+\.jpe?g$", re.IGNORECASE)
 
 
 def is_pdf_page1_boilerplate(
@@ -130,7 +131,9 @@ def is_pdf_page1_boilerplate(
     box_b: list[int] | tuple[int, int, int, int],
     score: float,
 ) -> bool:
-    """Reject publisher logos/header badges extracted from page 1 of standalone PDFs."""
+    """Reject publisher logos/header badges and Nature Reporting Summary forms from PDFs."""
+    if REPORTING_SUMMARY_PDF_RE.search(fig_a or "") and REPORTING_SUMMARY_PDF_RE.search(fig_b or ""):
+        return True
     if not (PDF_PAGE1_RE.search(fig_a or "") and PDF_PAGE1_RE.search(fig_b or "")):
         return False
     max_a = max(int(box_a[2]), int(box_a[3])) if len(box_a) >= 4 else 0
@@ -146,7 +149,11 @@ class Sweep:
     def __init__(self, paths, version, max_pairs, new_shards: set[Path] | None = None):
         self.paper_meta: dict[str, Paper] = {}
         self.papers: list[Paper] = []
-        self.best = {}
+        self.best_by_mode: dict[str, dict[tuple[str, str], dict[str, Any]]] = {
+            "sscd": {},
+            "hashes": {},
+            "blots": {},
+        }
         self.max_pairs = max_pairs
         self.shards = {}
         self.new_shards = set(new_shards) if new_shards is not None else None
@@ -268,7 +275,11 @@ class Sweep:
             fig_l, fig_r = fig_r, fig_l
             box_l, box_r = box_r, box_l
         key = a.paper_id, b.paper_id
-        if key in self.best and self.best[key]["score"] >= score:
+        bucket_name = (
+            "sscd" if via == "sscd_cos" else ("blots" if via == "blot_dct_cos" else "hashes")
+        )
+        bucket = self.best_by_mode[bucket_name]
+        if key in bucket and bucket[key]["score"] >= score:
             return
         hit = {"via": via, "score": score, "modality": self.labels["modality"][left["modality"]]}
         for side, paper, row, fig, box in (
@@ -281,12 +292,25 @@ class Sweep:
             hit[f"figure_{side}"] = fig
             hit[f"channel_{side}"] = self.labels["channel"][row["channel"]]
             hit[f"box_{side}"] = box
-        self.best[key] = hit
-        if len(self.best) >= 2 * self.max_pairs:
-            self.best = {(r["paper_a"], r["paper_b"]): r for r in self.ranked()}
+        bucket[key] = hit
+        if len(bucket) >= 2 * self.max_pairs:
+            top = sorted(bucket.values(), key=lambda r: -r["score"])[: self.max_pairs]
+            self.best_by_mode[bucket_name] = {(r["paper_a"], r["paper_b"]): r for r in top}
 
     def ranked(self):
-        return sorted(self.best.values(), key=lambda r: -r["score"])[: self.max_pairs]
+        # Prioritize neural SSCD matches first, then exact/perceptual hashes, then blot DCT,
+        # so high-score blot DCT boilerplate can never evict neural SSCD detections.
+        merged: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for mode_name in ("sscd", "hashes", "blots"):
+            bucket = self.best_by_mode[mode_name]
+            for hit in sorted(bucket.values(), key=lambda r: -r["score"])[: self.max_pairs]:
+                key = (hit["paper_a"], hit["paper_b"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged.append(hit)
+        return merged[: self.max_pairs]
 
     def hashes(self, max_dist):
         locations = np.empty(self.capacity, dtype=LOCATION_DTYPE)
@@ -500,10 +524,64 @@ def find_candidates(
 
 
 PDF_IMAGE = re.compile(r"(.+)-p\d+-(?:render|\d+)-[0-9a-f]{12}\.png$")
+BLOOD_PDF_IMAGE = re.compile(r"(.+\.pdf)-p(\d+)-(\d+)\.jpe?g$", re.IGNORECASE)
 
 
 def _asset_name(name):
     return re.sub(r"^\d+-", "", name)
+
+
+def _extract_blood_pdf_jpegs(pdf_path: Path, out_dir: Path, asset_name: str, wanted: set[str]) -> dict[str, Path]:
+    import hashlib
+    import fitz
+
+    found: dict[str, Path] = {}
+    seen_hashes: set[bytes] = set()
+    jpeg_count = 0
+    try:
+        doc = fitz.open(str(pdf_path))
+    except Exception:
+        return found
+    try:
+        for page_num in range(1, len(doc) + 1):
+            page = doc[page_num - 1]
+            for info in page.get_images(full=True):
+                xref = info[0]
+                try:
+                    extracted = doc.extract_image(xref)
+                except Exception:
+                    continue
+                raw = extracted.get("image") or b""
+                if len(raw) < 2 or raw[:2] != b"\xff\xd8":
+                    continue
+                digest = hashlib.blake2b(raw, digest_size=16).digest()
+                if digest in seen_hashes:
+                    continue
+                seen_hashes.add(digest)
+                jpeg_count += 1
+                name = f"{asset_name}-p{page_num}-{jpeg_count}.jpg"
+                if name in wanted:
+                    dest = out_dir / name
+                    dest.write_bytes(raw)
+                    found[name] = dest
+    finally:
+        doc.close()
+    return found
+
+
+def _lookup_openalex_pdf_gcs_uri(pid: str) -> str | None:
+    try:
+        from scripts.audit_db import connect
+
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT impact_signals->>'openalex_pdf_gcs_uri' AS uri FROM grade_s_candidates WHERE pmcid = %s",
+                (pid,),
+            ).fetchone()
+            uri = row["uri"] if isinstance(row, dict) else (row[0] if row else None)
+            return uri if isinstance(uri, str) and uri.startswith("gs://") else None
+    except Exception:
+        return None
 
 
 def _fetch_figures(root, pid, doi, figures):
@@ -512,17 +590,36 @@ def _fetch_figures(root, pid, doi, figures):
 
     directory = Path(tempfile.mkdtemp(dir=root))
     package = Package(directory)
-    pdfs = {_asset_name(m[1]) for f in figures if (m := PDF_IMAGE.fullmatch(f))}
-    package.assets = FIGURES | XML | ({".pdf"} if pdfs else set())
-    package.fetch({"pmcid": pid, "doi": doi or "", "corpus_source": "pmc_oa"}, fetch_publisher_books=False)
+    legacy_pdfs = {_asset_name(m[1]) for f in figures if (m := PDF_IMAGE.fullmatch(f))}
+    blood_pdfs = {_asset_name(m[1]) for f in figures if (m := BLOOD_PDF_IMAGE.fullmatch(f))}
+    want_pdf = bool(legacy_pdfs or blood_pdfs)
+    wanted = {_asset_name(name) for name in figures}
+
+    if "article.pdf" in blood_pdfs and not pid.startswith("PMC"):
+        gcs_uri = _lookup_openalex_pdf_gcs_uri(pid)
+        if gcs_uri:
+            subprocess.run(
+                ["gcloud", "storage", "cp", gcs_uri, str(directory / "article.pdf")],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    if pid.startswith("PMC") or not (directory / "article.pdf").is_file():
+        package.assets = FIGURES | XML | ({".pdf"} if want_pdf else set())
+        package.fetch({"pmcid": pid, "doi": doi or "", "corpus_source": "pmc_oa"}, fetch_publisher_books=False)
     files = {}
     surnames = set()
     title = ""
     for path in list(directory.iterdir()):
-        if path.suffix.lower() == ".pdf" and _asset_name(path.stem) in pdfs:
-            for record in extract_supp_pdf_images(path, directory, render=True, max_pages=40):
-                image = Path(record["path"])
-                files[_asset_name(image.name)] = image
+        if path.suffix.lower() == ".pdf":
+            aname = _asset_name(path.name)
+            if aname in blood_pdfs:
+                files.update(_extract_blood_pdf_jpegs(path, directory, aname, wanted))
+            if _asset_name(path.stem) in legacy_pdfs:
+                for record in extract_supp_pdf_images(path, directory, render=True, max_pages=40):
+                    image = Path(record["path"])
+                    files[_asset_name(image.name)] = image
         elif path.suffix.lower() in FIGURES:
             files[_asset_name(path.name)] = path
         elif path.suffix.lower() in XML:
@@ -538,7 +635,6 @@ def _fetch_figures(root, pid, doi, figures):
             ):
                 if node.text:
                     surnames.add(node.text.strip().casefold())
-    wanted = {_asset_name(name) for name in figures}
     files = {name: path for name, path in files.items() if name in wanted}
     keep = set(files.values())
     for path in directory.iterdir():
