@@ -91,10 +91,12 @@ impl Value {
         let token = s.trim().trim_end_matches('%').trim();
         let digits = token.split_once('.').map_or(0, |(_, d)| d.len());
         let v = token.parse::<f64>().ok()?;
-        v.is_finite().then_some(Self {
-            v,
-            eps: 0.5 * 10f64.powi(-(digits as i32)),
-        })
+        let mut eps = 0.5 * 10f64.powi(-(digits as i32));
+        if v.is_finite() && v.abs() >= 10. && digits > 0 && token.ends_with('0') {
+            let mag = v.abs().log10().floor() as i32;
+            eps = eps.max(0.5 * 10f64.powi(mag - 2));
+        }
+        v.is_finite().then_some(Self { v, eps })
     }
     fn rate(mut self, percent: bool) -> Self {
         if percent || self.v > 1. {
@@ -118,19 +120,23 @@ fn grim(n: f64, mean: Value, sd: Option<Value>) -> Option<&'static str> {
     if n.fract() != 0. || !(2.0..=10000.).contains(&n) {
         return None;
     }
-    let lo = ((mean.v - mean.eps) * n - 1e-8).ceil();
-    let hi = ((mean.v + mean.eps) * n + 1e-8).floor();
+    let m_tol = 2.0 * mean.eps;
+    let lo = ((mean.v - m_tol) * n - 1e-8).ceil();
+    let hi = ((mean.v + m_tol) * n + 1e-8).floor();
     if lo > hi {
         return Some("grim");
     }
     let sd = sd?;
+    let sd_tol = 2.0 * sd.eps;
     // Integer sum of squares has the same parity as the integer sum.
     for sum in lo as i64..=hi as i64 {
         let base = (sum as f64).powi(2) / n;
-        let min = (base + (n - 1.) * (sd.v - sd.eps).max(0.).powi(2) - 1e-8).ceil() as i64;
-        let max = (base + (n - 1.) * (sd.v + sd.eps).powi(2) + 1e-8).floor() as i64;
-        if min < max || (min == max && min % 2 == sum.rem_euclid(2)) {
-            return None;
+        for divisor in [n - 1., n] {
+            let min = (base + divisor * (sd.v - sd_tol).max(0.).powi(2) - 1e-8).ceil() as i64;
+            let max = (base + divisor * (sd.v + sd_tol).powi(2) + 1e-8).floor() as i64;
+            if min < max || (min == max && min % 2 == sum.rem_euclid(2)) {
+                return None;
+            }
         }
     }
     Some("grimmer")
@@ -150,6 +156,13 @@ fn check(headers: &Row, row: &Row, table: usize, line: usize) -> Vec<Finding> {
             .position(|h| names.contains(&h.trim_end_matches(" (%)").trim_end_matches('%').trim()))
     };
     let get = |names: &[&str]| Value::parse(&row[column(names)?]);
+    let get_non_pct = |names: &[&str]| {
+        let i = column(names)?;
+        if headers[i].contains('%') || row[i].contains('%') {
+            return None;
+        }
+        Value::parse(&row[i])
+    };
     let rate = |names: &[&str]| {
         let i = column(names)?;
         Some(Value::parse(&row[i])?.rate(headers[i].contains('%') || row[i].contains('%')))
@@ -263,13 +276,13 @@ fn check(headers: &Row, row: &Row, table: usize, line: usize) -> Vec<Finding> {
         }
     }
     if let (Some(n), Some(mean)) = (
-        get(&["n", "sample size"]),
-        get(&["mean", "integer mean", "mean score"]),
+        get_non_pct(&["n", "sample size"]),
+        get_non_pct(&["mean", "integer mean", "mean score"]),
     ) && n.v > 1.
     {
-        let sd = get(&["sd", "standard deviation"]);
-        let min = get(&["min", "minimum"]);
-        let max = get(&["max", "maximum"]);
+        let sd = get_non_pct(&["sd", "standard deviation"]);
+        let min = get_non_pct(&["min", "minimum"]);
+        let max = get_non_pct(&["max", "maximum"]);
         if let (Some(l), Some(u), Some(sd)) = (min, max, sd)
             && l.v <= u.v
         {
@@ -352,5 +365,15 @@ mod tests {
         assert_eq!(test(h, "3|2.11|1.00|1|3")[0].rule, "grim");
         assert_eq!(test(h, "3|2.00|0.12|1|3")[0].rule, "grimmer");
         assert_eq!(test(h, "3|2.00|5.00|1|3")[0].rule, "bhatia_davis")
+    }
+    #[test]
+    fn grim_sigfig_and_percent_guards() {
+        let h = "n|Integer mean|SD|min|max";
+        // Trailing-zero 3-sig-fig value (12.30 rounded from 12.3) must not false-positive GRIM
+        assert!(test(h, "15|12.30|2.00|8|18").is_empty());
+        // Population SD (divisor n=4, values [1,1,3,3] -> mean 2.00, pop SD 1.00) must not false-positive GRIMMER
+        assert!(test(h, "4|2.00|1.00|1|3").is_empty());
+        // Percentage cells must never be parsed as integer mean/SD
+        assert!(test(h, "15|45.2%|12.1%|0|100").is_empty());
     }
 }

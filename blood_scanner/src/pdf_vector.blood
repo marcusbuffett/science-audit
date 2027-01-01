@@ -40,10 +40,26 @@ priv struct Plot {
 }
 
 @derive(Copy)
-priv struct Image {
+priv struct Marker {
+    x: f64
+    y: f64
+    size_bin: u64
+}
+
+priv struct PendingTrace {
+    points: Vec<Point>
+    bounds: Box2
+}
+
+@derive(Copy)
+priv struct ImagePlace {
     page: u64
     start: u64
     len: u64
+    rect: Box2
+    page_box: Box2
+    px_w: u64
+    px_h: u64
 }
 
 priv struct Scan {
@@ -51,9 +67,18 @@ priv struct Scan {
     max_images: u64
     hits: Vec<blood_scanner.Hit> = []
     plots: Vec<Plot> = []
-    images: Map<u64, Image> = Map.new()
+    images: Map<u64, Vec<ImagePlace>> = Map.new()
+    seen_jpegs: Set<u64> = Set.new()
     jpegs: Vec<(str, Vec<u8>)> = []
     page: u64 = 0
+    page_count: u64 = 0
+    page_box: Box2 = Box2 { lo: Point { x: 0.0, y: 0.0 }, hi: Point { x: 612.0, y: 792.0 } }
+    page_frames: Vec<Box2> = []
+    page_h: Vec<Box2> = []
+    page_v: Vec<Box2> = []
+    page_markers: Vec<Marker> = []
+    page_traces: Vec<PendingTrace> = []
+    is_km_page: bool = false
     bytes_left: u64 = 67108864
     image_budget: u64 = 134217728
     comparisons: u64 = 24000000
@@ -63,6 +88,155 @@ priv struct Scan {
     initial_n: u64 = 0
     literals: str = ""
     arms: Vec<Vec<f64>> = []
+}
+
+priv fn box_w(b: Box2) -> f64 { b.hi.x - b.lo.x }
+priv fn box_h(b: Box2) -> f64 { b.hi.y - b.lo.y }
+priv fn box_area(b: Box2) -> f64 { box_w(b) * box_h(b) }
+
+priv fn boxes_near(a: Box2, b: Box2, tol: f64) -> bool {
+    (a.lo.x - b.lo.x).abs() <= tol && (a.lo.y - b.lo.y).abs() <= tol &&
+        (a.hi.x - b.hi.x).abs() <= tol && (a.hi.y - b.hi.y).abs() <= tol
+}
+
+priv fn boxes_overlap_ratio(a: Box2, b: Box2) -> f64 {
+    let ix = std.num.min(a.hi.x, b.hi.x) - std.num.max(a.lo.x, b.lo.x)
+    let iy = std.num.min(a.hi.y, b.hi.y) - std.num.max(a.lo.y, b.lo.y)
+    if ix <= 0.0 || iy <= 0.0 { return 0.0 }
+    let min_area = std.num.min(box_area(a), box_area(b))
+    if min_area <= 0.0 { return 0.0 }
+    (ix * iy) / min_area
+}
+
+priv fn inside_box(f: Box2, p: Point, pad: f64) -> bool {
+    p.x >= f.lo.x - pad && p.x <= f.hi.x + pad && p.y >= f.lo.y - pad && p.y <= f.hi.y + pad
+}
+
+priv fn box_inside_frame(f: Box2, b: Box2, pad: f64) -> bool {
+    b.lo.x >= f.lo.x - pad && b.hi.x <= f.hi.x + pad &&
+        b.lo.y >= f.lo.y - pad && b.hi.y <= f.hi.y + pad
+}
+
+priv fn enclosing_frame(frames: [Box2], b: Box2) -> Option<Box2> {
+    let bw = box_w(b)
+    let bh = box_h(b)
+    for f in frames {
+        if box_inside_frame(f, b, 6.0) && bw >= 0.12 * box_w(f) && bh >= 0.06 * box_h(f) {
+            return .Some(f)
+        }
+    }
+    .None
+}
+
+priv fn is_full_page_frame(b: Box2, pb: Box2) -> bool {
+    let pw = box_w(pb)
+    let ph = box_h(pb)
+    pw > 0.0 && ph > 0.0 && box_w(b) >= 0.88 * pw && box_h(b) >= 0.82 * ph
+}
+
+priv fn add_frame(mut s: Scan, b: Box2) {
+    if s.page_frames.len() >= 4096 { return }
+    let w = box_w(b)
+    let h = box_h(b)
+    if w < 32.0 || h < 25.0 { return }
+    let ratio = w / h
+    if ratio < 0.18 || ratio > 6.5 || is_full_page_frame(b, s.page_box) { return }
+    s.page_frames.push(b)
+}
+
+priv fn build_page_frames(mut s: Scan) {
+    let limit = std.num.min(s.page_v.len(), 1024u64)
+    let hlimit = std.num.min(s.page_h.len(), 1024u64)
+    for vi in 0u64..limit {
+        let v = s.page_v[vi]
+        let vx = (v.lo.x + v.hi.x) * 0.5
+        for hi in 0u64..hlimit {
+            if s.page_frames.len() >= 4096 { break }
+            let h = s.page_h[hi]
+            let hy = (h.lo.y + h.hi.y) * 0.5
+            let near_x = (vx - h.lo.x).abs() <= 3.5 || (vx - h.hi.x).abs() <= 3.5
+            let near_y = (hy - v.lo.y).abs() <= 3.5 || (hy - v.hi.y).abs() <= 3.5
+            if near_x && near_y {
+                let b = Box2 {
+                    lo: Point { x: std.num.min(vx, h.lo.x), y: std.num.min(hy, v.lo.y) },
+                    hi: Point { x: std.num.max(vx, h.hi.x), y: std.num.max(hy, v.hi.y) },
+                }
+                add_frame(mut s, b)
+            }
+        }
+    }
+    s.page_frames.sort_by { a, b =>
+        let aa = box_area(a)
+        let ba = box_area(b)
+        if aa < ba { .Less } else if aa > ba { .Greater } else { .Equal }
+    }
+}
+
+priv fn is_x_monotonic(ps: [Point]) -> bool {
+    let inc = true
+    let dec = true
+    for i in 1u64..ps.len() {
+        if ps[i].x < ps[i - 1].x - 0.05 { inc = false }
+        if ps[i].x > ps[i - 1].x + 0.05 { dec = false }
+        if !inc && !dec { return false }
+    }
+    inc || dec
+}
+
+priv fn curvature_sign_flips(pts: [Point]) -> u64 {
+    let flips = 0u64
+    let last_sign = 0i64
+    for i in 2u64..pts.len() {
+        let p0 = pts[i - 2]
+        let p1 = pts[i - 1]
+        let p2 = pts[i]
+        let cross = (p1.x - p0.x) * (p2.y - p1.y) - (p1.y - p0.y) * (p2.x - p1.x)
+        if cross.abs() > 1e-6 {
+            let sign = if cross > 0.0 { 1i64 } else { -1i64 }
+            if last_sign != 0 && sign != last_sign { flips += 1 }
+            last_sign = sign
+        }
+    }
+    flips
+}
+
+priv fn is_short_periodic(pts: [Point]) -> bool {
+    if pts.len() < 20 { return false }
+    for period in 2u64..=6 {
+        let matched = true
+        for i in (period + 1)..pts.len() {
+            let dy_cur = pts[i].y - pts[i - 1].y
+            let dy_prev = pts[i - period].y - pts[i - period - 1].y
+            if (dy_cur - dy_prev).abs() > 0.005 {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn any_str(s: str, words: [str]) -> bool {
+    for w in words { if s.contains(w) { return true } }
+    false
+}
+
+priv fn km_page_context(label: str) -> bool {
+    let lower = std.text.ascii_lower_str(label)
+    if any_str(lower, ["cumulative incidence", "cumulative hazard", "nelson-aalen", "competing risk",
+        "adjusted survival", "weighted kaplan", "inverse probability", "iptw", "propensity score",
+        "landmark analysis", "electrophysiology", "histogram", "power electronics", "waveform"]) {
+        return false
+    }
+    if any_str(lower, ["kaplan", "survival probability", "overall survival", "progression-free survival",
+        "disease-free survival", "event-free survival", "recurrence-free survival", "relapse-free survival",
+        "percent survival", "fraction surviving", "survival rate", "survival curve",
+        "probability of survival", "proportion surviving"]) {
+        return true
+    }
+    lower.contains("survival") && any_str(lower, ["log-rank", "logrank", "at risk", "hazard ratio",
+        "hr=", "hr =", "censored", "months", "days", "years", "weeks", "n=", "n ="])
 }
 
 priv fn report(mut s: Scan, rule: str, summary: str, detail: str) {
@@ -125,21 +299,31 @@ priv fn cloud_matches(a: [Point], b: [Point]) -> u64 {
 
 priv fn record(mut s: Scan, ps: [Point], b: Box2, dots: bool) {
     if s.plots.len() >= 1024 || s.vertices + ps.len() > 400000 { return }
+    let bw = box_w(b)
+    let bh = box_h(b)
+    if bw < 32.0 || bh < 25.0 { return }
+    let aspect = bw / bh
+    if dots && (aspect < 0.18 || aspect > 6.0) { return }
     let pts: Vec<Point> = []
     let xs = Set.new<u64>()
     let ys = Set.new<u64>()
+    let xs100 = Set.new<u64>()
+    let ys100 = Set.new<u64>()
     let distinct = Set.new<u64>()
     for p in ps {
         if !p.x.is_finite() || !p.y.is_finite() { return }
-        let q = Point { x: (p.x-b.lo.x)/(b.hi.x-b.lo.x), y: (p.y-b.lo.y)/(b.hi.y-b.lo.y) }
+        let q = Point { x: (p.x-b.lo.x)/bw, y: (p.y-b.lo.y)/bh }
         let x = (q.x*10000.0).round().to_u64()
         let y = (q.y*10000.0).round().to_u64()
         if !distinct.insert(x*10001+y) && dots { continue }
         let _ = xs.insert(x)
         let _ = ys.insert(y)
+        let _ = xs100.insert((q.x*100.0).round().to_u64())
+        let _ = ys100.insert((q.y*100.0).round().to_u64())
         pts.push(q)
     }
-    if distinct.len() < (if dots { 15u64 } else { 12u64 }) || xs.len()*ys.len() <= distinct.len()*2 { return }
+    if distinct.len() < 20u64 || xs.len()*ys.len() <= distinct.len()*2 { return }
+    if dots && (xs100.len() < 6u64 || ys100.len() < 6u64 || xs100.len()*ys100.len() <= distinct.len()*2) { return }
     let first = pts[0]
     let area = 0.0
     let far = first
@@ -149,44 +333,104 @@ priv fn record(mut s: Scan, ps: [Point], b: Box2, dots: bool) {
     for p in pts {
         area = std.num.max(area, ((p.x-first.x)*(far.y-first.y)-(p.y-first.y)*(far.x-first.x)).abs())
     }
-    if area <= 0.01 { return }
-    for other in s.plots {
-        if s.hits.len() >= 256 || s.comparisons == 0 { break }
-        if other.dots != dots || (s.page == other.page && b == other.bounds) { continue }
-        let n = std.num.max(pts.len(), other.points.len())
-        let cost = if dots { n*n } else { 8*n }
-        if cost > s.comparisons { continue }
-        if (!dots && pts.len() != other.points.len()) || (dots && std.num.min(pts.len(),other.points.len())*100 < n*95) { continue }
-        let detail = "{\"pages\":[${other.page},${s.page}],\"bounds\":[${std.json.encode(other.bounds)},${std.json.encode(b)}],\"n\":$n"
-        if dots {
-            s.comparisons -= cost
-            let matched = cloud_matches(pts, other.points)
-            if matched*100 >= n*95 {
-                report(mut s, "pdf_duplicate_dot_cloud", "$matched of $n scatter points match on pages ${other.page} and ${s.page}", "$detail,\"matched\":$matched}")
-                break
-            }
-        } else {
-            s.comparisons -= cost
-            let err = trace_error(pts, other.points)
-            if err <= 0.008 {
-                report(mut s, "pdf_duplicate_trace", "$n ordered vertices match on pages ${other.page} and ${s.page}", "$detail,\"max_residual\":$err}")
-                break
-            }
-        }
-    }
+    if area <= (if dots { 0.01 } else { 0.025 }) { return }
+    if !dots && (curvature_sign_flips(pts) < 3u64 || is_short_periodic(pts)) { return }
     s.vertices += pts.len()
     s.plots.push(Plot { page: s.page, bounds: b, points: pts, dots })
 }
 
+priv fn finalize_plots(mut s: Scan) {
+    let total = s.plots.len()
+    let visited = Vec.filled(total, false)
+    for i in 0u64..total {
+        if s.hits.len() >= 256 || s.comparisons == 0 { break }
+        if visited[i] { continue }
+        let base = s.plots[i]
+        let cluster: Vec<u64> = [i]
+        let best_j = total
+        let best_metric = 0.0
+        let best_matched = 0u64
+        for j in (i + 1)..total {
+            if s.comparisons == 0 { break }
+            if visited[j] { continue }
+            let other = s.plots[j]
+            if other.dots != base.dots { continue }
+            let n = std.num.max(base.points.len(), other.points.len())
+            let cost = if base.dots { n*n } else { 8*n }
+            if cost > s.comparisons { continue }
+            if (!base.dots && base.points.len() != other.points.len()) ||
+               (base.dots && std.num.min(base.points.len(), other.points.len())*100 < n*95) { continue }
+            s.comparisons -= cost
+            let matched = false
+            let cur_err = 0.0
+            let cur_matched = 0u64
+            if base.dots {
+                cur_matched = cloud_matches(base.points, other.points)
+                matched = cur_matched * 100 >= n * 95
+            } else {
+                cur_err = trace_error(base.points, other.points)
+                matched = cur_err <= 0.0002
+            }
+            if matched {
+                visited[j] = true
+                cluster.push(j)
+                if best_j == total {
+                    let same_page = base.page == other.page
+                    let bad_pair = if same_page {
+                        boxes_overlap_ratio(base.bounds, other.bounds) > 0.15
+                    } else {
+                        boxes_near(base.bounds, other.bounds, 4.0)
+                    }
+                    if !bad_pair {
+                        best_j = j
+                        best_metric = cur_err
+                        best_matched = cur_matched
+                    }
+                }
+            }
+        }
+        visited[i] = true
+        if cluster.len() >= 2 && cluster.len() <= 4 && best_j < total {
+            let other = s.plots[best_j]
+            let n = std.num.max(base.points.len(), other.points.len())
+            let detail = "{\"pages\":[${base.page},${other.page}],\"bounds\":[${std.json.encode(base.bounds)},${std.json.encode(other.bounds)}],\"n\":$n"
+            if base.dots {
+                report(mut s, "pdf_duplicate_dot_cloud", "$best_matched of $n scatter points match on pages ${base.page} and ${other.page}", "$detail,\"matched\":$best_matched}")
+            } else {
+                report(mut s, "pdf_duplicate_trace", "$n ordered vertices match on pages ${base.page} and ${other.page}", "$detail,\"max_residual\":$best_metric}")
+            }
+        }
+    }
+}
+
 priv fn staircase(mut s: Scan, ps: [Point], b: Box2) -> bool {
-    let scale = if (ps[0].y-1.0).abs() < 0.0001 { 1.0 } else if (ps[0].y-100.0).abs() < 0.001 { 100.0 } else { b.hi.y-b.lo.y }
+    let bw = box_w(b)
+    let bh = box_h(b)
+    let unit_coords = ((ps[0].y - 1.0).abs() < 0.0001 || (ps[0].y - 100.0).abs() < 0.001) && s.initial_n > 0
+    let frame = enclosing_frame(s.page_frames, b)
+    let scale = if (ps[0].y - 1.0).abs() < 0.0001 { 1.0 } else if (ps[0].y - 100.0).abs() < 0.001 { 100.0 } else { bh }
+    let y_origin = 0.0
+    let calibrated_zero = unit_coords
+    if !unit_coords {
+        if frame is .Some(f) {
+            let fh = box_h(f)
+            if fh >= 25.0 && (f.hi.y - ps[0].y).abs() <= 0.12 * fh && (ps[ps.len() - 1].y - f.lo.y).abs() <= 0.008 * (ps[0].y - f.lo.y) {
+                y_origin = f.lo.y
+                scale = ps[0].y - f.lo.y
+                calibrated_zero = true
+            }
+        }
+    }
+    if scale <= 0.0 { return false }
     let events: Vec<f64> = []
     let steps = 0u64
     let drops = 0u64
+    let rises = 0u64
     let up = 0.0
     let across = false
     let risk = s.initial_n
     let impossible = false
+    let lattice_tol = if unit_coords { 0.001 } else { 0.0025 }
     for i in 1..ps.len() {
         let p = ps[i-1]
         let q = ps[i]
@@ -197,33 +441,47 @@ priv fn staircase(mut s: Scan, ps: [Point], b: Box2) -> bool {
             if !across || (q.x-p.x).abs() > 0.00001 { return false }
             across = false
             steps += 1
-            if q.y > p.y { up = std.num.max(up, (q.y-p.y)/scale) }
-            else {
+            if q.y > p.y {
+                let rise = (q.y - p.y) / scale
+                let tick = rise <= 0.04 && i + 2 < ps.len() &&
+                    (ps[i + 1].y - q.y).abs() < 0.00001 && (ps[i + 1].x - q.x).abs() < 0.005 * bw &&
+                    (ps[i + 2].x - ps[i + 1].x).abs() < 0.00001 && (ps[i + 2].y - p.y).abs() <= 0.005 * scale
+                if !tick {
+                    rises += 1
+                    up = std.num.max(up, rise)
+                }
+            } else {
                 drops += 1
-                if s.initial_n > 0 && ((p.y-q.y)/scale - 1.0/s.initial_n.to_f64()).abs() <= 0.0005 {
+                let py = p.y - y_origin
+                let qy = q.y - y_origin
+                if s.initial_n > 0 && ((py - qy) / scale - 1.0 / s.initial_n.to_f64()).abs() <= 0.0005 {
                     events.push(q.x)
                 }
-                if risk > 0 && p.y > 0.0 && q.y >= 0.0 && scale == ps[0].y {
+                if calibrated_zero && risk > 0 && py > 0.0 && qy >= 0.0 {
                     let next_risk = 0u64
                     for n in 1..=risk {
-                        let k = ((p.y-q.y)*n.to_f64()/p.y).round()
-                        if k >= 1.0 && k <= n.to_f64() && ((p.y-q.y)-p.y*k/n.to_f64()).abs() <= 0.001*scale {
-                            next_risk = std.num.max(next_risk, n-k.to_u64())
+                        let k = ((py - qy) * n.to_f64() / py).round()
+                        if k >= 1.0 && k <= n.to_f64() && ((py - qy) - py * k / n.to_f64()).abs() <= lattice_tol * scale {
+                            next_risk = std.num.max(next_risk, n - k.to_u64())
                         }
                     }
-                    if next_risk == 0 && q.y > 0.001*scale { impossible = true }
+                    if next_risk == 0 && qy > lattice_tol * scale { impossible = true }
                     risk = next_risk
                 }
             }
         }
     }
     if steps < 6 || drops < 5 || ps[0].y <= ps[ps.len()-1].y { return false }
-    if s.initial_n > 0 && up == 0.0 && events.len() == drops && drops == s.initial_n && ps[0].y == scale && ps[ps.len()-1].y.abs() < 0.0005*scale && s.arms.len() < 3 {
+    if !s.is_km_page { return false }
+    if !unit_coords && (bw < 40.0 || bh < 25.0 || frame.is_none()) { return true }
+    if (b.hi.y - ps[0].y) > 0.005 * bh { return true }
+    if s.initial_n > 0 && up == 0.0 && events.len() == drops && drops == s.initial_n && calibrated_zero && (ps[ps.len()-1].y - y_origin).abs() < 0.0005 * scale && s.arms.len() < 3 {
         s.arms.push(events)
     }
-    if up > 0.005 || impossible {
+    let bad_rise = rises >= 1 && rises <= 2 && drops >= 6 && drops >= 5 * rises && up > 0.015 && up <= 0.25
+    if bad_rise || impossible {
         report(mut s, "km_impossible_step_lattice", "Page ${s.page} staircase has $drops drops and maximum normalized rise $up",
-            "{\"page\":${s.page},\"bounds\":${std.json.encode(b)},\"drops\":$drops,\"max_rise\":$up,\"initial_n\":${s.initial_n},\"infeasible\":$impossible}")
+            "{\"page\":${s.page},\"bounds\":${std.json.encode(b)},\"drops\":$drops,\"rises\":$rises,\"max_rise\":$up,\"initial_n\":${s.initial_n},\"infeasible\":$impossible}")
     }
     true
 }
@@ -283,16 +541,15 @@ priv struct Drawing {
     matrix: Matrix
     saved: Vec<Matrix> = []
     paths: Vec<Path> = []
-    markers: Vec<Point> = []
     count: u64 = 0
 }
 
 priv fn clouds(mut s: Scan, dots: [Point], depth: u64) {
-    if dots.len() < 15 || depth > 8 { return }
+    if dots.len() < 20 || depth > 8 { return }
     let b = bounds(dots)
     let w = b.hi.x-b.lo.x
     let h = b.hi.y-b.lo.y
-    if w < 0.01 || h < 0.01 { return }
+    if w < 32.0 || h < 25.0 { return }
     for axis in 0u64..2 {
         let sorted: Vec<Point> = []
         for p in dots { sorted.push(p) }
@@ -305,7 +562,7 @@ priv fn clouds(mut s: Scan, dots: [Point], depth: u64) {
         let cut = 0u64
         for i in 1..sorted.len() {
             let d = if axis == 0 { sorted[i].x-sorted[i-1].x } else { sorted[i].y-sorted[i-1].y }
-            if d > gap && i >= 15 && sorted.len()-i >= 15 {
+            if d > gap && i >= 20 && sorted.len()-i >= 20 {
                 gap = d
                 cut = i
             }
@@ -319,21 +576,93 @@ priv fn clouds(mut s: Scan, dots: [Point], depth: u64) {
     record(mut s, dots, b, true)
 }
 
-priv fn paint(mut s: Scan, mut d: Drawing, closed: bool) {
+priv fn paint(mut s: Scan, mut d: Drawing, closed: bool, stroked: bool) {
     for path in d.paths {
         let ps = path.points
-        if ps.len() < 4 { continue }
+        if ps.len() < 2 { continue }
         let b = bounds(ps)
         let w = b.hi.x-b.lo.x
         let h = b.hi.y-b.lo.y
-        if w <= 0.00001 || h <= 0.00001 { continue }
-        if (path.closed || closed || ps[0] == ps[ps.len()-1]) && w <= 14.0 && h <= 14.0 && w/h > 0.5 && w/h < 2.0 && ps.len() <= 20 {
-            if d.markers.len() < 8192 { d.markers.push(Point { x: b.lo.x+w/2.0, y: b.lo.y+h/2.0 }) }
-        } else if ps.len() >= 12 && !path.closed && !closed {
-            if !path.curve && staircase(mut s, ps, b) { continue }
-            record(mut s, ps, b, false)
+        if !path.curve && stroked {
+            let is_rect = (ps.len() == 4 || ps.len() == 5)
+            for i in 1u64..ps.len() {
+                let p = ps[i - 1]
+                let q = ps[i]
+                let dx = (q.x - p.x).abs()
+                let dy = (q.y - p.y).abs()
+                if dx > 0.15 && dy > 0.15 { is_rect = false }
+                if dy <= 0.2 && dx >= 28.0 && s.page_h.len() < 4096 {
+                    s.page_h.push(Box2 {
+                        lo: Point { x: std.num.min(p.x, q.x), y: std.num.min(p.y, q.y) },
+                        hi: Point { x: std.num.max(p.x, q.x), y: std.num.max(p.y, q.y) },
+                    })
+                }
+                if dx <= 0.2 && dy >= 22.0 && s.page_v.len() < 4096 {
+                    s.page_v.push(Box2 {
+                        lo: Point { x: std.num.min(p.x, q.x), y: std.num.min(p.y, q.y) },
+                        hi: Point { x: std.num.max(p.x, q.x), y: std.num.max(p.y, q.y) },
+                    })
+                }
+            }
+            if is_rect && w >= 32.0 && h >= 25.0 { add_frame(mut s, b) }
+        }
+        if ps.len() < 4 || w <= 0.00001 || h <= 0.00001 { continue }
+        let loop_end = (ps[0].x - ps[ps.len() - 1].x).abs() + (ps[0].y - ps[ps.len() - 1].y).abs() < 1.5
+        if (path.closed || closed || ps[0] == ps[ps.len()-1]) &&
+           w >= 0.8 && h >= 0.8 && w <= 10.0 && h <= 10.0 &&
+           w / h >= 0.72 && w / h <= 1.38 && ps.len() <= 20 {
+            if s.page_markers.len() < 16384 {
+                let sbin = (w + h).round().to_u64()
+                s.page_markers.push(Marker { x: b.lo.x + w / 2.0, y: b.lo.y + h / 2.0, size_bin: sbin })
+            }
+        } else if !path.curve && ps.len() >= 12 && !path.closed && !closed && !loop_end && is_x_monotonic(ps) {
+            if s.page_traces.len() < 2048 {
+                s.page_traces.push(PendingTrace { points: ps.clone(), bounds: b })
+            }
         }
     }
+}
+
+priv fn finish_page(mut s: Scan) {
+    build_page_frames(mut s)
+    let traces = std.mem.take(mut s.page_traces)
+    for tr in traces {
+        if staircase(mut s, tr.points, tr.bounds) { continue }
+        if tr.points.len() >= 20 && enclosing_frame(s.page_frames, tr.bounds).is_some() {
+            record(mut s, tr.points, tr.bounds, false)
+        }
+    }
+    let markers = std.mem.take(mut s.page_markers)
+    if markers.len() >= 20 && !s.page_frames.is_empty() {
+        let accepted: Vec<Box2> = []
+        let limit = std.num.min(s.page_frames.len(), 512u64)
+        for fi in 0u64..limit {
+            let f = s.page_frames[fi]
+            let encloses_prior = false
+            for a in accepted {
+                if box_inside_frame(f, a, 2.0) {
+                    encloses_prior = true
+                    break
+                }
+            }
+            if encloses_prior { continue }
+            let by_size: Map<u64, Vec<Point>> = Map.new()
+            for mk in markers {
+                let pt = Point { x: mk.x, y: mk.y }
+                if inside_box(f, pt, 4.0) {
+                    by_size.push_entry(mk.size_bin, pt)
+                }
+            }
+            let before = s.plots.len()
+            for grp in by_size.values_view() {
+                if grp.len() >= 20 { clouds(mut s, grp, 0) }
+            }
+            if s.plots.len() > before { accepted.push(f) }
+        }
+    }
+    s.page_frames.clear()
+    s.page_h.clear()
+    s.page_v.clear()
 }
 
 priv fn delim(b: u8) -> bool {
@@ -391,23 +720,123 @@ priv fn named(data: [u8], doc: pdf.Doc, dict: pdf.ObjId, key: str, value: str) -
     pdf.obj_is_name(data, doc.arena, pool, id, value)
 }
 
-priv fn image(mut s: Scan, data: [u8], start: u64, len: u64, jpeg: bool) {
-    if len < 2 || len > s.image_budget || s.images.len() >= 4096 { return }
+priv fn dict_u64(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: str, fallback: u64) -> u64 {
+    let .Some(id) = lookup(data, mut doc, dict, key) else { return fallback }
+    match pdf.arena_get(doc.arena, id) {
+        .Int(n) => if n >= 0 { n.to_u64() } else { fallback }
+        _ => fallback
+    }
+}
+
+priv fn read_box(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: str) -> Option<Box2> {
+    let .Some(id) = lookup(data, mut doc, dict, key) else { return .None }
+    let .Array { start, len } = pdf.arena_get(doc.arena, id) else { return .None }
+    if len != 4 { return .None }
+    let vals: Vec<f64> = []
+    for k in 0u64..4 {
+        let obj = pdf.arena_get(doc.arena, doc.arena.items()[start.to_u64()+k])
+        match obj {
+            .Int(n) => vals.push(n.to_f64())
+            .Real(span) => vals.push(std.num.parse_f64(pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), span)) ?? 0.0)
+            _ => { return .None }
+        }
+    }
+    let lo = Point { x: std.num.min(vals[0], vals[2]), y: std.num.min(vals[1], vals[3]) }
+    let hi = Point { x: std.num.max(vals[0], vals[2]), y: std.num.max(vals[1], vals[3]) }
+    if hi.x - lo.x < 50.0 || hi.y - lo.y < 50.0 { return .None }
+    .Some(Box2 { lo, hi })
+}
+
+priv fn page_media_box(data: [u8], mut doc: pdf.Doc, page_id: pdf.ObjId) -> Box2 {
+    let cur = page_id
+    for _ in 0u64..5 {
+        if read_box(data, mut doc, cur, "CropBox") is .Some(b) { return b }
+        if read_box(data, mut doc, cur, "MediaBox") is .Some(b) { return b }
+        let .Some(parent) = lookup(data, mut doc, cur, "Parent") else { break }
+        cur = parent
+    }
+    Box2 { lo: Point { x: 0.0, y: 0.0 }, hi: Point { x: 612.0, y: 792.0 } }
+}
+
+priv fn image_is_furniture(p: ImagePlace) -> bool {
+    let w = box_w(p.rect)
+    let h = box_h(p.rect)
+    let pw = box_w(p.page_box)
+    let ph = box_h(p.page_box)
+    if w < 50.0 || h < 40.0 || w * h < 2500.0 { return true }
+    if w / h > 5.0 || h / w > 5.0 { return true }
+    if pw > 0.0 && ph > 0.0 {
+        if w >= 0.85 * pw && h >= 0.85 * ph { return true }
+        if p.rect.lo.y >= p.page_box.lo.y + 0.85 * ph ||
+           (p.rect.hi.y >= p.page_box.lo.y + 0.90 * ph && h < 0.16 * ph) { return true }
+        if p.rect.hi.y <= p.page_box.lo.y + 0.15 * ph ||
+           (p.rect.lo.y <= p.page_box.lo.y + 0.10 * ph && h < 0.16 * ph) { return true }
+        if (p.rect.hi.x <= p.page_box.lo.x + 0.10 * pw ||
+            p.rect.lo.x >= p.page_box.lo.x + 0.90 * pw) && w < 0.14 * pw { return true }
+    }
+    false
+}
+
+priv fn image(mut s: Scan, data: [u8], start: u64, len: u64, jpeg: bool, m: Matrix, px_w: u64, px_h: u64, bpc: u64, has_cs: bool) {
+    if len < 2 || len > s.image_budget { return }
     s.image_budget -= len
     let bytes = data[start..start+len]
     let key = std.hash.xxh64(bytes, 0)
-    if s.images.lookup(key) is .Some(old) {
-        if (old.page != s.page || old.start != start) && old.len == len && std.bytes.eq(bytes, data[old.start..old.start+len]) {
-            report(mut s, "pdf_duplicate_xobject_image", "Identical $len byte images on pages ${old.page} and ${s.page}",
-                "{\"pages\":[${old.page},${s.page}],\"offsets\":[${old.start},$start],\"length\":$len}")
-        }
-        return
-    }
-    s.images.insert(key, Image { page: s.page, start, len })
-    if jpeg && bytes[0] == 255 && bytes[1] == 216 && s.jpegs.len() < s.max_images {
+    if jpeg && bytes[0] == 255 && bytes[1] == 216 && s.jpegs.len() < s.max_images && s.seen_jpegs.insert(key) {
         let copy = std.bytes.Bytes.with_capacity(len)
         copy.push_bytes(bytes)
         s.jpegs.push(("${s.asset}-p${s.page}-${s.jpegs.len()+1}.jpg", std.bytes.Bytes.into_vec(move copy)))
+    }
+    if s.max_images > 0 || len < 8192 || px_w < 80 || px_h < 80 || bpc < 8 || !has_cs { return }
+    let corners = [apply(m, 0.0, 0.0), apply(m, 1.0, 0.0), apply(m, 1.0, 1.0), apply(m, 0.0, 1.0)]
+    let rect = bounds(corners)
+    let place = ImagePlace { page: s.page, start, len, rect, page_box: s.page_box, px_w, px_h }
+    if s.images.get_view(key) is .Some(existing) {
+        if existing.len() >= 16 || existing[0].len != len || !std.bytes.eq(bytes, data[existing[0].start..existing[0].start+len]) { return }
+        s.images.push_entry(key, place)
+    } else if s.images.len() < 4096 {
+        s.images.push_entry(key, place)
+    }
+}
+
+priv fn finalize_images(mut s: Scan) {
+    for places in s.images.values_view() {
+        if s.hits.len() >= 256 { break }
+        if places.len() < 2 || places.len() > 4 { continue }
+        let pages = Set.new<u64>()
+        for p in places { let _ = pages.insert(p.page) }
+        if pages.len() > 3 { continue }
+        let valid: Vec<ImagePlace> = []
+        for p in places {
+            if !image_is_furniture(p) { valid.push(p) }
+        }
+        if valid.len() < 2 { continue }
+        let emitted = false
+        for i in 0u64..valid.len() {
+            if emitted { break }
+            let a = valid[i]
+            for j in (i + 1)..valid.len() {
+                let b = valid[j]
+                if a.start == b.start { continue }
+                if a.page == b.page {
+                    if s.page_count >= 2 && a.page == 1 { continue }
+                    if boxes_overlap_ratio(a.rect, b.rect) > 0.15 { continue }
+                    let acx = (a.rect.lo.x + a.rect.hi.x) * 0.5
+                    let acy = (a.rect.lo.y + a.rect.hi.y) * 0.5
+                    let bcx = (b.rect.lo.x + b.rect.hi.x) * 0.5
+                    let bcy = (b.rect.lo.y + b.rect.hi.y) * 0.5
+                    if (acx - bcx).abs() <= 8.0 && (acy - bcy).abs() <= 8.0 { continue }
+                } else {
+                    if boxes_near(a.rect, b.rect, 4.0) { continue }
+                    if s.page_count >= 2 && (a.page == 1 || b.page == 1) &&
+                       (box_w(a.rect) < 100.0 || box_h(a.rect) < 80.0 || box_w(b.rect) < 100.0 || box_h(b.rect) < 80.0) { continue }
+                }
+                report(mut s, "pdf_duplicate_xobject_image", "Identical ${a.len} byte images on pages ${a.page} and ${b.page}",
+                    "{\"pages\":[${a.page},${b.page}],\"offsets\":[${a.start},${b.start}],\"length\":${a.len},\"bounds\":[${std.json.encode(a.rect)},${std.json.encode(b.rect)}]}")
+                emitted = true
+                break
+            }
+        }
     }
 }
 
@@ -451,7 +880,11 @@ priv fn invoke(data: [u8], mut doc: pdf.Doc, mut s: Scan, resources: Option<pdf.
     let .Some(id) = lookup(data, mut doc, root, name) else { return }
     let .Stream { dict, data_src: .Main, data_start, data_len } = pdf.arena_get(doc.arena, id) else { return }
     if named(data, doc, dict, "Subtype", "Image") {
-        image(mut s, data, data_start, data_len, named(data, doc, dict, "Filter", "DCTDecode"))
+        let px_w = dict_u64(data, mut doc, dict, "Width", 0)
+        let px_h = dict_u64(data, mut doc, dict, "Height", 0)
+        let bpc = dict_u64(data, mut doc, dict, "BitsPerComponent", 8)
+        let has_cs = lookup(data, mut doc, dict, "ColorSpace").is_some()
+        image(mut s, data, data_start, data_len, named(data, doc, dict, "Filter", "DCTDecode"), m, px_w, px_h, bpc, has_cs)
     } else if depth < 8 && named(data, doc, dict, "Subtype", "Form") {
         let src = decode(data, doc, id, mut s, mut left)
         let local = lookup(data, mut doc, dict, "Resources") ?? res
@@ -512,7 +945,11 @@ priv fn draw(data: [u8], mut doc: pdf.Doc, mut s: Scan, src: [u8], resources: Op
             let k = d.paths.len()-1
             d.paths[k].closed = true
         } else if op == "n" || op == "S" || op == "s" || op == "f" || op == "F" || op == "f*" || op == "B" || op == "B*" || op == "b" || op == "b*" {
-            if op != "n" && s.max_images == 0 { paint(mut s, mut d, op != "S" && op != "B" && op != "B*") }
+            if op != "n" && s.max_images == 0 {
+                let closed = op != "S" && op != "B" && op != "B*"
+                let stroked = op != "f" && op != "F" && op != "f*"
+                paint(mut s, mut d, closed, stroked)
+            }
             d.paths.clear()
             d.count = 0
         }
@@ -520,7 +957,6 @@ priv fn draw(data: [u8], mut doc: pdf.Doc, mut s: Scan, src: [u8], resources: Op
         vals.clear()
         name = ""
     }
-    clouds(mut s, d.markers, 0)
 }
 
 priv fn literal_text(src: [u8]) -> str {
@@ -604,12 +1040,13 @@ priv fn scan(asset: str, data: [u8], max_images: u64) -> Scan {
 }
 
 priv fn scan_doc(asset: str, data: [u8], max_images: u64, mut doc: pdf.Doc, pages: [pdf.PageInfo], only_text: bool) -> Scan {
-    let s = Scan { asset: asset.clone(), max_images }
+    let s = Scan { asset: asset.clone(), max_images, page_count: pages.len() }
     for i in 0..std.num.min(512u64,pages.len()) {
         if s.bytes_left == 0 || s.ops >= 4000000 || s.streams >= 4096 || (max_images > 0 && s.jpegs.len() >= max_images) { break }
         s.page = i+1
         let page = pages[i]
         let .Ok(id) = try pdf.get_obj(data, mut doc, page.obj_num) else { continue }
+        s.page_box = page_media_box(data, mut doc, id)
         let .Some(contents) = lookup(data, mut doc, id, "Contents") else { continue }
         let resources = if page.inh_resources is .Some(res) { (try pdf.resolve_obj(data, mut doc, res)).ok() } else { lookup(data, mut doc, id, "Resources") }
         let left = 8388608u64
@@ -630,10 +1067,25 @@ priv fn scan_doc(asset: str, data: [u8], max_images: u64, mut doc: pdf.Doc, page
             continue
         }
         s.arms.clear()
+        s.page_frames.clear()
+        s.page_h.clear()
+        s.page_v.clear()
+        s.page_markers.clear()
+        s.page_traces.clear()
         let label = if max_images == 0 && std.bytes.find(src, 0, src.len(), " l") < src.len() { literal_text(src.view_of()) } else { "" }
+        if max_images == 0 && label.len() < 40 && std.bytes.find(src, 0, src.len(), " l") < src.len() {
+            let extracted = text(data, mut doc, pages[i..i+1])
+            if !extracted.is_empty() { label = extracted }
+        }
         s.initial_n = cohort(label)
+        s.is_km_page = km_page_context(label)
         draw(data, mut doc, mut s, src.view_of(), resources, Matrix {}, 0, mut left)
+        if max_images == 0 { finish_page(mut s) }
         compare_hr(mut s, label) ?? ()
+    }
+    if max_images == 0 && !only_text {
+        finalize_plots(mut s)
+        finalize_images(mut s)
     }
     s
 }
@@ -649,58 +1101,126 @@ pub fn extract_pdf_embedded_jpegs(asset: str, data: [u8], max_images: u64) -> Ve
     result.jpegs
 }
 
-priv fn fixture(content: str) -> Vec<u8> {
+priv fn fixture_pages(contents: [str], img_len: u64) -> Vec<u8> {
     let bytes = std.bytes.Bytes.new()
     bytes.push_str("%PDF-1.4\n")
     let offsets: Vec<u64> = []
-    for obj in ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /XObject << /I1 5 0 R /I2 6 0 R >> >> /Contents 4 0 R >>",
-        "<< /Length ${content.len()} >>\nstream\n$content\nendstream"] {
-        offsets.push(bytes.len())
-        bytes.push_str("${offsets.len()} 0 obj\n$obj\nendobj\n")
+    let n_pages = contents.len()
+    let kids = ""
+    for i in 0u64..n_pages {
+        if i > 0 { kids.push(" ") }
+        kids.push("${3 + 2 * i} 0 R")
     }
-    for i in 5u64..7 {
+    let img_base = 3 + 2 * n_pages
+    let xobjs = ""
+    for k in 0u64..4 {
+        if k > 0 { xobjs.push(" ") }
+        xobjs.push("/I${k + 1} ${img_base + k} 0 R")
+    }
+    offsets.push(bytes.len())
+    bytes.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    offsets.push(bytes.len())
+    bytes.push_str("2 0 obj\n<< /Type /Pages /Kids [$kids] /Count $n_pages >>\nendobj\n")
+    for i in 0u64..n_pages {
+        let p_id = 3 + 2 * i
+        let c_id = p_id + 1
         offsets.push(bytes.len())
-        bytes.push_str("$i 0 obj\n<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /Filter /DCTDecode /Length 4 >>\nstream\n")
-        bytes.push_bytes([255u8,216,255,217])
+        bytes.push_str("$p_id 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /XObject << $xobjs >> >> /Contents $c_id 0 R >>\nendobj\n")
+        offsets.push(bytes.len())
+        let c = contents[i]
+        bytes.push_str("$c_id 0 obj\n<< /Length ${c.len()} >>\nstream\n$c\nendstream\nendobj\n")
+    }
+    let payload_len = std.num.max(img_len, 4u64)
+    let payload = std.bytes.Bytes.with_capacity(payload_len)
+    payload.push_bytes([255u8, 216])
+    for _ in 2u64..(payload_len - 2) { payload.push_byte(65) }
+    payload.push_bytes([255u8, 217])
+    let img_bytes = std.bytes.Bytes.into_vec(move payload)
+    for k in 0u64..4 {
+        let id = img_base + k
+        offsets.push(bytes.len())
+        bytes.push_str("$id 0 obj\n<< /Type /XObject /Subtype /Image /Width 160 /Height 120 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /DCTDecode /Length $payload_len >>\nstream\n")
+        bytes.push_bytes(img_bytes)
         bytes.push_str("\nendstream\nendobj\n")
     }
+    let total_objs = offsets.len() + 1
     let xref = bytes.len()
-    bytes.push_str("xref\n0 7\n0000000000 65535 f \n")
+    bytes.push_str("xref\n0 $total_objs\n0000000000 65535 f \n")
     for off in offsets {
         let value = "$off"
         for _ in value.len()..10 { bytes.push_byte(48) }
         bytes.push_str("$value 00000 n \n")
     }
-    bytes.push_str("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    bytes.push_str("trailer\n<< /Size $total_objs /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
     std.bytes.Bytes.into_vec(move bytes)
 }
 
+priv fn fixture(content: str) -> Vec<u8> {
+    fixture_pages([content.clone()], 8192)
+}
+
 test "pdf_vector_trace_and_km" {
-    let trace = "0 0 m 5 7 l 10 8 l 15 13 l 20 6 l 25 8 l 30 22 l 35 3 l 40 25 l 45 15 l 50 9 l 55 28 l S"
-    let km = "0 100 m 5 100 l 5 90 l 10 90 l 10 80 l 15 80 l 15 85 l 20 85 l 20 70 l 25 70 l 25 60 l 30 60 l 30 50 l 35 50 l 35 40 l S"
-    let hits = scan_pdf_bytes("test", fixture("$trace q 2 0 0 -2 100 100 cm $trace Q $km"))
+    let frame1 = "0 0 120 80 re S "
+    let trace = "5 10 m 10 22 l 15 18 l 20 35 l 25 28 l 30 45 l 35 20 l 40 52 l 45 38 l 50 60 l 55 42 l 60 66 l 65 48 l 70 70 l 75 50 l 80 64 l 85 40 l 90 58 l 95 45 l 100 68 l 105 55 l 110 72 l S"
+    let km_frame = "200 200 120 120 re S "
+    let km = "205 315 m 220 315 l 220 300 l 235 300 l 235 285 l 250 285 l 250 295 l 265 295 l 265 270 l 280 270 l 280 255 l 295 255 l 295 240 l 310 240 l 310 225 l S"
+    let km_txt = "BT (Kaplan-Meier overall survival curve, log-rank p=0.04) Tj ET "
+    let hits = scan_pdf_bytes("test", fixture("$km_txt $frame1 $trace q 1 0 0 1 150 0 cm $frame1 $trace Q $km_frame $km"))
     assert hits.len() == 2
-    assert hits[0].rule == "pdf_duplicate_trace"
-    assert hits[1].rule == "km_impossible_step_lattice"
+    assert hits[0].rule == "km_impossible_step_lattice"
+    assert hits[1].rule == "pdf_duplicate_trace"
+    assert scan_pdf_bytes("test", fixture("$trace q 1 0 0 1 150 0 cm $trace Q")).is_empty()
+    assert scan_pdf_bytes("test", fixture("$km_frame $km")).is_empty()
+    let parabola = "5 5 m "
+    for i in 1u64..24 {
+        let x = 5 + i * 4
+        let y = 5 + (i * i) / 8
+        parabola.push("$x $y l ")
+    }
+    parabola.push("S")
+    assert scan_pdf_bytes("test", fixture("$frame1 $parabola q 1 0 0 1 150 0 cm $frame1 $parabola Q")).is_empty()
+    let waveform = "205 315 m 215 315 l 215 260 l 225 260 l 225 310 l 235 310 l 235 250 l 245 250 l 245 305 l 255 305 l 255 240 l 265 240 l 265 295 l 275 295 l 275 230 l S"
+    assert scan_pdf_bytes("test", fixture("$km_txt $km_frame $waveform")).is_empty()
     assert scan_pdf_bytes("test", fixture("$trace n (fake $trace) Tj")).is_empty()
     assert scan_pdf_bytes("test", "%PDF-1.4").is_empty()
 }
 
 test "pdf_vector_clouds_and_images" {
+    let frame = "0 0 120 80 re S "
     let dots = ""
     let grid = ""
-    for i in 0u64..20 {
-        dots.push("${i*4} ${i*i%43} 2 2 re f ")
-        grid.push("${i%5*5} ${i/5*5} 2 2 re f ")
+    let table_col = ""
+    for i in 0u64..22 {
+        dots.push("${8 + i*4} ${6 + (i*i*7)%62} 2 2 re f ")
+        grid.push("${10 + (i%5)*16} ${10 + (i/5)*12} 2 2 re f ")
+        table_col.push("${10 + (i%2)*6} ${10 + i*12} 2 2 re f ")
     }
-    let file = fixture("$dots q 1 0 0 1 200 0 cm $dots Q /I1 Do /I2 Do")
+    let body_imgs = "q 120 0 0 100 60 300 cm /I1 Do Q q 120 0 0 100 260 300 cm /I2 Do Q"
+    let file = fixture_pages(["BT (Title cover page) Tj ET", "q 1 0 0 1 40 450 cm $frame $dots Q q 1 0 0 1 220 450 cm $frame $dots Q $body_imgs"], 8192)
     let hits = scan_pdf_bytes("test", file)
     assert hits.len() == 2
-    assert hits[0].rule == "pdf_duplicate_xobject_image"
-    assert hits[1].rule == "pdf_duplicate_dot_cloud"
+    assert hits[0].rule == "pdf_duplicate_dot_cloud"
+    assert hits[1].rule == "pdf_duplicate_xobject_image"
     assert extract_pdf_embedded_jpegs("test", file, 1).len() == 1
-    assert scan_pdf_bytes("test", fixture("$grid q 1 0 0 1 100 0 cm $grid Q")).is_empty()
+    assert scan_pdf_bytes("test", fixture("$dots q 1 0 0 1 200 0 cm $dots Q")).is_empty()
+    assert scan_pdf_bytes("test", fixture("$frame $grid q 1 0 0 1 200 0 cm $frame $grid Q")).is_empty()
+    assert scan_pdf_bytes("test", fixture("0 0 40 300 re S $table_col q 1 0 0 1 120 0 cm 0 0 40 300 re S $table_col Q")).is_empty()
+    let header_logo = "q 80 0 0 50 40 730 cm /I1 Do Q"
+    let header_logo2 = "q 80 0 0 50 40 730 cm /I2 Do Q"
+    assert scan_pdf_bytes("test", fixture_pages([header_logo.clone(), header_logo2.clone()], 8192)).is_empty()
+    let same_coord = "q 120 0 0 100 100 300 cm /I1 Do Q"
+    let same_coord2 = "q 120 0 0 100 100 300 cm /I2 Do Q"
+    assert scan_pdf_bytes("test", fixture_pages([same_coord.clone(), same_coord2.clone()], 8192)).is_empty()
+    let four_pages = fixture_pages([
+        "q 120 0 0 100 60 300 cm /I1 Do Q",
+        "q 120 0 0 100 180 300 cm /I2 Do Q",
+        "q 120 0 0 100 300 300 cm /I3 Do Q",
+        "q 120 0 0 100 120 450 cm /I4 Do Q",
+    ], 8192)
+    assert scan_pdf_bytes("test", four_pages).is_empty()
+    assert scan_pdf_bytes("test", fixture_pages([body_imgs.clone(), "BT (Page 2) Tj ET"], 8192)).is_empty()
+    let overlap_imgs = "q 120 0 0 100 60 300 cm /I1 Do Q q 120 0 0 100 64 302 cm /I2 Do Q"
+    assert scan_pdf_bytes("test", fixture_pages(["BT (Cover) Tj ET", overlap_imgs], 8192)).is_empty()
 }
 
 test "pdf_vector_local_paper" {
