@@ -1,0 +1,12 @@
+[Unit]
+Description=Run Audit Science High-FP Rule-Repair Watchdog every 6 hours
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=10min
+Persistent=true
+Unit=science-audit-rule-repair.service
+
+[Install]
+WantedBy=timers.target

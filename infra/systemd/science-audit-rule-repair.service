@@ -1,0 +1,14 @@
+[Unit]
+Description=Audit Science High-FP Rule-Repair Watchdog (Ticket Sync & Escalation Report)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/science-audit
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=%h/projects/science-audit
+Environment=PATH=%h/.local/share/science-audit-scanner/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/share/science-audit-scanner/venv/bin/python %h/projects/science-audit/scripts/rule_repair_watchdog.py run
+Nice=10
+TimeoutStartSec=1800

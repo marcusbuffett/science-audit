@@ -15,6 +15,8 @@ Subcommands:
                   and commit Stage-2 verdict (confirmed|dismissed) atomically
   status          Print live queue, lease, throughput, and cross-model inventory
   archive-zero-tp Dismiss backlog hits belonging to empirically 0.0% TP rules
+  retire-rule     Dry-run or apply retirement dismissal for a single rule's new hits
+  rule-repair-queue Show quarantined rules paired with rule-repair ticket state
 """
 
 from __future__ import annotations
@@ -91,6 +93,18 @@ ZERO_TP_RULES: tuple[str, ...] = (
     "batch_v18/vector_pdf_occluded_na_polygon_overlay",
     "batch_v18/bh_rank_inversion",
 )
+
+RETIRED_RULES: tuple[str, ...] = (
+    "batch_v1/trace_clone",
+    "batch_v15/row_stratified_keyboard_mashing",
+    "batch_v15/piecewise_linear_spectral_patch",
+    "batch_v14/xlsx_very_hidden_sheet",
+    "batch_v16/cross_paper_workbook_genealogy",
+    "batch_v16/supp_pdf_phash_overlap",
+    "batch_v16/cross_paper_tail_dx_reuse",
+)
+
+EXCLUDED_STATIC_RULES: tuple[str, ...] = tuple(dict.fromkeys((*ZERO_TP_RULES, *RETIRED_RULES)))
 
 CROSS_PAPER_RULES: tuple[str, ...] = (
     "batch_v17/cross_paper_image_reuse",
@@ -303,7 +317,7 @@ ALL_ACTIVE_RULES: tuple[str, ...] = tuple(
     for r in dict.fromkeys(
         (*GOLD_RULES, *MID_RULES, *CROSS_PAPER_RULES, *HIGH_PRECISION_OPEN_DATA_RULES)
     )
-    if r not in ZERO_TP_RULES
+    if r not in EXCLUDED_STATIC_RULES
 )
 
 LOW_YIELD_RULES: tuple[str, ...] = (
@@ -1137,7 +1151,10 @@ def _rule_reviews(conn) -> dict[str, dict[str, Any]]:
             WHERE sh.status IN ('promoted', 'dismissed')
               AND NOT (
                   sh.status = 'dismissed'
-                  AND COALESCE(sh.source_metadata->>'dismiss_reason', '') LIKE 'prescreen%%'
+                  AND (
+                      COALESCE(sh.source_metadata->>'dismiss_reason', '') LIKE 'prescreen%%'
+                      OR COALESCE(sh.source_metadata->>'dismiss_reason', '') IN ('rule_retired', 'zero_tp_rule_archived')
+                  )
               )
               AND (
                   r.reset_after IS NULL
@@ -1201,7 +1218,7 @@ def _quarantine_tiers(conn) -> tuple[dict[str, dict[str, Any]], dict[str, dict[s
     hard: dict[str, dict[str, Any]] = {}
     soft: dict[str, dict[str, Any]] = {}
     for name, row in reviews.items():
-        if not row["reason"] or name in ZERO_TP_RULES:
+        if not row["reason"] or name in EXCLUDED_STATIC_RULES:
             continue
         conf_n = confirmed.get(name, 0)
         entry = {**row, "confirmed": conf_n}
@@ -1243,7 +1260,10 @@ def cmd_rule_health(args: argparse.Namespace) -> int:
         if not row["reviewed_14d"] and name not in pending:
             continue
         conf_n = confirmed.get(name, 0)
-        if name in ZERO_TP_RULES:
+        if name in RETIRED_RULES:
+            tier = "RETIRED"
+            row["reason"] = "Retired rule"
+        elif name in ZERO_TP_RULES:
             tier = "ZERO_TP"
             row["reason"] = "Static exclusion"
         elif row["reason"]:
@@ -1308,7 +1328,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
                 soft_excluded: list[str] = []
             else:
                 hard_q, soft_q = _quarantine_tiers(conn)
-                hard_excluded = sorted(set(ZERO_TP_RULES) | set(hard_q))
+                hard_excluded = sorted(set(EXCLUDED_STATIC_RULES) | set(hard_q))
                 soft_excluded = sorted(set(soft_q) - set(hard_excluded))
 
             where_clauses = [
@@ -2609,6 +2629,145 @@ def cmd_archive_zero_tp(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_retire_rule(args: argparse.Namespace) -> int:
+    rule_name = args.rule_name.strip()
+    if not rule_name:
+        print(json.dumps({"ok": False, "error": "rule_name must be non-empty"}))
+        return 2
+    in_registry = rule_name in RETIRED_RULES
+    note = (getattr(args, "note", "") or "").strip()
+
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*) AS n
+                FROM scanner_hits
+                WHERE status = 'new' AND scanner_name = %s
+                """,
+                (rule_name,),
+            )
+            pending_n = int(cur.fetchone()["n"])
+            if not args.apply:
+                payload: dict[str, Any] = {
+                    "ok": True,
+                    "dry_run": True,
+                    "rule_name": rule_name,
+                    "in_retired_registry": in_registry,
+                    "pending_new_hits": pending_n,
+                    "dismissed_hits": 0,
+                }
+                if not in_registry:
+                    payload["registry_hint"] = (
+                        f"Add {rule_name!r} to RETIRED_RULES in scripts/audit_queue_cli.py "
+                        "to keep future hits excluded from Stage-1 claims."
+                    )
+                print(json.dumps(payload, indent=2))
+                return 0
+
+            meta_patch: dict[str, Any] = {
+                "dismiss_reason": "rule_retired",
+                "dismissed_by": "audit_queue_cli/retire-rule",
+                "dismissed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if note:
+                meta_patch["retire_note"] = note
+            cur.execute(
+                """
+                UPDATE scanner_hits
+                SET status = 'dismissed',
+                    source_metadata = COALESCE(source_metadata, '{}'::jsonb) || %s::jsonb
+                WHERE status = 'new' AND scanner_name = %s
+                """,
+                (json.dumps(meta_patch), rule_name),
+            )
+            dismissed_n = cur.rowcount
+        conn.commit()
+
+    payload = {
+        "ok": True,
+        "dry_run": False,
+        "rule_name": rule_name,
+        "in_retired_registry": in_registry,
+        "pending_new_hits": pending_n,
+        "dismissed_hits": dismissed_n,
+    }
+    if not in_registry:
+        payload["registry_hint"] = (
+            f"Add {rule_name!r} to RETIRED_RULES in scripts/audit_queue_cli.py "
+            "to keep future hits excluded from Stage-1 claims."
+        )
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_rule_repair_queue(args: argparse.Namespace) -> int:
+    state_dir = Path(getattr(args, "state_dir", "") or (REPO_ROOT / "data_tmp" / "rule_repair"))
+    tickets_dir = state_dir / "tickets"
+    tickets_by_rule: dict[str, dict[str, Any]] = {}
+    if tickets_dir.is_dir():
+        for path in sorted(tickets_dir.glob("*.json")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                rname = str(data.get("rule_name") or "").strip()
+                if rname:
+                    tickets_by_rule[rname] = {**data, "_ticket_path": str(path)}
+            except (OSError, json.JSONDecodeError):
+                continue
+
+    with connect() as conn:
+        hard_q, soft_q = _quarantine_tiers(conn)
+        quarantined = {**hard_q, **soft_q}
+        pending = {
+            r["scanner_name"]: int(r["n"])
+            for r in conn.execute(
+                "SELECT scanner_name, COUNT(*) AS n FROM scanner_hits WHERE status = 'new' AND NOT is_private GROUP BY 1"
+            )
+        }
+
+    rows: list[dict[str, Any]] = []
+    for name, q in quarantined.items():
+        ticket = tickets_by_rule.get(name) or {}
+        rows.append(
+            {
+                "scanner_name": name,
+                "quarantine_tier": q["quarantine_tier"],
+                "reason": q["reason"],
+                "reviewed": int(q["reviewed"]),
+                "promoted": int(q["promoted"]),
+                "reviewed_14d": int(q["reviewed_14d"]),
+                "promoted_14d": int(q["promoted_14d"]),
+                "confirmed": int(q["confirmed"]),
+                "pending_new": pending.get(name, 0),
+                "repair_state": ticket.get("state") or "untracked",
+                "attempt_count": int(ticket.get("attempt_count", 0)),
+                "max_attempts": int(ticket.get("max_attempts", 2)),
+                "escalation_reason": ticket.get("escalation_reason"),
+                "ticket_path": ticket.get("_ticket_path"),
+            }
+        )
+    rows.sort(key=lambda r: (-r["pending_new"], 0 if r["quarantine_tier"] == "hard" else 1, -r["reviewed_14d"], r["scanner_name"]))
+
+    if args.json:
+        print(json.dumps({"count": len(rows), "rules": rows}, indent=2))
+        return 0
+
+    if not rows:
+        print("No quarantined rules in repair queue.")
+        return 0
+
+    width = max([len("Rule"), *(len(r["scanner_name"]) for r in rows)])
+    print(f"{'Rule':<{width}}  {'Tier':6}  {'Repair State':20}  {'Attempts':8}  {'14d yield':>18}  {'Confirmed':>9}  {'Pending':>7}  Reason")
+    for r in rows:
+        recent = _yield_text(r["promoted_14d"], r["reviewed_14d"])
+        att = f"{r['attempt_count']}/{r['max_attempts']}"
+        print(
+            f"{r['scanner_name']:<{width}}  {r['quarantine_tier']:6}  {r['repair_state']:20}  {att:8}  "
+            f"{recent:>18}  {r['confirmed']:9}  {r['pending_new']:7}  {r['reason'] or ''}"
+        )
+    return 0
+
+
 def cmd_embargo(args: argparse.Namespace) -> int:
     if not args.finding_id and not args.paper_id:
         print(json.dumps({"ok": False, "error": "Provide --finding-id or --paper-id"}))
@@ -3168,7 +3327,7 @@ def cmd_status(_args: argparse.Namespace) -> int:
             )
             f_stats = dict(cur.fetchone())
             hard_q, soft_q = _quarantine_tiers(conn)
-            hard_excluded = set(ZERO_TP_RULES) | set(hard_q)
+            hard_excluded = set(EXCLUDED_STATIC_RULES) | set(hard_q)
             auto = {**hard_q, **soft_q}
 
             cur.execute(
@@ -3176,20 +3335,21 @@ def cmd_status(_args: argparse.Namespace) -> int:
                 SELECT COUNT(*) FILTER (WHERE status = 'new' AND NOT is_private AND scanner_name = ANY(%s)) AS gold_new,
                        COUNT(*) FILTER (WHERE status = 'new' AND NOT is_private AND scanner_name = ANY(%s)) AS mid_new,
                        COUNT(*) FILTER (WHERE status = 'new' AND NOT is_private AND scanner_name = ANY(%s)) AS zero_tp_new,
+                       COUNT(*) FILTER (WHERE status = 'new' AND NOT is_private AND scanner_name = ANY(%s)) AS retired_new,
                        COUNT(*) FILTER (WHERE status = 'new' AND is_private AND NOT (scanner_name = ANY(%s))) AS private_new,
                        COUNT(*) FILTER (WHERE status = 'new' AND NOT is_private AND (COALESCE((source_metadata->>'breaking_flagship')::boolean, FALSE) OR COALESCE((evidence_json->>'breaking_flagship')::boolean, FALSE))) AS breaking_flagship_new,
                        COUNT(*) FILTER (WHERE status = 'under_review' AND claimed_by LIKE 'pool-s1-%%') AS active_s1_leases
                 FROM scanner_hits
                 """,
                 (sorted(set(GOLD_RULES) - hard_excluded), sorted(set(MID_RULES) - hard_excluded),
-                 list(ZERO_TP_RULES), sorted(hard_excluded)),
+                 list(ZERO_TP_RULES), list(RETIRED_RULES), sorted(hard_excluded)),
             )
             h_stats = dict(cur.fetchone())
             if hard_q:
                 h_stats["hard_quarantined_rules"] = {name: r["reason"] for name, r in hard_q.items()}
             if soft_q:
                 h_stats["soft_quarantined_rules"] = {name: r["reason"] for name, r in soft_q.items()}
-            additional = {name: r["reason"] for name, r in auto.items() if name not in ZERO_TP_RULES}
+            additional = {name: r["reason"] for name, r in auto.items() if name not in EXCLUDED_STATIC_RULES}
             if additional:
                 h_stats["auto_quarantined_rules"] = additional
 
@@ -3339,6 +3499,17 @@ def build_parser() -> argparse.ArgumentParser:
     az = sub.add_parser("archive-zero-tp")
     az.add_argument("--dry-run", action="store_true")
     az.set_defaults(func=cmd_archive_zero_tp)
+
+    rr = sub.add_parser("retire-rule", help="Retire a rule's remaining new hits (dry-run by default)")
+    rr.add_argument("rule_name", help="Full scanner_name to retire (e.g. batch_v14/xlsx_very_hidden_sheet)")
+    rr.add_argument("--apply", action="store_true", help="Dismiss remaining new hits with dismiss_reason='rule_retired'")
+    rr.add_argument("--note", default="", help="Optional retirement note stored in source_metadata")
+    rr.set_defaults(func=cmd_retire_rule)
+
+    rq = sub.add_parser("rule-repair-queue", help="List quarantined rules paired with rule-repair ticket state")
+    rq.add_argument("--json", action="store_true")
+    rq.add_argument("--state-dir", default="", help="Override rule_repair state directory")
+    rq.set_defaults(func=cmd_rule_repair_queue)
 
     mi = sub.add_parser("migrate-inline-images", help="Publish confirmed inline comparison crops (default dry run)")
     mode = mi.add_mutually_exclusive_group()
