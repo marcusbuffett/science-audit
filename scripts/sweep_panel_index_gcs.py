@@ -121,6 +121,8 @@ def _log(message):
 
 
 PDF_PAGE1_RE = re.compile(r"(?:^|-)p1-\d+\.(?:jpe?g|png)$", re.IGNORECASE)
+PDF_COVER_PAGES_RE = re.compile(r"\.pdf-p[12]-\d+\.jpe?g$", re.IGNORECASE)
+PDF_EXTRACTED_RE = re.compile(r"\.pdf-p\d+-\d+\.jpe?g$", re.IGNORECASE)
 REPORTING_SUMMARY_PDF_RE = re.compile(r"moesm[12]_esm\.pdf-p[12]-\d+\.jpe?g$", re.IGNORECASE)
 
 
@@ -130,11 +132,34 @@ def is_pdf_page1_boilerplate(
     fig_b: str,
     box_b: list[int] | tuple[int, int, int, int],
     score: float,
+    *,
+    journal_a: str = "",
+    journal_b: str = "",
+    paper_a: str = "",
+    paper_b: str = "",
 ) -> bool:
-    """Reject publisher logos/header badges and Nature Reporting Summary forms from PDFs."""
-    if REPORTING_SUMMARY_PDF_RE.search(fig_a or "") and REPORTING_SUMMARY_PDF_RE.search(fig_b or ""):
+    """Reject publisher logos/header badges, cover art, and Nature Reporting Summary forms from PDFs."""
+    fa = fig_a or ""
+    fb = fig_b or ""
+    if REPORTING_SUMMARY_PDF_RE.search(fa) and REPORTING_SUMMARY_PDF_RE.search(fb):
         return True
-    if not (PDF_PAGE1_RE.search(fig_a or "") and PDF_PAGE1_RE.search(fig_b or "")):
+    both_pdf = bool(PDF_EXTRACTED_RE.search(fa) and PDF_EXTRACTED_RE.search(fb))
+    if both_pdf:
+        if PDF_COVER_PAGES_RE.search(fa) and PDF_COVER_PAGES_RE.search(fb):
+            return True
+        ja = (journal_a or "").strip().casefold()
+        jb = (journal_b or "").strip().casefold()
+        same_journal = bool(ja and jb and ja == jb)
+        same_doi_prefix = (
+            paper_a.startswith("DOI_")
+            and paper_b.startswith("DOI_")
+            and "_".join(paper_a.split("_")[:2]) == "_".join(paper_b.split("_")[:2])
+        )
+        if (same_journal or same_doi_prefix) and score >= 0.97:
+            return True
+        if score >= 0.998 and list(box_a[:4]) == list(box_b[:4]):
+            return True
+    if not (PDF_PAGE1_RE.search(fa) and PDF_PAGE1_RE.search(fb)):
         return False
     max_a = max(int(box_a[2]), int(box_a[3])) if len(box_a) >= 4 else 0
     max_b = max(int(box_b[2]), int(box_b[3])) if len(box_b) >= 4 else 0
@@ -268,7 +293,17 @@ class Sweep:
         box_l = [int(left[k]) for k in ("x", "y", "w", "h")]
         box_r = [int(right[k]) for k in ("x", "y", "w", "h")]
         score = round(float(score), 5)
-        if is_pdf_page1_boilerplate(fig_l, box_l, fig_r, box_r, score):
+        if is_pdf_page1_boilerplate(
+            fig_l,
+            box_l,
+            fig_r,
+            box_r,
+            score,
+            journal_a=a.journal,
+            journal_b=b.journal,
+            paper_a=a.paper_id,
+            paper_b=b.paper_id,
+        ):
             return
         if a.paper_id > b.paper_id:
             a, b, left, right = b, a, right, left

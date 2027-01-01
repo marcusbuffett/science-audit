@@ -67,7 +67,7 @@ CIRCUIT_BREAKER_RESET_AFTER: dict[str, str] = {
     "batch_v21/single_band_blot_reuse": "2026-12-30T15:36:00Z",
     "batch_v21/partial_edit_and_liquify_tampering": "2026-12-30T15:36:00Z",
     "batch_v11/vector_dot_phantom_pvalue": "2026-12-30T15:36:00Z",
-    "batch_v17/cross_paper_image_reuse": "2026-12-31T22:00:00Z",
+    "batch_v17/cross_paper_image_reuse": "2027-01-01T10:52:00Z",
 }
 
 ZERO_TP_RULES: tuple[str, ...] = (
