@@ -47,7 +47,7 @@ SERVICE_ACCOUNT="${SPOT_SERVICE_ACCOUNT:-382778935041-compute@developer.gservice
 
 if [[ -z "$IMAGE" ]]; then
   IMAGE="$(gcloud run jobs describe science-audit-batch-scanner \
-    --project "$PROJECT" --region "$REGION" \
+    --project "$PROJECT" --region "${CLOUD_RUN_REGION:-us-central1}" \
     --format='value(spec.template.spec.template.spec.containers[0].image)')"
 fi
 : "${IMAGE:?Could not resolve BATCH_SCANNER_IMAGE}"
