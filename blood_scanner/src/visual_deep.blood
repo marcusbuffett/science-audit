@@ -12,17 +12,62 @@ pub fn is_correction_article_xml(xml_bytes: [u8]) -> bool {
     matches(r"<article\s[^>]*\barticle-type\s*=\s*'\s*(correction|erratum|retraction)\s*'", head.replace("\"", "'"))
 }
 
+priv fn strip_asset_prefix(name: str) -> str {
+    let norm = name.replace("\\", "/")
+    let slash = norm.rfind("/") ?? norm.len()
+    let base = if slash < norm.len() { norm[slash + 1..norm.len()].clone() } else { norm }
+    let raw: [u8] = base
+    let i = 0u64
+    while i < raw.len() && raw[i] >= 48u8 && raw[i] <= 57u8 { i += 1 }
+    if i > 0 && i < raw.len() && raw[i] == 45u8 {
+        base[i + 1..base.len()].clone()
+    } else {
+        base
+    }
+}
+
+priv fn pdf_page_prefix(name: str) -> str {
+    let base = std.text.ascii_lower_str(strip_asset_prefix(name))
+    let raw: [u8] = base
+    if raw.len() < 9 { return "" }
+    let i = 0u64
+    while i + 6 < raw.len() {
+        if raw[i] == 46u8 && raw[i+1] == 112u8 && raw[i+2] == 100u8 && raw[i+3] == 102u8 &&
+            raw[i+4] == 45u8 && raw[i+5] == 112u8 {
+            let j = i + 6
+            while j < raw.len() && raw[j] >= 48u8 && raw[j] <= 57u8 { j += 1 }
+            if j > i + 6 && j < raw.len() && raw[j] == 45u8 {
+                return base[0..j].clone()
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn same_figure_or_pdf_page(a: str, b: str) -> bool {
+    if a == b { return true }
+    let pa = pdf_page_prefix(a)
+    !pa.is_empty() && pa == pdf_page_prefix(b)
+}
+
 pub fn is_reprint_or_abstract_figure(name: str, caption: str) -> bool {
-    matches(r"figa_html|graphical[_-]?abstract|(^|/)(ga|fx)\d+\b", name.replace("\\", "/")) ||
-        matches(r"(original|corrected)\s+figure|incorrect\s+fig|graphical\s+abstract", caption)
+    let clean = strip_asset_prefix(name)
+    matches(r"figa_html|graphical[_-]?abstract|central[_-]?illustration|toc[_-]?(graphic|fig)|(^|/)(?:\d+-)?(ga|fx)\d+\b", name.replace("\\", "/")) ||
+        matches(r"figa_html|graphical[_-]?abstract|central[_-]?illustration|toc[_-]?(graphic|fig)|^(ga|fx)\d+\b", clean) ||
+        matches(r"(original|corrected)\s+figure|incorrect\s+fig|graphical\s+abstract|central\s+illustration|table\s+of\s+contents\s+graphic", caption)
 }
 
 priv fn costain(s: str) -> bool {
-    matches(r"\b(hiplex|sequential\s+rounds?|cyclic|co[-\s]?stain(ed|ing)?|same\s+section|(single|split)[-\s]?channels?|merg(e|ed|ing))\b", s)
+    matches(r"\b(hiplex|sequential\s+rounds?|cyclic|co[-\s]?stain(ed|ing)?|same\s+section|(single|split)[-\s]?channels?|merg(e|ed|ing)|stem[-\s]?eds|eds\s+map(ping|s)?|elemental\s+map(ping|s)?|codex|rnascope|cycif|multiplex(ed)?\s+(if|immunofluorescence|imaging|staining)|spatial\s+transcriptom|visium|channel\s+overlay)\b", s)
 }
 
 priv fn skip_mirror(s: str) -> bool {
-    matches(r"\b(hi[-\s]?c|contact\s+(map|matrix|matrices)|correlation\s+matrix|interaction\s+matrix|schematic|illustration|workflow|umap|t-?sne|pdb|pymol|chimerax|ivis|data\s+augmentation|horizontal\s+flip|connectome|fmri)\b", s)
+    matches(r"\b(hi[-\s]?c|contact\s+(map|matrix|matrices)|correlation\s+matrix|interaction\s+matrix|schematic|illustration|workflow|flowchart|pipeline|architecture|umap|t-?sne|pdb|pymol|chimerax|ivis|data\s+augmentation|augment(ed|ation)\s+(method|step|pipeline|technique|image|demo)|horizontal(ly)?\s+flip|vertical(ly)?\s+flip|mirror(ed)?\s+(image|view|symmetry)|upright\s+and\s+inverted|inverted\s+face|face\s+stimul(us|i)|visual\s+stimul(us|i)|connectome|fmri|anatomical\s+(template|symmetry|atlas)|bilateral|hemisphere|brain\s+atlas|mri\s+template|cortical\s+(map|surface)|finite[-\s]?element|comsol|fdtd|eigenmode|magnetic\s+field|electric\s+field|cytoscape|molecular\s+docking|crystal\s+structure)\b", s)
+}
+
+priv fn non_experimental_caption(s: str) -> bool {
+    matches(r"\b(forward\s+diffusion|reverse\s+diffusion|data\s+augmentation|augment(ed|ation)\s+(method|step|pipeline|technique|image|demo)|camera\s+trap|motion[-\s]?triggered|time[-\s]?lapse|satellite\s+(view|image|imagery)|study\s+area\s+map|mni\s+template|brain\s+atlas|electrode\s+map|molecular\s+docking|pymol|chimerax|spatial\s+transcriptom|visium\s+spatial|spatial\s+gene\s+expression|spatial\s+expression\s+map|face\s+stimul(us|i)|nonface)\b", s)
 }
 
 @derive(Copy)
@@ -606,6 +651,9 @@ priv struct Panel {
     priv detail: Vec<f32>
     priv hp_sd: f64
     priv entropy: f64
+    priv white_frac: f64
+    priv dark_frac: f64
+    priv schematic: bool
     priv coarse: Vec<f32>
     priv coarse_hp: Vec<f32>
     priv rgb: Vec<Vec<f32>>
@@ -735,16 +783,30 @@ priv fn prepare(im: image.Image, name: str, r: Rect, caption: str) -> Option<Pan
     let dots = Vec.new<f32>()
     if r.w < 48 || r.h < 32 || deviation(gray) < 8.0 || text_panel(gray,w,h,mut dots) { return .None }
     let ent = 0.0f64
+    let white_frac = 0.0f64
+    let dark_frac = 0.0f64
+    let schematic = false
+    let dark = light < 105*w*h
+    let color = chroma > 4*w*h
     if dots.is_empty() {
         let white_px = 0u64
+        let dark_px = 0u64
         let hist = Vec.filled<u64>(256, 0)
+        let q4 = Vec.filled<u64>(4096, 0)
         for i in 0u64..gray.len() {
             let v = gray[i].to_u64()
             if v > 235 { white_px += 1 }
+            if v < 25 { dark_px += 1 }
             if v < 256 { hist[v] += 1 }
+            let rb = std.num.min(15u64, rgb[0][i].to_u64() / 16)
+            let gb = std.num.min(15u64, rgb[1][i].to_u64() / 16)
+            let bb = std.num.min(15u64, rgb[2][i].to_u64() / 16)
+            q4[rb * 256 + gb * 16 + bb] += 1
         }
-        if white_px * 100 > 78 * gray.len() { return .None }
         let total = gray.len().to_f64()
+        white_frac = white_px.to_f64() / total
+        dark_frac = dark_px.to_f64() / total
+        if white_px * 100 > 78 * gray.len() { return .None }
         for c in hist {
             if c > 0 {
                 let p = c.to_f64() / total
@@ -752,24 +814,62 @@ priv fn prepare(im: image.Image, name: str, r: Rect, caption: str) -> Option<Pan
             }
         }
         if ent < 3.5 { return .None }
+        let b0 = 0u64
+        let b1 = 0u64
+        let b2 = 0u64
+        let b3 = 0u64
+        for c in q4 {
+            if c >= b0 { b3 = b2; b2 = b1; b1 = b0; b0 = c }
+            else if c >= b1 { b3 = b2; b2 = b1; b1 = c }
+            else if c >= b2 { b3 = b2; b2 = c }
+            else if c > b3 { b3 = c }
+        }
+        let top4_q4 = (b0 + b1 + b2 + b3).to_f64() / total
+        let flat = 0u64
+        let soft_grad = 0u64
+        let hard_edge = 0u64
+        let interior = if w > 1 && h > 1 { (w - 1) * (h - 1) } else { 1u64 }
+        for y in 1u64..h {
+            for x in 1u64..w {
+                let i = y * w + x
+                let dl = std.num.max(std.f32.abs(rgb[0][i] - rgb[0][i-1]),
+                    std.num.max(std.f32.abs(rgb[1][i] - rgb[1][i-1]), std.f32.abs(rgb[2][i] - rgb[2][i-1])))
+                let dt = std.num.max(std.f32.abs(rgb[0][i] - rgb[0][i-w]),
+                    std.num.max(std.f32.abs(rgb[1][i] - rgb[1][i-w]), std.f32.abs(rgb[2][i] - rgb[2][i-w])))
+                let g = std.num.max(dl, dt)
+                if g <= 2.0f32 { flat += 1 }
+                else if g <= 25.0f32 { soft_grad += 1 }
+                else if g > 35.0f32 { hard_edge += 1 }
+            }
+        }
+        let flat_frac = flat.to_f64() / interior.to_f64()
+        let soft_frac = soft_grad.to_f64() / interior.to_f64()
+        let hard_frac = hard_edge.to_f64() / interior.to_f64()
+        let dark_fl = dark_frac >= 0.35 && color && white_frac < 0.15
+        if !dark_fl {
+            if white_frac >= 0.45 && (flat_frac >= 0.35 || top4_q4 >= 0.72 || (hard_frac >= 0.14 && soft_frac < 0.30)) {
+                schematic = true
+            } else if flat_frac >= 0.48 && top4_q4 >= 0.78 && soft_frac < 0.28 {
+                schematic = true
+            }
+        }
+        if schematic || non_experimental_caption(caption) { return .None }
     }
     let valid = overlay_mask(gray,low,high,w,h)
     let smooth = blur(gray,w,h,1)
     let dog = difference(smooth,blur(smooth,w,h,1))
     let detail = difference(gray,blur(smooth,w,h,2))
-    let dark = light < 105*w*h
-    let color = chroma > 4*w*h
     let active = Vec.new<bool>()
     for c in 0u64..3 { active.push(deviation(rgb[c]) >= 8.0) }
     let f = features(smooth,dog,valid,w,h)
-    let bands = if !color { find_bands(gray,w,h,r.w,r.h) } else { [] }
+    let bands = if !color && !schematic && white_frac < 0.40 && r.w * 5 >= r.h * 6 { find_bands(gray,w,h,r.w,r.h) } else { [] }
     let patches = patches_for(detail,valid,w,h)
     let rank = ranks(gray)
     let coarse = coarse_grid(gray,w,h)
     let coarse_hp = difference(coarse, blur(coarse, 16, 16, 1))
     let hp_sd = deviation(detail)
     .Some(Panel { name: name.clone(), rect: r, w, h, gray: move gray, rank: move rank, detail: move detail,
-        hp_sd, entropy: ent, coarse: move coarse, coarse_hp: move coarse_hp, rgb: move rgb, active: move active,
+        hp_sd, entropy: ent, white_frac, dark_frac, schematic, coarse: move coarse, coarse_hp: move coarse_hp, rgb: move rgb, active: move active,
         dark, color, split_channels: costain(caption),
         symmetric: skip_mirror(caption), valid: move valid, f: move f, dots: move dots, bands: move bands, patches: move patches })
 }
@@ -805,11 +905,11 @@ priv fn interpolate(src: [f32], w: u64, q: Point) -> f32 {
 }
 
 priv fn overlap(a: Panel, b: Panel, mirror: bool, mut hits: Vec<blood_scanner.Hit>) -> u64 {
-    if mirror && (a.symmetric || b.symmetric) { return 0 }
+    if mirror && (a.symmetric || b.symmetric || a.rect.w < 80 || a.rect.h < 80 || b.rect.w < 80 || b.rect.h < 80) { return 0 }
     let pairs = if mirror { ratio_matches(a.f,b.f,a.f.mirror) } else { ratio_matches(a.f,b.f,a.f.normal) }
     let match_count = pairs.len()
     let (m,n) = ransac(pairs,mirror)
-    if m.is_empty() { return match_count }
+    if m.is_empty() || (mirror && n < 16) { return match_count }
     let (sv_max, sv_min) = singular_values(m)
     let proj_mag = std.f64.abs(m[6])*a.w.to_f64() + std.f64.abs(m[7])*a.h.to_f64()
     if proj_mag < 0.15 && sv_min >= 0.25 && sv_max <= 4.0 && sv_max >= 1.30*sv_min && sv_max <= 3.0*sv_min {
@@ -818,6 +918,8 @@ priv fn overlap(a: Panel, b: Panel, mirror: bool, mut hits: Vec<blood_scanner.Hi
     let aligned = Vec.filled<f32>(a.w*a.h,0.0)
     let mask = Vec.filled<bool>(a.w*a.h,false)
     let r = Correlation {}
+    let textured = 0u64
+    let non_white = 0u64
     for y in 4u64..a.h-4 {
         for x in 4u64..a.w-4 {
             let i = y*a.w+x
@@ -828,12 +930,19 @@ priv fn overlap(a: Panel, b: Panel, mirror: bool, mut hits: Vec<blood_scanner.Hi
             mask[i] = true
             aligned[i] = interpolate(b.detail,b.w,q)
             observe(mut r,a.detail[i],aligned[i])
+            if a.gray[i] <= 235.0 {
+                non_white += 1
+                if std.f32.abs(a.detail[i]) > 1.5 { textured += 1 }
+            }
         }
     }
     let score = corr(r)
-    if r.a.n < 900.0 || score < 0.72 || std.num.min(sigma(r.a),sigma(r.b)) < 2.0 { return match_count }
+    let min_score = if mirror { 0.80 } else { 0.72 }
+    let min_tex = if mirror { 650u64 } else { 550u64 }
+    if r.a.n < 900.0 || non_white * 100 < r.a.n.to_u64() * 45 || textured < min_tex || score < min_score || std.num.min(sigma(r.a),sigma(r.b)) < 2.0 { return match_count }
     let null = shifted(a.detail,aligned,a.w,a.h,mask)
-    if score-null < 0.38 { return match_count }
+    let min_margin = if mirror { 0.45 } else { 0.40 }
+    if score-null < min_margin { return match_count }
     let rule = if mirror { "mirror_affine_overlap" } else { "sift_overlap" }
     let matrix = std.json.encode(m)
     let pixels = r.a.n.to_u64()
@@ -1098,7 +1207,7 @@ priv fn find_bands(gray: [f32], w: u64, h: u64, orig_w: u64, orig_h: u64) -> Vec
             let b = part.box
             if b.w < 16 || b.w > 130 || b.h < 6 || b.h > 42 || b.w*5 < 8*b.h || b.w > 6*b.h ||
                 part.count*100 <= 54*b.w*b.h || part.count*100 >= 97*b.w*b.h { continue }
-            if b.w*orig_w < 20*w || b.h*orig_h < 6*h { continue }
+            if b.w*orig_w < 24*w || b.h*orig_h < 9*h { continue }
             rows.push(part)
         }
         if rows.len() > 120 { continue }
@@ -1145,7 +1254,7 @@ priv fn find_bands(gray: [f32], w: u64, h: u64, orig_w: u64, orig_h: u64) -> Vec
             for y in 0u64..24 {
                 for x in 0u64..48 { asym += std.f32.abs(crop[y*48+x] - crop[y*48+(47-x)]).to_f64() }
             }
-            if asym < 3.0 * 1152.0 || band_entropy(crop) < 4.0 { continue }
+            if asym < 3.0 * 1152.0 || band_entropy(crop) < 4.4 { continue }
             let hp = difference(crop,blur(crop,48,24,2))
             if deviation(hp) < 3.0 { continue }
             let rnk = ranks(crop)
@@ -1204,10 +1313,10 @@ priv fn compare_bands(a: Panel, b: Panel, mut hits: Vec<blood_scanner.Hit>) {
                 let nonlinear = score - raw_score >= 0.01
                 if (!nonlinear && (score < 0.985 || raw_score < 0.96)) || (nonlinear && raw_score < 0.90) { continue }
                 let detail = blood_scanner.simd.zncc_f32(hp,b.bands[j].hp)
-                if detail < (if nonlinear { 0.88 } else { 0.93 }) { continue }
+                if detail < (if nonlinear { 0.90 } else { 0.94 }) { continue }
                 let shift_null = shifted(hp,b.bands[j].hp,48,24,[])
-                if detail - shift_null < 0.45 { continue }
-                if band_flank_corr(hp, b.bands[j].hp) < 0.45 { continue }
+                if detail - shift_null < 0.50 { continue }
+                if band_flank_corr(hp, b.bands[j].hp) < 0.58 { continue }
                 let combined = 0.45*score + 0.55*detail
                 let null_band = -1.0f64
                 for k in 0u64..b.bands.len() {
@@ -1368,7 +1477,7 @@ priv fn photographic_patch(a: Panel, start: u64) -> bool {
             }
         }
     }
-    if white > 400 || flat > 350 || levels < 28 || max_bin > 164 || valid_cnt < 962 || active_hp < 532 {
+    if white > 210 || flat > 250 || levels < 34 || max_bin > 140 || valid_cnt < 962 || active_hp < 532 {
         return false
     }
     if q0 < 512.0 || q1 < 512.0 || q2 < 512.0 || q3 < 512.0 { return false }
@@ -1376,7 +1485,7 @@ priv fn photographic_patch(a: Panel, start: u64) -> bool {
     let disc = std.f64.sqrt(std.num.max(0.0f64, (sxx - syy)*(sxx - syy) + 4.0*sxy*sxy))
     let lmax = 0.5*(tr + disc)
     let lmin = 0.5*(tr - disc)
-    if lmax <= 1.0 || lmin < 0.22*lmax { return false }
+    if lmax <= 1.0 || lmin < 0.25*lmax { return false }
     let ent = 0.0f64
     for c in hist {
         if c > 0 {
@@ -1384,7 +1493,7 @@ priv fn photographic_patch(a: Panel, start: u64) -> bool {
             ent -= p * std.f64.log2(p)
         }
     }
-    ent >= 4.4
+    ent >= 4.6
 }
 
 priv fn context_repeats(a: Panel, b: Panel, x: u64, y: u64, u: u64, v: u64) -> bool {
@@ -1423,10 +1532,89 @@ priv fn approx_same_size(a: Panel, b: Panel) -> bool {
         abs_diff_u64(a.rect.h, b.rect.h) <= std.num.max(8u64, mh*8/100)
 }
 
+priv fn patches_divergent_color(a: Panel, start_a: u64, b: Panel, start_b: u64) -> bool {
+    if !a.color && !b.color { return false }
+    let ex_a = Vec.filled<Moments>(3, Moments {})
+    let ex_b = Vec.filled<Moments>(3, Moments {})
+    for y in 0u64..32 {
+        for x in 0u64..32 {
+            let ia = start_a + y * a.w + x
+            let ib = start_b + y * b.w + x
+            let amin = std.num.min(a.rgb[0][ia], std.num.min(a.rgb[1][ia], a.rgb[2][ia]))
+            let bmin = std.num.min(b.rgb[0][ib], std.num.min(b.rgb[1][ib], b.rgb[2][ib]))
+            for c in 0u64..3 {
+                add(mut ex_a[c], (a.rgb[c][ia] - amin).to_f64())
+                add(mut ex_b[c], (b.rgb[c][ib] - bmin).to_f64())
+            }
+        }
+    }
+    let max_a = 0.0f64
+    let max_b = 0.0f64
+    let dom_a = 0u64
+    let dom_b = 0u64
+    for c in 0u64..3 {
+        let sa = sigma(ex_a[c])
+        let sb = sigma(ex_b[c])
+        if sa > max_a { max_a = sa; dom_a = c }
+        if sb > max_b { max_b = sb; dom_b = c }
+    }
+    if max_a < 10.0 && max_b < 10.0 { return false }
+    if max_a < 8.0 || max_b < 8.0 { return true }
+    if dom_a != dom_b && (sigma(ex_a[dom_b]) < 0.25 * max_a || sigma(ex_b[dom_a]) < 0.25 * max_b) {
+        return true
+    }
+    for c in 0u64..3 {
+        let ra = sigma(ex_a[c]) / max_a
+        let rb = sigma(ex_b[c]) / max_b
+        if std.num.min(ra, rb) < 0.15 && std.num.max(ra, rb) >= 0.45 && std.num.max(sigma(ex_a[c]), sigma(ex_b[c])) >= 12.0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_separator_between(a: Panel, x: u64, y: u64, u: u64, v: u64) -> bool {
+    let horizontal = abs_diff_u64(y, v) <= 4
+    let vertical = abs_diff_u64(x, u) <= 4
+    if horizontal {
+        let lo = std.num.min(x, u) + 32
+        let hi = std.num.max(x, u)
+        if lo >= hi { return false }
+        for col in lo..hi {
+            let white = 0u64
+            let dark = 0u64
+            for row in y..std.num.min(a.h, y + 32) {
+                let g = a.gray[row * a.w + col]
+                if g >= 240.0 { white += 1 }
+                if g <= 15.0 { dark += 1 }
+            }
+            if white >= 28 || dark >= 28 { return true }
+        }
+    }
+    if vertical {
+        let lo = std.num.min(y, v) + 32
+        let hi = std.num.max(y, v)
+        if lo >= hi { return false }
+        for row in lo..hi {
+            let white = 0u64
+            let dark = 0u64
+            for col in x..std.num.min(a.w, x + 32) {
+                let g = a.gray[row * a.w + col]
+                if g >= 240.0 { white += 1 }
+                if g <= 15.0 { dark += 1 }
+            }
+            if white >= 28 || dark >= 28 { return true }
+        }
+    }
+    false
+}
+
 priv fn compare_patches(a: Panel, b: Panel, same: bool, mut hits: Vec<blood_scanner.Hit>) {
-    if a.w < 48 || a.h < 48 || b.w < 48 || b.h < 48 { return }
-    if !same && (a.rect.w < 80 || a.rect.h < 80 || b.rect.w < 80 || b.rect.h < 80) { return }
+    if a.w < 48 || a.h < 48 || b.w < 48 || b.h < 48 || a.schematic || b.schematic { return }
+    if same && (a.rect.w < 96 || a.rect.h < 96 || a.white_frac >= 0.35) { return }
+    if !same && (a.rect.w < 100 || a.rect.h < 100 || b.rect.w < 100 || b.rect.h < 100) { return }
     let aligned_panels = !same && approx_same_size(a, b)
+    let same_fig = same || same_figure_or_pdf_page(a.name, b.name)
     let j = 0u64
     let attempts = 0u64
     for i in 0u64..a.patches.len() {
@@ -1441,24 +1629,26 @@ priv fn compare_patches(a: Panel, b: Panel, same: bool, mut hits: Vec<blood_scan
             let u = q.start%b.w
             let v = q.start/b.w
             if same && (p.start >= q.start || x == u || y == v || (x+32 > u && u+32 > x && y+32 > v && v+32 > y)) { continue }
+            if same && (abs_diff_u64(x, u) <= 4 || abs_diff_u64(y, v) <= 4) && has_separator_between(a, x, y, u, v) { continue }
             if aligned_panels && abs_diff_u64(x, u) <= 6 && abs_diff_u64(y, v) <= 6 { continue }
             attempts += 1
             if attempts > 48 { return }
             if !photographic_patch(a, p.start) || !photographic_patch(b, q.start) { continue }
+            if same_fig && patches_divergent_color(a, p.start, b, q.start) { continue }
             let left = patch_pixels(a,p.start)
             let right = patch_pixels(b,q.start)
             let score = blood_scanner.simd.zncc_f32(left,right)
-            let min_score = if same { 0.94 } else { 0.95 }
-            let min_sd = if same { 8.0 } else { 10.0 }
+            let min_score = if same { 0.95 } else { 0.95 }
+            let min_sd = if same { 8.5 } else { 10.0 }
             if score < min_score || deviation(left) < min_sd || deviation(right) < min_sd { continue }
             let g_left = patch_gray(a, p.start)
             let g_right = patch_gray(b, q.start)
             let raw_score = std.f64.abs(blood_scanner.simd.zncc_f32(g_left, g_right))
-            if raw_score < (if same { 0.92 } else { 0.95 }) { continue }
+            if raw_score < (if same { 0.93 } else { 0.95 }) { continue }
             if !same && (deviation(g_left) < 14.0 || deviation(g_right) < 14.0) { continue }
             if periodic_patch(left) || periodic_patch(right) { continue }
             let null = shifted(left,right,32,32,[])
-            if score-null < (if same { 0.50 } else { 0.55 }) || (same && null >= 0.22) || (!same && null > 0.25) { continue }
+            if score-null < (if same { 0.55 } else { 0.60 }) || (same && null >= 0.20) || (!same && null > 0.20) { continue }
             if !same && context_repeats(a, b, x, y, u, v) { continue }
             let rule = if same { "intra_panel_clone_stamp" } else { "small_patch_cross_panel_clone" }
             hits.push(hit(a,b,rule,score,"{\"patches\":[[$x,$y,32,32],[$u,$v,32,32]],\"zncc\":$score,\"raw_zncc\":$raw_score,\"null\":$null}"))
@@ -1579,9 +1769,15 @@ priv fn same_rect(a: Rect, b: Rect) -> bool {
     a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
 }
 
+priv fn approx_same_size_loose(a: Panel, b: Panel) -> bool {
+    let mw = std.num.max(a.rect.w, b.rect.w)
+    let mh = std.num.max(a.rect.h, b.rect.h)
+    abs_diff_u64(a.rect.w, b.rect.w) <= std.num.max(12u64, mw*15/100) &&
+        abs_diff_u64(a.rect.h, b.rect.h) <= std.num.max(12u64, mh*15/100)
+}
+
 priv fn is_split_channel_merge(a: Panel, b: Panel, panels: [Panel]) -> bool {
-    if a.name != b.name || !approx_same_size(a, b) { return false }
-    if (a.split_channels || b.split_channels) && (a.dark || b.dark) && (a.color || b.color) { return true }
+    if !same_figure_or_pdf_page(a.name, b.name) || !approx_same_size_loose(a, b) { return false }
     if a.w <= 8 || a.h <= 8 || b.w <= 8 || b.h <= 8 { return false }
     if (a.w - 8) * (a.h - 8) < 400 { return false }
     let same = a.w == b.w && a.h == b.h
@@ -1650,6 +1846,7 @@ priv fn is_split_channel_merge(a: Panel, b: Panel, panels: [Panel]) -> bool {
         }
     }
     if n < 400.0 || diff_sum < 4.5 * n { return false }
+    if (a.split_channels || b.split_channels) && (a.dark || b.dark) && (a.color || b.color) { return true }
     let sd_ca = Vec.filled<f64>(3, 0.0)
     let sd_cb = Vec.filled<f64>(3, 0.0)
     let max_ca = 0.0f64
@@ -1673,34 +1870,34 @@ priv fn is_split_channel_merge(a: Panel, b: Panel, panels: [Panel]) -> bool {
     if gray_a && gray_b { return false }
     let mean_a = mono_a.sum / n
     let mean_b = mono_b.sum / n
-    if (!gray_a && mean_a >= 110.0) || (!gray_b && mean_b >= 110.0) { return false }
+    if gray_a {
+        if sigma(mono_a) < 10.0 || mean_b >= 180.0 { return false }
+        for c in 0u64..3 {
+            if sd_cb[c] >= std.num.max(8.0f64, 0.25*max_cb) && corr(mc_a[c]) >= 0.80 { return true }
+        }
+        return false
+    }
+    if gray_b {
+        if sigma(mono_b) < 10.0 || mean_a >= 180.0 { return false }
+        for c in 0u64..3 {
+            if sd_ca[c] >= std.num.max(8.0f64, 0.25*max_ca) && corr(mc_b[c]) >= 0.80 { return true }
+        }
+        return false
+    }
+    if mean_a >= 135.0 || mean_b >= 135.0 { return false }
     let act_a = Vec.filled<bool>(3, false)
     let act_b = Vec.filled<bool>(3, false)
     let n_act_a = 0u64
     let n_act_b = 0u64
     for c in 0u64..3 {
-        if !gray_a && sd_ca[c] >= std.num.max(8.0f64, 0.25*max_ca) {
+        if sd_ca[c] >= std.num.max(8.0f64, 0.25*max_ca) {
             act_a[c] = true
             n_act_a += 1
         }
-        if !gray_b && sd_cb[c] >= std.num.max(8.0f64, 0.25*max_cb) {
+        if sd_cb[c] >= std.num.max(8.0f64, 0.25*max_cb) {
             act_b[c] = true
             n_act_b += 1
         }
-    }
-    if gray_a {
-        if n_act_b < 2 || sigma(mono_a) < 10.0 { return false }
-        for c in 0u64..3 {
-            if act_b[c] && corr(mc_a[c]) >= 0.88 { return true }
-        }
-        return false
-    }
-    if gray_b {
-        if n_act_a < 2 || sigma(mono_b) < 10.0 { return false }
-        for c in 0u64..3 {
-            if act_a[c] && corr(mc_b[c]) >= 0.88 { return true }
-        }
-        return false
     }
     let rel_a = Vec.filled<f64>(3, 0.0)
     let rel_b = Vec.filled<f64>(3, 0.0)
@@ -1712,7 +1909,7 @@ priv fn is_split_channel_merge(a: Panel, b: Panel, panels: [Panel]) -> bool {
     for c in 0u64..3 {
         rel_a[c] = sd_ca[c] / max_ca
         rel_b[c] = sd_cb[c] / max_cb
-        if std.num.min(rel_a[c], rel_b[c]) < 0.15 && std.num.max(rel_a[c], rel_b[c]) >= 0.25 {
+        if std.num.min(rel_a[c], rel_b[c]) < 0.22 && std.num.max(rel_a[c], rel_b[c]) >= 0.30 {
             any_missing = true
         }
         let pd = std.f64.abs(rel_a[c]*rel_a[c] - rel_b[c]*rel_b[c])
@@ -1766,8 +1963,8 @@ priv fn is_split_channel_merge(a: Panel, b: Panel, panels: [Panel]) -> bool {
     }
     if dom_a != dom_b {
         for p in panels {
-            if p.name != a.name || same_rect(p.rect, a.rect) || same_rect(p.rect, b.rect) { continue }
-            if !approx_same_size(a, p) { continue }
+            if !same_figure_or_pdf_page(p.name, a.name) || same_rect(p.rect, a.rect) || same_rect(p.rect, b.rect) { continue }
+            if !approx_same_size_loose(a, p) { continue }
             if channel_corr_resampled(a, dom_a, p, dom_a) > 0.65 &&
                 channel_corr_resampled(b, dom_b, p, dom_b) > 0.65 {
                 return true
@@ -1778,30 +1975,82 @@ priv fn is_split_channel_merge(a: Panel, b: Panel, panels: [Panel]) -> bool {
 }
 
 priv fn compare_channels(a: Panel, b: Panel, mut hits: Vec<blood_scanner.Hit>) -> bool {
-    if !(a.dark && b.dark && (a.color || b.color)) { return false }
+    if !(a.dark && b.dark && a.white_frac < 0.15 && b.white_frac < 0.15 && (a.color || b.color)) { return false }
     if a.split_channels || b.split_channels { return true }
+    let n = a.w * a.h
+    let ex_a = Vec.filled<Vec<f32>>(3, [])
+    let ex_b = Vec.filled<Vec<f32>>(3, [])
+    for c in 0u64..3 {
+        ex_a[c] = Vec.with_capacity<f32>(n)
+        ex_b[c] = Vec.with_capacity<f32>(n)
+    }
+    let mom_a = Vec.filled<Moments>(3, Moments {})
+    let mom_b = Vec.filled<Moments>(3, Moments {})
+    let valid_both = Vec.filled<bool>(n, false)
+    let valid_cnt = 0u64
+    for i in 0u64..n {
+        let ok = a.valid[i] && b.valid[i]
+        valid_both[i] = ok
+        let amin = std.num.min(a.rgb[0][i], std.num.min(a.rgb[1][i], a.rgb[2][i]))
+        let bmin = std.num.min(b.rgb[0][i], std.num.min(b.rgb[1][i], b.rgb[2][i]))
+        for c in 0u64..3 {
+            let va = if ok { a.rgb[c][i] - amin } else { 0.0f32 }
+            let vb = if ok { b.rgb[c][i] - bmin } else { 0.0f32 }
+            ex_a[c].push(va)
+            ex_b[c].push(vb)
+            if ok {
+                add(mut mom_a[c], va.to_f64())
+                add(mut mom_b[c], vb.to_f64())
+            }
+        }
+        if ok { valid_cnt += 1 }
+    }
+    if valid_cnt < 400 { return false }
+    let max_sa = 0.0f64
+    let max_sb = 0.0f64
+    for c in 0u64..3 {
+        max_sa = std.num.max(max_sa, sigma(mom_a[c]))
+        max_sb = std.num.max(max_sb, sigma(mom_b[c]))
+    }
+    if max_sa < 10.0 || max_sb < 10.0 { return false }
+    let act_a = Vec.filled<bool>(3, false)
+    let act_b = Vec.filled<bool>(3, false)
     let shared = 0.0f64
     let other = 1.0f64
     let common = 0u64
     let best = 0u64
     let missing = false
     for c in 0u64..3 {
-        if a.active[c] != b.active[c] { missing = true }
-        if !a.active[c] || !b.active[c] { continue }
+        act_a[c] = sigma(mom_a[c]) >= std.num.max(10.0f64, 0.20 * max_sa)
+        act_b[c] = sigma(mom_b[c]) >= std.num.max(10.0f64, 0.20 * max_sb)
+        if act_a[c] != act_b[c] { missing = true }
+        if !act_a[c] || !act_b[c] { continue }
         common += 1
-        let score = blood_scanner.simd.zncc_f32(a.rgb[c],b.rgb[c])
+        let rc = Correlation {}
+        for i in 0u64..n {
+            if valid_both[i] { observe(mut rc, ex_a[c][i], ex_b[c][i]) }
+        }
+        let score = corr(rc)
         if score > shared {
             shared = score
             best = c
         }
-        other = std.num.min(other,score)
+        other = std.num.min(other, score)
     }
-    if (missing || a.color != b.color) && shared >= 0.7 { return true }
-    if a.color && b.color && common >= 2 && shared >= 0.82 && other < 0.35 {
-        let null = shifted(a.rgb[best],b.rgb[best],a.w,a.h,[])
-        if shared-null >= 0.38 {
+    if missing && shared >= 0.70 { return same_figure_or_pdf_page(a.name, b.name) }
+    if !missing && a.color && b.color && common >= 2 && shared >= 0.85 && other < 0.32 {
+        let ha = difference(ex_a[best], blur(ex_a[best], a.w, a.h, 2))
+        let hb = difference(ex_b[best], blur(ex_b[best], b.w, b.h, 2))
+        let hr = Correlation {}
+        for i in 0u64..n {
+            if valid_both[i] { observe(mut hr, ha[i], hb[i]) }
+        }
+        let hp_score = corr(hr)
+        let hp_null = shifted(ha, hb, a.w, a.h, valid_both)
+        let null = shifted(ex_a[best], ex_b[best], a.w, a.h, valid_both)
+        if shared - null >= 0.38 && hp_score >= 0.78 && hp_score - hp_null >= 0.38 {
             hits.push(hit(a,b,"dapi_channel_mismatch",shared,
-                "{\"rgb_channel\":$best,\"zncc\":$shared,\"other_zncc\":$other,\"null\":$null}"))
+                "{\"rgb_channel\":$best,\"zncc\":$shared,\"other_zncc\":$other,\"hp_zncc\":$hp_score,\"null\":$null}"))
         }
         return true
     }
@@ -1882,6 +2131,35 @@ priv struct StretchCandidate {
     priv score: f64
 }
 
+priv fn interior_coarse_12(coarse: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(144)
+    for y in 2u64..14 {
+        for x in 2u64..14 {
+            out.push(coarse[y * 16 + x])
+        }
+    }
+    out
+}
+
+priv fn quadrant_detail_support(a_hp: [f32], b_hp: [f32], w: u64, h: u64) -> u64 {
+    let qs = Vec.filled<Correlation>(4, Correlation {})
+    let hw = w / 2
+    let hh = h / 2
+    for y in 2u64..h-2 {
+        let qy = if y < hh { 0u64 } else { 2u64 }
+        for x in 2u64..w-2 {
+            let qx = if x < hw { 0u64 } else { 1u64 }
+            let i = y * w + x
+            observe(mut qs[qy + qx], a_hp[i], b_hp[i])
+        }
+    }
+    let ok = 0u64
+    for q in 0u64..4 {
+        if corr(qs[q]) >= 0.65 { ok += 1 }
+    }
+    ok
+}
+
 priv fn compare(a: Panel, b: Panel, panels: [Panel], idx_a: u64, idx_b: u64, mut hits: Vec<blood_scanner.Hit>, mut stretch_cands: Vec<StretchCandidate>) {
     let same_size = a.w == b.w && a.h == b.h
     if !a.dots.is_empty() || !b.dots.is_empty() {
@@ -1903,23 +2181,36 @@ priv fn compare(a: Panel, b: Panel, panels: [Panel], idx_a: u64, idx_b: u64, mut
         b.rect.w * a.rect.h * 100 <= a.rect.w * b.rect.h * 125
     let same_active = a.active[0] == b.active[0] && a.active[1] == b.active[1] && a.active[2] == b.active[2]
     let coarse = blood_scanner.simd.zncc_f32(a.coarse,b.coarse)
-    if !split_merge && same_aspect && (!a.dark || !b.dark || same_active) &&
-        coarse >= 0.93 && std.num.min(a.hp_sd,b.hp_sd) < std.num.max(a.hp_sd,b.hp_sd)*0.66 {
+    if !split_merge && !a.schematic && !b.schematic && same_aspect &&
+        a.rect.w >= 96 && a.rect.h >= 96 && b.rect.w >= 96 && b.rect.h >= 96 &&
+        a.white_frac < 0.35 && b.white_frac < 0.35 &&
+        (!a.dark || !b.dark || same_active) &&
+        coarse >= 0.93 && std.num.min(a.hp_sd,b.hp_sd) >= 2.0 &&
+        std.num.min(a.hp_sd,b.hp_sd) < std.num.max(a.hp_sd,b.hp_sd)*0.62 {
         let left = a.hp_sd
         let right = b.hp_sd
-        if deviation(a.coarse) > 3.0 && deviation(b.coarse) > 3.0 && coarse-shifted(a.coarse,b.coarse,16,16,[]) > 0.35 {
-            hits.push(hit(a,b,"blurred_or_noisy_reuse",coarse,
-                "{\"coarse_zncc\":$coarse,\"highpass_sd\":[$left,$right]}"))
+        let ia = interior_coarse_12(a.coarse)
+        let ib = interior_coarse_12(b.coarse)
+        let icoarse = blood_scanner.simd.zncc_f32(ia, ib)
+        if icoarse >= 0.95 && deviation(ia) > 5.0 && deviation(ib) > 5.0 &&
+            icoarse - shifted(ia, ib, 12, 12, []) > 0.45 {
+            hits.push(hit(a,b,"blurred_or_noisy_reuse",icoarse,
+                "{\"coarse_zncc\":$icoarse,\"highpass_sd\":[$left,$right]}"))
         }
     }
     let global = if same_size { blood_scanner.simd.zncc_f32(a.detail,b.detail) } else { 0.0f64 }
-    if !split_merge && same_size && (a.color || b.color) && coarse > 0.6 {
+    if !split_merge && !a.schematic && !b.schematic && same_size &&
+        a.rect.w >= 96 && a.rect.h >= 96 && b.rect.w >= 96 && b.rect.h >= 96 &&
+        a.white_frac < 0.35 && b.white_frac < 0.35 &&
+        a.hp_sd >= 4.0 && b.hp_sd >= 4.0 && a.entropy >= 4.3 && b.entropy >= 4.3 &&
+        (a.color || b.color) && coarse > 0.6 {
         let rank = blood_scanner.simd.zncc_f32(a.rank,b.rank)
-        if rank > 0.9 && recolored(a,b) && rank-shifted(a.rank,b.rank,a.w,a.h,[]) >= 0.38 {
+        if rank > 0.92 && recolored(a,b) && rank-shifted(a.rank,b.rank,a.w,a.h,[]) >= 0.40 {
             let ra_hp = difference(a.rank, blur(a.rank, a.w, a.h, 2))
             let rb_hp = difference(b.rank, blur(b.rank, b.w, b.h, 2))
             let detail_rank = blood_scanner.simd.zncc_f32(ra_hp, rb_hp)
-            if detail_rank >= 0.72 && detail_rank - shifted(ra_hp, rb_hp, a.w, a.h, []) >= 0.35 {
+            if detail_rank >= 0.80 && detail_rank - shifted(ra_hp, rb_hp, a.w, a.h, []) >= 0.42 &&
+                quadrant_detail_support(ra_hp, rb_hp, a.w, a.h) >= 3 {
                 hits.push(hit(a,b,"stain_lut_invariant_reuse",rank,"{\"rank_zncc\":$rank,\"detail_rank\":$detail_rank}"))
             }
         }
@@ -1927,7 +2218,7 @@ priv fn compare(a: Panel, b: Panel, panels: [Panel], idx_a: u64, idx_b: u64, mut
     if !split_merge && global >= 0.78 && global < 0.99999 { edited(a,b,global,mut hits) }
     let count = hits.len()
     let m0 = if !split_merge { overlap(a,b,false,mut hits) } else { 0u64 }
-    let m1 = if hits.len() == count { overlap(a,b,true,mut hits) } else { 0u64 }
+    let m1 = if !split_merge && hits.len() == count { overlap(a,b,true,mut hits) } else { 0u64 }
     if !split_merge && hits.len() == count && a.w >= 48 && a.h >= 48 && b.w >= 48 && b.h >= 48 &&
         a.hp_sd >= 2.5 && b.hp_sd >= 2.5 && a.entropy >= 4.2 && b.entropy >= 4.2 {
         let dscore = dihedral_coarse_score(a.coarse_hp, b.coarse_hp)
@@ -1948,7 +2239,11 @@ priv fn caption_for(captions: std.json.Cursor, name: str) -> str {
     let base = name[start..name.len()]
     if (captions.opt_str(base) ?? .None) is .Some(text) { return text }
     let dot = base.rfind(".") ?? base.len()
-    captions.str_or(base[0..dot],"") ?? ""
+    if (captions.opt_str(base[0..dot]) ?? .None) is .Some(text) { return text }
+    let stripped = strip_asset_prefix(base.clone())
+    if (captions.opt_str(stripped) ?? .None) is .Some(text) { return text }
+    let sdot = stripped.rfind(".") ?? stripped.len()
+    captions.str_or(stripped[0..sdot],"") ?? ""
 }
 
 pub fn scan_paper_visual_deep(paper_id: str, names: [str], blobs: [Vec<u8>], captions_json: str) -> Vec<blood_scanner.Hit> {
@@ -2097,7 +2392,8 @@ test "visual_deep_independent_texture" {
 
 
 priv fn strip_match(a: Panel, b: Panel, mut hits: Vec<blood_scanner.Hit>) -> bool {
-    if a.color || b.color || a.w*2 < a.h*3 || b.w*2 < b.h*3 ||
+    if a.color || b.color || a.schematic || b.schematic || a.white_frac >= 0.35 || b.white_frac >= 0.35 ||
+        a.rect.w*5 < a.rect.h*9 || b.rect.w*5 < b.rect.h*9 ||
         a.bands.is_empty() || b.bands.is_empty() { return false }
     let best = 0.0f64
     let orientation = 0u64
@@ -2155,9 +2451,9 @@ priv fn strip_match(a: Panel, b: Panel, mut hits: Vec<blood_scanner.Hit>) -> boo
     let center = corr(band)
     let outer = corr(flank)
     let score = std.num.min(center,outer)
-    if center < 0.72 || outer < 0.7 || sigma(flank.a) < 1.5 || sigma(flank.b) < 1.5 { return false }
+    if center < 0.78 || outer < 0.76 || sigma(flank.a) < 2.2 || sigma(flank.b) < 2.2 { return false }
     let null = shifted(a.detail,aligned,a.w,a.h,mask)
-    if score-null < 0.32 { return false }
+    if null >= 0.30 || score-null < 0.40 { return false }
     hits.push(hit(a,b,"blot_rank_ecc_reuse",score,
         "{\"orientation\":$orientation,\"dx\":$tx,\"dy\":$ty,\"rank\":$best,\"center\":$center,\"flank\":$outer,\"null\":$null}"))
     true
@@ -2264,4 +2560,70 @@ test "visual_deep_quantized_intensities" {
     assert profile.contains("\"clipped_pixels\":2")
     assert profile.contains("\"comb_period\":3")
     assert profile.contains("\"comb_share\":1")
+}
+
+test "visual_deep_fp_precision_guards" {
+    // 1. Staged numeric prefix stripping for graphical abstracts & captions
+    assert is_reprint_or_abstract_figure("2-ga1.jpg", "")
+    assert is_reprint_or_abstract_figure("1-fx1.jpg", "")
+    assert is_reprint_or_abstract_figure("path/12-ga2.png", "")
+    assert same_figure_or_pdf_page("article.pdf-p3-8.jpg", "article.pdf-p3-9.jpg")
+    assert !same_figure_or_pdf_page("article.pdf-p3-8.jpg", "article.pdf-p4-8.jpg")
+    assert same_figure_or_pdf_page("6-supp.pdf-p15-3.jpg", "6-supp.pdf-p15-4.jpg")
+    let caps = std.json.Cursor.new("{\"gr1\":\"Cells co-stained and merged\"}")
+    assert caption_for(caps, "2-gr1.jpg").contains("merged")
+
+    // 2. Same-PDF-page split channel vs merge must not trigger sift_overlap or dapi_channel_mismatch
+    let single_g = Vec.new<u8>()
+    let merge_gb = Vec.new<u8>()
+    for y in 0u64..128 {
+        for x in 0u64..128 {
+            let i = y * 128 + x
+            let g = if blood_scanner.simd.splitmix64(i + 11) % 3 == 0 {
+                (60 + blood_scanner.simd.splitmix64(i + 23) % 160).to_u8()
+            } else { 0u8 }
+            let b = if blood_scanner.simd.splitmix64(i + 97) % 3 == 0 {
+                (60 + blood_scanner.simd.splitmix64(i + 131) % 160).to_u8()
+            } else { 0u8 }
+            single_g.push(0); single_g.push(g); single_g.push(0); single_g.push(255)
+            merge_gb.push(0); merge_gb.push(g); merge_gb.push(b); merge_gb.push(255)
+        }
+    }
+    let sg_png = image.png.encode(image.Image { w: 128, h: 128, pixels: move single_g }) ?? []
+    let mg_png = image.png.encode(image.Image { w: 128, h: 128, pixels: move merge_gb }) ?? []
+    let pdf_ch_hits = scan_paper_visual_deep("p", ["article.pdf-p4-1.jpg", "article.pdf-p4-2.jpg"], [move sg_png, move mg_png], "{}")
+    assert pdf_ch_hits.is_empty()
+
+    // 3. White-background flat vector schematic must be rejected
+    let schem = Vec.filled<u8>(128 * 128 * 4, 255)
+    for y in 0u64..128 {
+        for x in 0u64..128 {
+            let idx = (y * 128 + x) * 4
+            if x >= 20 && x < 60 && y >= 20 && y < 60 {
+                schem[idx] = 40; schem[idx+1] = 120; schem[idx+2] = 200
+            } else if x >= 70 && x < 110 && y >= 70 && y < 110 {
+                schem[idx] = 220; schem[idx+1] = 80; schem[idx+2] = 60
+            }
+        }
+    }
+    let s_png = image.png.encode(image.Image { w: 128, h: 128, pixels: move schem }) ?? []
+    let s_hits = scan_paper_visual_deep("p", ["a.png", "b.png"], [s_png.clone(), move s_png], "{}")
+    assert s_hits.is_empty()
+
+    // 4. Border-only identical frame with unrelated interiors must NOT trigger blurred_or_noisy_reuse
+    let b1 = Vec.new<u8>()
+    let b2 = Vec.new<u8>()
+    for y in 0u64..128 {
+        for x in 0u64..128 {
+            let border = x < 12 || x >= 116 || y < 12 || y >= 116
+            let v1 = if border { 245u8 } else { (60 + blood_scanner.simd.splitmix64(y*128+x+100)%110).to_u8() }
+            let v2 = if border { 245u8 } else { (90 + blood_scanner.simd.splitmix64((y/4)*32+x/4+99999)%40).to_u8() }
+            b1.push(v1); b1.push(v1); b1.push(v1); b1.push(255)
+            b2.push(v2); b2.push(v2); b2.push(v2); b2.push(255)
+        }
+    }
+    let b1_png = image.png.encode(image.Image { w: 128, h: 128, pixels: move b1 }) ?? []
+    let b2_png = image.png.encode(image.Image { w: 128, h: 128, pixels: move b2 }) ?? []
+    let bn_hits = scan_paper_visual_deep("p", ["a.png", "b.png"], [move b1_png, move b2_png], "{}")
+    assert !contains(bn_hits, "blurred_or_noisy_reuse", 0.0)
 }
