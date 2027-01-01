@@ -102,18 +102,32 @@ VERIFY_BATCH = 4096
 SHORT_OVERLAP_ROWS = 32
 
 # Stage-3 mathematical verification thresholds
-VERIFY_MIN_CORR_D2 = 0.985
-VERIFY_MIN_HP_NCC = 0.85
-VERIFY_MIN_HALF_HP_NCC = 0.70
+VERIFY_MIN_ALIGNED_N = 18
+VERIFY_MIN_CORR_D2 = 0.999
+VERIFY_MIN_HP_NCC = 0.995
+VERIFY_MIN_HALF_HP_NCC = 0.98
 VERIFY_MAX_P_VALUE = 1e-12
-VERIFY_MIN_AFFINE_R2 = 0.995
+VERIFY_MIN_AFFINE_R2 = 0.9995
 VERIFY_MIN_CURVE_R2 = 0.990
-VERIFY_MIN_NULL_MARGIN = 0.30
+VERIFY_MIN_NULL_MARGIN = 0.25
+VERIFY_MAX_NULL_HP = 0.75
+VERIFY_MIN_ABS_SLOPE = 1e-4
+VERIFY_MAX_ABS_SLOPE = 1e4
+VERIFY_MAX_MONO_FRAC = 0.88
+VERIFY_MIN_HP_ENERGY_RATIO = 0.03
+VERIFY_MAX_POLY3_R2 = 0.995
 
 RULE_COLUMN_AFFINE = "batch_v16/cross_paper_column_affine"
 RULE_CURVE_REUSE = "batch_v16/cross_paper_curve_reuse"
 RULE_TAIL_DX_REUSE = "batch_v16/cross_paper_tail_dx_reuse"
 RULE_WORKBOOK_GENEALOGY = "batch_v16/cross_paper_workbook_genealogy"
+RETIRED_NUMERIC_RULES = frozenset(
+    {
+        RULE_CURVE_REUSE,
+        RULE_TAIL_DX_REUSE,
+        RULE_WORKBOOK_GENEALOGY,
+    }
+)
 
 EXCLUDED_ARTICLE_TYPES = frozenset(
     {
@@ -124,7 +138,32 @@ EXCLUDED_ARTICLE_TYPES = frozenset(
         "corrigendum",
         "expression-of-concern",
         "editorial-note",
+        "review-article",
+        "review",
+        "editorial",
+        "commentary",
     }
+)
+
+_TEMP_PAPER_ID_RX = re.compile(r"^tmp[a-z0-9_]{5,}$", re.IGNORECASE)
+_ASSET_PREFIX_RX = re.compile(r"^(?:repo|pub)?\d*-", re.IGNORECASE)
+_SHARED_REPO_FILE_RX = re.compile(
+    r"(?:inter_observer|intra_observer|rdoc|fscores?|parcellation|atlas|cmip\d*|ipcc|"
+    r"ssp\d{3}|historical_erf|erf_|fao|nutrient|gfd_qc|world_bank|owid|covid)",
+    re.IGNORECASE,
+)
+_REF_FOIL_HEADER_RX = re.compile(
+    r"\b(?:fe2o3|feo|cuo|zno|ruo2|tio2|mno2|ceo2|co3o4|ni2o3|"
+    r"(?:cu|fe|ru|pt|au|ag|ni|co|zn|mn|mo|ti|pd|ir)[\s\-_]?foil)\b",
+    re.IGNORECASE,
+)
+_REF_SIGNATURE_HEADER_RX = re.compile(
+    r"\b(?:sbs\d+|dbs\d+|signature\s*\d+)\b",
+    re.IGNORECASE,
+)
+_REF_COORD_OR_ID_HEADER_RX = re.compile(
+    r"\b(?:latitude|longitude|pmid|chromosome)\b",
+    re.IGNORECASE,
 )
 
 GENERIC_CREATORS = frozenset(
@@ -1489,6 +1528,104 @@ def _shifted_null_hp(hp_a: np.ndarray, hp_b: np.ndarray) -> float:
     return max(vals) if vals else 0.0
 
 
+def is_temp_paper_id(paper_id: str) -> bool:
+    pid = (paper_id or "").strip()
+    return not pid or bool(_TEMP_PAPER_ID_RX.match(pid))
+
+
+def is_shared_repo_asset_pair(asset_a: str, asset_b: str) -> bool:
+    """Reject shared GitHub/Zenodo/Figshare repository files and public reference tables."""
+    aa = (asset_a or "").strip()
+    ab = (asset_b or "").strip()
+    is_repo_a = aa.lower().startswith("repo-")
+    is_repo_b = ab.lower().startswith("repo-")
+    if not (is_repo_a or is_repo_b):
+        return False
+    if is_repo_a and is_repo_b:
+        return True
+    base_a = _ASSET_PREFIX_RX.sub("", aa).strip().casefold()
+    base_b = _ASSET_PREFIX_RX.sub("", ab).strip().casefold()
+    if base_a and base_a == base_b:
+        return True
+    if (is_repo_a and _SHARED_REPO_FILE_RX.search(aa)) or (
+        is_repo_b and _SHARED_REPO_FILE_RX.search(ab)
+    ):
+        return True
+    return False
+
+
+def is_reference_standard_header_pair(
+    header_a: str,
+    header_b: str,
+    sheet_a: str = "",
+    sheet_b: str = "",
+) -> bool:
+    """Reject pairs where both columns denote shared physical reference foils, COSMIC signatures, or coordinates."""
+    ta = f"{sheet_a} {header_a}".strip()
+    tb = f"{sheet_b} {header_b}".strip()
+    if not ta or not tb:
+        return False
+    for rx in (_REF_FOIL_HEADER_RX, _REF_SIGNATURE_HEADER_RX, _REF_COORD_OR_ID_HEADER_RX):
+        if rx.search(ta) and rx.search(tb):
+            return True
+    return False
+
+
+def _is_smooth_or_monotonic_slice(arr: np.ndarray) -> tuple[bool, str]:
+    """Reject smooth analytic curves, near-monotonic ramps, uniform grids, and low-entropy discrete slices."""
+    n = int(arr.size)
+    if n < 10:
+        return True, "too_short"
+    sd = float(np.std(arr))
+    if sd <= 1e-12:
+        return True, "constant"
+    n_uniq = int(np.unique(np.round(arr, 6)).size)
+    if n_uniq < max(12, int(0.45 * n)):
+        return True, "low_unique_slice"
+
+    dx = np.diff(arr)
+    tol = 1e-9 * max(1.0, sd)
+    nz_dx = dx[np.abs(dx) > tol]
+    if nz_dx.size < max(6, n // 3):
+        return True, "step_plateaus"
+    pos_frac = float(np.mean(nz_dx > 0))
+    if max(pos_frac, 1.0 - pos_frac) >= VERIFY_MAX_MONO_FRAC:
+        return True, "monotonic_slice"
+
+    abs_dx = np.abs(nz_dx)
+    mean_adx = float(np.mean(abs_dx))
+    if mean_adx > 1e-12 and (float(np.std(abs_dx)) / mean_adx) < 0.05:
+        return True, "uniform_step_grid"
+
+    # Reject smooth low-order analytic curves (linear/quadratic/cubic polynomials, exponentials, smooth peaks)
+    t = np.linspace(-1.0, 1.0, n, dtype=np.float64)
+    poly_deg = min(3, n - 2)
+    coef = np.polyfit(t, arr, poly_deg)
+    pred = np.polyval(coef, t)
+    ss_tot = float(np.sum((arr - float(np.mean(arr))) ** 2))
+    ss_res = float(np.sum((arr - pred) ** 2))
+    poly_r2 = 1.0 - ss_res / max(ss_tot, 1e-30)
+    if poly_r2 >= VERIFY_MAX_POLY3_R2:
+        return True, "smooth_polynomial_slice"
+
+    hp = _highpass_savgol(arr)
+    if (float(np.std(hp)) / sd) < VERIFY_MIN_HP_ENERGY_RATIO:
+        return True, "smooth_low_hp_energy"
+
+    d2 = np.diff(arr, 2)
+    if (float(np.std(d2)) / sd) < VERIFY_MIN_HP_ENERGY_RATIO:
+        return True, "smooth_low_d2_energy"
+
+    # Reject periodic repeating-block columns (e.g. period-2..6 replicate/isotopologue cycles)
+    lin_coef = np.polyfit(t, arr, 1)
+    detrended = arr - np.polyval(lin_coef, t)
+    for k in (2, 3, 4, 5, 6):
+        if n - k >= 10 and abs(_safe_pearson(detrended[k:], detrended[:-k])) >= 0.78:
+            return True, f"periodic_block_lag{k}"
+
+    return False, ""
+
+
 def _corr_pvalue_eff(r_val: float, hp_a: np.ndarray, hp_b: np.ndarray, n_params: int = 2) -> float:
     """Two-sided Student-t p-value using autocorrelation-adjusted effective df on high-pass residuals."""
     n = int(hp_a.size)
@@ -1590,21 +1727,26 @@ def verify_column_affine_gate(
     x_b: np.ndarray,
     *,
     lag_est: int | None = None,
-    allow_drift: bool = True,
-    allow_shuffled: bool = True,
+    allow_drift: bool = False,
+    allow_shuffled: bool = False,
     header_a: str = "",
     header_b: str = "",
+    sheet_a: str = "",
+    sheet_b: str = "",
 ) -> dict[str, Any] | None:
     """Stage-3 Gate 1: ``batch_v16/cross_paper_column_affine``.
 
-    Verifies exact copy, affine ``a*x + b``, cropped/shifted sub-blocks,
-    linear-drift ``a*x + c*i + b``, and row-shuffled clinical columns.
+    Verifies exact copy, affine ``a*x + b``, and cropped/shifted sub-blocks while
+    rejecting smooth analytic/monotonic curves, regular grids, periodic blocks,
+    and shared physical reference standards.
     """
-    if x_a.size < 10 or x_b.size < 10:
+    if x_a.size < VERIFY_MIN_ALIGNED_N or x_b.size < VERIFY_MIN_ALIGNED_N:
         return None
     if v10.is_low_denom_grid(x_a) or v10.is_low_denom_grid(x_b):
         return None
     if is_standard_axis_column(x_a, header_a)[0] or is_standard_axis_column(x_b, header_b)[0]:
+        return None
+    if is_reference_standard_header_pair(header_a, header_b, sheet_a=sheet_a, sheet_b=sheet_b):
         return None
 
     seed_lags = [lag_est] if lag_est is not None else []
@@ -1613,13 +1755,15 @@ def verify_column_affine_gate(
     for lag in _find_best_hp_lags(x_a, x_b, seed_lags):
         u, v, sa, sb = _slice_at_lag(x_a, x_b, lag)
         n = int(u.size)
-        if n < 10:
+        if n < VERIFY_MIN_ALIGNED_N:
             continue
-        if np.unique(u).size < 8 or np.unique(v).size < 8:
+        if np.unique(u).size < 12 or np.unique(v).size < 12:
             continue
         if v10.is_low_denom_grid(u) or v10.is_low_denom_grid(v):
             continue
         if v10.is_axis(u) or v10.is_axis(v):
+            continue
+        if _is_smooth_or_monotonic_slice(u)[0] or _is_smooth_or_monotonic_slice(v)[0]:
             continue
 
         d2_u = np.diff(u, 2)
@@ -1638,11 +1782,11 @@ def verify_column_affine_gate(
         if hp_ncc < VERIFY_MIN_HP_NCC:
             continue
         half_hp_min = _split_half_hp_min(hp_u, hp_v)
-        if n >= 16 and half_hp_min < VERIFY_MIN_HALF_HP_NCC:
+        if half_hp_min < VERIFY_MIN_HALF_HP_NCC:
             continue
 
         null_hp = _shifted_null_hp(hp_u, hp_v)
-        if n >= 16 and (hp_ncc - null_hp) < VERIFY_MIN_NULL_MARGIN:
+        if null_hp > VERIFY_MAX_NULL_HP or (hp_ncc - null_hp) < VERIFY_MIN_NULL_MARGIN:
             continue
 
         # OLS affine fit: v ~ a*u + b
@@ -1658,7 +1802,7 @@ def verify_column_affine_gate(
         n_params = 2
         mode = "exact_copy" if (abs(slope - 1.0) < 1e-4 and abs(intercept) < 1e-4 * max(1.0, float(np.std(u)))) else "affine"
 
-        if r2 < VERIFY_MIN_AFFINE_R2 and allow_drift and n >= 16:
+        if r2 < VERIFY_MIN_AFFINE_R2 and allow_drift and n >= VERIFY_MIN_ALIGNED_N:
             idx = np.arange(n, dtype=np.float64)
             A3 = np.column_stack([u, idx, np.ones(n, dtype=np.float64)])
             c3, *_ = np.linalg.lstsq(A3, v, rcond=None)
@@ -1673,7 +1817,7 @@ def verify_column_affine_gate(
                 n_params = 3
                 mode = "linear_drift_affine"
 
-        if r2 < VERIFY_MIN_AFFINE_R2 or abs(slope) < 1e-12:
+        if r2 < VERIFY_MIN_AFFINE_R2 or not (VERIFY_MIN_ABS_SLOPE <= abs(slope) <= VERIFY_MAX_ABS_SLOPE):
             continue
 
         r_eff = min(corr_d2, math.sqrt(max(0.0, r2)))
@@ -2446,11 +2590,17 @@ def _pre_gate_pair(
     title_sim_threshold: float,
     rejected: dict[str, int],
 ) -> dict[str, Any] | None:
-    """Return author overlap info if pair passes dedup/benchmark/preprint gates, else None."""
+    """Return author overlap info if pair passes dedup/benchmark/preprint/temp/repo gates, else None."""
     pa_id = str(meta_a.get("paper_id") or "")
     pb_id = str(meta_b.get("paper_id") or "")
-    if not pa_id or not pb_id or pa_id == pb_id:
+    if is_temp_paper_id(pa_id) or is_temp_paper_id(pb_id):
+        rejected["temp_paper_id"] = rejected.get("temp_paper_id", 0) + 1
+        return None
+    if pa_id == pb_id:
         rejected["same_paper"] += 1
+        return None
+    if is_shared_repo_asset_pair(str(meta_a.get("asset") or ""), str(meta_b.get("asset") or "")):
+        rejected["shared_repo_file"] = rejected.get("shared_repo_file", 0) + 1
         return None
     doi_a = normalize_doi(meta_a.get("doi"))
     doi_b = normalize_doi(meta_b.get("doi"))
@@ -2480,6 +2630,7 @@ def _verify_column_chunk(
     curve_chunk: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]],
     staged_dir: str | None,
     raw_vals_path: str | None = None,
+    include_retired_rules: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Worker-side Stage-3 column load & exact mathematical verification over a partition of pairs."""
     warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
@@ -2531,12 +2682,14 @@ def _verify_column_chunk(
                 x_a,
                 x_b,
                 lag_est=lag_est,
-                allow_drift=bool((cand.get("n_d2_angle") or 0) > 0),
-                allow_shuffled=bool((cand.get("n_minhash") or 0) > 0),
+                allow_drift=False,
+                allow_shuffled=False,
                 header_a=str(ma.get("header") or ""),
                 header_b=str(mb.get("header") or ""),
+                sheet_a=str(ma.get("sheet") or ""),
+                sheet_b=str(mb.get("sheet") or ""),
             )
-        if ver is None and (has_tail or has_dx):
+        if ver is None and include_retired_rules and (has_tail or has_dx):
             ver = verify_tail_dx_gate(
                 x_a,
                 x_b,
@@ -2577,7 +2730,7 @@ def _verify_column_chunk(
             )
         )
 
-    for cand, ma, mb, auth_info in loader.prefetched(curve_chunk):
+    for cand, ma, mb, auth_info in loader.prefetched(curve_chunk if include_retired_rules else []):
         ca, cb = str(cand["col_a"]), str(cand["col_b"])
         if (ca, cb) in verified_col_pairs:
             continue
@@ -2630,8 +2783,9 @@ def query_and_verify(
     dry_run: bool = False,
     workers: int = 1,
     out_path: str | Path | None = None,
+    include_retired_rules: bool = False,
 ) -> dict[str, Any]:
-    """Run pre-verification FP gate + all 4 exact Stage-3 mathematical verification gates."""
+    """Run pre-verification FP gate + exact Stage-3 verification (retired rules disabled by default)."""
     t0 = time.monotonic()
     work = Path(work_dir)
     idx_dir = work / "index"
@@ -2710,12 +2864,15 @@ def query_and_verify(
     hub_books = {bid for bid, ps in book_neighbors.items() if len(ps) > int(max_df)}
 
     rejected: dict[str, int] = {
+        "temp_paper_id": 0,
+        "shared_repo_file": 0,
         "same_paper": 0,
         "same_doi": 0,
         "correction_or_retraction": 0,
         "public_benchmark": 0,
         "duplicate_title_preprint": 0,
         "hub_quarantined": 0,
+        "retired_rule_skipped": 0,
         "missing_raw_column": 0,
         "failed_stage3_math": 0,
     }
@@ -2757,22 +2914,25 @@ def query_and_verify(
         gated_shingles.append((cand, ma, mb, auth_info))
 
     gated_curves: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]] = []
-    for cand in curve_cands:
-        ca, cb = str(cand["col_a"]), str(cand["col_b"])
-        if ca in hub_cols or cb in hub_cols:
-            rejected["hub_quarantined"] += 1
-            continue
-        raw_ma, raw_mb = col_by_id.get(ca), col_by_id.get(cb)
-        if raw_ma is None or raw_mb is None:
-            continue
-        ma = _get_enriched_meta(raw_ma)
-        mb = _get_enriched_meta(raw_mb)
-        auth_info = _pre_gate_pair(
-            ma, mb, title_sim_threshold=title_sim_dedup, rejected=rejected
-        )
-        if auth_info is None:
-            continue
-        gated_curves.append((cand, ma, mb, auth_info))
+    if include_retired_rules:
+        for cand in curve_cands:
+            ca, cb = str(cand["col_a"]), str(cand["col_b"])
+            if ca in hub_cols or cb in hub_cols:
+                rejected["hub_quarantined"] += 1
+                continue
+            raw_ma, raw_mb = col_by_id.get(ca), col_by_id.get(cb)
+            if raw_ma is None or raw_mb is None:
+                continue
+            ma = _get_enriched_meta(raw_ma)
+            mb = _get_enriched_meta(raw_mb)
+            auth_info = _pre_gate_pair(
+                ma, mb, title_sim_threshold=title_sim_dedup, rejected=rejected
+            )
+            if auth_info is None:
+                continue
+            gated_curves.append((cand, ma, mb, auth_info))
+    else:
+        rejected["retired_rule_skipped"] += len(curve_cands)
 
     # Execute Stage-3 column verification (parallel partitioned by paper_a when workers > 1)
     n_ver_workers = max(1, int(workers))
@@ -2781,7 +2941,13 @@ def query_and_verify(
     raw_path = idx_dir / "raw_vals.parquet"
     raw_str = str(raw_path) if raw_path.is_file() else None
     if n_ver_workers == 1 or total_col_cands < 64:
-        col_hits, col_rej = _verify_column_chunk(gated_shingles, gated_curves, staged_str, raw_str)
+        col_hits, col_rej = _verify_column_chunk(
+            gated_shingles,
+            gated_curves,
+            staged_str,
+            raw_str,
+            include_retired_rules=include_retired_rules,
+        )
         hits.extend(col_hits)
         rejected["missing_raw_column"] += col_rej["missing_raw_column"]
         rejected["failed_stage3_math"] += col_rej["failed_stage3_math"]
@@ -2797,7 +2963,14 @@ def query_and_verify(
         mp_ctx = multiprocessing.get_context("spawn")
         with ProcessPoolExecutor(max_workers=n_ver_workers, mp_context=mp_ctx) as pool:
             futs = [
-                pool.submit(_verify_column_chunk, sh_buckets[i], cv_buckets[i], staged_str, raw_str)
+                pool.submit(
+                    _verify_column_chunk,
+                    sh_buckets[i],
+                    cv_buckets[i],
+                    staged_str,
+                    raw_str,
+                    include_retired_rules,
+                )
                 for i in range(n_ver_workers)
                 if sh_buckets[i] or cv_buckets[i]
             ]
@@ -2807,35 +2980,38 @@ def query_and_verify(
                 rejected["missing_raw_column"] += col_rej["missing_raw_column"]
                 rejected["failed_stage3_math"] += col_rej["failed_stage3_math"]
 
-    # 3. Verify Track 4 OOXML Workbook Genealogy candidates
-    for cand in genealogy_cands:
-        ba, bb = str(cand["book_a"]), str(cand["book_b"])
-        if ba in hub_books or bb in hub_books:
-            rejected["hub_quarantined"] += 1
-            continue
-        raw_ma, raw_mb = meta_by_book.get(ba), meta_by_book.get(bb)
-        if raw_ma is None or raw_mb is None:
-            continue
-        ma = _get_enriched_meta(raw_ma)
-        mb = _get_enriched_meta(raw_mb)
-        auth_info = _pre_gate_pair(
-            ma, mb, title_sim_threshold=title_sim_dedup, rejected=rejected
-        )
-        if auth_info is None:
-            continue
-        ver = verify_workbook_genealogy_gate(ma, mb, cand, max_df=max_df)
-        if ver is None:
-            rejected["failed_stage3_math"] += 1
-            continue
-        hits.append(
-            build_numeric_scanner_hit(
-                scanner_name=RULE_WORKBOOK_GENEALOGY,
-                meta_a=ma,
-                meta_b=mb,
-                verification=ver,
-                auth_info=auth_info,
+    # 3. Verify Track 4 OOXML Workbook Genealogy candidates (retired by default: 0/107 precision)
+    if include_retired_rules:
+        for cand in genealogy_cands:
+            ba, bb = str(cand["book_a"]), str(cand["book_b"])
+            if ba in hub_books or bb in hub_books:
+                rejected["hub_quarantined"] += 1
+                continue
+            raw_ma, raw_mb = meta_by_book.get(ba), meta_by_book.get(bb)
+            if raw_ma is None or raw_mb is None:
+                continue
+            ma = _get_enriched_meta(raw_ma)
+            mb = _get_enriched_meta(raw_mb)
+            auth_info = _pre_gate_pair(
+                ma, mb, title_sim_threshold=title_sim_dedup, rejected=rejected
             )
-        )
+            if auth_info is None:
+                continue
+            ver = verify_workbook_genealogy_gate(ma, mb, cand, max_df=max_df)
+            if ver is None:
+                rejected["failed_stage3_math"] += 1
+                continue
+            hits.append(
+                build_numeric_scanner_hit(
+                    scanner_name=RULE_WORKBOOK_GENEALOGY,
+                    meta_a=ma,
+                    meta_b=mb,
+                    verification=ver,
+                    auth_info=auth_info,
+                )
+            )
+    else:
+        rejected["retired_rule_skipped"] += len(genealogy_cands)
 
     # Sort hits by priority (unrelated_authors=1 first) then descending score
     hits.sort(
@@ -2919,6 +3095,7 @@ def _cmd_query_and_verify(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         workers=args.workers,
         out_path=args.out,
+        include_retired_rules=args.include_retired_rules,
     )
     print(json.dumps(summary, indent=2))
     return 0
@@ -2974,6 +3151,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_qv.add_argument("--no-db-enrich", action="store_true", help="Skip read-only Postgres metadata enrichment")
     p_qv.add_argument("--enrich-crossref", action="store_true", help="Enrich missing DOIs via Crossref API")
     p_qv.add_argument("--workers", type=int, default=max(1, min(8, os.cpu_count() or 1)))
+    p_qv.add_argument(
+        "--include-retired-rules",
+        action="store_true",
+        help="Re-enable retired 0-yield rules (curve_reuse, tail_dx_reuse, workbook_genealogy)",
+    )
     p_qv.add_argument("--write-db", action="store_true", help="Write verified hits to Postgres scanner_hits")
     p_qv.add_argument("--dry-run", action="store_true", help="Validate DB write without inserting rows")
     p_qv.set_defaults(func=_cmd_query_and_verify)
