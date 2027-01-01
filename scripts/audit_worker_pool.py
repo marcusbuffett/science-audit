@@ -884,16 +884,16 @@ class WorkerPoolSupervisor:
                     h.dynamic_max_concurrency = base_max
                 elif surplus_ratio >= 1.10:
                     h.quota_pace_mode = "surplus"
-                    h.dynamic_max_concurrency = max(2, round(base_max * 0.80))
+                    h.dynamic_max_concurrency = max(2, round(base_max * 0.85))
                 elif surplus_ratio >= 0.90:
                     h.quota_pace_mode = "on_pace"
-                    h.dynamic_max_concurrency = max(2, round(base_max * 0.55))
+                    h.dynamic_max_concurrency = max(2, round(base_max * 0.70))
                 elif surplus_ratio >= 0.70:
                     h.quota_pace_mode = "conserve"
-                    h.dynamic_max_concurrency = max(2, round(base_max * 0.30))
+                    h.dynamic_max_concurrency = max(3, round(base_max * 0.45))
                 else:
                     h.quota_pace_mode = "deep_conserve"
-                    h.dynamic_max_concurrency = max(2, round(base_max * 0.15))
+                    h.dynamic_max_concurrency = max(3, round(base_max * 0.25))
                 h.quota_hours_to_reset = round(hours_left, 2) if hours_left is not None else None
                 h.quota_surplus_ratio = round(surplus_ratio, 3)
 

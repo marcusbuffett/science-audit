@@ -135,7 +135,7 @@ def publish(root, pmcid, urls, local_dir, bucket_name, *, extensions=BOOKS):
             shutil.rmtree(target)
         target.mkdir(parents=True)
         for path in [*files, manifest]:
-            path.replace(target / path.name)
+            shutil.move(str(path), str(target / path.name))
         signals["staged_local_dir"] = str(target.resolve())
     return signals
 

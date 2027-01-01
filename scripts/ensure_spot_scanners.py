@@ -61,6 +61,7 @@ HIGH_PRIORITY_OA_SOURCES = (
     ("openalex_pdf", "openalex_pdf_pending"),
     ("blast_radius_non_pmc", "blast_radius_non_pmc_pending"),
     ("datacite_repo", "datacite_repo_pending"),
+    ("springer_nature", "springer_nature_pending"),
 )
 HIGH_PRIORITY_EXTRA_WHERE = {
     "blast_radius_non_pmc": "AND (impact_signals ? 'openalex_pdf_gcs_uri')",
@@ -134,6 +135,7 @@ def select_normal_corpus_filter(status: dict[str, int], *, min_pending: int = 1)
         ("openalex_pdf_pending", "openalex_pdf"),
         ("blast_radius_non_pmc_pending", "blast_radius_non_pmc"),
         ("datacite_repo_pending", "datacite_repo"),
+        ("springer_nature_pending", "springer_nature"),
         ("pmc_oa_pending", "pmc_oa"),
         ("blast_radius_pmc_pending", "blast_radius_pmc"),
         ("europe_pmc_ft_pending", "europe_pmc_ft"),
@@ -219,6 +221,7 @@ def queue_status(
     status = dict.fromkeys((
         "pmc_oa_pending", "europe_pmc_ft_pending", "nihms_pending", "blast_radius_pmc_pending",
         "openalex_pdf_pending", "blast_radius_non_pmc_pending", "datacite_repo_pending",
+        "springer_nature_pending",
         "oa_claimed", "plos_one_pending", "plos_one_done", "v16_rescan_pending", "v16_rescan_done",
         "panel_idx_pending", "panel_idx_done", "images_only_pending",
     ), 0)
@@ -260,7 +263,8 @@ def queue_status(
                       AND (
                           corpus_source IN (
                               'pmc_oa', 'europe_pmc_ft', 'nih_author_manuscript',
-                              'blast_radius_pmc', 'openalex_pdf', 'datacite_repo'
+                              'blast_radius_pmc', 'openalex_pdf', 'datacite_repo',
+                              'springer_nature'
                           )
                           OR (corpus_source = 'blast_radius_non_pmc' AND (impact_signals ? 'openalex_pdf_gcs_uri'))
                       )
@@ -341,7 +345,8 @@ def requeue_stale_oa_claims(stale_minutes: int = 75, *, min_priority: float = 0.
                     WHERE (
                           corpus_source IN (
                               'pmc_oa', 'europe_pmc_ft', 'nih_author_manuscript',
-                              'blast_radius_pmc', 'openalex_pdf', 'datacite_repo'
+                              'blast_radius_pmc', 'openalex_pdf', 'datacite_repo',
+                              'springer_nature'
                           )
                           OR (corpus_source = 'blast_radius_non_pmc' AND (impact_signals ? 'openalex_pdf_gcs_uri'))
                       )
@@ -766,6 +771,7 @@ def main(argv: list[str] | None = None) -> None:
             + status.get("openalex_pdf_pending", 0)
             + status.get("blast_radius_non_pmc_pending", 0)
             + status.get("datacite_repo_pending", 0)
+            + status.get("springer_nature_pending", 0)
         )
         corpus_filter = select_normal_corpus_filter(status, min_pending=args.min_pending)
     if pending_total > 0:

@@ -485,6 +485,13 @@ HIGH_IMPACT_PAPER_SQL = f"""(
     OR {BIG_PHARMA_HIT_SQL}
 )"""
 
+SOFT_QUARANTINE_BYPASS_SQL = f"""(
+    COALESCE(g.citations, p.citations, 0) >= 100
+    OR {BREAKING_FLAGSHIP_HIT_SQL}
+    OR COALESCE(g.impact_signals ? 'openalex_pdf_gcs_uri', FALSE)
+    OR COALESCE(g.impact_signals ? 'blast_radius', FALSE)
+)"""
+
 EXCLUDED_TABULAR_JOURNAL_SUBSTRINGS: tuple[str, ...] = (
     "Physics",
     "Geoscience",
@@ -1322,7 +1329,7 @@ def cmd_claim_s1(args: argparse.Namespace) -> int:
             # but remain allowed on high-impact papers.
             if soft_excluded:
                 where_clauses.append(
-                    f"(NOT (sh.scanner_name = ANY(%s)) OR {HIGH_IMPACT_PAPER_SQL})"
+                    f"(NOT (sh.scanner_name = ANY(%s)) OR {SOFT_QUARANTINE_BYPASS_SQL})"
                 )
                 params.append(soft_excluded)
 
