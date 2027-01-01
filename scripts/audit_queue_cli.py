@@ -77,6 +77,11 @@ CIRCUIT_BREAKER_RESET_AFTER: dict[str, str] = {
     "batch_v11/rct_bolland_categorical_and_variance_balance": "2027-01-01T14:20:00Z",
     "batch_v17/cross_paper_image_reuse": "2027-01-01T14:20:00Z",
     "batch_v16/cross_paper_column_affine": "2027-01-01T14:20:00Z",
+    # Newly ported native Blood detectors reset for fresh evaluation:
+    "batch_v10/any_position_midpoint_and_sd_mean": "2027-01-01T14:55:00Z",
+    "batch_v15/row_window_duplicate": "2027-01-01T14:55:00Z",
+    "batch_v11/cross_modal_km_closure": "2027-01-01T14:55:00Z",
+    "batch_v10/rank1_synthetic_replicates": "2027-01-01T14:55:00Z",
 }
 
 ZERO_TP_RULES: tuple[str, ...] = (

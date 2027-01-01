@@ -204,8 +204,11 @@ def test_score_queue_scores_all_active_rules_skips_zero_tp_and_applies_floors(
 
 
 def test_impact_tiered_quarantine_soft_vs_hard_and_zero_tp(
-    scratch_db: None, capsys: pytest.CaptureFixture[str]
+    scratch_db: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(qcli, "CIRCUIT_BREAKER_RESET_AFTER", {})
     db_url = os.environ["DATABASE_URL"]
     _clean_db(db_url)
 
